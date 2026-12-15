@@ -1,0 +1,431 @@
+use crate::config::{AuthMethod, ProviderAuthSpec};
+use crate::error::AuthError;
+use crate::pkce::refresh_oauth_token;
+use crate::vault::{AccountRecord, CredentialVault, TokenSet};
+use std::collections::HashMap;
+use std::fmt;
+use std::process::Stdio;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::process::Command;
+use tokio::sync::Mutex;
+
+const MAX_COOLDOWN_SECS: u64 = 86_400;
+const EXTERNAL_CMD_TIMEOUT_SECS: u64 = 30;
+const MAX_EXTERNAL_CMD_BYTES: usize = 64 * 1024;
+
+#[derive(Clone)]
+pub struct AcquiredAuth {
+    pub account_id: String,
+    pub provider: String,
+    pub header_name: String,
+    pub header_value: String,
+    pub token: String,
+}
+
+impl fmt::Debug for AcquiredAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcquiredAuth")
+            .field("account_id", &self.account_id)
+            .field("provider", &self.provider)
+            .field("header_name", &self.header_name)
+            .field("header_value", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AccountStatus {
+    pub id: String,
+    pub provider: String,
+    pub label: String,
+    pub method: AuthMethod,
+    pub cooldown_remaining_s: u64,
+    pub expires_in_s: Option<i64>,
+}
+
+struct AccountEntry {
+    record: AccountRecord,
+    refresh_lock: Arc<Mutex<()>>,
+    cooldown_until: Option<Instant>,
+    cmd_cache_expires: Option<Instant>,
+    generation: u64,
+}
+
+pub struct AccountPool {
+    vault: CredentialVault,
+    specs: HashMap<String, ProviderAuthSpec>,
+    http: reqwest::Client,
+    entries: RwLock<Vec<AccountEntry>>,
+    rr_cursor: RwLock<HashMap<String, usize>>,
+}
+
+impl AccountPool {
+    pub fn load(
+        vault: CredentialVault,
+        specs: HashMap<String, ProviderAuthSpec>,
+        http: reqwest::Client,
+    ) -> Result<Self, AuthError> {
+        let records = vault.load_accounts()?;
+        let entries = records
+            .into_iter()
+            .map(|record| AccountEntry {
+                record,
+                refresh_lock: Arc::new(Mutex::new(())),
+                cooldown_until: None,
+                cmd_cache_expires: None,
+                generation: 1,
+            })
+            .collect();
+        Ok(Self {
+            vault,
+            specs,
+            http,
+            entries: RwLock::new(entries),
+            rr_cursor: RwLock::new(HashMap::new()),
+        })
+    }
+
+    pub fn spec(&self, provider: &str) -> Option<&ProviderAuthSpec> {
+        self.specs.get(provider)
+    }
+
+    pub fn add_or_update(&self, record: AccountRecord) -> Result<(), AuthError> {
+        self.vault.upsert_account(record.clone())?;
+        let mut guard = self.entries.write().unwrap();
+        if let Some(existing) = guard.iter_mut().find(|e| e.record.id == record.id) {
+            existing.record = record;
+            existing.cooldown_until = None;
+            existing.cmd_cache_expires = None;
+            existing.generation = existing.generation.saturating_add(1);
+        } else {
+            guard.push(AccountEntry {
+                record,
+                refresh_lock: Arc::new(Mutex::new(())),
+                cooldown_until: None,
+                cmd_cache_expires: None,
+                generation: 1,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn remove(&self, account_id: &str) -> Result<bool, AuthError> {
+        let removed = self.vault.remove_account(account_id)?;
+        if removed {
+            let mut guard = self.entries.write().unwrap();
+            guard.retain(|e| e.record.id != account_id);
+        }
+        Ok(removed)
+    }
+
+    pub fn list_status(&self) -> Vec<AccountStatus> {
+        let now_inst = Instant::now();
+        let now_epoch = now_epoch_s();
+        let guard = self.entries.read().unwrap();
+        guard
+            .iter()
+            .map(|e| {
+                let cooldown_remaining_s = e
+                    .cooldown_until
+                    .and_then(|u| u.checked_duration_since(now_inst))
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let expires_in_s = e
+                    .record
+                    .token
+                    .as_ref()
+                    .and_then(|t| t.expires_at_epoch_s)
+                    .map(|exp| exp as i64 - now_epoch as i64);
+                AccountStatus {
+                    id: e.record.id.clone(),
+                    provider: e.record.provider.clone(),
+                    label: e.record.label.clone(),
+                    method: e.record.method,
+                    cooldown_remaining_s,
+                    expires_in_s,
+                }
+            })
+            .collect()
+    }
+
+    pub fn provider_account_count(&self, provider: &str) -> usize {
+        self.entries
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|e| e.record.provider == provider)
+            .count()
+    }
+
+    pub fn report_rate_limit(&self, account_id: &str, retry_after: Duration) {
+        let clamped = retry_after.min(Duration::from_secs(MAX_COOLDOWN_SECS));
+        let deadline = Instant::now().checked_add(clamped);
+        let mut guard = self.entries.write().unwrap();
+        if let Some(entry) = guard.iter_mut().find(|e| e.record.id == account_id) {
+            entry.cooldown_until = deadline;
+        }
+    }
+
+    pub async fn acquire(&self, provider: &str) -> Result<AcquiredAuth, AuthError> {
+        let spec = self
+            .specs
+            .get(provider)
+            .ok_or_else(|| AuthError::ProviderNotFound(provider.to_string()))?
+            .clone();
+
+        let (account_id, lock) = self.pick_candidate(provider)?;
+        let _flight_guard = lock.lock().await;
+
+        let (mut record, cmd_cache_expires, gen_before) = {
+            let now = Instant::now();
+            let guard = self.entries.read().unwrap();
+            let entry = guard
+                .iter()
+                .find(|e| e.record.id == account_id)
+                .ok_or_else(|| AuthError::NoAccountAvailable(provider.to_string()))?;
+            if entry.cooldown_until.map(|u| u > now).unwrap_or(false) {
+                return Err(AuthError::NoAccountAvailable(provider.to_string()));
+            }
+            (entry.record.clone(), entry.cmd_cache_expires, entry.generation)
+        };
+
+        let token_str = match record.method {
+            AuthMethod::ApiKey => record
+                .token
+                .as_ref()
+                .map(|t| t.access_token.clone())
+                .ok_or_else(|| AuthError::NoAccountAvailable(provider.to_string()))?,
+            AuthMethod::OAuthPkce | AuthMethod::OAuthDevice => {
+                let needs_refresh = match &record.token {
+                    None => true,
+                    Some(t) => is_expiring_soon(t.expires_at_epoch_s, 60),
+                };
+                if needs_refresh {
+                    let refresh_tok = record
+                        .token
+                        .as_ref()
+                        .and_then(|t| t.refresh_token.clone())
+                        .ok_or_else(|| {
+                            AuthError::OAuth("token expired and no refresh_token present".into())
+                        })?;
+                    let refreshed = refresh_oauth_token(
+                        &self.http,
+                        &spec,
+                        &refresh_tok,
+                        record.oauth_client_id.as_deref(),
+                    )
+                    .await?;
+                    let tok_val = refreshed.access_token.clone();
+
+                    let should_persist = {
+                        let mut guard = self.entries.write().unwrap();
+                        if let Some(e) = guard.iter_mut().find(|e| e.record.id == account_id) {
+                            if e.generation == gen_before {
+                                record.token = Some(refreshed);
+                                e.record = record.clone();
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if should_persist {
+                        let _ = self.vault.upsert_account(record.clone());
+                    } else {
+                        return Err(AuthError::NoAccountAvailable(provider.to_string()));
+                    }
+                    tok_val
+                } else {
+                    record.token.as_ref().unwrap().access_token.clone()
+                }
+            }
+            AuthMethod::ExternalCmd => {
+                let cache_valid = cmd_cache_expires
+                    .map(|exp| exp > Instant::now())
+                    .unwrap_or(false);
+                if cache_valid {
+                    if let Some(t) = &record.token {
+                        t.access_token.clone()
+                    } else {
+                        self.exec_external_cmd(&mut record).await?
+                    }
+                } else {
+                    self.exec_external_cmd(&mut record).await?
+                }
+            }
+        };
+
+        Ok(AcquiredAuth {
+            account_id: record.id,
+            provider: record.provider,
+            header_name: spec.header_name,
+            header_value: format!("{}{}", spec.header_prefix, token_str),
+            token: token_str,
+        })
+    }
+
+    pub async fn force_refresh(
+        &self,
+        provider: &str,
+        account_id: &str,
+    ) -> Result<AcquiredAuth, AuthError> {
+        let spec = self
+            .specs
+            .get(provider)
+            .ok_or_else(|| AuthError::ProviderNotFound(provider.to_string()))?
+            .clone();
+
+        let (lock, gen_before) = {
+            let guard = self.entries.read().unwrap();
+            let entry = guard
+                .iter()
+                .find(|e| e.record.id == account_id && e.record.provider == provider)
+                .ok_or_else(|| AuthError::NoAccountAvailable(provider.to_string()))?;
+            (entry.refresh_lock.clone(), entry.generation)
+        };
+        let _flight_guard = lock.lock().await;
+
+        let mut record = {
+            let guard = self.entries.read().unwrap();
+            let entry = guard
+                .iter()
+                .find(|e| e.record.id == account_id && e.record.provider == provider)
+                .ok_or_else(|| AuthError::NoAccountAvailable(provider.to_string()))?;
+            if !matches!(
+                entry.record.method,
+                AuthMethod::OAuthPkce | AuthMethod::OAuthDevice
+            ) {
+                return Err(AuthError::NoAccountAvailable(provider.to_string()));
+            }
+            entry.record.clone()
+        };
+
+        let refresh_tok = record
+            .token
+            .as_ref()
+            .and_then(|t| t.refresh_token.clone())
+            .ok_or_else(|| AuthError::OAuth("missing refresh_token for force refresh".into()))?;
+        let refreshed = refresh_oauth_token(
+            &self.http,
+            &spec,
+            &refresh_tok,
+            record.oauth_client_id.as_deref(),
+        )
+        .await?;
+        let token_str = refreshed.access_token.clone();
+
+        let should_persist = {
+            let mut guard = self.entries.write().unwrap();
+            if let Some(e) = guard.iter_mut().find(|e| e.record.id == account_id) {
+                if e.generation == gen_before {
+                    record.token = Some(refreshed);
+                    e.record = record.clone();
+                    e.cooldown_until = None;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if !should_persist {
+            return Err(AuthError::NoAccountAvailable(provider.to_string()));
+        }
+        let _ = self.vault.upsert_account(record.clone());
+
+        Ok(AcquiredAuth {
+            account_id: record.id,
+            provider: record.provider,
+            header_name: spec.header_name,
+            header_value: format!("{}{}", spec.header_prefix, token_str),
+            token: token_str,
+        })
+    }
+
+    async fn exec_external_cmd(&self, record: &mut AccountRecord) -> Result<String, AuthError> {
+        let cmd_str = record
+            .external_cmd
+            .as_deref()
+            .ok_or_else(|| AuthError::ExternalCmd("missing external_cmd".into()))?;
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(cmd_str)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+
+        let output = tokio::time::timeout(
+            Duration::from_secs(EXTERNAL_CMD_TIMEOUT_SECS),
+            child.wait_with_output(),
+        )
+        .await
+        .map_err(|_| AuthError::ExternalCmd("command timed out".into()))??;
+
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(AuthError::ExternalCmd(err.trim().to_string()));
+        }
+        let slice = if output.stdout.len() > MAX_EXTERNAL_CMD_BYTES {
+            return Err(AuthError::ExternalCmd("command output exceeded 64KB".into()));
+        } else {
+            &output.stdout
+        };
+        let token = String::from_utf8_lossy(slice).trim().to_string();
+        if token.is_empty() {
+            return Err(AuthError::ExternalCmd("command returned empty token".into()));
+        }
+        record.token = Some(TokenSet {
+            access_token: token.clone(),
+            refresh_token: None,
+            expires_at_epoch_s: None,
+            token_type: Some("Bearer".into()),
+            scope: None,
+        });
+        let mut guard = self.entries.write().unwrap();
+        if let Some(e) = guard.iter_mut().find(|e| e.record.id == record.id) {
+            e.record = record.clone();
+            e.cmd_cache_expires = Instant::now().checked_add(Duration::from_secs(300));
+        }
+        Ok(token)
+    }
+
+    fn pick_candidate(&self, provider: &str) -> Result<(String, Arc<Mutex<()>>), AuthError> {
+        let now = Instant::now();
+        let guard = self.entries.read().unwrap();
+        let healthy: Vec<&AccountEntry> = guard
+            .iter()
+            .filter(|e| {
+                e.record.provider == provider
+                    && e.cooldown_until.map(|u| u <= now).unwrap_or(true)
+            })
+            .collect();
+        if healthy.is_empty() {
+            return Err(AuthError::NoAccountAvailable(provider.to_string()));
+        }
+
+        let mut cursors = self.rr_cursor.write().unwrap();
+        let idx = cursors.entry(provider.to_string()).or_insert(0);
+        let chosen = healthy[*idx % healthy.len()];
+        *idx = idx.wrapping_add(1);
+        Ok((chosen.record.id.clone(), chosen.refresh_lock.clone()))
+    }
+}
+
+fn is_expiring_soon(expires_at_epoch_s: Option<u64>, leeway_s: u64) -> bool {
+    let Some(exp) = expires_at_epoch_s else {
+        return false;
+    };
+    now_epoch_s().saturating_add(leeway_s) >= exp
+}
+
+fn now_epoch_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}

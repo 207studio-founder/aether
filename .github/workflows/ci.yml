@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-lint:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace tests
+        run: cargo test --workspace
+      - name: Run clippy with -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Verify zero-comment Rust discipline
+        run: |
+          if grep -rnE '//|/\*' crates/ | grep -vE '(https?://|blob://|127\.0\.0\.1|/\*|\\\*|\.\*)'; then
+            echo "Found disallowed Rust comments"
+            exit 1
+          fi
+      - name: Build release binary & verify microbenchmarks
+        run: |
+          cargo build --release --target-dir target
+          ./target/release/aether --version
+          ./target/release/aether bench
+          ./target/release/aether doctor

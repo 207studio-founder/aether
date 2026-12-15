@@ -1,0 +1,64 @@
+# AETHER Harness Architecture (`aether`)
+
+**AETHER** is a Rust-native, OAuth-subscription universal agent harness synthesized from Microsoft **Freehand**, Mario Zechner's **Pi**, OpenAI **Codex CLI**, Anthropic **Claude Code**, and real-world agentic production telemetry.
+
+## 1. Extracted Philosophies & Destructive Re-Examination
+
+| Reference Harness | Extracted Core Strength | Flaw Exposed by Destructive Review | AETHER's Solution |
+| --- | --- | --- | --- |
+| **Microsoft Freehand** | Bitter-Lesson ultra-short prompt, `bash`-first tool surface, model-managed memory, live resource meter | Editing `transcript.json` in-place mutates earlier tokens and invalidates KV prefix caches; raw `sed`/shell edits drift on whitespace; zero sandbox by default | **Append-only DAG + Persistent Lazy Masking (`compact_epoch`)** preserves 100% ancestor KV prefix hashes until intentional epoch compaction; **`patch(hash_replace)`** anchors edits with `<line>:<2hex>` |
+| **Pi (`pi.dev`)** | Minimal tool core, 4 normalized wire protocols, branching JSONL tree sessions, RPC mode | Node.js/TypeScript startup latency & memory floor; lacks OS seatbelt isolation and structured Read/Cargo compaction | **Static Rust binary (4.6 MB, 2.15 ms p50 cold start, 3.42 MB RSS)** + 4 native streaming protocols + macOS Seatbelt SBPL + structured Read/Cargo/Diff/rg compactors |
+| **OpenAI Codex CLI** | Rust systems kernel, decoupled NDJSON-RPC 2.0 App Server, OS-native sandboxes | Heavy tool schemas; lacks built-in multi-provider / multi-account OAuth pool + 429 rotation | **Universal 4-wire + 5-transport `EngineDriver`** + **AES-256-GCM Vault (`0o600` + `flock`)** + **Single-Flight OAuth Refresh + 429 Failover Pool** |
+| **`TaskState`** Handoff + Idempotency | Limit resets re-read entire files; intermediate read-only files triggered ping-pong `sed` loops | Smart anti-ping-pong spill (**16 KB / 320 lines** shell, **12 KB / 300 lines** unbounded file read), **`prompt_cache_key`** KV pinning, exponential backoff (`401` force-refresh + `429/5xx` + `StreamClosed` turn recovery) |
+| **Production Telemetry & Red-Team Audit** | Live traces showed `Read` = 66.6% of tool bytes, periodic routines = 47.7% of spend, limit restarts wasted tokens | Chat-as-unit-of-work re-reads 181K–367K contexts 100+ times; wrapper tax `τ > 1.0` adds overhead | **`DeterministicGate`** (0 LLM calls on unchanged ticks), **`InjectionMode::Native`** (`τ = 1.000`, 0 extra bytes), **`AuthBoundary`** TOS separation, **0 idle CLI processes** |
+
+## 2. Workspace Architecture
+
+```text
+crates/
+├── aether-core/   # Minimal prompt (227 tok) + 3 tools (311 tok), BlobStore (integrity verified),
+│                  # SessionTree DAG (validated IDs, persisted epoch), ContextAssembler, Meter,
+│                  # TaskState, ToolReceiptLedger, DeterministicGate
+├── aether-auth/   # RFC 7636 PKCE + Loopback (timeout, CSRF, OpenRouter JSON), RFC 8628 Device Flow,
+│                  # AES-256-GCM Vault (0o600 create_new + flock), Single-flight refresh, 429 pool
+├── aether-wire/   # Bounded O(n) SseDecoder + strict UTF-8, OpenAI Chat, OpenAI Responses,
+│                  # Anthropic Messages (ephemeral cache breakpoints), Google GenAI (thoughts tokens),
+│                  # truncated-stream fail-closed WireClient
+├── aether-exec/   # PolicyGate (blocks .aether/.git/hooks), macOS Seatbelt SBPL (fail-closed strict),
+│                  # untrusted-safe Hooks, Read/Cargo/Diff/rg compactors, CRLF-safe hash_replace Patch,
+│                  # PG-killed sanitized Shell, 5-transport EngineDriver, JoinSet parallel batch
+└── aether-cli/    # AgentLoop (queue-pair), bounded UTF-8-safe NDJSON-RPC 2.0 (`aether serve`),
+                   # CLI (`--json`, `--key-stdin`, `--no-browser`), `aether bench`
+```
+
+## 3. Universal Authentication & Commercial TOS Boundary
+
+`aether-auth` and `aether-exec::driver::AuthBoundary` enforce clean separation between:
+- `OfficialApiByok`: Official API keys and user-supplied endpoints (`OpenAI`, `Anthropic`, `Google`, `OpenRouter`, `Ollama`, custom).
+- `OfficialCliNative`: Wrapping official CLIs (`claude`, `codex`, `gemini`, `pi`, `opencode`, `agy`) via their native authentication flows.
+- `UserConfiguredOAuthPool`: Standard RFC 7636 PKCE (loopback + `S256` + constant-time CSRF `state`), RFC 8628 Device Flow (`authorization_pending` / `slow_down`), and user-configured `ExternalCmd` token bridges stored in an AES-256-GCM encrypted vault (`0o600` + `flock`).
+
+## 4. 5-Transport `EngineDriver` & Zero-Tax `Native` Mode
+
+`crates/aether-exec/src/driver.rs` unifies `DirectHttp`, `JsonRpc`, `StreamJson`, `Acp`, and `Pty` transports with declarative TOML manifests and three injection modes (`Native` with `0` extra bytes / `τ = 1.000`, `Assisted` with ~13 tokens, and `Managed`).
+
+## 5. Measured Benchmark Results (Post-Audit Hardened Release Build)
+
+All measurements below were observed directly after the dual Astra + Claude security audit fixes (`cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release --target-dir target`, and `./target/release/aether bench`):
+
+| Metric | Observed Measured Result (`v0.1.0`) |
+| --- | --- |
+| Workspace Test Suite (`cargo test --workspace`) | **39 passed, 0 failed, 0 warnings** (`core`: 10, `auth`: 10, `wire`: 9, `exec`: 8, `cli`: 2) |
+| Clippy Lint Gate (`cargo clippy --workspace --all-targets -- -D warnings`) | **0 warnings, exit 0** |
+| Release Binary Size (`target/release/aether`) | **4.6 MB** (`lto = "thin"`, `strip = "symbols"`) |
+| Cold Startup Latency (20x `aether --version`) | **min = 1.90 ms**, **p50 = 2.10 ms**, **p95 = 2.69 ms** |
+| Live Process Max RSS (`getrusage`) | **3.41 MB** (idle CLI processes: **0**) |
+| Turn-0 Fixed Token Overhead | **538 tokens** (system prompt: 227, 3 tools: 311) |
+| Native Wrapper Tax (`InjectionMode::Native`) | **0 extra bytes** (`τ = 1.000`) |
+| `Read(66%)+Cargo+Diff` Compaction | **48,367 B -> 7,495 B (84.5% byte cut)**, **12,093 -> 1,875 tokens (84.5% cut)**, `error_preserved = true` |
+| 20-Turn Branch + Spill Session | **473,160 -> 14,911 tokens (31.7x lower)**, **72.6% avg prefix stability** |
+| Limit-Hit `TaskState` Handoff + Idempotency | **63-token capsule** (vs 181K–367K full reload), `receipt_hit = true` |
+| Deterministic Routine Pre-Gate (100 unchanged ticks) | **0 LLM calls dispatched** (0-token skip) |
+| DAG Throughput (1,100 append/rewind ops) | **1.23 ms total (895,765 ops/s, 1.12 µs/op)** |
+| Parallel Tool Batch (8x 50 ms tasks) | **494.1 ms sequential -> 66.9 ms parallel (7.38x speedup)** |
+| **Aider Polyglot (3 Models × 12 Tasks)** | **Aether 34/36 pass (`699.59s`, `75.22 MB` RSS, `452,408` input tok)** vs **Codex CLI 36/36 pass (`1,133.25s`, `518.37 MB` RSS, `5,082,163` input tok)** -> **11.23x fewer input tokens, 6.89x lower memory, 1.62x faster** |

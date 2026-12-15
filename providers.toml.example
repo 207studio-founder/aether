@@ -1,0 +1,49 @@
+# Copy to ~/.config/aether/providers.toml (or $AETHER_HOME/config/providers.toml)
+# Never store raw API keys here; use `aether auth add-key --key-stdin` or `aether auth login`.
+
+[providers.openai]
+wire = "open_ai_responses"
+base_url = "https://api.openai.com/v1"
+default_model = "gpt-5.2-codex"
+auth_url = "https://auth.openai.com/api/accounts/authorize"
+token_url = "https://auth.openai.com/api/accounts/oauth/token"
+client_id = "dynamic_agent_client"
+scopes = ["openid", "profile", "email", "offline_access", "resource.invoke", "chatgpt.tokens.use.direct"]
+extra_params = { resource = "https://api.openai.com/v1" }
+header_name = "authorization"
+header_prefix = "Bearer "
+
+[providers.openrouter]
+wire = "open_ai_chat"
+base_url = "https://openrouter.ai/api/v1"
+default_model = "anthropic/claude-sonnet-4.5"
+auth_url = "https://openrouter.ai/auth"
+token_url = "https://openrouter.ai/api/v1/auth/keys"
+header_name = "authorization"
+header_prefix = "Bearer "
+
+[providers.anthropic]
+wire = "anthropic_messages"
+base_url = "https://api.anthropic.com/v1"
+default_model = "claude-sonnet-4-5"
+header_name = "x-api-key"
+header_prefix = ""
+
+[providers.google]
+wire = "google_gen_ai"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+default_model = "gemini-2.5-pro"
+auth_url = "https://accounts.google.com/o/oauth2/v2/auth"
+token_url = "https://oauth2.googleapis.com/token"
+device_url = "https://oauth2.googleapis.com/device/code"
+# client_id = "YOUR_GOOGLE_OAUTH_CLIENT_ID"
+scopes = ["https://www.googleapis.com/auth/generative-language.retriever"]
+header_name = "authorization"
+header_prefix = "Bearer "
+
+[providers.ollama]
+wire = "open_ai_chat"
+base_url = "http://127.0.0.1:11434/v1"
+default_model = "qwen2.5-coder:32b"
+header_name = "authorization"
+header_prefix = "Bearer "

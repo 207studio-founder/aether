@@ -1,0 +1,14 @@
+/target/
+.aether/
+bench/worktrees/
+bench/*.tmp
+*.swp
+*.log
+.DS_Store
+
+# Private local benchmark scripts & unpinned intermediate results
+bench/run_constellation_bench.py
+bench/results-codex.json
+bench/results-aether.json
+bench/results-polyglot-aether.json
+bench/results-polyglot-codex.json

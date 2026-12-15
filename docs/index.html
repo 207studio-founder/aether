@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>AETHER — Tiny, Hardened Rust OAuth Agent Harness</title>
+  <meta name="description" content="4.6 MB Rust binary, 2.10 ms cold start, 538 Turn-0 tokens. 11.2x fewer tokens, 6.9x lower RSS, and 1.62x faster than Codex CLI across 72 controlled Polyglot runs."/>
+  <style>
+    :root {
+      --bg: #070b14;
+      --card: rgba(15, 23, 42, 0.78);
+      --border: rgba(148, 163, 184, 0.16);
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --cyan: #22d3ee;
+      --blue: #38bdf8;
+      --emerald: #34d399;
+      --violet: #a78bfa;
+      --rose: #f43f5e;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background:
+        radial-gradient(900px 500px at 15% -10%, rgba(34,211,238,0.12), transparent 60%),
+        radial-gradient(800px 450px at 90% 10%, rgba(129,140,248,0.12), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.55;
+    }
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wrap { max-width: 1140px; margin: 0 auto; padding: 32px 20px 80px; }
+    nav {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 16px; margin-bottom: 42px; flex-wrap: wrap;
+    }
+    .brand { font-weight: 900; letter-spacing: 0.08em; font-size: 18px; color: #f8fafc; display: flex; align-items: center; gap: 10px; }
+    .pill {
+      font-family: var(--mono); font-size: 11px; padding: 3px 9px; border-radius: 999px;
+      background: rgba(34,211,238,0.12); border: 1px solid rgba(34,211,238,0.35); color: #67e8f9;
+    }
+    .nav-links { display: flex; gap: 18px; align-items: center; font-size: 14px; color: var(--muted); flex-wrap: wrap; }
+    .lang-btn {
+      cursor: pointer; background: rgba(30,41,59,0.7); color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px;
+      font-family: var(--mono); font-size: 12px;
+    }
+    .hero { margin-bottom: 40px; }
+    h1 {
+      margin: 0 0 14px; font-size: clamp(32px, 5vw, 56px); line-height: 1.08; font-weight: 900;
+      background: linear-gradient(90deg, #f8fafc 0%, #67e8f9 55%, #a78bfa 100%);
+      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+    }
+    .sub { font-size: 18px; color: #cbd5e1; max-width: 780px; margin: 0 0 24px; }
+    .install-row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-bottom: 28px; }
+    .cmd-box {
+      display: flex; align-items: center; gap: 12px; background: #0b1220;
+      border: 1px solid var(--border); border-radius: 12px; padding: 10px 14px;
+      font-family: var(--mono); font-size: 13px; color: #67e8f9; max-width: 100%; overflow-x: auto;
+    }
+    .copy-btn {
+      cursor: pointer; border: 1px solid rgba(34,211,238,0.35); background: rgba(34,211,238,0.14);
+      color: #67e8f9; border-radius: 7px; padding: 4px 10px; font-family: var(--mono); font-size: 12px;
+    }
+    .cta {
+      display: inline-block; padding: 11px 18px; border-radius: 10px; font-weight: 700; font-size: 14px;
+      background: linear-gradient(90deg, #06b6d4, #6366f1); color: #050811;
+    }
+    .stats-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; margin-bottom: 42px;
+    }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 18px;
+      backdrop-filter: blur(12px);
+    }
+    .stat-k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 700; }
+    .stat-v { font-family: var(--mono); font-size: 26px; font-weight: 800; margin-top: 6px; }
+    .stat-d { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .section-title { font-size: 24px; font-weight: 800; margin: 40px 0 10px; }
+    .section-sub { color: var(--muted); margin: 0 0 18px; font-size: 14px; }
+    .filters { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 18px; align-items: center; }
+    .filter-group { display: flex; gap: 6px; flex-wrap: wrap; background: #0b1220; padding: 4px; border-radius: 10px; border: 1px solid var(--border); }
+    .fbtn {
+      cursor: pointer; background: transparent; color: var(--muted); border: 0; border-radius: 7px;
+      padding: 6px 12px; font-family: var(--mono); font-size: 12px; font-weight: 600;
+    }
+    .fbtn.active { background: rgba(34,211,238,0.18); color: #67e8f9; }
+    .bars-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; margin-bottom: 20px; }
+    .bar-row { margin-top: 10px; }
+    .bar-head { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 12px; margin-bottom: 4px; }
+    .bar-track { height: 10px; border-radius: 999px; background: #1e293b; overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: 999px; transition: width 0.35s ease; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 10px 10px; border-bottom: 1px solid var(--border); text-align: left; font-family: var(--mono); }
+    th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+    .tbl-wrap { overflow-x: auto; }
+    .badge-ok { color: var(--emerald); font-weight: 700; }
+    .badge-fail { color: var(--rose); font-weight: 700; }
+    .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 14px; margin-top: 16px; }
+    .feat-h { font-size: 16px; font-weight: 700; margin: 0 0 6px; color: #f8fafc; }
+    .feat-p { font-size: 13px; color: var(--muted); margin: 0; }
+    footer { margin-top: 56px; padding-top: 22px; border-top: 1px solid var(--border); color: var(--muted); font-size: 13px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav>
+      <div class="brand">AETHER <span class="pill">v0.1.0 · MIT</span></div>
+      <div class="nav-links">
+        <a href="#benchmarks" data-i18n="nav_bench">Benchmarks</a>
+        <a href="#architecture" data-i18n="nav_arch">Architecture</a>
+        <a href="https://github.com/207studio-founder/aether/blob/main/SECURITY.md">Security</a>
+        <a href="https://github.com/207studio-founder/aether">GitHub</a>
+        <button class="lang-btn" id="langToggle">KO / EN</button>
+      </div>
+    </nav>
+
+    <section class="hero">
+      <h1 data-i18n="hero_title">538 Turn-0 Tokens.<br/>4.6 MB Rust Agent Harness.</h1>
+      <p class="sub" data-i18n="hero_sub">
+        Most AI coding CLIs burn 20,000 tokens just saying hello. Aether cuts total input tokens by 11.2x, memory by 6.9x, and wall time by 1.62x across 72 controlled Polyglot benchmark runs using official OAuth &amp; BYOK.
+      </p>
+      <div class="install-row">
+        <div class="cmd-box">
+          <span id="installCmd">curl -fsSL https://raw.githubusercontent.com/207studio-founder/aether/main/install.sh | sh</span>
+          <button class="copy-btn" onclick="copyText('installCmd', this)">Copy</button>
+        </div>
+        <div class="cmd-box">
+          <span id="setupCmd">aether setup &amp;&amp; aether doctor</span>
+          <button class="copy-btn" onclick="copyText('setupCmd', this)">Copy</button>
+        </div>
+        <a class="cta" href="https://github.com/207studio-founder/aether" data-i18n="hero_cta">Star on GitHub</a>
+      </div>
+    </section>
+
+    <section class="stats-grid">
+      <div class="card"><div class="stat-k">Input Tokens (36 Runs)</div><div class="stat-v" style="color:var(--cyan)">11.23x fewer</div><div class="stat-d">452,408 vs 5,082,163</div></div>
+      <div class="card"><div class="stat-k">Avg Peak RSS</div><div class="stat-v" style="color:var(--blue)">6.89x lower</div><div class="stat-d">75.22 MB vs 518.37 MB</div></div>
+      <div class="card"><div class="stat-k">Total Wall Time</div><div class="stat-v" style="color:var(--violet)">1.62x faster</div><div class="stat-d">699.59s vs 1,133.25s</div></div>
+      <div class="card"><div class="stat-k">Cold Start (p50)</div><div class="stat-v" style="color:#fbbf24">2.10 ms</div><div class="stat-d">4.6 MB stripped LTO Rust</div></div>
+      <div class="card"><div class="stat-k">Turn-0 Overhead</div><div class="stat-v" style="color:var(--emerald)">538 tok</div><div class="stat-d">227 prompt + 311 tools</div></div>
+    </section>
+
+    <section id="benchmarks">
+      <h2 class="section-title" data-i18n="bench_title">Interactive 72-Run Polyglot Benchmark Explorer</h2>
+      <p class="section-sub" data-i18n="bench_sub">
+        Real Aider Polyglot tasks (rev 7e0611e77b54), identical reasoning_effort=medium, .meta/ removed prior to run, official tests restored prior to grading.
+      </p>
+
+      <div class="filters">
+        <div class="filter-group" id="modelFilters">
+          <button class="fbtn active" data-model="all">All Models (36)</button>
+          <button class="fbtn" data-model="gpt-6.1-terra">gpt-6.1-terra (12)</button>
+          <button class="fbtn" data-model="gpt-6.2-sol">gpt-6.2-sol (12)</button>
+          <button class="fbtn" data-model="gpt-6.3-astra">gpt-6.3-astra (12)</button>
+        </div>
+        <div class="filter-group" id="langFilters">
+          <button class="fbtn active" data-lang="all">All Languages</button>
+          <button class="fbtn" data-lang="rust">Rust</button>
+          <button class="fbtn" data-lang="go">Go</button>
+          <button class="fbtn" data-lang="python">Python</button>
+        </div>
+      </div>
+
+      <div class="bars-grid" id="summaryBars"></div>
+
+      <div class="card tbl-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Model</th><th>Task</th><th>Codex Pass</th><th>Aether Pass</th>
+              <th>Codex In</th><th>Aether In</th><th>Codex RSS</th><th>Aether RSS</th>
+              <th>Codex Time</th><th>Aether Time</th>
+            </tr>
+          </thead>
+          <tbody id="taskRows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="architecture">
+      <h2 class="section-title" data-i18n="arch_title">Architecture &amp; Hardened Design</h2>
+      <div class="card" style="margin-bottom:16px">
+        <img src="./assets/bench-architecture.svg" alt="Aether Architecture" style="width:100%;height:auto;border-radius:10px"/>
+      </div>
+      <div class="features">
+        <div class="card"><div class="feat-h">Official OAuth PKCE &amp; Encrypted Vault</div><p class="feat-p">Supports OpenAI "Sign in with ChatGPT" dynamic PKCE, OpenRouter PKCE, RFC 8628 Device Flow, and --key-stdin stored in an AES-256-GCM 0600 vault with file locks.</p></div>
+        <div class="card"><div class="feat-h">Smart Anti-Ping-Pong Compaction</div><p class="feat-p">Normal files stay inline (up to 16 KB / 320 lines shell) to avoid multi-turn sed loops, while giant build logs spill to BLAKE3 blobs with compiler errors preserved (-84.5%).</p></div>
+        <div class="card"><div class="feat-h">Sticky KV Prefix &amp; Resilience</div><p class="feat-p">Append-only JSONL DAG + prompt_cache_key achieve 98.8% cache read on 10K replay, paired with 401 force-refresh, 429/5xx exponential backoff, and StreamClosed recovery.</p></div>
+        <div class="card"><div class="feat-h">OS Seatbelt + Dual Red-Team Audited</div><p class="feat-p">Deny-first PolicyGate, macOS Seatbelt sandbox-exec, untrusted repo hook isolation, and 39 passing tests verified against dual independent audits.</p></div>
+      </div>
+    </section>
+
+    <footer>
+      <span>Aether v0.1.0 · Built in Rust · MIT License</span>
+      <span><a href="https://github.com/207studio-founder/aether">github.com/207studio-founder/aether</a></span>
+    </footer>
+  </div>
+
+  <script>
+    const RAW = [{"task_id":"rust_forth","lang":"rust","model":"gpt-6.1-terra","engine":"codex","passed":true,"wall_s":20.51,"peak_rss_mb":512.12,"turns":1,"total_in":122477,"uncached_in":16337,"output":1773},{"task_id":"rust_doubly_linked_list","lang":"rust","model":"gpt-6.1-terra","engine":"codex","passed":true,"wall_s":20.01,"peak_rss_mb":515.69,"turns":1,"total_in":125671,"uncached_in":16703,"output":1809},{"task_id":"rust_parallel_letter_frequency","lang":"rust","model":"gpt-6.1-terra","engine":"codex","passed":true,"wall_s":13.29,"peak_rss_mb":506.25,"turns":1,"total_in":105343,"uncached_in":17528,"output":787},{"task_id":"rust_react","lang":"rust","model":"gpt-6.1-terra","engine":"codex","passed":true,"wall_s":21.38,"peak_rss_mb":519.34,"turns":1,"total_in":128543,"uncached_in":17439,"output":1665},{"task_id":"go_paasio","lang":"go","model":"gpt-6.1-terra","engine":"codex","passed":true,"wall_s":13.39,"peak_rss_mb":500.2,"turns":1,"total_in":89169,"uncached_in":17033,"output":887},{"task_id":"go_tree_building","lang":"go","model":"gpt-6.1-terra","engine":"codex","passed":true,"wall_s":14.29,"peak_rss_mb":519.73,"turns":1,"total_in":113875,"uncached_in":12944,"output":953},{"task_id":"go_react","lang":"go","model":"gpt-6.1-terra","engine":"codex","passed":true,"wall_s":16.0,"peak_rss_mb":506.98,"turns":1,"total_in":89545,"uncached_in":13288,"output":1322},{"task_id":"go_forth","lang":"go","model":"gpt-6.1-terra","engine":"codex","passed":true,"wall_s":18.45,"peak_rss_mb":504.25,"turns":1,"total_in":93324,"uncached_in":14934,"output":1678},{"task_id":"python_sgf_parsing","lang":"python","model":"gpt-6.1-terra","engine":"codex","passed":true,"wall_s":17.19,"peak_rss_mb":521.69,"turns":1,"total_in":129263,"uncached_in":17120,"output":1386},{"task_id":"python_rest_api","lang":"python","model":"gpt-6.1-terra","engine":"codex","passed":true,"wall_s":18.31,"peak_rss_mb":532.61,"turns":1,"total_in":147273,"uncached_in":14946,"output":1426},{"task_id":"python_zebra_puzzle","lang":"python","model":"gpt-6.1-terra","engine":"codex","passed":true,"wall_s":16.64,"peak_rss_mb":536.72,"turns":1,"total_in":129256,"uncached_in":11118,"output":944},{"task_id":"python_react","lang":"python","model":"gpt-6.1-terra","engine":"codex","passed":true,"wall_s":15.8,"peak_rss_mb":517.62,"turns":1,"total_in":115464,"uncached_in":13529,"output":1045},{"task_id":"rust_forth","lang":"rust","model":"gpt-6.1-terra","engine":"aether","passed":true,"wall_s":14.68,"peak_rss_mb":135.08,"turns":4,"total_in":12774,"uncached_in":12774,"output":1354},{"task_id":"rust_doubly_linked_list","lang":"rust","model":"gpt-6.1-terra","engine":"aether","passed":true,"wall_s":22.14,"peak_rss_mb":115.25,"turns":6,"total_in":27351,"uncached_in":19799,"output":2077},{"task_id":"rust_parallel_letter_frequency","lang":"rust","model":"gpt-6.1-terra","engine":"aether","passed":true,"wall_s":8.3,"peak_rss_mb":138.72,"turns":3,"total_in":6011,"uncached_in":6011,"output":854},{"task_id":"rust_react","lang":"rust","model":"gpt-6.1-terra","engine":"aether","passed":true,"wall_s":12.94,"peak_rss_mb":152.02,"turns":4,"total_in":11536,"uncached_in":11536,"output":1360},{"task_id":"go_paasio","lang":"go","model":"gpt-6.1-terra","engine":"aether","passed":true,"wall_s":9.6,"peak_rss_mb":91.64,"turns":4,"total_in":11083,"uncached_in":11083,"output":636},{"task_id":"go_tree_building","lang":"go","model":"gpt-6.1-terra","engine":"aether","passed":true,"wall_s":9.26,"peak_rss_mb":91.33,"turns":4,"total_in":6184,"uncached_in":4776,"output":591},{"task_id":"go_react","lang":"go","model":"gpt-6.1-terra","engine":"aether","passed":true,"wall_s":9.65,"peak_rss_mb":91.77,"turns":4,"total_in":12935,"uncached_in":9479,"output":909},{"task_id":"go_forth","lang":"go","model":"gpt-6.1-terra","engine":"aether","passed":true,"wall_s":10.4,"peak_rss_mb":90.58,"turns":4,"total_in":10655,"uncached_in":10655,"output":1102},{"task_id":"python_sgf_parsing","lang":"python","model":"gpt-6.1-terra","engine":"aether","passed":true,"wall_s":8.25,"peak_rss_mb":21.11,"turns":3,"total_in":9918,"uncached_in":8254,"output":842},{"task_id":"python_rest_api","lang":"python","model":"gpt-6.1-terra","engine":"aether","passed":true,"wall_s":8.02,"peak_rss_mb":22.05,"turns":3,"total_in":7596,"uncached_in":7596,"output":829},{"task_id":"python_zebra_puzzle","lang":"python","model":"gpt-6.1-terra","engine":"aether","passed":true,"wall_s":6.41,"peak_rss_mb":21.08,"turns":3,"total_in":3757,"uncached_in":3757,"output":564},{"task_id":"python_react","lang":"python","model":"gpt-6.1-terra","engine":"aether","passed":true,"wall_s":6.73,"peak_rss_mb":21.39,"turns":3,"total_in":6765,"uncached_in":6765,"output":665},{"task_id":"rust_forth","lang":"rust","model":"gpt-6.2-sol","engine":"codex","passed":true,"wall_s":44.12,"peak_rss_mb":518.22,"turns":1,"total_in":157412,"uncached_in":23594,"output":2286},{"task_id":"rust_doubly_linked_list","lang":"rust","model":"gpt-6.2-sol","engine":"codex","passed":true,"wall_s":87.88,"peak_rss_mb":521.0,"turns":1,"total_in":257327,"uncached_in":31425,"output":4627},{"task_id":"rust_parallel_letter_frequency","lang":"rust","model":"gpt-6.2-sol","engine":"codex","passed":true,"wall_s":34.99,"peak_rss_mb":519.17,"turns":1,"total_in":190241,"uncached_in":16946,"output":1351},{"task_id":"rust_react","lang":"rust","model":"gpt-6.2-sol","engine":"codex","passed":true,"wall_s":50.16,"peak_rss_mb":449.25,"turns":1,"total_in":180342,"uncached_in":21339,"output":2426},{"task_id":"go_paasio","lang":"go","model":"gpt-6.2-sol","engine":"codex","passed":true,"wall_s":43.4,"peak_rss_mb":535.34,"turns":1,"total_in":194104,"uncached_in":12747,"output":1215},{"task_id":"go_tree_building","lang":"go","model":"gpt-6.2-sol","engine":"codex","passed":true,"wall_s":25.38,"peak_rss_mb":505.72,"turns":1,"total_in":111207,"uncached_in":17547,"output":1152},{"task_id":"go_react","lang":"go","model":"gpt-6.2-sol","engine":"codex","passed":true,"wall_s":43.7,"peak_rss_mb":537.16,"turns":1,"total_in":216970,"uncached_in":16745,"output":1922},{"task_id":"go_forth","lang":"go","model":"gpt-6.2-sol","engine":"codex","passed":true,"wall_s":51.84,"peak_rss_mb":540.72,"turns":1,"total_in":213771,"uncached_in":16383,"output":2084},{"task_id":"python_sgf_parsing","lang":"python","model":"gpt-6.2-sol","engine":"codex","passed":true,"wall_s":47.57,"peak_rss_mb":533.77,"turns":1,"total_in":158233,"uncached_in":12371,"output":1829},{"task_id":"python_rest_api","lang":"python","model":"gpt-6.2-sol","engine":"codex","passed":true,"wall_s":47.61,"peak_rss_mb":540.25,"turns":1,"total_in":216472,"uncached_in":16552,"output":2222},{"task_id":"python_zebra_puzzle","lang":"python","model":"gpt-6.2-sol","engine":"codex","passed":true,"wall_s":29.92,"peak_rss_mb":534.52,"turns":1,"total_in":141311,"uncached_in":11846,"output":1147},{"task_id":"python_react","lang":"python","model":"gpt-6.2-sol","engine":"codex","passed":true,"wall_s":38.27,"peak_rss_mb":558.48,"turns":1,"total_in":262996,"uncached_in":15005,"output":1494},{"task_id":"rust_forth","lang":"rust","model":"gpt-6.2-sol","engine":"aether","passed":true,"wall_s":35.75,"peak_rss_mb":135.66,"turns":7,"total_in":31641,"uncached_in":23449,"output":1740},{"task_id":"rust_doubly_linked_list","lang":"rust","model":"gpt-6.2-sol","engine":"aether","passed":true,"wall_s":49.61,"peak_rss_mb":115.38,"turns":7,"total_in":36696,"uncached_in":25432,"output":2709},{"task_id":"rust_parallel_letter_frequency","lang":"rust","model":"gpt-6.2-sol","engine":"aether","passed":false,"wall_s":23.38,"peak_rss_mb":55.8,"turns":5,"total_in":14334,"uncached_in":12542,"output":727},{"task_id":"rust_react","lang":"rust","model":"gpt-6.2-sol","engine":"aether","passed":false,"wall_s":44.6,"peak_rss_mb":182.55,"turns":7,"total_in":32387,"uncached_in":24707,"output":2364},{"task_id":"go_paasio","lang":"go","model":"gpt-6.2-sol","engine":"aether","passed":true,"wall_s":18.0,"peak_rss_mb":15.22,"turns":5,"total_in":11506,"uncached_in":11506,"output":728},{"task_id":"go_tree_building","lang":"go","model":"gpt-6.2-sol","engine":"aether","passed":true,"wall_s":17.13,"peak_rss_mb":15.39,"turns":5,"total_in":10088,"uncached_in":10088,"output":694},{"task_id":"go_react","lang":"go","model":"gpt-6.2-sol","engine":"aether","passed":true,"wall_s":26.52,"peak_rss_mb":89.95,"turns":4,"total_in":13095,"uncached_in":13095,"output":1295},{"task_id":"go_forth","lang":"go","model":"gpt-6.2-sol","engine":"aether","passed":true,"wall_s":27.4,"peak_rss_mb":15.98,"turns":4,"total_in":10982,"uncached_in":10982,"output":1541},{"task_id":"python_sgf_parsing","lang":"python","model":"gpt-6.2-sol","engine":"aether","passed":true,"wall_s":17.98,"peak_rss_mb":21.2,"turns":5,"total_in":18795,"uncached_in":18795,"output":854},{"task_id":"python_rest_api","lang":"python","model":"gpt-6.2-sol","engine":"aether","passed":true,"wall_s":19.31,"peak_rss_mb":15.89,"turns":4,"total_in":11883,"uncached_in":11883,"output":977},{"task_id":"python_zebra_puzzle","lang":"python","model":"gpt-6.2-sol","engine":"aether","passed":true,"wall_s":13.15,"peak_rss_mb":21.16,"turns":3,"total_in":3786,"uncached_in":3786,"output":599},{"task_id":"python_react","lang":"python","model":"gpt-6.2-sol","engine":"aether","passed":true,"wall_s":16.13,"peak_rss_mb":15.98,"turns":4,"total_in":9642,"uncached_in":4778,"output":763},{"task_id":"rust_forth","lang":"rust","model":"gpt-6.3-astra","engine":"codex","passed":true,"wall_s":29.18,"peak_rss_mb":491.16,"turns":1,"total_in":101808,"uncached_in":17556,"output":1175},{"task_id":"rust_doubly_linked_list","lang":"rust","model":"gpt-6.3-astra","engine":"codex","passed":true,"wall_s":47.94,"peak_rss_mb":531.2,"turns":1,"total_in":142130,"uncached_in":12360,"output":2068},{"task_id":"rust_parallel_letter_frequency","lang":"rust","model":"gpt-6.3-astra","engine":"codex","passed":true,"wall_s":20.59,"peak_rss_mb":503.61,"turns":1,"total_in":95513,"uncached_in":14788,"output":641},{"task_id":"rust_react","lang":"rust","model":"gpt-6.3-astra","engine":"codex","passed":true,"wall_s":36.26,"peak_rss_mb":514.05,"turns":1,"total_in":116456,"uncached_in":15371,"output":1593},{"task_id":"go_paasio","lang":"go","model":"gpt-6.3-astra","engine":"codex","passed":true,"wall_s":29.8,"peak_rss_mb":534.72,"turns":1,"total_in":113659,"uncached_in":13290,"output":740},{"task_id":"go_tree_building","lang":"go","model":"gpt-6.3-astra","engine":"codex","passed":true,"wall_s":25.59,"peak_rss_mb":524.7,"turns":1,"total_in":131372,"uncached_in":12154,"output":793},{"task_id":"go_react","lang":"go","model":"gpt-6.3-astra","engine":"codex","passed":true,"wall_s":27.67,"peak_rss_mb":497.22,"turns":1,"total_in":92273,"uncached_in":14139,"output":996},{"task_id":"go_forth","lang":"go","model":"gpt-6.3-astra","engine":"codex","passed":true,"wall_s":42.49,"peak_rss_mb":498.08,"turns":1,"total_in":134203,"uncached_in":13821,"output":1847},{"task_id":"python_sgf_parsing","lang":"python","model":"gpt-6.3-astra","engine":"codex","passed":true,"wall_s":30.99,"peak_rss_mb":510.03,"turns":1,"total_in":115821,"uncached_in":13324,"output":1008},{"task_id":"python_rest_api","lang":"python","model":"gpt-6.3-astra","engine":"codex","passed":true,"wall_s":29.5,"peak_rss_mb":514.67,"turns":1,"total_in":112155,"uncached_in":12508,"output":978},{"task_id":"python_zebra_puzzle","lang":"python","model":"gpt-6.3-astra","engine":"codex","passed":true,"wall_s":43.21,"peak_rss_mb":565.92,"turns":1,"total_in":172266,"uncached_in":11806,"output":1753},{"task_id":"python_react","lang":"python","model":"gpt-6.3-astra","engine":"codex","passed":true,"wall_s":19.93,"peak_rss_mb":489.14,"turns":1,"total_in":64918,"uncached_in":12191,"output":760},{"task_id":"rust_forth","lang":"rust","model":"gpt-6.3-astra","engine":"aether","passed":true,"wall_s":27.59,"peak_rss_mb":133.59,"turns":4,"total_in":10865,"uncached_in":10865,"output":1347},{"task_id":"rust_doubly_linked_list","lang":"rust","model":"gpt-6.3-astra","engine":"aether","passed":true,"wall_s":39.34,"peak_rss_mb":115.31,"turns":5,"total_in":20898,"uncached_in":20898,"output":2059},{"task_id":"rust_parallel_letter_frequency","lang":"rust","model":"gpt-6.3-astra","engine":"aether","passed":true,"wall_s":15.49,"peak_rss_mb":132.5,"turns":4,"total_in":8732,"uncached_in":6684,"output":582},{"task_id":"rust_react","lang":"rust","model":"gpt-6.3-astra","engine":"aether","passed":true,"wall_s":30.22,"peak_rss_mb":184.7,"turns":4,"total_in":12532,"uncached_in":12532,"output":1597},{"task_id":"go_paasio","lang":"go","model":"gpt-6.3-astra","engine":"aether","passed":true,"wall_s":20.94,"peak_rss_mb":92.55,"turns":5,"total_in":10649,"uncached_in":10649,"output":734},{"task_id":"go_tree_building","lang":"go","model":"gpt-6.3-astra","engine":"aether","passed":true,"wall_s":14.5,"peak_rss_mb":90.17,"turns":3,"total_in":4872,"uncached_in":4872,"output":631},{"task_id":"go_react","lang":"go","model":"gpt-6.3-astra","engine":"aether","passed":true,"wall_s":21.79,"peak_rss_mb":90.67,"turns":4,"total_in":9344,"uncached_in":9344,"output":936},{"task_id":"go_forth","lang":"go","model":"gpt-6.3-astra","engine":"aether","passed":true,"wall_s":21.68,"peak_rss_mb":90.34,"turns":3,"total_in":5866,"uncached_in":4202,"output":1162},{"task_id":"python_sgf_parsing","lang":"python","model":"gpt-6.3-astra","engine":"aether","passed":true,"wall_s":17.11,"peak_rss_mb":21.14,"turns":4,"total_in":13772,"uncached_in":13772,"output":820},{"task_id":"python_rest_api","lang":"python","model":"gpt-6.3-astra","engine":"aether","passed":true,"wall_s":20.17,"peak_rss_mb":22.05,"turns":4,"total_in":9522,"uncached_in":9522,"output":1008},{"task_id":"python_zebra_puzzle","lang":"python","model":"gpt-6.3-astra","engine":"aether","passed":true,"wall_s":21.76,"peak_rss_mb":21.2,"turns":5,"total_in":7588,"uncached_in":7588,"output":983},{"task_id":"python_react","lang":"python","model":"gpt-6.3-astra","engine":"aether","passed":true,"wall_s":13.66,"peak_rss_mb":21.38,"turns":3,"total_in":6368,"uncached_in":6368,"output":636}];
+    let selModel = 'all';
+    let selLang = 'all';
+    let langUi = 'en';
+
+    const I18N = {
+      en: {
+        nav_bench: 'Benchmarks',
+        nav_arch: 'Architecture',
+        hero_title: '538 Turn-0 Tokens.<br/>4.6 MB Rust Agent Harness.',
+        hero_sub: 'Most AI coding CLIs burn 20,000 tokens just saying hello. Aether cuts total input tokens by 11.2x, memory by 6.9x, and wall time by 1.62x across 72 controlled Polyglot benchmark runs using official OAuth & BYOK.',
+        hero_cta: 'Star on GitHub',
+        bench_title: 'Interactive 72-Run Polyglot Benchmark Explorer',
+        bench_sub: 'Real Aider Polyglot tasks (rev 7e0611e77b54), identical reasoning_effort=medium, .meta/ removed prior to run, official tests restored prior to grading.',
+        arch_title: 'Architecture & Hardened Design'
+      },
+      ko: {
+        nav_bench: '벤치마크',
+        nav_arch: '아키텍처',
+        hero_title: 'Turn-0 538 토큰.<br/>4.6 MB 러스트 에이전트 하네스.',
+        hero_sub: '기존 코딩 CLI들이 첫 턴에 20,000토큰을 태울 때, Aether는 동일 모델·동일 조건 72회 Polyglot 벤치마크에서 총 입력 토큰 11.2배 절감, 메모리 6.9배 절감, 속도 1.62배 향상을 실측했습니다.',
+        hero_cta: 'GitHub 바로가기',
+        bench_title: '72회 Polyglot 실측 벤치마크 탐색기',
+        bench_sub: 'Aider Polyglot 공식 과제(rev 7e0611e77b54), 동일 reasoning_effort=medium, 정답(.meta/) 삭제 후 실행, 원본 테스트 복원 채점.',
+        arch_title: '아키텍처 및 보안 설계'
+      }
+    };
+
+    document.getElementById('langToggle').onclick = () => {
+      langUi = langUi === 'en' ? 'ko' : 'en';
+      document.querySelectorAll('[data-i18n]').forEach(el => {
+        const key = el.getAttribute('data-i18n');
+        if (I18N[langUi][key]) el.innerHTML = I18N[langUi][key];
+      });
+    };
+
+    function copyText(id, btn) {
+      navigator.clipboard.writeText(document.getElementById(id).textContent);
+      const orig = btn.textContent;
+      btn.textContent = 'Copied!';
+      setTimeout(() => btn.textContent = orig, 1400);
+    }
+
+    function fmtNum(n) { return n.toLocaleString('en-US'); }
+
+    function render() {
+      const rows = RAW.filter(r => (selModel === 'all' || r.model === selModel) && (selLang === 'all' || r.lang === selLang));
+      const agg = (eng) => {
+        const sub = rows.filter(r => r.engine === eng);
+        const n = Math.max(1, sub.length);
+        return {
+          pass: sub.filter(r => r.passed).length,
+          total: sub.length,
+          tin: sub.reduce((s, r) => s + r.total_in, 0),
+          rss: sub.reduce((s, r) => s + r.peak_rss_mb, 0) / n,
+          wall: sub.reduce((s, r) => s + r.wall_s, 0)
+        };
+      };
+      const c = agg('codex'), a = agg('aether');
+
+      const metrics = [
+        { title: 'Total Input Tokens', cv: fmtNum(c.tin), av: fmtNum(a.tin), cn: c.tin, an: a.tin, note: (c.tin / Math.max(1, a.tin)).toFixed(2) + 'x fewer' },
+        { title: 'Average Peak RSS (MB)', cv: c.rss.toFixed(1) + ' MB', av: a.rss.toFixed(1) + ' MB', cn: c.rss, an: a.rss, note: (c.rss / Math.max(0.1, a.rss)).toFixed(2) + 'x lower' },
+        { title: 'Total Wall Time (s)', cv: c.wall.toFixed(1) + 's', av: a.wall.toFixed(1) + 's', cn: c.wall, an: a.wall, note: (c.wall / Math.max(0.1, a.wall)).toFixed(2) + 'x faster' },
+        { title: 'Pass Rate', cv: c.pass + '/' + c.total, av: a.pass + '/' + a.total, cn: c.pass / Math.max(1, c.total), an: a.pass / Math.max(1, a.total), note: ((a.pass / Math.max(1, a.total)) * 100).toFixed(1) + '%' }
+      ];
+
+      document.getElementById('summaryBars').innerHTML = metrics.map(m => {
+        const mx = Math.max(0.0001, m.cn, m.an);
+        return `<div class="card">
+          <div class="stat-k">${m.title} <span style="color:var(--emerald);float:right">${m.note}</span></div>
+          <div class="bar-row"><div class="bar-head"><span>Codex CLI</span><span>${m.cv}</span></div><div class="bar-track"><div class="bar-fill" style="width:${(100*m.cn/mx).toFixed(1)}%;background:#475569"></div></div></div>
+          <div class="bar-row"><div class="bar-head"><span style="color:var(--cyan);font-weight:700">Aether</span><span style="color:var(--cyan);font-weight:700">${m.av}</span></div><div class="bar-track"><div class="bar-fill" style="width:${(100*m.an/mx).toFixed(1)}%;background:linear-gradient(90deg,#22d3ee,#818cf8)"></div></div></div>
+        </div>`;
+      }).join('');
+
+      const pairs = new Map();
+      rows.forEach(r => {
+        const k = r.model + '|' + r.task_id;
+        if (!pairs.has(k)) pairs.set(k, { model: r.model, task_id: r.task_id });
+        pairs.get(k)[r.engine] = r;
+      });
+
+      document.getElementById('taskRows').innerHTML = Array.from(pairs.values()).map(p => {
+        const cx = p.codex || {}, ae = p.aether || {};
+        return `<tr>
+          <td>${p.model}</td>
+          <td>${p.task_id}</td>
+          <td class="${cx.passed ? 'badge-ok' : 'badge-fail'}">${cx.passed ? 'PASS' : 'FAIL'}</td>
+          <td class="${ae.passed ? 'badge-ok' : 'badge-fail'}">${ae.passed ? 'PASS' : 'FAIL'}</td>
+          <td>${fmtNum(cx.total_in || 0)}</td>
+          <td style="color:var(--cyan);font-weight:700">${fmtNum(ae.total_in || 0)}</td>
+          <td>${(cx.peak_rss_mb || 0).toFixed(1)} MB</td>
+          <td style="color:var(--blue)">${(ae.peak_rss_mb || 0).toFixed(1)} MB</td>
+          <td>${(cx.wall_s || 0).toFixed(1)}s</td>
+          <td style="color:var(--violet);font-weight:700">${(ae.wall_s || 0).toFixed(1)}s</td>
+        </tr>`;
+      }).join('');
+    }
+
+    document.querySelectorAll('#modelFilters .fbtn').forEach(b => b.onclick = () => {
+      document.querySelectorAll('#modelFilters .fbtn').forEach(x => x.classList.remove('active'));
+      b.classList.add('active');
+      selModel = b.dataset.model;
+      render();
+    });
+    document.querySelectorAll('#langFilters .fbtn').forEach(b => b.onclick = () => {
+      document.querySelectorAll('#langFilters .fbtn').forEach(x => x.classList.remove('active'));
+      b.classList.add('active');
+      selLang = b.dataset.lang;
+      render();
+    });
+    render();
+  </script>
+</body>
+</html>
