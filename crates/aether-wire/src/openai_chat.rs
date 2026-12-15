@@ -40,7 +40,35 @@ pub fn build_body(req: &CompletionRequest) -> Value {
                 msgs.push(json!({ "role": "system", "content": m.text_content() }));
             }
             Role::User => {
-                msgs.push(json!({ "role": "user", "content": m.text_content() }));
+                let has_media = m
+                    .blocks
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::Media { .. }));
+                if has_media {
+                    let mut parts = Vec::new();
+                    for b in &m.blocks {
+                        match b {
+                            ContentBlock::Text { text } if !text.is_empty() => {
+                                parts.push(json!({ "type": "text", "text": text }));
+                            }
+                            ContentBlock::Media {
+                                mime_type,
+                                data_base64,
+                            } => {
+                                parts.push(json!({
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": format!("data:{mime_type};base64,{data_base64}")
+                                    }
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    msgs.push(json!({ "role": "user", "content": parts }));
+                } else {
+                    msgs.push(json!({ "role": "user", "content": m.text_content() }));
+                }
             }
             Role::Assistant => {
                 let text = m.text_content();

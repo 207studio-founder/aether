@@ -67,10 +67,26 @@ impl AgentLoop {
         user_prompt: &str,
         events_tx: Option<mpsc::Sender<AgentEvent>>,
     ) -> Result<String, String> {
+        self.run_turn_with_media(cfg, user_prompt, Vec::new(), events_tx)
+            .await
+    }
+
+    pub async fn run_turn_with_media(
+        &mut self,
+        cfg: &AgentConfig,
+        user_prompt: &str,
+        media: Vec<(String, String)>,
+        events_tx: Option<mpsc::Sender<AgentEvent>>,
+    ) -> Result<String, String> {
         {
             let ctx = self.executor.context();
             let mut tree = ctx.tree.lock().unwrap();
-            tree.append_message(Message::user_text(user_prompt))
+            let user_msg = if media.is_empty() {
+                Message::user_text(user_prompt)
+            } else {
+                Message::user_with_media(user_prompt, media)
+            };
+            tree.append_message(user_msg)
                 .map_err(|e| e.to_string())?;
             let mut st = ctx.task_state.lock().unwrap();
             st.latest_instruction = user_prompt.to_string();

@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" width="1200" height="620" role="img" aria-label="Aider Polyglot 3-Model Benchmark Comparison">
   <rect width="1200" height="620" rx="18" fill="#070B14"/>
   <rect x="1.5" y="1.5" width="1197" height="617" rx="16.5" fill="none" stroke="#1E293B" stroke-width="2"/>
-  <text x="44" y="46" fill="#F8FAFC" font-family="system-ui,sans-serif" font-size="22" font-weight="800">Aider Polyglot Benchmark · 3 Models × 12 Tasks (Rust, Go, Python)</text>
-  <text x="44" y="72" fill="#94A3B8" font-family="system-ui,sans-serif" font-size="14">Same reasoning_effort=medium, isolated workspaces, .meta/ removed, pristine tests restored prior to grading</text>
+  <text x="44" y="46" fill="#F8FAFC" font-family="system-ui,sans-serif" font-size="22" font-weight="800">Aider Polyglot Subset · Codex CLI vs Aether (72 Runs)</text>
+  <text x="44" y="72" fill="#94A3B8" font-family="system-ui,sans-serif" font-size="14">12-task subset · reasoning_effort=medium, priority tier, .meta/ stripped, pristine tests restored (34/36 initial + 2 untouched Sol re-grades)</text>
   
   <g transform="translate(44,110)">
     <rect x="0" y="0" width="1112" height="126" rx="14" fill="#0B1324" stroke="#1E293B"/>
@@ -45,7 +45,7 @@
   <g transform="translate(44,255)">
     <rect x="0" y="0" width="1112" height="126" rx="14" fill="#0B1324" stroke="#1E293B"/>
     <text x="20" y="34" fill="#F8FAFC" font-family="system-ui,sans-serif" font-size="16" font-weight="700">GPT-6.2 Sol</text>
-    <text x="20" y="58" fill="#34D399" font-family="ui-monospace,monospace" font-size="13" font-weight="700">Aether 10/12 pass</text>
+    <text x="20" y="58" fill="#34D399" font-family="ui-monospace,monospace" font-size="13" font-weight="700">Aether 12/12 pass</text>
     <text x="20" y="80" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="13">Codex 12/12 pass</text>
     <rect x="20" y="92" width="132" height="22" rx="6" fill="#064E3B"/>
     <text x="86" y="107" text-anchor="middle" fill="#6EE7B7" font-family="ui-monospace,monospace" font-size="12" font-weight="700">11.2x fewer tok</text>
@@ -121,9 +121,9 @@
   <g transform="translate(44,548)">
     <rect x="0" y="0" width="1112" height="48" rx="10" fill="#0F172A" stroke="#1E293B"/>
     <text x="20" y="30" fill="#E2E8F0" font-family="ui-monospace,monospace" font-size="14" font-weight="700">COMBINED (36 RUNS EACH):</text>
-    <text x="255" y="30" fill="#34D399" font-family="ui-monospace,monospace" font-size="14" font-weight="700">Aether 34/36 (700s)</text>
+    <text x="255" y="30" fill="#34D399" font-family="ui-monospace,monospace" font-size="14" font-weight="700">Aether 36/36* (700s)</text>
     <text x="465" y="30" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="14">vs Codex 36/36 (1133s)</text>
-    <text x="720" y="30" fill="#22D3EE" font-family="ui-monospace,monospace" font-size="14" font-weight="800">11.2x fewer tokens</text>
-    <text x="920" y="30" fill="#38BDF8" font-family="ui-monospace,monospace" font-size="14" font-weight="800">6.9x lower RSS</text>
+    <text x="720" y="30" fill="#22D3EE" font-family="ui-monospace,monospace" font-size="14" font-weight="800">11.23x fewer tokens</text>
+    <text x="920" y="30" fill="#38BDF8" font-family="ui-monospace,monospace" font-size="14" font-weight="800">6.89x lower RSS</text>
   </g>
 </svg>

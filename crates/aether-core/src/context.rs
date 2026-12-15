@@ -63,11 +63,7 @@ impl ContextAssembler {
         };
         self.last_hashes = active_hashes;
 
-        let cache_breakpoint_index = if messages.len() >= 2 {
-            Some(messages.len() - 2)
-        } else {
-            None
-        };
+        let cache_breakpoint_index = messages.len().checked_sub(1);
 
         let prefix_hash = chain
             .last()
@@ -76,8 +72,15 @@ impl ContextAssembler {
 
         let mut estimated_tokens = estimate_tokens(SYSTEM_PROMPT);
         for m in &messages {
-            let serialized = serde_json::to_string(m).unwrap_or_default();
-            estimated_tokens += estimate_tokens(&serialized);
+            for b in &m.blocks {
+                match b {
+                    ContentBlock::Media { .. } => estimated_tokens += 1000,
+                    _ => {
+                        let serialized = serde_json::to_string(b).unwrap_or_default();
+                        estimated_tokens += estimate_tokens(&serialized);
+                    }
+                }
+            }
         }
 
         AssembledContext {

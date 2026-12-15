@@ -1,0 +1,63 @@
+{
+  "probe_prompt": "Reply with exactly OK.",
+  "cwd": "/tmp",
+  "measurements": [
+    {
+      "harness": "codex-cli 0.177.4",
+      "model": "gpt-6.1-terra",
+      "mode": "stripped (features.memories=false, personal MCP servers disabled)",
+      "total_input_tokens": 19509,
+      "cached_input_tokens": 11648,
+      "uncached_input_tokens": 7861,
+      "output_tokens": 5
+    },
+    {
+      "harness": "codex-cli 0.177.4",
+      "model": "gpt-6.1-terra",
+      "mode": "default user config",
+      "total_input_tokens": 21743,
+      "cached_input_tokens": 11648,
+      "uncached_input_tokens": 10095,
+      "output_tokens": 5
+    },
+    {
+      "harness": "claude-code 2.1.346",
+      "model": "sonnet (claude-sonnet-5-5)",
+      "mode": "stripped (--setting-sources \"\" --strict-mcp-config --no-chrome)",
+      "total_input_tokens": 18986,
+      "input_tokens": 2,
+      "cache_creation_input_tokens": 6936,
+      "cache_read_input_tokens": 12048,
+      "output_tokens": 4
+    },
+    {
+      "harness": "claude-code 2.1.346",
+      "model": "sonnet (claude-sonnet-5-5)",
+      "mode": "default user settings (--strict-mcp-config --no-chrome)",
+      "total_input_tokens": 33406,
+      "input_tokens": 2,
+      "cache_creation_input_tokens": 21356,
+      "cache_read_input_tokens": 12048,
+      "output_tokens": 4
+    },
+    {
+      "harness": "aether 0.1.0 (native OpenAI OAuth)",
+      "model": "gpt-6.1-terra",
+      "mode": "default (538 est. Turn-0 overhead)",
+      "total_input_tokens": 476,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "output_tokens": 5
+    },
+    {
+      "harness": "aether 0.1.0 (native Anthropic BYOK)",
+      "model": "claude-sonnet-5-5",
+      "mode": "default (with rolling cache_control on system + 3 tools)",
+      "total_input_tokens": 1271,
+      "input_tokens": 86,
+      "cache_write_tokens": 1185,
+      "cache_read_tokens": 0,
+      "output_tokens": 4
+    }
+  ]
+}

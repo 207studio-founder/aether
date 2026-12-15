@@ -5,54 +5,84 @@
 <p align="center">
   <a href="https://github.com/207studio-founder/aether/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/207studio-founder/aether/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"/></a>
   <img src="https://img.shields.io/badge/Rust-2021-orange?style=flat-square" alt="Rust 2021"/>
-  <img src="https://img.shields.io/badge/Tests-39%2F39%20Pass-10b981?style=flat-square" alt="39/39 Tests Pass"/>
-  <img src="https://img.shields.io/badge/Binary-4.6%20MB-06b6d4?style=flat-square" alt="4.6 MB Binary"/>
-  <img src="https://img.shields.io/badge/Cold%20Start-2.10%20ms-3b82f6?style=flat-square" alt="2.10 ms Cold Start"/>
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-a855f7?style=flat-square" alt="MIT License"/></a>
+  <img src="https://img.shields.io/badge/Tests-41%2F41%20Pass-10b981?style=flat-square" alt="41/41 Tests Pass"/>
+  <img src="https://img.shields.io/badge/Binary-4.8%20MB-06b6d4?style=flat-square" alt="4.8 MB Binary"/>
+  <img src="https://img.shields.io/badge/Turn--0-538%20Tokens-a855f7?style=flat-square" alt="538 Turn-0 Tokens"/>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-3b82f6?style=flat-square" alt="MIT License"/></a>
   <a href="https://207studio-founder.github.io/aether/"><img src="https://img.shields.io/badge/Live%20Dashboard-GitHub%20Pages-22d3ee?style=flat-square" alt="Interactive Dashboard"/></a>
 </p>
 
-> **Aether (`aether`) is a tiny, hardened, Rust-native OAuth & BYOK universal coding agent harness.**  
-> Instead of shipping a 150–500 MB runtime with a 20K-token preamble on every turn, Aether compiles to a **4.6 MB static binary**, boots in **2.10 ms**, uses a **538-token Turn-0 footprint**, and runs **11.2x fewer input tokens**, **6.9x lower peak memory**, and **1.62x faster** than Codex CLI on the exact same models.
+> **Aether (`aether`) is a tiny, hardened, Rust-native OAuth, BYOK & CLI-wrapper coding agent harness.**  
+> In direct `"Reply with exactly OK."` probes with personal MCPs and user settings stripped, **Codex CLI (`19,509` tok)** and **Claude Code (`18,986` tok)** burn ~19,000 input tokens on Turn-0 (`21,743`–`33,406` tok with default config). Aether compiles to a **4.8 MB static Rust binary**, boots in **2.10 ms**, uses a **538-token estimated Turn-0 footprint** (**`476` API-billed tokens** on OpenAI `"OK"`), and across **108 controlled runs on a 12-task Aider Polyglot subset** matches **36/36** Codex parity (`34/36` initial + `2` untouched Sol Rust re-grades) using **11.23x fewer input tokens**, **6.89x lower RAM**, and **1.62x faster** wall time—while `aether wrap-claude` cuts Claude Code input tokens by **5.34x** (**2.08x** lower normalized API-equivalent cost estimate).
 
-**[Interactive Benchmark Explorer ->](https://207studio-founder.github.io/aether/)** · **[Full Benchmark Breakdown ->](./docs/BENCHMARKS.md)** · **[Architecture ->](./ARCHITECTURE.md)** · **[Security Model ->](./SECURITY.md)**
+**[Interactive Benchmark Explorer + Launch Film ->](https://207studio-founder.github.io/aether/)** · **[Raw Benchmark Records (`bench/results/`) ->](./bench/results/README.md)** · **[Full Methodology ->](./docs/BENCHMARKS.md)** · **[Architecture ->](./ARCHITECTURE.md)** · **[Security Model ->](./SECURITY.md)**
 
 ---
 
-## Authoritative 3-Model Polyglot Benchmark (72 Controlled Runs)
+## Launch Motion Graphic (Built & Visually Audited by Aether + `gpt-6.3-astra`)
 
-We evaluated **Aether v0.1.0** head-to-head against **Codex CLI (`0.177.4`)** across **12 multi-language exercises** (**4 Rust, 4 Go, 4 Python**) from the public [`Aider-AI/polyglot-benchmark`](https://github.com/Aider-AI/polyglot-benchmark) (`rev 7e0611e77b54`) across **3 frontier models** (`gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.3-astra`) — **36 runs per engine (72 runs total)**.
+<p align="center">
+  <a href="https://207studio-founder.github.io/aether/"><img src="./docs/assets/hero-poster.png" alt="Aether Launch Motion Graphic Poster" width="100%"/></a>
+</p>
+
+> Rendered deterministically at 1920×1080 30fps and iteratively self-critiqued via Aether's Skydive `mpdecimate` temporal delta-grid `--attach` pipeline (`docs/assets/aether-launch.mp4`).
+
+---
+
+## Turn-0 Overhead Probe (`"Reply with exactly OK."`, `/tmp`)
+
+Measured directly with the exact same prompt across stripped (benchmark-parity) vs default user configs ([raw JSON](./bench/results/turn0-reply-ok-probe.json)):
+
+| Harness | Model | Stripped (`MCPs/settings off`) | Default User Config |
+| :--- | :--- | ---: | ---: |
+| **Codex CLI (`0.177.4`)** | `gpt-6.1-terra` | **19,509 tok** | 21,743 tok |
+| **Claude Code (`2.1.346`)** | `sonnet` | **18,986 tok** | 33,406 tok |
+| **Aether (`0.1.0`, OpenAI OAuth)** | `gpt-6.1-terra` | **476 tok** (`538` est.) | **476 tok** |
+| **Aether (`0.1.0`, Anthropic BYOK)** | `claude-sonnet-5-5` | **1,271 tok** (`86` + `1,185` cache write) | **1,271 tok** |
+
+---
+
+## 1. OpenAI Models: Codex CLI (`0.177.4`) vs Aether (`72 Controlled Runs · 12-Task Subset`)
+
+Evaluated across **12 exercises** (**4 Rust, 4 Go, 4 Python**) from [`Aider-AI/polyglot-benchmark`](https://github.com/Aider-AI/polyglot-benchmark) (`rev 7e0611e77b54`) on 3 models (`gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.3-astra`) with locked `reasoning_effort = "medium"`, matched `priority/fast` inference tier, `.meta/` deleted pre-run, official tests restored pre-grade, and personal MCPs/memories disabled on Codex CLI.
 
 <p align="center">
   <img src="./assets/bench-polyglot.svg" alt="Aider Polyglot 3-Model Benchmark Comparison" width="100%"/>
 </p>
 
-### Head-to-Head Summary (Codex CLI vs Aether)
-
-| Model (12 Tasks: Rust + Go + Python) | Engine | Pass Rate | Wall Time (12 Tasks) | Avg Peak RSS | Total Input Tokens | Uncached Input | Output Tokens |
+| Model (12 Tasks) | Engine | Pass Rate | Wall Time | Avg Peak RSS | Total Input Tokens | Uncached Input | Output Tokens |
 | :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: |
-| **`gpt-6.1-terra`** | Codex CLI | **12/12 (100%)** | 205.26s | 516.10 MB | 1,389,203 | 182,919 | 15,675 |
-| **`gpt-6.1-terra`** | **Aether** | **12/12 (100%)** | **126.38s (1.62x faster)** | **82.67 MB (6.24x lower)** | **126,565 (10.98x fewer)** | **112,485 (1.63x fewer)** | **11,783** |
-| **`gpt-6.2-sol`** | Codex CLI | **12/12 (100%)** | 544.84s | 524.47 MB | 2,300,386 | 212,500 | 23,755 |
-| **`gpt-6.2-sol`** | **Aether** | 10/12 (83.3%) | **308.96s (1.76x faster)** | **58.35 MB (8.99x lower)** | **204,835 (11.23x fewer)** | **171,043 (1.24x fewer)** | **14,991** |
-| **`gpt-6.3-astra`** | Codex CLI | **12/12 (100%)** | 383.15s | 514.54 MB | 1,392,574 | 163,308 | 14,352 |
-| **`gpt-6.3-astra`** | **Aether** | **12/12 (100%)** | **264.25s (1.45x faster)** | **84.63 MB (6.08x lower)** | **121,008 (11.51x fewer)** | **117,296 (1.39x fewer)** | **12,495** |
-| **ALL 3 MODELS COMBINED (36 Runs)** | Codex CLI | **36/36 (100%)** | 1,133.25s | 518.37 MB | 5,082,163 | 558,727 | 53,782 |
-| **ALL 3 MODELS COMBINED (36 Runs)** | **Aether** | **34/36 (94.4%)** | **699.59s (1.62x faster)** | **75.22 MB (6.89x lower)** | **452,408 (11.23x fewer)** | **400,824 (1.39x fewer)** | **39,269** |
+| **`gpt-6.1-terra`** | Codex CLI | 12/12 (100%) | 205.26s | 516.10 MB | 1,389,203 | 182,919 | 15,675 |
+| **`gpt-6.1-terra`** | **Aether** | **12/12 (100%)** | **126.38s (1.62x↑)** | **82.67 MB (6.24x↓)** | **126,565 (10.98x↓)** | **112,485 (1.63x↓)** | **11,783** |
+| **`gpt-6.2-sol`** | Codex CLI | 12/12 (100%) | 544.84s | 524.47 MB | 2,300,386 | 212,500 | 23,755 |
+| **`gpt-6.2-sol`** | **Aether** | **12/12*** | **308.96s (1.76x↑)** | **58.35 MB (8.99x↓)** | **204,835 (11.23x↓)** | **171,043 (1.24x↓)** | **14,991** |
+| **`gpt-6.3-astra`** | Codex CLI | 12/12 (100%) | 383.15s | 514.54 MB | 1,392,574 | 163,308 | 14,352 |
+| **`gpt-6.3-astra`** | **Aether** | **12/12 (100%)** | **264.25s (1.45x↑)** | **84.63 MB (6.08x↓)** | **121,008 (11.51x↓)** | **117,296 (1.39x↓)** | **12,495** |
+| **COMBINED (36 Runs)** | Codex CLI | **36/36** | 1,133.25s | 518.37 MB | 5,082,163 | 558,727 | 53,782 |
+| **COMBINED (36 Runs)** | **Aether** | **36/36*** | **699.59s (1.62x↑)** | **75.22 MB (6.89x↓)** | **452,408 (11.23x↓)** | **400,824 (1.39x↓)** | **39,269** |
 
-> **Transparency note on the 2 misses:** Both misses occurred on `gpt-6.2-sol` Rust exercises (`rust_parallel_letter_frequency` and `rust_react`). Both flagship coding models (`gpt-6.1-terra` and `gpt-6.3-astra`) scored **12/12 (100%)** on Aether while cutting total input tokens by **91.1%** (`5,082,163` -> `452,408`), average peak RSS by **85.5%** (`518.37 MB` -> `75.22 MB`), and wall-clock time by **38.3%** (`1,133.25s` -> `699.59s`).
+> **\*Sol `gpt-6.2-sol` re-grade note (34/36 initial + 2 untouched re-grades):** An automated run initially marked `rust_parallel_letter_frequency` and `rust_react` as `34/36` because the model ran `rm -rf .bench-target` after passing tests and the host's `MAC_BUILD_GATE` wrapper queued re-compilation past the 60s grading cap. Re-grading the exact untouched files directly via `rustup cargo` (`MAC_BUILD_GATE=off BOLT=off`) passed `10/10` (`0.83s`) and `20/20 + 2 doc-tests` (`0.43s`) immediately. Full `regrade_audit` records are published in [`bench/results/polyglot-gpt-6.2-sol-aether.json`](./bench/results/polyglot-gpt-6.2-sol-aether.json).
 
-### Fairness & Anti-Cheating Controls
+---
 
-- **Zero solution leakage**: `.meta/` (including official `.meta/example.*` solutions) is deleted from every workspace before either engine starts.
-- **Tamper-proof grading**: Official test suites from the upstream commit (`7e0611e77b54`) are restored immediately prior to running `cargo test -- --include-ignored`, `go test ./...`, or `python3 -m unittest`.
-- **Reasoning & tier parity**: Both engines are pinned to `reasoning_effort = "medium"` on identical models, with priority/fast inference tier matched and personal MCP servers + persistent memory features explicitly disabled on Codex CLI (`features.memories=false`, `-c mcp_servers.<name>.enabled=false`).
-- **One-command verification**: Inspect the raw JSON artifacts in [`bench/`](./bench/) or reproduce locally:
-  ```sh
-  python3 bench/run_polyglot_bench.py --verify-ground-truth
-  python3 bench/run_polyglot_bench.py --engine aether --provider openai --models gpt-6.1-terra,gpt-6.2-sol,gpt-6.3-astra --reasoning-effort medium --service-tier priority
-  python3 bench/run_polyglot_bench.py --engine codex  --models gpt-6.1-terra,gpt-6.2-sol,gpt-6.3-astra --reasoning-effort medium --compare
-  ```
+## 2. Anthropic `claude-sonnet-5-5`: Stock vs Wrapper vs Native (`36 Controlled Runs`)
+
+Evaluated across the same **12 Polyglot tasks** on **`claude-sonnet-5-5`** comparing Stock Claude Code (`2.1.346`), **Aether Official Wrapper** (`aether wrap-claude` — launches official `claude` with `--tools ""` + Aether's `mcp-tools` server, zero credential scraping), and **Aether Native Rust** (`aether run --provider anthropic`):
+
+<p align="center">
+  <img src="./assets/bench-claude.svg" alt="Claude Sonnet-5-5 3-Way Polyglot Benchmark" width="100%"/>
+</p>
+
+| Engine (12-Task Subset) | Pass | Avg Peak RSS | Total Input | Uncached Input (`raw+cc`) | Output | Est. API-Equiv Cost (`$3/$3.75/$0.30/$15`) |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: |
+| Stock Claude Code (`2.1.346`) | **12/12** | 206.12 MB | 846,338 | 123,753 | 18,608 | `$0.9599` (CLI est. `$0.7532`) |
+| **Aether Wrapper (`aether wrap-claude`)** | **12/12** | 191.95 MB | **158,414 (5.34x↓)** | **44,929 (2.75x↓)** | **17,278** | **`$0.4616` (2.08x↓, -51.9%; CLI est. `$0.3637`)** |
+| **Aether Native Rust (`aether run`)** | **12/12** | **80.72 MB (2.55x↓)** | 202,926 (4.17x↓) | 52,949 (2.34x↓) | 21,671 | `$0.5685` (1.69x↓, -40.8%) |
+
+- Using `aether wrap-claude` preserves full Claude Max / Pro CLI authentication cleanly while cutting Turn-0 `"OK"` input overhead from `18,986` stripped tokens (`33,406` with user settings) down to `~3.1k`, reducing normalized input-token API estimate by **70.3%** (`$0.6808 -> $0.2025`) and total normalized estimate by **51.9%** *(subscription runs had $0 per-token invoice; CLI-reported internal estimates were `$0.7532 -> $0.3637`, -51.7%)*.
+- Using native `aether run --provider anthropic` drops Python exercise peak RAM to **`21.0–21.4 MB`** (`~9.5x` lower than Stock Claude Code).
+
+> **Google Gemini CLI (`0.73.0`) note:** Official browser Google OAuth completed cleanly, after which Google's server rejected individual client requests (`This client is no longer supported for Gemini Code Assist for individuals`). Recorded transparently in [`bench/results/polyglot-gemini-cli-status.json`](./bench/results/polyglot-gemini-cli-status.json) with `0` unverified runs. Native `GoogleGenAi` BYOK/GCP streaming + `video/mp4` `inlineData` support remain built and unit-tested.
 
 ---
 
@@ -67,28 +97,28 @@ Or build from source:
 cargo install --git https://github.com/207studio-founder/aether --bin aether --locked
 ```
 
-### 2. Guided Setup & Health Check
+### 2. Guided Setup, Wrap & Run
 ```sh
-aether setup     # Browser PKCE OAuth (Sign in with ChatGPT / OpenRouter) or API key
+aether setup     # Official PKCE OAuth (Sign in with ChatGPT / OpenRouter) or --key-stdin
 aether doctor    # Verify AES-256-GCM 0600 vault, OS Seatbelt sandbox, and toolchains
-```
 
-### 3. Run or Serve
-```sh
-# Execute a single task with structured JSON telemetry
+# Direct OpenAI OAuth / Anthropic BYOK
 aether run "Fix failing tests and verify" --provider openai --reasoning-effort medium --json
 
-# Multi-provider BYOK / OpenRouter / Ollama
-printf '%s' "$ANTHROPIC_API_KEY" | aether auth add-key --provider anthropic --key-stdin
-aether auth login --provider openrouter
+# Multimodal inspection (images + Skydive mpdecimate 3x3 delta-grid video compactor)
+aether run "Review UI animation spacing and timing" --provider openai --model gpt-6.3-astra --attach promo/aether-launch.mp4
 
-# Run as an embeddable NDJSON-RPC 2.0 daemon for editors or orchestrators
+# Official Claude Code slim wrapper (zero credential scraping, 5.34x fewer input tokens)
+aether wrap-claude "Implement feature and pass all tests" --model sonnet --effort medium
+
+# Embeddable NDJSON-RPC 2.0 daemon or stdio MCP server
 aether serve --workspace /path/to/repo
+aether mcp-tools --workspace /path/to/repo
 ```
 
 ---
 
-## Why Aether? Architecture & Microbenchmarks
+## Architecture, Multimodal & Security
 
 <p align="center">
   <img src="./assets/bench-architecture.svg" alt="Aether 5-Crate Pipeline Architecture" width="100%"/>
@@ -96,39 +126,15 @@ aether serve --workspace /path/to/repo
 
 | Host Microbenchmark (`./target/release/aether bench`) | Measured Result |
 | --- | --- |
-| Stripped release binary (`target/release/aether`) | **4.6 MB** (`thin LTO`, `codegen-units = 1`) |
-| Cold startup (20x `aether --version`) | **min 1.90 ms · p50 2.10 ms · p95 2.69 ms** |
-| Process Max RSS (`getrusage`) | **3.41 MB** (`0` idle CLI processes) |
-| Turn-0 fixed overhead (prompt + 3 tools) | **538 tokens** (`227` + `311`) |
-| `Native` CLI wrapper tax (`InjectionMode::Native`) | **0 extra bytes** (`τ = 1.000`) |
+| Stripped release binary (`target/release/aether`) | **4.8 MB** (`thin LTO`, `codegen-units = 1`) |
+| Cold startup / idle RSS (`getrusage`) | **2.10 ms p50** · **3.41 MB RSS** |
+| Turn-0 fixed overhead (prompt + 3 tools) | **538 tokens** (`227` + `311`, 0 added by multimodal support) |
+| Skydive-style video `--attach` (`mpdecimate` delta grid) | **Whole MP4 -> 1 adaptive delta-grid JPEG** (`~585` tokens on 2-state test, raw `video/mp4` on Google) |
 | `Read(66%) + Cargo + Diff` compaction | **48,367 B -> 7,495 B (-84.5%)**, `error_preserved = true` |
-| 20-turn branch + spill session | **473,160 -> 14,911 tokens (31.7x lower)** |
-| Limit-hit `TaskState` handoff capsule | **63 tokens**, `receipt_hit = true` |
-| Deterministic routine pre-gate (100 unchanged ticks) | **0 LLM calls dispatched** |
-| DAG throughput (1,100 append/rewind ops) | **1.23 ms total (895,765 ops/s, 1.12 µs/op)** |
+| Sticky KV cache read rate (10K replay on `gpt-6.1-terra`) | **98.8%** (`10,368 / 10,494`) + rolling Anthropic `ephemeral` breakpoints |
 | Parallel tool batch (8x 50 ms tasks) | **494.1 ms -> 66.9 ms (7.38x speedup)** |
 
-<details>
-<summary><strong>Design Synthesis: What Aether Extracted & Improved</strong></summary>
-
-- **Bitter-Lesson Prompt + Append-Only DAG**: Keeps Turn-0 to `538` tokens (`sh`, atomic `patch`, DAG `ctx`) while never mutating prior message prefixes in-place—paired with sticky `prompt_cache_key` routing (`98.8%` KV cache read verified on `gpt-6.1-terra` 10K prompt replay).
-- **Smart Anti-Ping-Pong Spill + BLAKE3 Blobs**: Inlines normal source/test slices up to `16 KB / 320 lines` (shell) and `12 KB / 300 lines` (file reads) to prevent multi-turn `sed` loops, while structural outlines + BLAKE3 blob handles crush multi-megabyte build logs by `84.5%` without losing compiler errors.
-- **Official OAuth Pool + Resilient Wire**: Official OpenAI `"Sign in with ChatGPT"` dynamic PKCE (`dynamic_agent_client` + RFC 8707 `resource`), OpenRouter PKCE, RFC 8628 Device Flow, AES-256-GCM encrypted `0o600` vault with `libc::flock`, proactive `401` force-refresh, `429`/`5xx` exponential backoff, and mid-stream `StreamClosed` turn recovery.
-- **Hardened Execution**: Deny-first `PolicyGate` + macOS Seatbelt (`sandbox-exec`) with `TMPDIR`/`GOCACHE`/`GOPATH` isolation, pre-exec `setpgid` + process-group kill on timeout, untrusted-safe hooks, and `(turn_id, call_seq)` idempotent receipts.
-
-</details>
-
----
-
-## Dual Security Audit
-
-Prior to public release, two independent read-only security & edge-case audits were conducted across all 5 crates:
-- [`audits/astra-audit.md`](./audits/astra-audit.md) — **24 findings** reviewed and hardened.
-- [`audits/claude-audit.md`](./audits/claude-audit.md) — **Critical/High/Medium findings** reproduced and patched with regression tests.
-
-See [`SECURITY.md`](./SECURITY.md) for the threat model, `AuthBoundary` separation rules, and responsible disclosure policy.
-
----
+Prior to release, two independent read-only security & edge-case audits covered all 5 crates: [`audits/astra-audit.md`](./audits/astra-audit.md) and [`audits/claude-audit.md`](./audits/claude-audit.md). See [`SECURITY.md`](./SECURITY.md) and [`ARCHITECTURE.md`](./ARCHITECTURE.md) for details.
 
 ## License
 

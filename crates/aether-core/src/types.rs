@@ -31,6 +31,7 @@ pub enum ContentBlock {
     Text { text: String },
     ToolUse(ToolCall),
     ToolResult(ToolResult),
+    Media { mime_type: String, data_base64: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +45,20 @@ impl Message {
         Self {
             role: Role::User,
             blocks: vec![ContentBlock::Text { text: text.into() }],
+        }
+    }
+
+    pub fn user_with_media(text: impl Into<String>, media: Vec<(String, String)>) -> Self {
+        let mut blocks = vec![ContentBlock::Text { text: text.into() }];
+        for (mime_type, data_base64) in media {
+            blocks.push(ContentBlock::Media {
+                mime_type,
+                data_base64,
+            });
+        }
+        Self {
+            role: Role::User,
+            blocks,
         }
     }
 

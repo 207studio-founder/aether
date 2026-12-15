@@ -30,6 +30,14 @@ pub fn build_body(req: &CompletionRequest) -> Value {
                     "content": tr.output,
                     "is_error": tr.is_error,
                 }),
+                ContentBlock::Media { mime_type, data_base64 } => json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": mime_type,
+                        "data": data_base64,
+                    }
+                }),
             };
             content_blocks.push(obj);
         }
@@ -46,7 +54,7 @@ pub fn build_body(req: &CompletionRequest) -> Value {
         }
     }
 
-    let tools: Vec<Value> = req
+    let mut tools: Vec<Value> = req
         .tools
         .iter()
         .map(|t| {
@@ -57,6 +65,9 @@ pub fn build_body(req: &CompletionRequest) -> Value {
             })
         })
         .collect();
+    if let Some(last_tool) = tools.last_mut() {
+        last_tool["cache_control"] = json!({ "type": "ephemeral" });
+    }
 
     let mut body = json!({
         "model": req.model,

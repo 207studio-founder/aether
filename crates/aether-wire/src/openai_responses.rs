@@ -11,10 +11,39 @@ pub fn build_body(req: &CompletionRequest) -> Value {
         match m.role {
             Role::System => {}
             Role::User => {
-                input.push(json!({
-                    "role": "user",
-                    "content": m.text_content()
-                }));
+                let has_media = m
+                    .blocks
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::Media { .. }));
+                if has_media {
+                    let mut parts = Vec::new();
+                    for b in &m.blocks {
+                        match b {
+                            ContentBlock::Text { text } if !text.is_empty() => {
+                                parts.push(json!({ "type": "input_text", "text": text }));
+                            }
+                            ContentBlock::Media {
+                                mime_type,
+                                data_base64,
+                            } => {
+                                parts.push(json!({
+                                    "type": "input_image",
+                                    "image_url": format!("data:{mime_type};base64,{data_base64}")
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    input.push(json!({
+                        "role": "user",
+                        "content": parts
+                    }));
+                } else {
+                    input.push(json!({
+                        "role": "user",
+                        "content": m.text_content()
+                    }));
+                }
             }
             Role::Assistant => {
                 let text = m.text_content();
@@ -202,7 +231,10 @@ impl OpenAiResponsesStream {
                     }
                 }
             }
-            "response.completed" => {
+            "response.completed" | "response.incomplete" => {
+                if kind == "response.incomplete" {
+                    self.items.clear();
+                }
                 if let Some(usage) = v.get("response").and_then(|r| r.get("usage")) {
                     let input_tok = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
                     let output_tok = usage

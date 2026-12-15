@@ -1,6 +1,7 @@
 mod agent;
 mod bench;
 mod config;
+mod mcp;
 mod rpc;
 mod ui;
 
@@ -17,6 +18,7 @@ use aether_core::{
 };
 use aether_exec::{builtin_manifests, ExecContext, HookRunner, SandboxConfig, SandboxPolicy};
 use aether_wire::WireClient;
+use base64::Engine as _;
 use clap::{Parser, Subcommand, ValueEnum};
 use config::AppPaths;
 use std::io::{Read, Write};
@@ -30,6 +32,16 @@ enum SandboxArg {
     Auto,
     Strict,
     None,
+}
+
+impl SandboxArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            SandboxArg::Auto => "auto",
+            SandboxArg::Strict => "strict",
+            SandboxArg::None => "none",
+        }
+    }
 }
 
 impl From<SandboxArg> for SandboxConfig {
@@ -69,10 +81,14 @@ enum Commands {
         sandbox: SandboxArg,
         #[arg(long, default_value_t = false)]
         trust_hooks: bool,
+        #[arg(long, default_value_t = 16384)]
+        max_tokens: u32,
         #[arg(long)]
         reasoning_effort: Option<String>,
         #[arg(long)]
         service_tier: Option<String>,
+        #[arg(long = "attach")]
+        attach: Vec<PathBuf>,
     },
     Auth {
         #[command(subcommand)]
@@ -98,6 +114,27 @@ enum Commands {
     InspectPrompt,
     Doctor,
     Setup,
+    McpTools {
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long, value_enum, default_value = "auto")]
+        sandbox: SandboxArg,
+        #[arg(long, default_value_t = false)]
+        trust_hooks: bool,
+    },
+    WrapClaude {
+        prompt: String,
+        #[arg(long, default_value = "sonnet")]
+        model: String,
+        #[arg(long, default_value = "medium")]
+        effort: String,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long, value_enum, default_value = "auto")]
+        sandbox: SandboxArg,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -217,6 +254,49 @@ async fn real_main() -> Result<(), String> {
                 }
             }
             return Ok(());
+        }
+        Commands::McpTools {
+            workspace,
+            sandbox,
+            trust_hooks,
+        } => {
+            let sid = format!("mcp-{}", &Uuid::new_v4().simple().to_string()[..12]);
+            let blobs = BlobStore::new(&paths.blobs_dir).map_err(|e| e.to_string())?;
+            let tree = SessionTree::open_or_create(&paths.sessions_dir, &sid)
+                .map_err(|e| e.to_string())?;
+            let ledger = ToolReceiptLedger::open_or_create(
+                paths.state_dir.join(format!("{sid}.receipts.jsonl")),
+            )
+            .map_err(|e| e.to_string())?;
+            let task_state_path = paths.state_dir.join(format!("{sid}.task.json"));
+            let state = TaskState::load_or_create(&task_state_path, &sid, "mcp-tools")
+                .map_err(|e| e.to_string())?;
+            let hooks =
+                HookRunner::load_from_workspace(&workspace, trust_hooks).map_err(|e| e.to_string())?;
+            let identity = AttemptIdentity::new(&sid, "mcp_1", "turn_1");
+            let ctx = Arc::new(ExecContext::new(
+                workspace,
+                SandboxPolicy::WorkspaceWrite,
+                sandbox.into(),
+                hooks,
+                blobs,
+                tree,
+                ledger,
+                state,
+                identity.attempt_id.clone(),
+            ));
+            return mcp::run_mcp_tools_server(ctx).await;
+        }
+        Commands::WrapClaude {
+            prompt,
+            model,
+            effort,
+            workspace,
+            sandbox,
+            json,
+        } => {
+            return mcp::run_wrap_claude(&prompt, &model, &effort, &workspace, sandbox.as_str(), json)
+                .await;
         }
         _ => {}
     }
@@ -462,7 +542,15 @@ async fn real_main() -> Result<(), String> {
             trust_hooks,
             reasoning_effort,
             service_tier,
+            max_tokens,
+            attach,
         } => {
+            let attachments = load_media_attachments(&attach, &provider)?;
+            let effective_prompt = if attachments.notes.is_empty() {
+                prompt.clone()
+            } else {
+                format!("{}\n\n{}", prompt, attachments.notes.join("\n"))
+            };
             let sid = session.unwrap_or_else(|| {
                 format!("s-{}", &Uuid::new_v4().simple().to_string()[..8])
             });
@@ -534,12 +622,14 @@ async fn real_main() -> Result<(), String> {
                 provider,
                 model: resolved_model,
                 max_turns,
-                max_tokens: 4096,
+                max_tokens,
                 reasoning_effort,
                 service_tier,
             };
             let ev_tx = printer.as_ref().map(|(tx, _)| tx.clone());
-            let res = agent.run_turn(&cfg, &prompt, ev_tx).await;
+            let res = agent
+                .run_turn_with_media(&cfg, &effective_prompt, attachments.blocks, ev_tx)
+                .await;
             if let Some((_, handle)) = printer {
                 let _ = handle.await;
             }
@@ -572,7 +662,11 @@ async fn real_main() -> Result<(), String> {
         Commands::Setup => {
             run_setup(&paths, &specs, &auth_http, &pool).await?;
         }
-        Commands::InspectPrompt | Commands::Bench | Commands::Driver { .. } => {}
+        Commands::InspectPrompt
+        | Commands::Bench
+        | Commands::Driver { .. }
+        | Commands::McpTools { .. }
+        | Commands::WrapClaude { .. } => {}
     }
     Ok(())
 }
@@ -811,6 +905,213 @@ fn try_open_browser(url: &str) {
     {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
+}
+
+struct MediaAttachments {
+    blocks: Vec<(String, String)>,
+    notes: Vec<String>,
+}
+
+fn probe_video_duration_secs(path: &std::path::Path) -> f64 {
+    let out = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            &path.to_string_lossy(),
+        ])
+        .output();
+    if let Ok(o) = out {
+        if o.status.success() {
+            if let Ok(sec) = String::from_utf8_lossy(&o.stdout).trim().parse::<f64>() {
+                if sec.is_finite() && sec > 0.0 {
+                    return sec;
+                }
+            }
+        }
+    }
+    10.0
+}
+
+fn compress_video_skydive_grid(path: &std::path::Path) -> Result<(String, usize, f64), String> {
+    let duration_s = probe_video_duration_secs(path);
+    let tmp = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+    let delta_pattern = tmp.path().join("delta_%04d.png");
+    let delta_out = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            &path.to_string_lossy(),
+            "-vf",
+            "fps=2,mpdecimate=hi=64*12:lo=64*5:frac=0.15",
+            "-fps_mode",
+            "vfr",
+            &delta_pattern.to_string_lossy(),
+        ])
+        .output()
+        .map_err(|e| format!("spawn ffmpeg for delta dedup: {e}"))?;
+    if !delta_out.status.success() {
+        let err = String::from_utf8_lossy(&delta_out.stderr);
+        return Err(format!("ffmpeg delta dedup failed: {}", err.trim()));
+    }
+
+    let mut deltas: Vec<PathBuf> = std::fs::read_dir(tmp.path())
+        .map_err(|e| e.to_string())?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .map(|n| n.starts_with("delta_") && n.ends_with(".png"))
+                .unwrap_or(false)
+        })
+        .collect();
+    deltas.sort();
+    let delta_count = deltas.len();
+
+    let grid_path = tmp.path().join("grid.jpg");
+    if delta_count == 0 {
+        let sample_fps = (9.0 / duration_s.max(0.5)).clamp(0.1, 30.0);
+        let vf = format!(
+            "fps={sample_fps:.4},scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2:color=0x0b1020,tile=3x3:padding=6:margin=6:color=0x1e293b"
+        );
+        let out = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                &path.to_string_lossy(),
+                "-vf",
+                &vf,
+                "-frames:v",
+                "1",
+                "-q:v",
+                "3",
+                &grid_path.to_string_lossy(),
+            ])
+            .output()
+            .map_err(|e| format!("spawn ffmpeg fallback grid: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("ffmpeg fallback failed: {}", err.trim()));
+        }
+    } else {
+        let picked: Vec<PathBuf> = if delta_count <= 9 {
+            deltas
+        } else {
+            (0..9)
+                .map(|i| deltas[(i * (delta_count - 1)) / 8].clone())
+                .collect()
+        };
+        for (idx, src) in picked.iter().enumerate() {
+            let dst = tmp.path().join(format!("pick_{idx:02}.png"));
+            std::fs::copy(src, &dst).map_err(|e| format!("copy delta frame: {e}"))?;
+        }
+        let cols = picked.len().clamp(1, 3);
+        let rows = picked.len().div_ceil(cols).clamp(1, 3);
+        let tile_vf = format!(
+            "scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2:color=0x0b1020,tile={cols}x{rows}:padding=6:margin=6:color=0x1e293b"
+        );
+        let pick_pattern = tmp.path().join("pick_%02d.png");
+        let out = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                &pick_pattern.to_string_lossy(),
+                "-vf",
+                &tile_vf,
+                "-frames:v",
+                "1",
+                "-q:v",
+                "3",
+                &grid_path.to_string_lossy(),
+            ])
+            .output()
+            .map_err(|e| format!("spawn ffmpeg tile grid: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("ffmpeg tile grid failed: {}", err.trim()));
+        }
+    }
+
+    let bytes = std::fs::read(&grid_path).map_err(|e| format!("read temporal delta grid: {e}"))?;
+    Ok((
+        base64::engine::general_purpose::STANDARD.encode(bytes),
+        delta_count.max(1),
+        duration_s,
+    ))
+}
+
+fn load_media_attachments(
+    paths: &[PathBuf],
+    provider: &str,
+) -> Result<MediaAttachments, String> {
+    let mut media = Vec::new();
+    let mut notes = Vec::new();
+    for path in paths {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "webp" | "gif" => {
+                let mime = match ext.as_str() {
+                    "jpg" | "jpeg" => "image/jpeg",
+                    "webp" => "image/webp",
+                    "gif" => "image/gif",
+                    _ => "image/png",
+                };
+                let bytes = std::fs::read(path)
+                    .map_err(|e| format!("read attachment {}: {e}", path.display()))?;
+                media.push((
+                    mime.to_string(),
+                    base64::engine::general_purpose::STANDARD.encode(bytes),
+                ));
+            }
+            "mp4" | "mov" | "webm" | "mkv" => {
+                let meta = std::fs::metadata(path)
+                    .map_err(|e| format!("stat attachment {}: {e}", path.display()))?;
+                if provider == "google" && meta.len() <= 18 * 1024 * 1024 {
+                    let mime = match ext.as_str() {
+                        "mov" => "video/quicktime",
+                        "webm" => "video/webm",
+                        _ => "video/mp4",
+                    };
+                    let bytes = std::fs::read(path)
+                        .map_err(|e| format!("read video {}: {e}", path.display()))?;
+                    media.push((
+                        mime.to_string(),
+                        base64::engine::general_purpose::STANDARD.encode(bytes),
+                    ));
+                } else {
+                    let (b64, delta_count, duration_s) = compress_video_skydive_grid(path)?;
+                    media.push(("image/jpeg".to_string(), b64));
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("video");
+                    notes.push(format!(
+                        "[attached video {name}: {duration_s:.1}s -> Skydive delta-dedup ({delta_count} unique visual states) packed into 1 single temporal delta grid (left-to-right, top-to-bottom); use ffmpeg -ss <t> via sh for full-res zoom if needed]"
+                    ));
+                }
+            }
+            _ => {
+                return Err(format!("unsupported attachment extension: {}", path.display()));
+            }
+        }
+    }
+    Ok(MediaAttachments {
+        blocks: media,
+        notes,
+    })
 }
 
 #[cfg(test)]

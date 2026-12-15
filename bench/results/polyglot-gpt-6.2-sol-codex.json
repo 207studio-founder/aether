@@ -1,0 +1,374 @@
+[
+  {
+    "task_id": "rust_forth",
+    "lang": "rust",
+    "slug": "forth",
+    "repo_rev": "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f",
+    "engine": "codex",
+    "model": "gpt-6.2-sol",
+    "fairness_config": {
+      "reasoning_effort": "medium",
+      "memories": false,
+      "disabled_personal_mcps": [
+        "node_repl",
+        "mobile-mcp",
+        "reasonmachines",
+        "ttoryeot"
+      ],
+      "meta_removed": true,
+      "tests_restored_before_grade": true
+    },
+    "exit_code": 0,
+    "passed": true,
+    "wall_s": 44.12,
+    "peak_rss_mb": 518.22,
+    "turns": 1,
+    "total_input_tokens": 157412,
+    "uncached_input_tokens": 23594,
+    "cached_tokens": 133818,
+    "output_tokens": 2286,
+    "diff_added": 138,
+    "diff_deleted": 4
+  },
+  {
+    "task_id": "rust_doubly_linked_list",
+    "lang": "rust",
+    "slug": "doubly-linked-list",
+    "repo_rev": "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f",
+    "engine": "codex",
+    "model": "gpt-6.2-sol",
+    "fairness_config": {
+      "reasoning_effort": "medium",
+      "memories": false,
+      "disabled_personal_mcps": [
+        "node_repl",
+        "mobile-mcp",
+        "reasonmachines",
+        "ttoryeot"
+      ],
+      "meta_removed": true,
+      "tests_restored_before_grade": true
+    },
+    "exit_code": 0,
+    "passed": true,
+    "wall_s": 87.88,
+    "peak_rss_mb": 521.0,
+    "turns": 1,
+    "total_input_tokens": 257327,
+    "uncached_input_tokens": 31425,
+    "cached_tokens": 225902,
+    "output_tokens": 4627,
+    "diff_added": 173,
+    "diff_deleted": 40
+  },
+  {
+    "task_id": "rust_parallel_letter_frequency",
+    "lang": "rust",
+    "slug": "parallel-letter-frequency",
+    "repo_rev": "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f",
+    "engine": "codex",
+    "model": "gpt-6.2-sol",
+    "fairness_config": {
+      "reasoning_effort": "medium",
+      "memories": false,
+      "disabled_personal_mcps": [
+        "node_repl",
+        "mobile-mcp",
+        "reasonmachines",
+        "ttoryeot"
+      ],
+      "meta_removed": true,
+      "tests_restored_before_grade": true
+    },
+    "exit_code": 0,
+    "passed": true,
+    "wall_s": 34.99,
+    "peak_rss_mb": 519.17,
+    "turns": 1,
+    "total_input_tokens": 190241,
+    "uncached_input_tokens": 16946,
+    "cached_tokens": 173295,
+    "output_tokens": 1351,
+    "diff_added": 34,
+    "diff_deleted": 6
+  },
+  {
+    "task_id": "rust_react",
+    "lang": "rust",
+    "slug": "react",
+    "repo_rev": "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f",
+    "engine": "codex",
+    "model": "gpt-6.2-sol",
+    "fairness_config": {
+      "reasoning_effort": "medium",
+      "memories": false,
+      "disabled_personal_mcps": [
+        "node_repl",
+        "mobile-mcp",
+        "reasonmachines",
+        "ttoryeot"
+      ],
+      "meta_removed": true,
+      "tests_restored_before_grade": true
+    },
+    "exit_code": 0,
+    "passed": true,
+    "wall_s": 50.16,
+    "peak_rss_mb": 449.25,
+    "turns": 1,
+    "total_input_tokens": 180342,
+    "uncached_input_tokens": 21339,
+    "cached_tokens": 159003,
+    "output_tokens": 2426,
+    "diff_added": 141,
+    "diff_deleted": 73
+  },
+  {
+    "task_id": "go_paasio",
+    "lang": "go",
+    "slug": "paasio",
+    "repo_rev": "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f",
+    "engine": "codex",
+    "model": "gpt-6.2-sol",
+    "fairness_config": {
+      "reasoning_effort": "medium",
+      "memories": false,
+      "disabled_personal_mcps": [
+        "node_repl",
+        "mobile-mcp",
+        "reasonmachines",
+        "ttoryeot"
+      ],
+      "meta_removed": true,
+      "tests_restored_before_grade": true
+    },
+    "exit_code": 0,
+    "passed": true,
+    "wall_s": 43.4,
+    "peak_rss_mb": 535.34,
+    "turns": 1,
+    "total_input_tokens": 194104,
+    "uncached_input_tokens": 12747,
+    "cached_tokens": 181357,
+    "output_tokens": 1215,
+    "diff_added": 50,
+    "diff_deleted": 10
+  },
+  {
+    "task_id": "go_tree_building",
+    "lang": "go",
+    "slug": "tree-building",
+    "repo_rev": "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f",
+    "engine": "codex",
+    "model": "gpt-6.2-sol",
+    "fairness_config": {
+      "reasoning_effort": "medium",
+      "memories": false,
+      "disabled_personal_mcps": [
+        "node_repl",
+        "mobile-mcp",
+        "reasonmachines",
+        "ttoryeot"
+      ],
+      "meta_removed": true,
+      "tests_restored_before_grade": true
+    },
+    "exit_code": 0,
+    "passed": true,
+    "wall_s": 25.38,
+    "peak_rss_mb": 505.72,
+    "turns": 1,
+    "total_input_tokens": 111207,
+    "uncached_input_tokens": 17547,
+    "cached_tokens": 93660,
+    "output_tokens": 1152,
+    "diff_added": 33,
+    "diff_deleted": 3
+  },
+  {
+    "task_id": "go_react",
+    "lang": "go",
+    "slug": "react",
+    "repo_rev": "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f",
+    "engine": "codex",
+    "model": "gpt-6.2-sol",
+    "fairness_config": {
+      "reasoning_effort": "medium",
+      "memories": false,
+      "disabled_personal_mcps": [
+        "node_repl",
+        "mobile-mcp",
+        "reasonmachines",
+        "ttoryeot"
+      ],
+      "meta_removed": true,
+      "tests_restored_before_grade": true
+    },
+    "exit_code": 0,
+    "passed": true,
+    "wall_s": 43.7,
+    "peak_rss_mb": 537.16,
+    "turns": 1,
+    "total_input_tokens": 216970,
+    "uncached_input_tokens": 16745,
+    "cached_tokens": 200225,
+    "output_tokens": 1922,
+    "diff_added": 96,
+    "diff_deleted": 14
+  },
+  {
+    "task_id": "go_forth",
+    "lang": "go",
+    "slug": "forth",
+    "repo_rev": "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f",
+    "engine": "codex",
+    "model": "gpt-6.2-sol",
+    "fairness_config": {
+      "reasoning_effort": "medium",
+      "memories": false,
+      "disabled_personal_mcps": [
+        "node_repl",
+        "mobile-mcp",
+        "reasonmachines",
+        "ttoryeot"
+      ],
+      "meta_removed": true,
+      "tests_restored_before_grade": true
+    },
+    "exit_code": 0,
+    "passed": true,
+    "wall_s": 51.84,
+    "peak_rss_mb": 540.72,
+    "turns": 1,
+    "total_input_tokens": 213771,
+    "uncached_input_tokens": 16383,
+    "cached_tokens": 197388,
+    "output_tokens": 2084,
+    "diff_added": 135,
+    "diff_deleted": 1
+  },
+  {
+    "task_id": "python_sgf_parsing",
+    "lang": "python",
+    "slug": "sgf-parsing",
+    "repo_rev": "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f",
+    "engine": "codex",
+    "model": "gpt-6.2-sol",
+    "fairness_config": {
+      "reasoning_effort": "medium",
+      "memories": false,
+      "disabled_personal_mcps": [
+        "node_repl",
+        "mobile-mcp",
+        "reasonmachines",
+        "ttoryeot"
+      ],
+      "meta_removed": true,
+      "tests_restored_before_grade": true
+    },
+    "exit_code": 0,
+    "passed": true,
+    "wall_s": 47.57,
+    "peak_rss_mb": 533.77,
+    "turns": 1,
+    "total_input_tokens": 158233,
+    "uncached_input_tokens": 12371,
+    "cached_tokens": 145862,
+    "output_tokens": 1829,
+    "diff_added": 91,
+    "diff_deleted": 1
+  },
+  {
+    "task_id": "python_rest_api",
+    "lang": "python",
+    "slug": "rest-api",
+    "repo_rev": "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f",
+    "engine": "codex",
+    "model": "gpt-6.2-sol",
+    "fairness_config": {
+      "reasoning_effort": "medium",
+      "memories": false,
+      "disabled_personal_mcps": [
+        "node_repl",
+        "mobile-mcp",
+        "reasonmachines",
+        "ttoryeot"
+      ],
+      "meta_removed": true,
+      "tests_restored_before_grade": true
+    },
+    "exit_code": 0,
+    "passed": true,
+    "wall_s": 47.61,
+    "peak_rss_mb": 540.25,
+    "turns": 1,
+    "total_input_tokens": 216472,
+    "uncached_input_tokens": 16552,
+    "cached_tokens": 199920,
+    "output_tokens": 2222,
+    "diff_added": 54,
+    "diff_deleted": 3
+  },
+  {
+    "task_id": "python_zebra_puzzle",
+    "lang": "python",
+    "slug": "zebra-puzzle",
+    "repo_rev": "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f",
+    "engine": "codex",
+    "model": "gpt-6.2-sol",
+    "fairness_config": {
+      "reasoning_effort": "medium",
+      "memories": false,
+      "disabled_personal_mcps": [
+        "node_repl",
+        "mobile-mcp",
+        "reasonmachines",
+        "ttoryeot"
+      ],
+      "meta_removed": true,
+      "tests_restored_before_grade": true
+    },
+    "exit_code": 0,
+    "passed": true,
+    "wall_s": 29.92,
+    "peak_rss_mb": 534.52,
+    "turns": 1,
+    "total_input_tokens": 141311,
+    "uncached_input_tokens": 11846,
+    "cached_tokens": 129465,
+    "output_tokens": 1147,
+    "diff_added": 37,
+    "diff_deleted": 2
+  },
+  {
+    "task_id": "python_react",
+    "lang": "python",
+    "slug": "react",
+    "repo_rev": "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f",
+    "engine": "codex",
+    "model": "gpt-6.2-sol",
+    "fairness_config": {
+      "reasoning_effort": "medium",
+      "memories": false,
+      "disabled_personal_mcps": [
+        "node_repl",
+        "mobile-mcp",
+        "reasonmachines",
+        "ttoryeot"
+      ],
+      "meta_removed": true,
+      "tests_restored_before_grade": true
+    },
+    "exit_code": 0,
+    "passed": true,
+    "wall_s": 38.27,
+    "peak_rss_mb": 558.48,
+    "turns": 1,
+    "total_input_tokens": 262996,
+    "uncached_input_tokens": 15005,
+    "cached_tokens": 247991,
+    "output_tokens": 1494,
+    "diff_added": 60,
+    "diff_deleted": 5
+  }
+]

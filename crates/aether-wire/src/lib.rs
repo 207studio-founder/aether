@@ -487,4 +487,58 @@ mod tests {
         assert_eq!(text, "recovered");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
+
+    #[test]
+    fn multimodal_blocks_and_anthropic_tool_cache_serialize_cleanly() {
+        let msg = Message::user_with_media("look", vec![("image/png".into(), "AAAA".into())]);
+        let req = CompletionRequest {
+            model: "test-model".into(),
+            system_prompt: "sys".into(),
+            messages: vec![msg],
+            tools: aether_core::builtin_tools(),
+            cache_breakpoint_index: Some(0),
+            max_tokens: 256,
+            reasoning_effort: None,
+            prompt_cache_key: None,
+            service_tier: None,
+        };
+
+        let oai_resp = openai_responses::build_body(&req);
+        assert_eq!(oai_resp["input"][0]["content"][0]["type"], "input_text");
+        assert_eq!(
+            oai_resp["input"][0]["content"][1]["image_url"],
+            "data:image/png;base64,AAAA"
+        );
+
+        let ant = anthropic::build_body(&req);
+        assert_eq!(ant["tools"].as_array().unwrap().last().unwrap()["cache_control"]["type"], "ephemeral");
+        assert_eq!(ant["messages"][0]["content"][1]["type"], "image");
+        assert_eq!(ant["messages"][0]["content"][1]["source"]["data"], "AAAA");
+        assert_eq!(ant["messages"][0]["content"][1]["cache_control"]["type"], "ephemeral");
+
+        let goog = google::build_body(&req);
+        assert_eq!(goog["contents"][0]["parts"][1]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(goog["contents"][0]["parts"][1]["inlineData"]["data"], "AAAA");
+
+        let chat = openai_chat::build_body(&req);
+        assert_eq!(chat["messages"][1]["content"][1]["type"], "image_url");
+        assert_eq!(
+            chat["messages"][1]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AAAA"
+        );
+
+        let mut incomplete_stream = openai_responses::OpenAiResponsesStream::default();
+        let added = SseFrame {
+            event: Some("response.output_item.added".into()),
+            data: r#"{"item":{"id":"fc_inc","type":"function_call","call_id":"c_inc","name":"sh"}}"#.into(),
+        };
+        let inc = SseFrame {
+            event: Some("response.incomplete".into()),
+            data: r#"{"response":{"usage":{"input_tokens":100,"output_tokens":40,"input_tokens_details":{"cached_tokens":20}}}}"#.into(),
+        };
+        assert!(incomplete_stream.decode(&added).unwrap().is_empty());
+        let evs = incomplete_stream.decode(&inc).unwrap();
+        assert!(evs.contains(&StreamEvent::Done));
+        assert!(incomplete_stream.is_complete());
+    }
 }

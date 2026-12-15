@@ -2,7 +2,7 @@
   <rect width="1200" height="360" rx="18" fill="#070B14"/>
   <rect x="1.5" y="1.5" width="1197" height="357" rx="16.5" fill="none" stroke="#1E293B" stroke-width="2"/>
   <text x="44" y="44" fill="#F8FAFC" font-family="system-ui,sans-serif" font-size="22" font-weight="800">Aether 5-Crate Pipeline Architecture</text>
-  <text x="44" y="68" fill="#94A3B8" font-family="system-ui,sans-serif" font-size="14">Zero hidden runtime bloat: single 4.6 MB Rust binary from OAuth PKCE vault to sandboxed execution</text>
+  <text x="44" y="68" fill="#94A3B8" font-family="system-ui,sans-serif" font-size="14">Zero hidden runtime bloat: single 4.8 MB Rust binary from OAuth PKCE vault to sandboxed execution</text>
 
   <g transform="translate(44,98)">
     <rect x="0" y="0" width="250" height="215" rx="14" fill="#0B1324" stroke="#22D3EE" stroke-opacity="0.45"/>
@@ -11,7 +11,7 @@
     <text x="20" y="88" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="13">• OpenRouter PKCE &amp; Device Flow</text>
     <text x="20" y="112" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="13">• AES-256-GCM 0600 Vault</text>
     <text x="20" y="136" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="13">• Single-flight refresh &amp; 401/429</text>
-    <text x="20" y="160" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="13">• Commercial AuthBoundary</text>
+    <text x="20" y="160" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="13">• Official CLI Wrapper Boundary</text>
     <text x="20" y="192" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="11">pool.rs · vault.rs · pkce.rs</text>
   </g>
 
@@ -22,8 +22,8 @@
     <text x="20" y="34" fill="#38BDF8" font-family="ui-monospace,monospace" font-size="15" font-weight="800">2. aether-core + wire</text>
     <text x="20" y="64" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="13">• 538-token Turn-0 Prompt</text>
     <text x="20" y="88" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="13">• Append-only JSONL DAG</text>
-    <text x="20" y="112" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="13">• Sticky prompt_cache_key</text>
-    <text x="20" y="136" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="13">• 4 SSE protocols + 5xx backoff</text>
+    <text x="20" y="112" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="13">• Rolling Cache &amp; Sticky KV</text>
+    <text x="20" y="136" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="13">• 4 Multimodal SSE Protocols</text>
     <text x="20" y="160" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="13">• BLAKE3 content-addressed blobs</text>
     <text x="20" y="192" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="11">session.rs · client.rs · sse.rs</text>
   </g>
@@ -47,10 +47,10 @@
     <rect x="0" y="0" width="224" height="215" rx="14" fill="#0B1324" stroke="#34D399" stroke-opacity="0.45"/>
     <text x="20" y="34" fill="#34D399" font-family="ui-monospace,monospace" font-size="15" font-weight="800">4. aether-cli</text>
     <text x="20" y="64" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="13">• aether setup &amp; doctor</text>
-    <text x="20" y="88" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="13">• aether run --json</text>
-    <text x="20" y="112" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="13">• aether serve (NDJSON-RPC)</text>
-    <text x="20" y="136" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="13">• StreamClosed recovery</text>
-    <text x="20" y="160" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="13">• Zero-tax 5-transport drivers</text>
-    <text x="20" y="192" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="11">main.rs · agent.rs · rpc.rs</text>
+    <text x="20" y="88" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="13">• aether wrap-claude / mcp-tools</text>
+    <text x="20" y="112" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="13">• Skydive mpdecimate video grid</text>
+    <text x="20" y="136" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="13">• aether serve (NDJSON-RPC)</text>
+    <text x="20" y="160" fill="#E2E8F0" font-family="system-ui,sans-serif" font-size="13">• StreamClosed recovery</text>
+    <text x="20" y="192" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="11">main.rs · agent.rs · mcp.rs</text>
   </g>
 </svg>

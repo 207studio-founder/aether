@@ -1,0 +1,13 @@
+{
+  "provider": "google",
+  "cli": "@google/gemini-cli 0.73.0",
+  "auth_method": "oauth-personal (Sign in with Google browser OAuth completed cleanly)",
+  "status": "blocked_by_upstream_client_deprecation",
+  "observed_server_error": "This client is no longer supported for Gemini Code Assist for individuals. To continue using Gemini, please migrate to the Antigravity suite of products: https://antigravity.google",
+  "remediation_note": "Requires GOOGLE_CLOUD_PROJECT / Enterprise Cloud account or AI Studio GEMINI_API_KEY; zero credential scraping performed.",
+  "aether_native_readiness": {
+    "wire": "crates/aether-wire/src/google.rs (GoogleGenAi SSE stream + inlineData image & <=18MB native video/mp4)",
+    "unit_tests": "google_stream_decodes_function_calls_and_cached_tokens & multimodal_blocks_and_anthropic_tool_cache_serialize_cleanly PASS",
+    "bench_runs_executed": 0
+  }
+}

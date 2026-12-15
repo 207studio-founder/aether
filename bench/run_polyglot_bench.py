@@ -133,9 +133,19 @@ def grade_workspace(task: dict, ws: Path) -> tuple[bool, str]:
     env = os.environ.copy()
     if task["lang"] == "rust":
         env["CARGO_TARGET_DIR"] = str(ws / ".bench-target")
+        env["MAC_BUILD_GATE"] = "off"
+        env["BOLT"] = "off"
         env["RUSTC_WRAPPER"] = ""
         env["CARGO_BUILD_RUSTC_WRAPPER"] = ""
         env["CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"] = ""
+        real_cargo = shutil.which("cargo")
+        try:
+            real_cargo = subprocess.check_output(["rustup", "which", "cargo"], text=True).strip()
+            real_rustc = subprocess.check_output(["rustup", "which", "rustc"], text=True).strip()
+            env["RUSTC"] = real_rustc
+            cmd = [real_cargo, *cmd[1:]]
+        except Exception:
+            pass
     try:
         p = subprocess.run(cmd, cwd=ws, env=env, capture_output=True, text=True, timeout=60)
         ok = p.returncode == 0

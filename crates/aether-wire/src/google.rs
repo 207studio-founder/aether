@@ -29,6 +29,15 @@ pub fn build_body(req: &CompletionRequest) -> Value {
                         "response": { "output": tr.output, "is_error": tr.is_error }
                     }
                 })),
+                ContentBlock::Media {
+                    mime_type,
+                    data_base64,
+                } => parts.push(json!({
+                    "inlineData": {
+                        "mimeType": mime_type,
+                        "data": data_base64
+                    }
+                })),
             }
         }
         if !parts.is_empty() {
