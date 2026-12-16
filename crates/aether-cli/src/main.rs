@@ -86,6 +86,17 @@ impl SandboxPolicyArg {
     }
 }
 
+fn format_expiry_status(expires_in_s: Option<i64>, method: &AuthMethod) -> String {
+    match expires_in_s {
+        None => "none".to_string(),
+        Some(s) if s > 0 => format!("{s}s"),
+        Some(s) if matches!(method, AuthMethod::OAuthPkce | AuthMethod::OAuthDevice) => {
+            format!("expired ({}s ago, auto-refresh on next use)", s.unsigned_abs())
+        }
+        Some(s) => format!("expired ({}s ago)", s.unsigned_abs()),
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "aether", version, about = "OAuth-subscription universal Rust agent harness")]
 struct Cli {
@@ -107,7 +118,7 @@ enum Commands {
         session: Option<String>,
         #[arg(long, default_value = "0")]
         max_turns: limits::LimitU64,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, help = "Print a single final JSON summary object on stdout after the run finishes")]
         json: bool,
         #[arg(long, value_enum, default_value = "auto")]
         sandbox: SandboxArg,
@@ -190,7 +201,7 @@ enum Commands {
         sandbox: SandboxArg,
         #[arg(long, value_enum, default_value = "workspace-write")]
         sandbox_policy: SandboxPolicyArg,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, help = "Print a single final JSON summary object on stdout after the run finishes")]
         json: bool,
     },
 }
@@ -589,8 +600,13 @@ async fn real_main() -> Result<(), String> {
                 } else {
                     for s in list {
                         println!(
-                            "{} | provider={} | label={} | method={:?} | cooldown={}s | expires_in={:?}",
-                            s.id, s.provider, s.label, s.method, s.cooldown_remaining_s, s.expires_in_s
+                            "{} | provider={} | label={} | method={:?} | cooldown={}s | expires_in={}",
+                            s.id,
+                            s.provider,
+                            s.label,
+                            s.method,
+                            s.cooldown_remaining_s,
+                            format_expiry_status(s.expires_in_s, &s.method)
                         );
                     }
                 }
@@ -917,8 +933,12 @@ fn run_doctor(paths: &AppPaths, pool: &AccountPool) {
         println!("{} Connected accounts: {}", ui.ok_badge(), accounts.len());
         for s in accounts {
             println!(
-                "     - {} | provider={} | method={:?} | cooldown={}s | expires_in={:?}",
-                s.id, s.provider, s.method, s.cooldown_remaining_s, s.expires_in_s
+                "     - {} | provider={} | method={:?} | cooldown={}s | expires_in={}",
+                s.id,
+                s.provider,
+                s.method,
+                s.cooldown_remaining_s,
+                format_expiry_status(s.expires_in_s, &s.method)
             );
         }
     }
@@ -2137,7 +2157,7 @@ mod tests {
                 saw_cancel_ok = true;
             }
             if v.get("id") == Some(&json!(2)) {
-                assert_eq!(v["error"]["code"], json!(-32004));
+                assert_eq!(v["error"]["code"], json!(-32004), "unexpected turn error: {v}");
                 saw_turn_cancelled = true;
             }
             if saw_cancel_ok && saw_turn_cancelled {
@@ -3443,5 +3463,23 @@ mod tests {
             }
         }
         assert_eq!(stages, vec![1, 2]);
+    }
+
+    #[test]
+    fn format_expiry_status_explains_auto_refresh_for_expired_oauth() {
+        assert_eq!(format_expiry_status(None, &AuthMethod::ApiKey), "none");
+        assert_eq!(format_expiry_status(Some(42), &AuthMethod::OAuthPkce), "42s");
+        assert_eq!(
+            format_expiry_status(Some(-19651), &AuthMethod::OAuthPkce),
+            "expired (19651s ago, auto-refresh on next use)"
+        );
+        assert_eq!(
+            format_expiry_status(Some(0), &AuthMethod::OAuthDevice),
+            "expired (0s ago, auto-refresh on next use)"
+        );
+        assert_eq!(
+            format_expiry_status(Some(-5), &AuthMethod::ApiKey),
+            "expired (5s ago)"
+        );
     }
 }
