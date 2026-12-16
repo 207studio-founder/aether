@@ -1,4 +1,4 @@
-use crate::config::{AuthMethod, ProviderAuthSpec};
+use crate::config::{AuthMethod, BillingClass, BillingPolicy, ProviderAuthSpec};
 use crate::error::AuthError;
 use crate::pkce::refresh_oauth_token;
 use crate::vault::{AccountRecord, CredentialVault, TokenSet};
@@ -18,6 +18,8 @@ const MAX_EXTERNAL_CMD_BYTES: usize = 64 * 1024;
 pub struct AcquiredAuth {
     pub account_id: String,
     pub provider: String,
+    pub method: AuthMethod,
+    pub billing_class: BillingClass,
     pub header_name: String,
     pub header_value: String,
     pub token: String,
@@ -28,6 +30,8 @@ impl fmt::Debug for AcquiredAuth {
         f.debug_struct("AcquiredAuth")
             .field("account_id", &self.account_id)
             .field("provider", &self.provider)
+            .field("method", &self.method)
+            .field("billing_class", &self.billing_class)
             .field("header_name", &self.header_name)
             .field("header_value", &"[REDACTED]")
             .finish()
@@ -40,6 +44,7 @@ pub struct AccountStatus {
     pub provider: String,
     pub label: String,
     pub method: AuthMethod,
+    pub billing_class: BillingClass,
     pub cooldown_remaining_s: u64,
     pub expires_in_s: Option<i64>,
 }
@@ -146,6 +151,7 @@ impl AccountPool {
                     provider: e.record.provider.clone(),
                     label: e.record.label.clone(),
                     method: e.record.method,
+                    billing_class: e.record.method.billing_class(),
                     cooldown_remaining_s,
                     expires_in_s,
                 }
@@ -162,6 +168,41 @@ impl AccountPool {
             .count()
     }
 
+    pub fn provider_account_count_for_billing(
+        &self,
+        provider: &str,
+        policy: BillingPolicy,
+    ) -> usize {
+        let guard = self.entries.read().unwrap();
+        let all: Vec<&AccountEntry> = guard
+            .iter()
+            .filter(|e| e.record.provider == provider)
+            .collect();
+        match policy {
+            BillingPolicy::StrictIsolated => {
+                let has_sub = all
+                    .iter()
+                    .any(|e| e.record.method.billing_class() == BillingClass::Subscription);
+                let has_metered = all
+                    .iter()
+                    .any(|e| e.record.method.billing_class() == BillingClass::Metered);
+                if has_sub && has_metered {
+                    0
+                } else {
+                    all.len()
+                }
+            }
+            BillingPolicy::SubscriptionOnly => all
+                .iter()
+                .filter(|e| e.record.method.billing_class() == BillingClass::Subscription)
+                .count(),
+            BillingPolicy::MeteredOnly => all
+                .iter()
+                .filter(|e| e.record.method.billing_class() == BillingClass::Metered)
+                .count(),
+        }
+    }
+
     pub fn report_rate_limit(&self, account_id: &str, retry_after: Duration) {
         let clamped = retry_after.min(Duration::from_secs(MAX_COOLDOWN_SECS));
         let deadline = Instant::now().checked_add(clamped);
@@ -172,13 +213,22 @@ impl AccountPool {
     }
 
     pub async fn acquire(&self, provider: &str) -> Result<AcquiredAuth, AuthError> {
+        self.acquire_with_billing(provider, BillingPolicy::StrictIsolated)
+            .await
+    }
+
+    pub async fn acquire_with_billing(
+        &self,
+        provider: &str,
+        policy: BillingPolicy,
+    ) -> Result<AcquiredAuth, AuthError> {
         let spec = self
             .specs
             .get(provider)
             .ok_or_else(|| AuthError::ProviderNotFound(provider.to_string()))?
             .clone();
 
-        let (account_id, lock) = self.pick_candidate(provider)?;
+        let (account_id, lock) = self.pick_candidate_for_billing(provider, policy)?;
         let _flight_guard = lock.lock().await;
 
         let (mut record, cmd_cache_expires, gen_before) = {
@@ -386,13 +436,44 @@ impl AccountPool {
         Ok(token)
     }
 
-    fn pick_candidate(&self, provider: &str) -> Result<(String, Arc<Mutex<()>>), AuthError> {
+    fn pick_candidate_for_billing(
+        &self,
+        provider: &str,
+        policy: BillingPolicy,
+    ) -> Result<(String, Arc<Mutex<()>>), AuthError> {
         let now = Instant::now();
         let guard = self.entries.read().unwrap();
-        let healthy: Vec<&AccountEntry> = guard
+        let provider_entries: Vec<&AccountEntry> = guard
             .iter()
+            .filter(|e| e.record.provider == provider)
+            .collect();
+        if provider_entries.is_empty() {
+            return Err(AuthError::NoAccountAvailable(provider.to_string()));
+        }
+        let target_class = match policy {
+            BillingPolicy::StrictIsolated => {
+                let has_sub = provider_entries
+                    .iter()
+                    .any(|e| e.record.method.billing_class() == BillingClass::Subscription);
+                let has_metered = provider_entries
+                    .iter()
+                    .any(|e| e.record.method.billing_class() == BillingClass::Metered);
+                if has_sub && has_metered {
+                    return Err(AuthError::MixedBillingPool(provider.to_string()));
+                }
+                if has_sub {
+                    BillingClass::Subscription
+                } else {
+                    BillingClass::Metered
+                }
+            }
+            BillingPolicy::SubscriptionOnly => BillingClass::Subscription,
+            BillingPolicy::MeteredOnly => BillingClass::Metered,
+        };
+        let healthy: Vec<&AccountEntry> = provider_entries
+            .into_iter()
             .filter(|e| {
-                e.record.provider == provider
+                e.record.method.billing_class() == target_class
                     && e.cooldown_until.map(|u| u <= now).unwrap_or(true)
             })
             .collect();
@@ -400,8 +481,15 @@ impl AccountPool {
             return Err(AuthError::NoAccountAvailable(provider.to_string()));
         }
 
+        let cursor_key = format!(
+            "{provider}:{}",
+            match target_class {
+                BillingClass::Subscription => "subscription",
+                BillingClass::Metered => "metered",
+            }
+        );
         let mut cursors = self.rr_cursor.write().unwrap();
-        let idx = cursors.entry(provider.to_string()).or_insert(0);
+        let idx = cursors.entry(cursor_key).or_insert(0);
         let chosen = healthy[*idx % healthy.len()];
         *idx = idx.wrapping_add(1);
         Ok((chosen.record.id.clone(), chosen.refresh_lock.clone()))
@@ -423,9 +511,12 @@ fn build_acquired_auth(
             format!("{}{}", spec.header_prefix, token_str),
         )
     };
+    let billing_class = record.method.billing_class();
     AcquiredAuth {
         account_id: record.id,
         provider: record.provider,
+        method: record.method,
+        billing_class,
         header_name,
         header_value,
         token: token_str,

@@ -109,6 +109,24 @@ impl WireClient {
         provider: &str,
         req: CompletionRequest,
         stream_idle_override: Option<Option<Duration>>,
+        cancel: Option<watch::Receiver<bool>>,
+    ) -> Result<mpsc::Receiver<Result<StreamEvent, WireError>>, WireError> {
+        self.stream_completion_with_billing(
+            provider,
+            req,
+            aether_auth::BillingPolicy::StrictIsolated,
+            stream_idle_override,
+            cancel,
+        )
+        .await
+    }
+
+    pub async fn stream_completion_with_billing(
+        &self,
+        provider: &str,
+        req: CompletionRequest,
+        billing: aether_auth::BillingPolicy,
+        stream_idle_override: Option<Option<Duration>>,
         mut cancel: Option<watch::Receiver<bool>>,
     ) -> Result<mpsc::Receiver<Result<StreamEvent, WireError>>, WireError> {
         if is_cancelled(&cancel) {
@@ -121,7 +139,10 @@ impl WireClient {
             .ok_or_else(|| aether_auth::AuthError::ProviderNotFound(provider.to_string()))?
             .clone();
 
-        let acct_count = self.pool.provider_account_count(provider).max(1);
+        let acct_count = self
+            .pool
+            .provider_account_count_for_billing(provider, billing)
+            .max(1);
         let max_attempts = acct_count.saturating_add(4);
         let effective_idle = stream_idle_override.unwrap_or(self.timeouts.stream_idle_timeout);
         let (endpoint, body) = build_endpoint_and_body(&spec, &req);
@@ -135,7 +156,7 @@ impl WireClient {
             }
             let auth = tokio::select! {
                 _ = wait_cancelled(&mut cancel) => return Err(WireError::Cancelled),
-                res = self.pool.acquire(provider) => res?,
+                res = self.pool.acquire_with_billing(provider, billing) => res?,
             };
             let mut builder = self
                 .http

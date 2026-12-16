@@ -5,7 +5,7 @@ pub mod pkce;
 pub mod pool;
 pub mod vault;
 
-pub use config::{AuthMethod, ProviderAuthSpec, WireKind};
+pub use config::{AuthMethod, BillingClass, BillingPolicy, ProviderAuthSpec, WireKind};
 pub use device::{poll_device_token, request_device_code, DeviceCodeResponse};
 pub use error::AuthError;
 pub use pkce::{
@@ -512,5 +512,94 @@ mod tests {
         let auth = pool.acquire("google").await.unwrap();
         assert_eq!(auth.header_name, "x-goog-api-key");
         assert_eq!(auth.header_value, "AIzaTestKey123");
+        assert_eq!(auth.billing_class, BillingClass::Metered);
+    }
+
+    #[tokio::test]
+    async fn billing_isolation_blocks_mixed_pool_and_prevents_metered_fallback() {
+        let dir = tempdir().unwrap();
+        let vault = CredentialVault::new(dir.path());
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        vault
+            .upsert_account(AccountRecord {
+                id: "openai-sub-1".into(),
+                provider: "openai".into(),
+                label: "chatgpt-sub".into(),
+                method: AuthMethod::OAuthPkce,
+                token: Some(TokenSet {
+                    access_token: "sub-tok-1".into(),
+                    refresh_token: Some("sub-ref-1".into()),
+                    expires_at_epoch_s: Some(now + 3600),
+                    token_type: Some("Bearer".into()),
+                    scope: None,
+                }),
+                external_cmd: None,
+                model_override: None,
+                oauth_client_id: Some("dynamic_agent_client".into()),
+            })
+            .unwrap();
+        vault
+            .upsert_account(AccountRecord {
+                id: "openai-key-1".into(),
+                provider: "openai".into(),
+                label: "metered-api".into(),
+                method: AuthMethod::ApiKey,
+                token: Some(TokenSet {
+                    access_token: "sk-metered-1".into(),
+                    refresh_token: None,
+                    expires_at_epoch_s: None,
+                    token_type: Some("Bearer".into()),
+                    scope: None,
+                }),
+                external_cmd: None,
+                model_override: None,
+                oauth_client_id: None,
+            })
+            .unwrap();
+
+        let specs = ProviderAuthSpec::builtin_registry();
+        let pool = AccountPool::load(vault, specs, reqwest::Client::new()).unwrap();
+
+        assert!(matches!(
+            pool.acquire("openai").await,
+            Err(AuthError::MixedBillingPool(ref p)) if p == "openai"
+        ));
+        assert_eq!(
+            pool.provider_account_count_for_billing("openai", BillingPolicy::StrictIsolated),
+            0
+        );
+        assert_eq!(
+            pool.provider_account_count_for_billing("openai", BillingPolicy::SubscriptionOnly),
+            1
+        );
+        assert_eq!(
+            pool.provider_account_count_for_billing("openai", BillingPolicy::MeteredOnly),
+            1
+        );
+
+        let sub = pool
+            .acquire_with_billing("openai", BillingPolicy::SubscriptionOnly)
+            .await
+            .unwrap();
+        assert_eq!(sub.account_id, "openai-sub-1");
+        assert_eq!(sub.billing_class, BillingClass::Subscription);
+
+        let metered = pool
+            .acquire_with_billing("openai", BillingPolicy::MeteredOnly)
+            .await
+            .unwrap();
+        assert_eq!(metered.account_id, "openai-key-1");
+        assert_eq!(metered.billing_class, BillingClass::Metered);
+
+        pool.report_rate_limit("openai-sub-1", Duration::from_secs(60));
+        assert!(matches!(
+            pool.acquire_with_billing("openai", BillingPolicy::SubscriptionOnly).await,
+            Err(AuthError::NoAccountAvailable(ref p)) if p == "openai"
+        ));
+        let still_metered = pool
+            .acquire_with_billing("openai", BillingPolicy::MeteredOnly)
+            .await
+            .unwrap();
+        assert_eq!(still_metered.account_id, "openai-key-1");
     }
 }

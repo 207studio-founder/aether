@@ -64,9 +64,24 @@ fn is_trusted_supervisor_bin(path: &Path) -> Option<PathBuf> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o002 != 0 {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = meta.permissions().mode();
+        if mode & 0o002 != 0 || mode & 0o111 == 0 {
             return None;
+        }
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid && meta.uid() != 0 {
+            return None;
+        }
+        if let Some(parent) = canonical.parent() {
+            let pmeta = std::fs::metadata(parent).ok()?;
+            let pmode = pmeta.permissions().mode();
+            if pmode & 0o002 != 0 && pmode & 0o1000 == 0 {
+                return None;
+            }
+            if pmeta.uid() != euid && pmeta.uid() != 0 {
+                return None;
+            }
         }
     }
     Some(canonical)

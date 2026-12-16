@@ -18,6 +18,8 @@ pub enum AuthError {
     ProviderNotFound(String),
     #[error("no healthy account available for provider {0}")]
     NoAccountAvailable(String),
+    #[error("provider {0} mixes subscription (OAuth) and metered (API key) accounts; specify billing_mode ('subscription' or 'metered') to prevent unintended billing")]
+    MixedBillingPool(String),
     #[error("oauth error: {0}")]
     OAuth(String),
     #[error("oauth state mismatch")]

@@ -3,7 +3,7 @@ use crate::agent::{
 };
 use crate::config::AppPaths;
 use crate::limits::{parse_json_u32_limit, parse_json_u64_limit};
-use aether_auth::{AccountPool, AccountRecord, AuthMethod, TokenSet};
+use aether_auth::{AccountPool, AccountRecord, AuthMethod, BillingPolicy, TokenSet};
 use aether_core::{
     turn_zero_overhead_tokens, validate_session_id, AttemptIdentity, BlobStore, CompactionPolicy,
     SessionTree, TaskState, ToolReceiptLedger, Usage, SYSTEM_PROMPT,
@@ -325,6 +325,7 @@ where
                             "auto_compaction": true,
                             "media_attachments": true,
                             "auth_management": true,
+                            "billing_isolation": true,
                             "configurable_limits": true,
                             "transports": ["direct_http", "json_rpc", "stream_json", "acp", "pty"]
                         },
@@ -459,6 +460,7 @@ where
                             "provider": s.provider,
                             "label": s.label,
                             "method": s.method,
+                            "billing_class": s.billing_class,
                             "cooldown_remaining_s": s.cooldown_remaining_s,
                             "expires_in_s": s.expires_in_s,
                         })
@@ -819,6 +821,29 @@ where
                     let reasoning_effort = non_empty_str(req.params.get("reasoning_effort"))
                         .or_else(|| non_empty_str(req.params.get("effort")));
                     let service_tier = non_empty_str(req.params.get("service_tier"));
+                    let billing_policy = match req.params.get("billing_mode").and_then(Value::as_str) {
+                        None | Some("") | Some("isolated") | Some("strict_isolated") => {
+                            Ok(BillingPolicy::StrictIsolated)
+                        }
+                        Some("subscription") | Some("subscription_only") => {
+                            Ok(BillingPolicy::SubscriptionOnly)
+                        }
+                        Some("metered") | Some("metered_only") | Some("api_key") => {
+                            Ok(BillingPolicy::MeteredOnly)
+                        }
+                        Some(other) => Err(format!(
+                            "unsupported billing_mode '{other}': expected 'subscription', 'metered', or 'isolated'"
+                        )),
+                    };
+                    let billing_policy = match billing_policy {
+                        Ok(bp) => bp,
+                        Err(msg) => {
+                            if !is_notification {
+                                write_json_line(&mut writer, &err_resp(id, -32602, msg)).await?;
+                            }
+                            continue;
+                        }
+                    };
                     let parsed_limits = (|| -> Result<_, String> {
                         let max_turns = parse_json_u64_limit(
                             req.params.get("max_turns"),
@@ -937,6 +962,7 @@ where
                     let cfg = AgentConfig {
                         provider,
                         model,
+                        billing_policy,
                         max_turns,
                         max_tokens,
                         reasoning_effort,

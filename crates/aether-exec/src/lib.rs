@@ -1683,9 +1683,11 @@ sys.exit(0)
     #[cfg(unix)]
     #[test]
     fn resolve_default_respects_env_and_sibling_fallbacks() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
         let helper = dir.path().join("custom-sup.py");
         std::fs::write(&helper, "#!/usr/bin/env python3\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
         let canonical_helper = std::fs::canonicalize(&helper).unwrap();
         let resolved_env = SupervisorLauncher::resolve_with(Some(helper.as_os_str()), None);
         assert!(
@@ -1693,8 +1695,28 @@ sys.exit(0)
             "{resolved_env:?}"
         );
 
+        let non_exec = dir.path().join("non-exec-sup.py");
+        std::fs::write(&non_exec, "#!/usr/bin/env python3\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let rejected_non_exec = SupervisorLauncher::resolve_with(Some(non_exec.as_os_str()), None);
+        assert!(
+            !matches!(rejected_non_exec, SupervisorLauncher::HelperBinary(ref p) if p.ends_with("non-exec-sup.py")),
+            "non-executable AETHER_SUPERVISOR_BIN must be rejected: {rejected_non_exec:?}"
+        );
+
+        let ww_dir = dir.path().join("ww-dir");
+        std::fs::create_dir_all(&ww_dir).unwrap();
+        std::fs::set_permissions(&ww_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let in_ww_dir = ww_dir.join("ok-sup.py");
+        std::fs::write(&in_ww_dir, "#!/usr/bin/env python3\n").unwrap();
+        std::fs::set_permissions(&in_ww_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rejected_parent = SupervisorLauncher::resolve_with(Some(in_ww_dir.as_os_str()), None);
+        assert!(
+            !matches!(rejected_parent, SupervisorLauncher::HelperBinary(ref p) if p.ends_with("ok-sup.py")),
+            "world-writable non-sticky parent dir must be rejected: {rejected_parent:?}"
+        );
+
         {
-            use std::os::unix::fs::PermissionsExt;
             let ww = dir.path().join("world-writable-sup.py");
             std::fs::write(&ww, "#!/usr/bin/env python3\n").unwrap();
             std::fs::set_permissions(&ww, std::fs::Permissions::from_mode(0o777)).unwrap();

@@ -10,7 +10,8 @@ use agent::{AgentConfig, AgentEvent, AgentLoop};
 use ui::Ui;
 use aether_auth::{
     build_auth_http_client, build_authorize_url, exchange_code, poll_device_token,
-    request_device_code, AccountPool, AccountRecord, AuthMethod, CredentialVault, LoopbackServer,
+    request_device_code, AccountPool, AccountRecord, AuthMethod, BillingPolicy, CredentialVault,
+    LoopbackServer,
     PkcePair, ProviderAuthSpec, TokenSet,
 };
 use aether_core::{
@@ -756,6 +757,7 @@ async fn real_main() -> Result<(), String> {
             let cfg = AgentConfig {
                 provider,
                 model: resolved_model,
+                billing_policy: BillingPolicy::StrictIsolated,
                 max_turns: max_turns.0,
                 max_tokens: max_tokens.0,
                 reasoning_effort,
@@ -1448,6 +1450,7 @@ mod tests {
                 &AgentConfig {
                     provider: "anthropic".into(),
                     model: "claude-test".into(),
+                    billing_policy: BillingPolicy::StrictIsolated,
                     max_turns: Some(10),
                     max_tokens: Some(512),
                     reasoning_effort: None,
@@ -2608,6 +2611,143 @@ mod tests {
         srv_handle.await.unwrap().unwrap();
     }
 
+    #[tokio::test]
+    async fn rpc_billing_mode_isolates_subscription_from_metered_api_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_auth = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_srv = seen_auth.clone();
+
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let (hdrs, _body) = read_http_req_headers_and_body(&mut sock).await;
+                let auth_line = hdrs
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .unwrap_or_default()
+                    .to_string();
+                seen_srv.lock().unwrap().push(auth_line);
+                let sse = "event: response.output_text.delta\ndata: {\"delta\":\"BILLING_OK\"}\n\nevent: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::from_roots(dir.path().join("cfg"), dir.path().join("data"));
+        let mut specs = ProviderAuthSpec::builtin_registry();
+        specs.get_mut("openai").unwrap().base_url = format!("http://{addr}/v1");
+        let vault = CredentialVault::new(&paths.vault_dir);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        vault
+            .upsert_account(AccountRecord {
+                id: "openai-sub".into(),
+                provider: "openai".into(),
+                label: "chatgpt-sub".into(),
+                method: AuthMethod::OAuthPkce,
+                token: Some(TokenSet {
+                    access_token: "SUB_TOKEN_ONLY".into(),
+                    refresh_token: Some("SUB_REFRESH".into()),
+                    expires_at_epoch_s: Some(now + 3600),
+                    token_type: Some("Bearer".into()),
+                    scope: None,
+                }),
+                external_cmd: None,
+                model_override: None,
+                oauth_client_id: Some("dynamic_agent_client".into()),
+            })
+            .unwrap();
+        vault
+            .upsert_account(AccountRecord {
+                id: "openai-key".into(),
+                provider: "openai".into(),
+                label: "metered-key".into(),
+                method: AuthMethod::ApiKey,
+                token: Some(TokenSet {
+                    access_token: "METERED_KEY_ONLY".into(),
+                    refresh_token: None,
+                    expires_at_epoch_s: None,
+                    token_type: Some("Bearer".into()),
+                    scope: None,
+                }),
+                external_cmd: None,
+                model_override: None,
+                oauth_client_id: None,
+            })
+            .unwrap();
+        let http = reqwest::Client::new();
+        let pool = Arc::new(AccountPool::load(vault, specs, http.clone()).unwrap());
+        let wire = Arc::new(WireClient::new(http, pool.clone()));
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (srv_r, srv_w) = tokio::io::split(server_io);
+        let (cli_r, mut cli_w) = tokio::io::split(client_io);
+        let srv_handle = tokio::spawn(async move {
+            rpc::serve_streams(srv_r, srv_w, paths, pool, wire, ws, SandboxConfig::None, false).await
+        });
+        let mut lines = tokio::io::BufReader::new(cli_r).lines();
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"auth/status\",\"params\":{}}\n").await.unwrap();
+        let st_resp: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let arr = st_resp["result"].as_array().unwrap();
+        assert!(arr.iter().any(|a| a["id"] == "openai-sub" && a["billing_class"] == "subscription"));
+        assert!(arr.iter().any(|a| a["id"] == "openai-key" && a["billing_class"] == "metered"));
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/run\",\"params\":{\"session_id\":\"s-bill\",\"prompt\":\"ambiguous\",\"provider\":\"openai\"}}\n").await.unwrap();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("id") == Some(&json!(2)) {
+                let err_msg = v["error"]["message"].as_str().unwrap_or("");
+                assert!(err_msg.contains("mixes subscription") || err_msg.contains("billing_mode"), "expected mixed pool rejection: {v}");
+                break;
+            }
+        }
+        assert!(seen_auth.lock().unwrap().is_empty(), "ambiguous mixed pool must not issue any upstream HTTP call");
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/run\",\"params\":{\"session_id\":\"s-bill\",\"prompt\":\"sub only\",\"provider\":\"openai\",\"billing_mode\":\"subscription\"}}\n").await.unwrap();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("id") == Some(&json!(3)) {
+                assert_eq!(v["result"]["final_text"], "BILLING_OK");
+                break;
+            }
+        }
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/run\",\"params\":{\"session_id\":\"s-bill\",\"prompt\":\"metered only\",\"provider\":\"openai\",\"billing_mode\":\"metered\"}}\n").await.unwrap();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("id") == Some(&json!(4)) {
+                assert_eq!(v["result"]["final_text"], "BILLING_OK");
+                break;
+            }
+        }
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"turn/run\",\"params\":{\"session_id\":\"s-bill\",\"prompt\":\"bad mode\",\"provider\":\"openai\",\"billing_mode\":\"invalid\"}}\n").await.unwrap();
+        let bad_resp: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(bad_resp["error"]["code"], json!(-32602));
+
+        let recorded = seen_auth.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[0].contains("SUB_TOKEN_ONLY"), "{recorded:?}");
+        assert!(recorded[1].contains("METERED_KEY_ONLY"), "{recorded:?}");
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"shutdown\",\"params\":{}}\n").await.unwrap();
+        let _ = lines.next_line().await.unwrap().unwrap();
+        srv_handle.await.unwrap().unwrap();
+    }
+
     async fn setup_mock_openai_chat_agent(
         addr: std::net::SocketAddr,
     ) -> (tempfile::TempDir, Arc<ExecContext>, AgentLoop) {
@@ -2778,6 +2918,7 @@ mod tests {
                 &AgentConfig {
                     provider: "openai".into(),
                     model: "gpt-test".into(),
+                    billing_policy: BillingPolicy::StrictIsolated,
                     max_turns: None,
                     max_tokens: None,
                     reasoning_effort: None,
@@ -2823,6 +2964,7 @@ mod tests {
                 &AgentConfig {
                     provider: "openai".into(),
                     model: "gpt-test".into(),
+                    billing_policy: BillingPolicy::StrictIsolated,
                     max_turns: Some(2),
                     max_tokens: None,
                     reasoning_effort: None,
@@ -2871,6 +3013,7 @@ mod tests {
                 &AgentConfig {
                     provider: "openai".into(),
                     model: "gpt-test".into(),
+                    billing_policy: BillingPolicy::StrictIsolated,
                     max_turns: None,
                     max_tokens: None,
                     reasoning_effort: None,
@@ -2912,6 +3055,7 @@ mod tests {
                 &AgentConfig {
                     provider: "openai".into(),
                     model: "gpt-test".into(),
+                    billing_policy: BillingPolicy::StrictIsolated,
                     max_turns: None,
                     max_tokens: Some(250_000),
                     reasoning_effort: None,

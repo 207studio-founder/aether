@@ -581,6 +581,11 @@ impl SessionTree {
         }
         let mut protected: HashSet<String> = HashSet::new();
         let mut frontier: Vec<String> = self.labels.values().cloned().collect();
+        for (id, node) in &self.nodes {
+            if matches!(node.payload, NodeKind::Checkpoint { .. }) {
+                frontier.push(id.clone());
+            }
+        }
         for (parent, kids) in &self.children {
             if kids.len() > 1 {
                 frontier.push(parent.clone());

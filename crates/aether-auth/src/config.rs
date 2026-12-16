@@ -13,6 +13,31 @@ pub enum AuthMethod {
     ExternalCmd,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BillingClass {
+    Subscription,
+    Metered,
+}
+
+impl AuthMethod {
+    pub fn billing_class(self) -> BillingClass {
+        match self {
+            Self::OAuthPkce | Self::OAuthDevice => BillingClass::Subscription,
+            Self::ApiKey | Self::ExternalCmd => BillingClass::Metered,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BillingPolicy {
+    #[default]
+    StrictIsolated,
+    SubscriptionOnly,
+    MeteredOnly,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WireKind {

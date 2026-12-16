@@ -543,4 +543,38 @@ mod tests {
         assert!(capsule.contains("active_conflicts:"));
         assert!(capsule.contains("persistence_drifts:"));
     }
+
+    #[test]
+    fn evict_before_compaction_preserves_ancestors_of_overwritten_checkpoint_labels() {
+        let dir = tempdir().unwrap();
+        let mut tree = SessionTree::open_or_create(dir.path(), "cp-overwrite").unwrap();
+        let early_msg = tree
+            .append_message(Message::user_text("early important context"))
+            .unwrap();
+        let cp1 = tree.checkpoint("milestone").unwrap();
+        let mid_msg = tree
+            .append_message(Message::user_text("middle step"))
+            .unwrap();
+        let _cp2 = tree.checkpoint("milestone").unwrap();
+        let _recent1 = tree
+            .append_message(Message::user_text("recent 1"))
+            .unwrap();
+        let _recent2 = tree
+            .append_message(Message::user_text("recent 2"))
+            .unwrap();
+
+        let _report = tree.compact_active_chain(1, "summary".into()).unwrap();
+        if let Some(node) = tree.get(&early_msg) {
+            match &node.payload {
+                NodeKind::Message { message } => assert!(
+                    !message.blocks.is_empty(),
+                    "ancestor of overwritten checkpoint {cp1} must not be evicted"
+                ),
+                other => panic!("unexpected payload: {other:?}"),
+            }
+        } else {
+            panic!("missing early_msg node");
+        }
+        let _ = mid_msg;
+    }
 }

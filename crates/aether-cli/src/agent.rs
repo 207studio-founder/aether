@@ -1,3 +1,4 @@
+use aether_auth::BillingPolicy;
 use aether_core::{
     auto_compact_conversation, build_prepared_compaction, builtin_tools, AttemptIdentity,
     CompactionPolicy, ContentBlock, ContextAssembler, Message, Meter, ModelPricing,
@@ -57,6 +58,7 @@ pub enum AgentEvent {
 pub struct AgentConfig {
     pub provider: String,
     pub model: String,
+    pub billing_policy: BillingPolicy,
     pub max_turns: Option<u64>,
     pub max_tokens: Option<u32>,
     pub reasoning_effort: Option<String>,
@@ -382,9 +384,10 @@ impl AgentLoop {
 
                 let stream_res = self
                     .wire
-                    .stream_completion_with_options(
+                    .stream_completion_with_billing(
                         &cfg.provider,
                         req,
+                        cfg.billing_policy,
                         stream_idle_override,
                         cancel_rx.clone(),
                     )
