@@ -378,7 +378,7 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert_eq!(tool_names, vec!["sh", "patch", "ctx"]);
+        assert_eq!(tool_names, vec!["exec"]);
         assert_eq!(lines[2]["id"], 3);
         assert_eq!(lines[2]["result"]["isError"], false);
         assert!(lines[2]["result"]["content"][0]["text"]

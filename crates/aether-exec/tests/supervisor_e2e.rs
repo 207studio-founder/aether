@@ -209,7 +209,7 @@ async fn supervisor_high_volume_stdout_stderr_backpressure_does_not_deadlock() {
     .await
     .unwrap();
     assert_eq!(ok.exit_code, 0);
-    assert!(ok.output.contains("blob://"));
+    assert!(ok.output.contains("full output at") && ok.output.contains("aether-out"), "{}", ok.output);
 
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let launcher = helper_launcher();

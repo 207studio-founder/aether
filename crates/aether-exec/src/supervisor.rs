@@ -1212,7 +1212,11 @@ pub fn run_supervisor_main() -> i32 {
                     )
                 };
                 if rc == 0 {
-                    if info.si_signo != 0 && info.si_pid == child_pid {
+                    #[cfg(target_os = "linux")]
+                    let exited_pid = unsafe { info.si_pid() };
+                    #[cfg(not(target_os = "linux"))]
+                    let exited_pid = info.si_pid;
+                    if info.si_signo != 0 && exited_pid == child_pid {
                         child_exited = true;
                         drain_deadline = Some(Instant::now() + drain_grace);
                         emit_status_event(&SupervisorEvent::ChildExited);

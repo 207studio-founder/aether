@@ -331,7 +331,7 @@ pub fn apply_patch(
     }
 }
 
-fn atomic_write_text(path: &Path, content: &str) -> Result<(), std::io::Error> {
+pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), std::io::Error> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

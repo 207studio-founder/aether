@@ -2,7 +2,7 @@ use crate::hooks::{HookError, HookRunner};
 use crate::patch::{apply_patch, PatchOp};
 use crate::policy::{is_mutating_shell_cmd, PolicyGate, SandboxPolicy};
 use crate::sandbox::SandboxConfig;
-use crate::shell::{is_cancelled, run_shell_supervised_options, wait_cancelled, ShellError};
+use crate::shell::{is_cancelled, run_shell_supervised_in_cwd, wait_cancelled, ShellError};
 use crate::supervisor::{CancelScope, SupervisorLauncher};
 use aether_core::{
     BlobStore, SessionTree, TaskState, ToolCall, ToolReceipt, ToolReceiptLedger, ToolResult,
@@ -613,7 +613,7 @@ impl ToolExecutor {
         cancel_rx: Option<watch::Receiver<bool>>,
     ) -> OneOutcome {
         match call.name.as_str() {
-            "sh" => self.exec_sh_cancellable(call, cancel_rx).await,
+            "exec" | "sh" => self.exec_sh_cancellable(call, cancel_rx).await,
             "patch" => OneOutcome {
                 result: self.exec_patch(call),
                 cancelled: false,
@@ -688,9 +688,47 @@ impl ToolExecutor {
             }
         };
 
-        match run_shell_supervised_options(
+        let cwd_override = match call.arguments.get("cwd").and_then(Value::as_str) {
+            Some(raw_cwd) if !raw_cwd.trim().is_empty() => {
+                match self.ctx.gate.resolve_path(raw_cwd.trim(), false) {
+                    Ok(p) if p.is_dir() => Some(p),
+                    Ok(_) => {
+                        return OneOutcome {
+                            result: ToolResult {
+                                tool_call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                output: format!("invalid cwd: not a directory: {raw_cwd}"),
+                                is_error: true,
+                            },
+                            cancelled: false,
+                            termination_confirmed: true,
+                            termination_scope: CancelScope::NoSubprocess,
+                            unconfirmed_reason: None,
+                        };
+                    }
+                    Err(e) => {
+                        return OneOutcome {
+                            result: ToolResult {
+                                tool_call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                output: format!("invalid cwd: {e}"),
+                                is_error: true,
+                            },
+                            cancelled: false,
+                            termination_confirmed: true,
+                            termination_scope: CancelScope::NoSubprocess,
+                            unconfirmed_reason: None,
+                        };
+                    }
+                }
+            }
+            _ => None,
+        };
+
+        match run_shell_supervised_in_cwd(
             cmd,
             &self.ctx.gate,
+            cwd_override.as_deref(),
             timeout_s,
             self.ctx.sandbox,
             &self.ctx.blobs,
@@ -914,7 +952,7 @@ fn is_receipt_eligible_call(call: &ToolCall) -> bool {
     match call.name.as_str() {
         "ctx" => false,
         "patch" => call.arguments.get("op").and_then(Value::as_str) != Some("read"),
-        "sh" => call
+        "exec" | "sh" => call
             .arguments
             .get("cmd")
             .and_then(Value::as_str)
@@ -926,7 +964,7 @@ fn is_receipt_eligible_call(call: &ToolCall) -> bool {
 
 fn requires_approval(call: &ToolCall) -> bool {
     match call.name.as_str() {
-        "sh" => true,
+        "exec" | "sh" => true,
         "patch" => call.arguments.get("op").and_then(Value::as_str) != Some("read"),
         _ => false,
     }
@@ -957,7 +995,7 @@ fn can_parallelize(gate: &PolicyGate, calls: &[ToolCall]) -> bool {
                     }
                 }
             }
-            "sh" => {
+            "exec" | "sh" => {
                 let mutating = c
                     .arguments
                     .get("cmd")
@@ -974,7 +1012,7 @@ fn can_parallelize(gate: &PolicyGate, calls: &[ToolCall]) -> bool {
     if has_mutating_sh && calls.len() > 1 {
         return false;
     }
-    if !write_paths.is_empty() && calls.iter().any(|c| c.name == "sh") {
+    if !write_paths.is_empty() && calls.iter().any(|c| c.name == "sh" || c.name == "exec") {
         return false;
     }
     true

@@ -1038,13 +1038,13 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 fn describe_tool_action(tc: &ToolCall) -> Option<String> {
     match tc.name.as_str() {
-        "sh" => {
+        "exec" | "sh" => {
             let cmd = tc.arguments.get("cmd").and_then(|v| v.as_str())?;
             let clean = collapse_ws(cmd);
             if clean.is_empty() {
                 None
             } else {
-                Some(format!("sh: {}", truncate_chars(&clean, 96)))
+                Some(format!("{}: {}", tc.name, truncate_chars(&clean, 96)))
             }
         }
         "patch" => {

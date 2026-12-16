@@ -757,8 +757,9 @@ mod tests {
         let decls = goog_with_tools["tools"][0]["functionDeclarations"]
             .as_array()
             .unwrap();
+        assert_eq!(decls.len(), 1);
+        assert_eq!(decls[0]["name"], json!("exec"));
         assert_eq!(decls[0]["parameters"]["properties"]["timeout_s"]["type"], json!("integer"));
-        assert_eq!(decls[2]["parameters"]["properties"]["max_lines"]["type"], json!("integer"));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

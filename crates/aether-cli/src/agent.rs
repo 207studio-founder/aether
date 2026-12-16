@@ -5,9 +5,16 @@ use aether_core::{
     ContextAssembler, Message, Meter, ModelPricing, PreparedCompaction, Role, ToolCall,
     ToolResult, Usage, SYSTEM_PROMPT,
 };
-use aether_exec::{CancelScope, ExecContext, ToolExecutor};
+use aether_exec::{
+    is_mutating_shell_cmd, CancelScope, ExecContext, SandboxPolicy, ToolExecutor,
+    WorkspaceSnapshotter,
+};
 use aether_wire::{CompletionRequest, StreamEvent, WireClient, WireError};
-use std::path::PathBuf;
+use crate::contract_gate::{is_verification_command, DeliverableContract};
+use crate::gearshift::{EffortMode, GearshiftController, StepFeedback};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -89,6 +96,14 @@ pub struct AgentLoop {
     task_state_path: Option<PathBuf>,
     bg_compaction: Option<tokio::task::JoinHandle<PreparedCompaction>>,
     last_compaction_step: u64,
+    effort_mode: EffortMode,
+    contract_gate_enabled: bool,
+    cow_rollback_enabled: bool,
+    usage_log_path: Option<PathBuf>,
+    critic: Option<(String, String)>,
+    gearshift_counts: BTreeMap<String, usize>,
+    branch_collapses: usize,
+    contract_intercepts: usize,
 }
 
 impl AgentLoop {
@@ -109,7 +124,52 @@ impl AgentLoop {
             task_state_path,
             bg_compaction: None,
             last_compaction_step: 0,
+            effort_mode: EffortMode::Fixed,
+            contract_gate_enabled: true,
+            cow_rollback_enabled: true,
+            usage_log_path: None,
+            critic: None,
+            gearshift_counts: BTreeMap::new(),
+            branch_collapses: 0,
+            contract_intercepts: 0,
         }
+    }
+
+    pub fn with_effort_mode(mut self, mode: EffortMode) -> Self {
+        self.effort_mode = mode;
+        self
+    }
+
+    pub fn with_contract_gate(mut self, enabled: bool) -> Self {
+        self.contract_gate_enabled = enabled;
+        self
+    }
+
+    pub fn with_cow_rollback(mut self, enabled: bool) -> Self {
+        self.cow_rollback_enabled = enabled;
+        self
+    }
+
+    pub fn with_usage_log_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.usage_log_path = Some(path.into());
+        self
+    }
+
+    pub fn with_critic(mut self, critic: Option<(String, String)>) -> Self {
+        self.critic = critic;
+        self
+    }
+
+    pub fn gearshift_counts(&self) -> &BTreeMap<String, usize> {
+        &self.gearshift_counts
+    }
+
+    pub fn branch_collapses(&self) -> usize {
+        self.branch_collapses
+    }
+
+    pub fn contract_intercepts(&self) -> usize {
+        self.contract_intercepts
     }
 
     pub fn executor(&self) -> &Arc<ToolExecutor> {
@@ -197,6 +257,9 @@ impl AgentLoop {
             AttemptIdentity::new(&self.identity.task_id, &self.identity.run_id, base_turn_id);
         self.last_turn_usage = Usage::default();
         self.last_cancel_scope = CancelScope::NoSubprocess;
+        self.gearshift_counts.clear();
+        self.branch_collapses = 0;
+        self.contract_intercepts = 0;
 
         {
             let ctx = self.executor.context();
@@ -224,8 +287,25 @@ impl AgentLoop {
         let effective_max_turns = cfg.max_turns.filter(|&n| n > 0);
         let mut step = 1u64;
         let mut loop_guard = crate::loop_guard::LoopGuard::default();
+        let mut gearshift = GearshiftController::new(cfg.reasoning_effort.clone(), self.effort_mode);
+        let workspace_path = self.executor.context().gate.workspace().to_path_buf();
+        let can_write_ws = self.executor.context().gate.policy() != SandboxPolicy::ReadOnly;
+        let mut contract = DeliverableContract::from_prompt(
+            user_prompt,
+            &workspace_path,
+            self.contract_gate_enabled && can_write_ws,
+        );
+        let mut snapshotter = (self.cow_rollback_enabled && can_write_ws)
+            .then(|| WorkspaceSnapshotter::new(&self.identity.task_id));
+        let mut last_clean_checkpoint: Option<String> = None;
+        let mut mutations_since_checkpoint = false;
+        let mut any_mutation = false;
+        let mut critic_ran = false;
+        let mut last_feedback: Option<StepFeedback> = None;
 
         loop {
+            let (step_effort, _) = gearshift.next_effort(step, last_feedback.as_ref());
+            self.gearshift_counts = gearshift.counts_by_effort();
             if let Some(limit) = effective_max_turns {
                 if step > limit {
                     self.record_cancelled_note(Some("[turn terminated: exceeded max_turns]"));
@@ -403,7 +483,7 @@ impl AgentLoop {
                     cache_anchor_index: assembled.cache_anchor_index,
                     cache_breakpoint_index: assembled.cache_breakpoint_index,
                     max_tokens: cfg.max_tokens,
-                    reasoning_effort: cfg.reasoning_effort.clone(),
+                    reasoning_effort: step_effort.clone(),
                     prompt_cache_key: Some(format!(
                         "aether:{}:e{}",
                         self.identity.task_id, assembled.compact_epoch
@@ -545,6 +625,9 @@ impl AgentLoop {
             self.meter
                 .record_turn(assembled.estimated_tokens as u64, turn_usage);
             self.last_turn_usage.add_assign(turn_usage);
+            if let Some(ref log_path) = self.usage_log_path {
+                append_usage_jsonl(log_path, step, &cfg.model, turn_usage, step_effort.as_deref());
+            }
             let meter_line = self.meter.format_line();
             if let Some(tx) = &events_tx {
                 let _ = tx.send(AgentEvent::MeterLine(meter_line.clone())).await;
@@ -585,6 +668,7 @@ impl AgentLoop {
                         }
                         self.persist_task_state();
                         loop_guard.reset();
+                        last_feedback = None;
                         if let Some(tx) = &events_tx {
                             let _ = tx
                                 .send(AgentEvent::Steered {
@@ -596,7 +680,58 @@ impl AgentLoop {
                         step += 1;
                         continue;
                     }
+                    if let Some(gate_msg) = contract.evaluate() {
+                        self.contract_intercepts = contract.intercepts();
+                        {
+                            let mut tree = self.executor.context().tree.lock().unwrap();
+                            tree.append_message(Message::user_text(gate_msg))
+                                .map_err(|e| e.to_string())?;
+                        }
+                        self.persist_task_state();
+                        last_feedback = Some(StepFeedback {
+                            contract_intercept: true,
+                            ..Default::default()
+                        });
+                        step += 1;
+                        continue;
+                    }
+                    if !critic_ran && any_mutation {
+                        if let Some((critic_provider, critic_model)) = self.critic.as_ref() {
+                            critic_ran = true;
+                            if let Some(critique) = run_critic_check(
+                                &self.wire,
+                                critic_provider,
+                                critic_model,
+                                cfg.billing_policy,
+                                cfg.service_tier.clone(),
+                                user_prompt,
+                                &turn_text,
+                                cancel_rx.clone(),
+                            )
+                            .await
+                            {
+                                if !critique.to_ascii_uppercase().starts_with("PASS") {
+                                    let msg = format!(
+                                        "[critic review] {critique}\nFix any concrete issue above and re-verify before answering."
+                                    );
+                                    {
+                                        let mut tree = self.executor.context().tree.lock().unwrap();
+                                        tree.append_message(Message::user_text(msg))
+                                            .map_err(|e| e.to_string())?;
+                                    }
+                                    self.persist_task_state();
+                                    last_feedback = Some(StepFeedback {
+                                        has_error: true,
+                                        ..Default::default()
+                                    });
+                                    step += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                 }
+                self.contract_intercepts = contract.intercepts();
                 self.persist_task_state();
                 if let Some(tx) = &events_tx {
                     let _ = tx
@@ -620,6 +755,31 @@ impl AgentLoop {
                         })
                         .await;
                 }
+            }
+
+            let batch_has_mutation = tool_calls.iter().any(|tc| match tc.name.as_str() {
+                "exec" | "sh" => tc
+                    .arguments
+                    .get("cmd")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(is_mutating_shell_cmd),
+                "patch" | "edit" | "write" => true,
+                _ => false,
+            });
+            if batch_has_mutation {
+                any_mutation = true;
+                if let Some(snap) = snapshotter.as_mut() {
+                    if last_clean_checkpoint.is_none() {
+                        let label = format!("cp_pre_mut_{step}");
+                        if snap.capture(&workspace_path, &label).unwrap_or(false) {
+                            let mut tree = self.executor.context().tree.lock().unwrap();
+                            if tree.checkpoint(&label).is_ok() {
+                                last_clean_checkpoint = Some(label);
+                            }
+                        }
+                    }
+                }
+                mutations_since_checkpoint = true;
             }
 
             let batch = self
@@ -663,6 +823,41 @@ impl AgentLoop {
             }
             self.persist_task_state();
 
+            let mut step_fb = StepFeedback {
+                has_mutation: batch_has_mutation,
+                ..Default::default()
+            };
+            let mut saw_verify = false;
+            for (tc, res) in tool_calls.iter().zip(normalized_results.iter()) {
+                if res.is_error {
+                    step_fb.has_error = true;
+                }
+                let cmd_opt = tc.arguments.get("cmd").and_then(|v| v.as_str());
+                contract.observe_tool(&tc.name, cmd_opt, res.is_error, step);
+                if matches!(tc.name.as_str(), "exec" | "sh") {
+                    if let Some(cmd) = cmd_opt {
+                        if is_verification_command(cmd) {
+                            saw_verify = true;
+                            if res.is_error {
+                                step_fb.is_test_failure = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if saw_verify && !step_fb.has_error && mutations_since_checkpoint {
+                if let Some(snap) = snapshotter.as_mut() {
+                    let label = format!("cp_verified_{step}");
+                    if snap.capture(&workspace_path, &label).unwrap_or(false) {
+                        let mut tree = self.executor.context().tree.lock().unwrap();
+                        if tree.checkpoint(&label).is_ok() {
+                            last_clean_checkpoint = Some(label);
+                            mutations_since_checkpoint = false;
+                        }
+                    }
+                }
+            }
+
             if batch.cancelled || is_cancelled(&cancel_rx) {
                 self.last_cancel_scope = batch.termination_scope;
                 if batch.termination_confirmed {
@@ -690,6 +885,7 @@ impl AgentLoop {
                     st.latest_instruction = steer_text.clone();
                 }
                 loop_guard.reset();
+                last_feedback = None;
                 self.persist_task_state();
                 if let Some(tx) = &events_tx {
                     let _ = tx
@@ -707,11 +903,43 @@ impl AgentLoop {
                         summary,
                         instruction,
                     } => {
+                        let mut collapsed_note: Option<String> = None;
+                        if mutations_since_checkpoint {
+                            if let (Some(snap), Some(cp_label)) =
+                                (snapshotter.as_ref(), last_clean_checkpoint.as_ref())
+                            {
+                                if snap.restore(&workspace_path, cp_label).is_ok() {
+                                    let mut tree = self.executor.context().tree.lock().unwrap();
+                                    if tree
+                                        .rewind(
+                                            cp_label,
+                                            format!(
+                                                "branch collapsed after {}: {}",
+                                                kind.as_str(),
+                                                summary
+                                            ),
+                                        )
+                                        .is_ok()
+                                    {
+                                        self.branch_collapses += 1;
+                                        mutations_since_checkpoint = false;
+                                        collapsed_note = Some(format!(
+                                            "[branch collapsed to verified checkpoint `{cp_label}`]"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        let msg_text = match collapsed_note {
+                            Some(prefix) => format!("[loop guard fallback] {prefix}\n{instruction}"),
+                            None => instruction,
+                        };
                         {
                             let mut tree = self.executor.context().tree.lock().unwrap();
-                            tree.append_message(Message::user_text(instruction))
+                            tree.append_message(Message::user_text(msg_text))
                                 .map_err(|e| e.to_string())?;
                         }
+                        step_fb.loop_or_rollback = true;
                         self.persist_task_state();
                         if let Some(tx) = &events_tx {
                             let _ = tx
@@ -742,6 +970,7 @@ impl AgentLoop {
                         return Err(msg);
                     }
                 }
+                last_feedback = Some(step_fb);
             }
             step += 1;
         }
@@ -1040,4 +1269,97 @@ async fn wait_cancelled(cancel_rx: &mut Option<watch::Receiver<bool>>) {
             return;
         }
     }
+}
+
+fn append_usage_jsonl(
+    path: &Path,
+    step: u64,
+    model: &str,
+    usage: Usage,
+    effort: Option<&str>,
+) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let line = serde_json::json!({
+        "step": step,
+        "model": model,
+        "effort": effort,
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "cache_read_tokens": usage.cache_read_tokens,
+        "cache_write_tokens": usage.cache_write_tokens
+    })
+    .to_string();
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_critic_check(
+    wire: &WireClient,
+    provider: &str,
+    model: &str,
+    billing_policy: BillingPolicy,
+    service_tier: Option<String>,
+    user_prompt: &str,
+    final_answer: &str,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Option<String> {
+    if is_cancelled(&cancel_rx) {
+        return None;
+    }
+    let body = format!(
+        "Goal:\n{}\n\nAgent answer:\n{}",
+        user_prompt.chars().take(4000).collect::<String>(),
+        final_answer.chars().take(4000).collect::<String>(),
+    );
+    let req = CompletionRequest {
+        model: model.to_string(),
+        system_prompt: "You are a strict verification critic. Reply with PASS if the agent completed the goal and observed verification, or FAIL: <concise reason>.".to_string(),
+        messages: vec![Message::user_text(body)],
+        tools: Vec::new(),
+        cache_anchor_index: None,
+        cache_breakpoint_index: None,
+        max_tokens: Some(300),
+        reasoning_effort: None,
+        prompt_cache_key: None,
+        service_tier,
+    };
+    let timeout = Duration::from_secs(30);
+    let text = tokio::time::timeout(timeout, async {
+        let mut rx = wire
+            .stream_completion_with_billing(
+                provider,
+                req,
+                billing_policy,
+                Some(Some(timeout)),
+                cancel_rx,
+            )
+            .await
+            .ok()?;
+        let mut out = String::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                Ok(StreamEvent::TextDelta(delta)) => {
+                    out.push_str(&delta);
+                    if out.len() >= 1500 {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+        let trimmed = out.trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    })
+    .await
+    .ok()??;
+    Some(text)
 }

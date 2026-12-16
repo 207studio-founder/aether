@@ -1,6 +1,8 @@
 mod agent;
 mod bench;
 mod config;
+mod contract_gate;
+mod gearshift;
 mod limits;
 mod loop_guard;
 mod mcp;
@@ -8,6 +10,7 @@ mod rpc;
 mod ui;
 
 use agent::{AgentConfig, AgentEvent, AgentLoop};
+use gearshift::EffortMode;
 use ui::Ui;
 use aether_auth::{
     build_auth_http_client, build_authorize_url, exchange_code, poll_device_token,
@@ -86,6 +89,30 @@ impl SandboxPolicyArg {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum EffortModeArg {
+    Adaptive,
+    Fixed,
+}
+
+impl From<EffortModeArg> for EffortMode {
+    fn from(val: EffortModeArg) -> Self {
+        match val {
+            EffortModeArg::Adaptive => EffortMode::Adaptive,
+            EffortModeArg::Fixed => EffortMode::Fixed,
+        }
+    }
+}
+
+impl EffortModeArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            EffortModeArg::Adaptive => "adaptive",
+            EffortModeArg::Fixed => "fixed",
+        }
+    }
+}
+
 fn format_expiry_status(expires_in_s: Option<i64>, method: &AuthMethod) -> String {
     match expires_in_s {
         None => "none".to_string(),
@@ -138,8 +165,22 @@ enum Commands {
         reasoning_effort: Option<String>,
         #[arg(long)]
         service_tier: Option<String>,
+        #[arg(long, value_enum, default_value = "adaptive")]
+        effort_mode: EffortModeArg,
+        #[arg(long, default_value_t = false)]
+        no_contract_gate: bool,
+        #[arg(long, default_value_t = false)]
+        no_cow_rollback: bool,
+        #[arg(long)]
+        critic: Option<String>,
         #[arg(long = "attach")]
         attach: Vec<PathBuf>,
+    },
+    ApplyPatch {
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long, value_enum, default_value = "workspace-write")]
+        sandbox_policy: SandboxPolicyArg,
     },
     Auth {
         #[command(subcommand)]
@@ -290,6 +331,34 @@ pub(crate) fn default_cli_supervisor() -> SupervisorLauncher {
     }
 }
 
+fn run_apply_patch_cli_from_env() -> i32 {
+    let mut input = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut input) {
+        eprintln!("failed to read stdin: {e}");
+        return 1;
+    }
+    let workspace = std::env::var_os("AETHER_WORKSPACE")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let policy = match std::env::var("AETHER_SANDBOX_POLICY").ok().as_deref() {
+        Some("read_only") => SandboxPolicy::ReadOnly,
+        Some("full_access") => SandboxPolicy::FullAccess,
+        _ => SandboxPolicy::WorkspaceWrite,
+    };
+    match aether_exec::run_apply_patch_stdin(&workspace, policy, &input) {
+        Ok(out) => {
+            println!("{out}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 fn main() {
     if std::env::args_os()
         .nth(1)
@@ -297,6 +366,18 @@ fn main() {
         .unwrap_or(false)
     {
         std::process::exit(aether_exec::supervisor::run_supervisor_main());
+    }
+    if std::env::args_os()
+        .next()
+        .and_then(|s| {
+            std::path::Path::new(&s)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n == "apply_patch")
+        })
+        .unwrap_or(false)
+    {
+        std::process::exit(run_apply_patch_cli_from_env());
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -316,7 +397,19 @@ async fn real_main() -> Result<(), String> {
         Commands::InspectPrompt => {
             let (pt, tt, total) = turn_zero_overhead_tokens();
             println!("System Prompt ({pt} est. tokens):\n{SYSTEM_PROMPT}\n");
-            println!("Turn-0 Fixed Overhead: {total} tokens (prompt={pt}, 3 tools={tt})");
+            println!("Turn-0 Fixed Overhead: {total} tokens (prompt={pt}, 1 tool={tt})");
+            return Ok(());
+        }
+        Commands::ApplyPatch {
+            workspace,
+            sandbox_policy,
+        } => {
+            let mut input = String::new();
+            std::io::stdin()
+                .read_to_string(&mut input)
+                .map_err(|e| e.to_string())?;
+            let out = aether_exec::run_apply_patch_stdin(&workspace, sandbox_policy.into(), &input)?;
+            println!("{out}");
             return Ok(());
         }
         Commands::Bench => {
@@ -684,12 +777,27 @@ async fn real_main() -> Result<(), String> {
             trust_hooks,
             reasoning_effort,
             service_tier,
+            effort_mode,
+            no_contract_gate,
+            no_cow_rollback,
+            critic,
             max_tokens,
             sh_timeout,
             stream_idle_timeout,
             connect_timeout: _,
             attach,
         } => {
+            let parsed_critic = match critic.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(spec_str) => {
+                    let (p, m) = spec_str
+                        .split_once(':')
+                        .map(|(a, b)| (a.trim(), b.trim()))
+                        .filter(|(a, b)| !a.is_empty() && !b.is_empty())
+                        .ok_or_else(|| format!("invalid --critic `{spec_str}`: expected provider:model"))?;
+                    Some((p.to_string(), m.to_string()))
+                }
+                None => None,
+            };
             let attachments = load_media_attachments(&attach, &provider)?;
             let effective_prompt = if attachments.notes.is_empty() {
                 prompt.clone()
@@ -733,7 +841,13 @@ async fn real_main() -> Result<(), String> {
                 .with_supervisor(default_cli_supervisor()),
             );
             ctx.set_default_shell_timeout(sh_timeout.0);
-            let mut agent = AgentLoop::new(wire, ctx, identity, Some(task_state_path));
+            let usage_log_path = paths.state_dir.join(format!("{sid}.usage.jsonl"));
+            let mut agent = AgentLoop::new(wire, ctx, identity, Some(task_state_path))
+                .with_effort_mode(effort_mode.into())
+                .with_contract_gate(!no_contract_gate)
+                .with_cow_rollback(!no_cow_rollback)
+                .with_usage_log_path(usage_log_path)
+                .with_critic(parsed_critic);
 
             let ui = Ui::detect();
             let printer = if json {
@@ -803,6 +917,10 @@ async fn real_main() -> Result<(), String> {
                     "session_id": sid,
                     "final_text": final_text,
                     "turns": m.turns,
+                    "effort_mode": effort_mode.as_str(),
+                    "gearshift_counts": agent.gearshift_counts(),
+                    "branch_collapses": agent.branch_collapses(),
+                    "contract_intercepts": agent.contract_intercepts(),
                     "usage": {
                         "input_tokens": u.input_tokens,
                         "output_tokens": u.output_tokens,
@@ -828,7 +946,8 @@ async fn real_main() -> Result<(), String> {
         | Commands::Bench
         | Commands::Driver { .. }
         | Commands::McpTools { .. }
-        | Commands::WrapClaude { .. } => {}
+        | Commands::WrapClaude { .. }
+        | Commands::ApplyPatch { .. } => {}
     }
     Ok(())
 }
@@ -3688,5 +3807,81 @@ mod tests {
         let fb_str = fallback_body.lock().unwrap().clone();
         assert!(fb_str.contains("KEEP_THIS_FINDING"), "missing fallback finding: {fb_str}");
         assert!(fb_str.contains("sh: echo PROBE_KEEP_CMD"), "missing fallback action trace: {fb_str}");
+    }
+
+    #[tokio::test]
+    async fn usage_jsonl_and_cow_branch_collapse_e2e() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+        let saw_collapsed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_collapsed_srv = saw_collapsed.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let step = calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = read_http_json_body(&mut sock).await;
+                let sse = if step == 0 {
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_mut\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\\\"cmd\\\":\\\"echo corrupted > target.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+                } else if step <= 3 {
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_fail\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\\\"cmd\\\":\\\"cat nonexistent_file_xyz\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+                } else {
+                    let has_collapse = body.as_ref().is_some_and(|v| {
+                        let s = v.to_string();
+                        s.contains("[loop guard fallback]") && s.contains("[branch collapsed")
+                    });
+                    saw_collapsed_srv.store(has_collapse, std::sync::atomic::Ordering::SeqCst);
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"COLLAPSE_OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (dir, ctx, agent) = setup_mock_openai_chat_agent(addr).await;
+        let ws = ctx.gate.workspace().to_path_buf();
+        std::fs::write(ws.join("target.txt"), "clean-v1\n").unwrap();
+        let usage_path = dir.path().join("test.usage.jsonl");
+        let mut agent = agent
+            .with_effort_mode(EffortMode::Adaptive)
+            .with_usage_log_path(&usage_path);
+
+        let ans = agent
+            .run_turn(
+                &AgentConfig {
+                    provider: "openai".into(),
+                    model: "gpt-test".into(),
+                    billing_policy: BillingPolicy::StrictIsolated,
+                    max_turns: None,
+                    max_tokens: None,
+                    reasoning_effort: Some("xhigh".into()),
+                    service_tier: None,
+                    stream_idle_timeout_s: None,
+                    system_prompt: None,
+                    turn_id: None,
+                    compaction_threshold_tokens: None,
+                    compaction: CompactionPolicy::default(),
+                },
+                "mutate then recover",
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(ans, "COLLAPSE_OK");
+        assert!(saw_collapsed.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(agent.branch_collapses(), 1);
+        assert_eq!(std::fs::read_to_string(ws.join("target.txt")).unwrap(), "clean-v1\n");
+        let usage_lines: Vec<String> = std::fs::read_to_string(&usage_path)
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(usage_lines.len(), 5);
     }
 }

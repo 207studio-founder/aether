@@ -1,3 +1,4 @@
+pub mod apply_patch_cli;
 pub mod compact;
 pub mod driver;
 pub mod executor;
@@ -6,9 +7,14 @@ pub mod patch;
 pub mod policy;
 pub mod sandbox;
 pub mod shell;
+pub mod snapshot;
 pub mod supervisor;
 
-pub use compact::{compact_cargo_text, compact_git_diff_text, compact_rg_text, compact_shell_output};
+pub use apply_patch_cli::run_apply_patch_stdin;
+pub use compact::{
+    compact_cargo_text, compact_git_diff_text, compact_rg_text, compact_shell_output,
+    fold_output_lossless,
+};
 pub use driver::{
     builtin_manifests, compose_prompt, parse_transport_line, verify_native_zero_tax, AuthBoundary,
     DriverCapabilities, DriverError, DriverEvent, DriverManifest, DriverSessionSpec,
@@ -19,15 +25,17 @@ pub use executor::{
 };
 pub use hooks::{HookError, HookRunner, HooksConfig};
 pub use patch::{apply_patch, line_hash2, read_hashlines, PatchError, PatchOp, PatchOutcome};
-pub use policy::{PolicyError, PolicyGate, SandboxPolicy};
+pub use policy::{is_mutating_shell_cmd, PolicyError, PolicyGate, SandboxPolicy};
 pub use sandbox::{
     build_macos_sbpl, build_macos_sbpl_with_vault, macos_seatbelt_available, sanitize_sbpl_path,
     SandboxConfig, SandboxError,
 };
 pub use shell::{
-    run_shell, run_shell_cancellable, run_shell_supervised, run_shell_supervised_options,
-    run_shell_with_options, run_shell_with_vault, ShellError, ShellOutcome,
+    run_shell, run_shell_cancellable, run_shell_supervised, run_shell_supervised_in_cwd,
+    run_shell_supervised_options, run_shell_with_options, run_shell_with_vault, ShellError,
+    ShellOutcome,
 };
+pub use snapshot::WorkspaceSnapshotter;
 pub use supervisor::{
     run_supervisor_main, CancelScope, ControlCmd, LineFramer, SpawnSpec, SupervisedProcess,
     SupervisorEvent, SupervisorLauncher, SUPERVISOR_SUBCOMMAND,
@@ -231,7 +239,7 @@ mod tests {
         assert!(matches!(err, Err(ShellError::TimedOut(1))));
 
         let ok = run_shell(
-            "python3 -c 'print(\"line_payload_\" * 300)'",
+            "python3 -c 'print(\"line_payload_\" * 1500)'",
             &gate,
             5,
             SandboxConfig::None,
@@ -240,7 +248,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(ok.exit_code, 0);
-        assert!(ok.output.contains("blob://"));
+        assert!(ok.output.contains("full output at"), "{}", ok.output);
+        assert!(ok.output.contains("aether-out"), "{}", ok.output);
 
         let t_bg = Instant::now();
         let bg = run_shell("sleep 10 & echo started", &gate, 2, SandboxConfig::None, &blobs)
@@ -1879,5 +1888,135 @@ sys.exit(0)
             .await;
         assert!(bad_blob.is_error);
         assert!(bad_blob.output.contains("invalid max_lines"));
+    }
+
+    #[test]
+    fn apply_patch_cli_supports_codex_unified_and_fuzzy_match() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path();
+        std::fs::write(ws.join("src.rs"), "fn alpha() {\n    let   x = 1;\n    println!(\"{x}\");\n}\n").unwrap();
+
+        let codex_patch = "\
+*** Begin Patch
+*** Add File: created.txt
++hello world
+*** Update File: src.rs
+@@
+ fn alpha() {
+-    let x = 1;
++    let x = 42;
+     println!(\"{x}\");
+ }
+*** End Patch";
+        let out = apply_patch_cli::run_apply_patch_stdin(ws, SandboxPolicy::WorkspaceWrite, codex_patch).unwrap();
+        assert!(out.contains("A created.txt"));
+        assert!(out.contains("M src.rs"));
+        assert_eq!(std::fs::read_to_string(ws.join("created.txt")).unwrap(), "hello world\n");
+        assert!(std::fs::read_to_string(ws.join("src.rs")).unwrap().contains("let x = 42;"));
+
+        let unified_patch = "\
+--- a/created.txt
++++ b/created.txt
+@@ -1,1 +1,2 @@
+ hello world
++second line
+";
+        let out2 = apply_patch_cli::run_apply_patch_stdin(ws, SandboxPolicy::WorkspaceWrite, unified_patch).unwrap();
+        assert!(out2.contains("M created.txt"));
+        assert_eq!(std::fs::read_to_string(ws.join("created.txt")).unwrap(), "hello world\nsecond line\n");
+
+        let del_patch = "*** Begin Patch\n*** Delete File: created.txt\n*** End Patch";
+        let out3 = apply_patch_cli::run_apply_patch_stdin(ws, SandboxPolicy::WorkspaceWrite, del_patch).unwrap();
+        assert!(out3.contains("D created.txt"));
+        assert!(!ws.join("created.txt").exists());
+    }
+
+    #[test]
+    fn fold_output_lossless_folds_repetition_anchors_errors_and_spills() {
+        let dir = tempdir().unwrap();
+        let blobs = BlobStore::new(dir.path().join("blobs")).unwrap();
+        let mut folded_only = String::new();
+        for i in 1..=150 {
+            folded_only.push_str(&format!("   Compiling crate_{i} v0.1.{i}\n"));
+        }
+        folded_only.push_str("error[E0425]: cannot find value `missing_var` in this scope\n");
+        for i in 151..=300 {
+            folded_only.push_str(&format!("   Compiling crate_{i} v0.1.{i}\n"));
+        }
+        let folded_small = fold_output_lossless(folded_only.as_bytes(), &blobs);
+        assert!(folded_small.contains("error[E0425]: cannot find value `missing_var`"));
+        assert!(folded_small.contains("similar lines folded"), "unexpected fold:\n{folded_small}");
+
+        let mut big_raw = folded_only;
+        for i in 1..=260 {
+            if i % 2 == 0 {
+                big_raw.push_str(&format!("even_diagnostic_alpha_{i}_payload_x\n"));
+            } else {
+                big_raw.push_str(&format!("odd_trace_beta_segment_{i}_payload_y\n"));
+            }
+        }
+        let folded = fold_output_lossless(big_raw.as_bytes(), &blobs);
+        assert!(folded.contains("error[E0425]: cannot find value `missing_var`"));
+        assert!(folded.contains("full output at "), "expected overflow log path in:\n{folded}");
+        let header_line = folded.lines().next().unwrap();
+        let path_part = header_line
+            .split("full output at ")
+            .nth(1)
+            .unwrap()
+            .trim_end_matches(']')
+            .trim();
+        let saved = std::fs::read_to_string(path_part).unwrap();
+        assert_eq!(saved, big_raw);
+        let _ = std::fs::remove_file(path_part);
+    }
+
+    #[test]
+    fn workspace_snapshotter_captures_and_restores_clean_state() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join("nested")).unwrap();
+        std::fs::write(ws.join("keep.txt"), "v1\n").unwrap();
+        std::fs::write(ws.join("nested/sub.txt"), "sub-v1\n").unwrap();
+
+        let mut snap = WorkspaceSnapshotter::new("test-snap");
+        assert!(snap.capture(&ws, "cp1").unwrap());
+
+        std::fs::write(ws.join("keep.txt"), "corrupted\n").unwrap();
+        std::fs::write(ws.join("extra.txt"), "junk\n").unwrap();
+        std::fs::remove_file(ws.join("nested/sub.txt")).unwrap();
+
+        snap.restore(&ws, "cp1").unwrap();
+        assert_eq!(std::fs::read_to_string(ws.join("keep.txt")).unwrap(), "v1\n");
+        assert_eq!(std::fs::read_to_string(ws.join("nested/sub.txt")).unwrap(), "sub-v1\n");
+        assert!(!ws.join("extra.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn exec_tool_respects_cwd_and_blocks_escape() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::write(ws.join("sub/hello.txt"), "inside-sub\n").unwrap();
+        let exec = make_executor(&ws, SandboxPolicy::WorkspaceWrite, HooksConfig::default());
+
+        let ok = exec
+            .execute_one(ToolCall {
+                id: "exec-cwd-ok".into(),
+                name: "exec".into(),
+                arguments: json!({"cmd": "cat hello.txt", "cwd": "sub"}),
+            })
+            .await;
+        assert!(!ok.is_error, "{}", ok.output);
+        assert!(ok.output.contains("inside-sub"));
+
+        let escaped = exec
+            .execute_one(ToolCall {
+                id: "exec-cwd-esc".into(),
+                name: "exec".into(),
+                arguments: json!({"cmd": "pwd", "cwd": "../outside"}),
+            })
+            .await;
+        assert!(escaped.is_error);
+        assert!(escaped.output.contains("escapes workspace"));
     }
 }

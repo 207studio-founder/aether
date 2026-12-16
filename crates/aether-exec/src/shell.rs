@@ -1,11 +1,12 @@
 use crate::compact::compact_shell_output;
-use crate::policy::{PolicyError, PolicyGate};
+use crate::policy::{PolicyError, PolicyGate, SandboxPolicy};
 use crate::sandbox::{build_macos_sbpl_with_vault, macos_seatbelt_available, SandboxConfig, SandboxError};
 use crate::supervisor::{
     CancelScope, ControlCmd, SpawnSpec, SupervisedProcess, SupervisorEvent, SupervisorLauncher,
 };
 use aether_core::BlobStore;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -249,6 +250,32 @@ pub async fn run_shell_supervised_options(
     blobs: &BlobStore,
     vault_dir: Option<&Path>,
     launcher: &SupervisorLauncher,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Result<ShellOutcome, ShellError> {
+    run_shell_supervised_in_cwd(
+        cmd,
+        gate,
+        None,
+        timeout_s,
+        sandbox,
+        blobs,
+        vault_dir,
+        launcher,
+        cancel_rx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_shell_supervised_in_cwd(
+    cmd: &str,
+    gate: &PolicyGate,
+    cwd_override: Option<&Path>,
+    timeout_s: Option<u64>,
+    sandbox: SandboxConfig,
+    blobs: &BlobStore,
+    vault_dir: Option<&Path>,
+    launcher: &SupervisorLauncher,
     mut cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<ShellOutcome, ShellError> {
     if is_cancelled(&cancel_rx) {
@@ -315,11 +342,27 @@ pub async fn run_shell_supervised_options(
         env.push(("GOCACHE".into(), "/tmp/aether-gocache".into()));
         env.push(("GOPATH".into(), "/tmp/aether-gopath".into()));
     }
+    if let Some(shim_dir) = ensure_apply_patch_shim() {
+        let shim_str = shim_dir.display().to_string();
+        if let Some((_, path_val)) = env.iter_mut().find(|(k, _)| k == "PATH") {
+            *path_val = format!("{shim_str}:{path_val}");
+        } else {
+            env.push(("PATH".into(), shim_str));
+        }
+    }
+    let effective_cwd = cwd_override.unwrap_or_else(|| gate.workspace());
+    env.push(("AETHER_WORKSPACE".into(), gate.workspace().display().to_string()));
+    let policy_str = match gate.policy() {
+        SandboxPolicy::ReadOnly => "read_only",
+        SandboxPolicy::WorkspaceWrite => "workspace_write",
+        SandboxPolicy::FullAccess => "full_access",
+    };
+    env.push(("AETHER_SANDBOX_POLICY".into(), policy_str.to_string()));
 
     let spec = SpawnSpec {
         program,
         args,
-        cwd: gate.workspace().display().to_string(),
+        cwd: effective_cwd.display().to_string(),
         env,
         timeout_ms: effective_timeout_s.map_or(0, |s| s.saturating_mul(1000)),
         cancel_grace_ms: 1500,
@@ -850,4 +893,22 @@ pub(crate) async fn read_capped<R: AsyncRead + Unpin>(
         }
     }
     Ok((buf, capped))
+}
+
+fn ensure_apply_patch_shim() -> Option<PathBuf> {
+    static SHIM_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    SHIM_DIR
+        .get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            let dir = std::env::temp_dir().join(format!("aether-red-bin-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).ok()?;
+            let link = dir.join("apply_patch");
+            if link.symlink_metadata().is_ok() {
+                let _ = std::fs::remove_file(&link);
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&exe, &link).ok()?;
+            Some(dir)
+        })
+        .clone()
 }
