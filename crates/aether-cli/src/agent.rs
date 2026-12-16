@@ -378,6 +378,7 @@ impl AgentLoop {
             let mut emergency_compacted = false;
             let mut turn_text = String::new();
             let mut tool_calls: Vec<ToolCall> = Vec::new();
+            let mut ordered_blocks: Vec<ContentBlock> = Vec::new();
             let mut turn_usage = Usage::default();
             let mut stream_err: Option<String> = None;
 
@@ -389,6 +390,7 @@ impl AgentLoop {
 
                 turn_text.clear();
                 tool_calls.clear();
+                ordered_blocks.clear();
                 turn_usage = Usage::default();
                 stream_err = None;
                 let mut non_retryable = false;
@@ -462,12 +464,24 @@ impl AgentLoop {
                     match ev_res {
                         Ok(StreamEvent::TextDelta(d)) => {
                             turn_text.push_str(&d);
+                            if let Some(ContentBlock::Text { text }) = ordered_blocks.last_mut() {
+                                text.push_str(&d);
+                            } else if !d.is_empty() {
+                                ordered_blocks.push(ContentBlock::Text { text: d.clone() });
+                            }
                             if let Some(tx) = &events_tx {
                                 let _ = tx.send(AgentEvent::TextDelta(d)).await;
                             }
                         }
+                        Ok(StreamEvent::Reasoning(mut r)) => {
+                            if r.model.is_none() {
+                                r.model = Some(cfg.model.clone());
+                            }
+                            ordered_blocks.push(ContentBlock::Reasoning(r));
+                        }
                         Ok(StreamEvent::ToolCall(tc)) => {
-                            tool_calls.push(tc);
+                            tool_calls.push(tc.clone());
+                            ordered_blocks.push(ContentBlock::ToolUse(tc));
                         }
                         Ok(StreamEvent::Usage(u)) => {
                             turn_usage = u;
@@ -547,15 +561,7 @@ impl AgentLoop {
                     .await;
             }
 
-            let mut assistant_blocks = Vec::new();
-            if !turn_text.is_empty() {
-                assistant_blocks.push(ContentBlock::Text {
-                    text: turn_text.clone(),
-                });
-            }
-            for tc in &tool_calls {
-                assistant_blocks.push(ContentBlock::ToolUse(tc.clone()));
-            }
+            let assistant_blocks = ordered_blocks;
 
             if tool_calls.is_empty() {
                 if !assistant_blocks.is_empty() {
@@ -861,6 +867,7 @@ fn build_compaction_digest(snapshot: &CompactionSnapshot) -> String {
                 ContentBlock::Media { mime_type, .. } => {
                     parts.push(format!("[media:{mime_type}]"));
                 }
+                ContentBlock::Reasoning(_) => {}
             }
         }
         if !parts.is_empty() {

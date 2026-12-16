@@ -167,6 +167,11 @@ impl WireClient {
             if spec.wire == WireKind::AnthropicMessages {
                 builder = builder.header("anthropic-version", "2023-06-01");
             }
+            if spec.wire == WireKind::OpenAiResponses {
+                if let Some(key) = &req.prompt_cache_key {
+                    builder = builder.header("session_id", key);
+                }
+            }
             for (k, v) in &spec.static_headers {
                 builder = builder.header(k, v);
             }

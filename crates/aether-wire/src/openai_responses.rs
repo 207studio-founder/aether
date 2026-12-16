@@ -1,7 +1,7 @@
 use crate::error::WireError;
 use crate::openai_chat::{CompletionRequest, StreamEvent};
 use crate::sse::SseFrame;
-use aether_core::{ContentBlock, Role, ToolCall, Usage};
+use aether_core::{ContentBlock, ReasoningBlock, Role, ToolCall, Usage};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -46,21 +46,46 @@ pub fn build_body(req: &CompletionRequest) -> Value {
                 }
             }
             Role::Assistant => {
-                let text = m.text_content();
-                if !text.is_empty() {
-                    input.push(json!({
-                        "role": "assistant",
-                        "content": text
-                    }));
-                }
-                for b in &m.blocks {
-                    if let ContentBlock::ToolUse(tc) = b {
-                        input.push(json!({
-                            "type": "function_call",
-                            "call_id": tc.id,
-                            "name": tc.name,
-                            "arguments": tc.arguments.to_string(),
-                        }));
+                for (idx, b) in m.blocks.iter().enumerate() {
+                    match b {
+                        ContentBlock::Reasoning(r) => {
+                            let enc = r.encrypted_content.as_deref().filter(|s| !s.is_empty());
+                            let model_ok =
+                                r.model.as_deref().is_none_or(|model| model == req.model);
+                            let has_following = m.blocks[(idx + 1)..].iter().any(|next| match next {
+                                ContentBlock::Text { text } => !text.is_empty(),
+                                ContentBlock::ToolUse(_) => true,
+                                _ => false,
+                            });
+                            if let Some(encrypted_content) = enc {
+                                if model_ok && has_following {
+                                    let mut obj = json!({
+                                        "type": "reasoning",
+                                        "summary": r.summary,
+                                        "encrypted_content": encrypted_content,
+                                    });
+                                    if let Some(id) = r.id.as_deref().filter(|s| !s.is_empty()) {
+                                        obj["id"] = Value::String(id.to_string());
+                                    }
+                                    input.push(obj);
+                                }
+                            }
+                        }
+                        ContentBlock::Text { text } if !text.is_empty() => {
+                            input.push(json!({
+                                "role": "assistant",
+                                "content": text
+                            }));
+                        }
+                        ContentBlock::ToolUse(tc) => {
+                            input.push(json!({
+                                "type": "function_call",
+                                "call_id": tc.id,
+                                "name": tc.name,
+                                "arguments": tc.arguments.to_string(),
+                            }));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -98,6 +123,9 @@ pub fn build_body(req: &CompletionRequest) -> Value {
         "stream": true,
         "store": false
     });
+    if !tools.is_empty() || req.reasoning_effort.is_some() {
+        body["include"] = json!(["reasoning.encrypted_content"]);
+    }
     if let Some(max_tokens) = req.max_tokens {
         body["max_output_tokens"] = json!(max_tokens);
     }
@@ -126,6 +154,7 @@ struct PendingFn {
 #[derive(Default)]
 pub struct OpenAiResponsesStream {
     items: HashMap<String, PendingFn>,
+    saw_reasoning_item: bool,
     done_emitted: bool,
 }
 
@@ -212,30 +241,58 @@ impl OpenAiResponsesStream {
             }
             "response.output_item.done" => {
                 if let Some(item) = v.get("item") {
-                    if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        let item_id = item.get("id").and_then(Value::as_str).unwrap_or_default();
-                        if let Some(mut entry) = self.items.remove(item_id) {
-                            if entry.args.is_empty() {
-                                if let Some(full) = item.get("arguments").and_then(Value::as_str) {
-                                    entry.args = full.to_string();
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("function_call") => {
+                            let item_id =
+                                item.get("id").and_then(Value::as_str).unwrap_or_default();
+                            if let Some(mut entry) = self.items.remove(item_id) {
+                                if entry.args.is_empty() {
+                                    if let Some(full) =
+                                        item.get("arguments").and_then(Value::as_str)
+                                    {
+                                        entry.args = full.to_string();
+                                    }
                                 }
+                                let arguments = match serde_json::from_str::<Value>(&entry.args) {
+                                    Ok(v) => v,
+                                    Err(_) => Value::String(entry.args),
+                                };
+                                events.push(StreamEvent::ToolCall(ToolCall {
+                                    id: entry.call_id,
+                                    name: entry.name,
+                                    arguments,
+                                }));
                             }
-                            let arguments = match serde_json::from_str::<Value>(&entry.args) {
-                                Ok(v) => v,
-                                Err(_) => Value::String(entry.args),
-                            };
-                            events.push(StreamEvent::ToolCall(ToolCall {
-                                id: entry.call_id,
-                                name: entry.name,
-                                arguments,
-                            }));
                         }
+                        Some("reasoning") => {
+                            if let Some(r) = decode_reasoning_item(item) {
+                                self.saw_reasoning_item = true;
+                                events.push(StreamEvent::Reasoning(r));
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
             "response.completed" | "response.incomplete" => {
                 if kind == "response.incomplete" {
                     self.items.clear();
+                }
+                if !self.saw_reasoning_item {
+                    if let Some(output) = v
+                        .get("response")
+                        .and_then(|r| r.get("output"))
+                        .and_then(Value::as_array)
+                    {
+                        for item in output {
+                            if item.get("type").and_then(Value::as_str) == Some("reasoning") {
+                                if let Some(r) = decode_reasoning_item(item) {
+                                    self.saw_reasoning_item = true;
+                                    events.push(StreamEvent::Reasoning(r));
+                                }
+                            }
+                        }
+                    }
                 }
                 if let Some(usage) = v.get("response").and_then(|r| r.get("usage")) {
                     let input_tok = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
@@ -278,4 +335,28 @@ impl OpenAiResponsesStream {
     pub fn finish(&mut self) -> Vec<StreamEvent> {
         Vec::new()
     }
+}
+
+fn decode_reasoning_item(item: &Value) -> Option<ReasoningBlock> {
+    let encrypted_content = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)?;
+    let id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let summary = item
+        .get("summary")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Some(ReasoningBlock {
+        id,
+        encrypted_content: Some(encrypted_content),
+        summary,
+        model: None,
+    })
 }

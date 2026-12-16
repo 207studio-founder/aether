@@ -27,12 +27,25 @@ pub struct ToolResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningBlock {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_content: Option<String>,
+    #[serde(default)]
+    pub summary: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
     Text { text: String },
     ToolUse(ToolCall),
     ToolResult(ToolResult),
     Media { mime_type: String, data_base64: String },
+    Reasoning(ReasoningBlock),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +164,14 @@ impl ContentBlock {
                 .saturating_add(16),
             ContentBlock::ToolResult(tr) => estimate_tokens(&tr.output).saturating_add(12),
             ContentBlock::Media { .. } => 1000,
+            ContentBlock::Reasoning(r) => {
+                let summary_toks: usize = r
+                    .summary
+                    .iter()
+                    .map(|v| estimate_json_bytes(v) / 4)
+                    .sum();
+                64usize.saturating_add(summary_toks)
+            }
         }
     }
 }

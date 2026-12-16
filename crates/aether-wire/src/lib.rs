@@ -875,4 +875,216 @@ mod tests {
         };
         assert!(!other.is_context_overflow());
     }
+
+    #[test]
+    fn openai_responses_replays_reasoning_in_order_and_guards_mismatch_or_orphan() {
+        let bare = openai_responses::build_body(&test_req(None));
+        assert!(bare.get("include").is_none());
+
+        let reasoning_ok = aether_core::ReasoningBlock {
+            id: Some("rs_1".into()),
+            encrypted_content: Some("enc_1".into()),
+            summary: vec![json!({"type": "summary_text", "text": "plan"})],
+            model: Some("gpt-6.3-astra".into()),
+        };
+        let reasoning_wrong_model = aether_core::ReasoningBlock {
+            id: Some("rs_other".into()),
+            encrypted_content: Some("enc_other".into()),
+            summary: vec![],
+            model: Some("gpt-6.1-terra".into()),
+        };
+        let reasoning_orphan = aether_core::ReasoningBlock {
+            id: Some("rs_orphan".into()),
+            encrypted_content: Some("enc_orphan".into()),
+            summary: vec![],
+            model: Some("gpt-6.3-astra".into()),
+        };
+
+        let req = CompletionRequest {
+            model: "gpt-6.3-astra".into(),
+            system_prompt: "sys".into(),
+            messages: vec![
+                Message::user_text("hi"),
+                Message::assistant_blocks(vec![
+                    aether_core::ContentBlock::Reasoning(reasoning_ok),
+                    aether_core::ContentBlock::ToolUse(ToolCall {
+                        id: "c1".into(),
+                        name: "sh".into(),
+                        arguments: json!({"cmd": "ls"}),
+                    }),
+                ]),
+                Message::tool_results(vec![aether_core::ToolResult {
+                    tool_call_id: "c1".into(),
+                    name: "sh".into(),
+                    output: "ok".into(),
+                    is_error: false,
+                }]),
+                Message::assistant_blocks(vec![
+                    aether_core::ContentBlock::Reasoning(reasoning_wrong_model),
+                    aether_core::ContentBlock::Text {
+                        text: "switched".into(),
+                    },
+                ]),
+                Message::assistant_blocks(vec![aether_core::ContentBlock::Reasoning(
+                    reasoning_orphan,
+                )]),
+            ],
+            tools: aether_core::builtin_tools(),
+            cache_anchor_index: None,
+            cache_breakpoint_index: None,
+            max_tokens: None,
+            reasoning_effort: Some("high".into()),
+            prompt_cache_key: Some("aether:t1:e0".into()),
+            service_tier: None,
+        };
+
+        let body = openai_responses::build_body(&req);
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 5);
+        assert_eq!(input[0]["role"], "user");
+        assert_eq!(input[1]["type"], "reasoning");
+        assert_eq!(input[1]["id"], "rs_1");
+        assert_eq!(input[1]["encrypted_content"], "enc_1");
+        assert_eq!(input[2]["type"], "function_call");
+        assert_eq!(input[2]["call_id"], "c1");
+        assert_eq!(input[3]["type"], "function_call_output");
+        assert_eq!(input[4]["role"], "assistant");
+        assert_eq!(input[4]["content"], "switched");
+    }
+
+    #[test]
+    fn openai_responses_stream_decodes_reasoning_once_and_other_wires_omit_it() {
+        let mut s1 = openai_responses::OpenAiResponsesStream::default();
+        let done_item = SseFrame {
+            event: Some("response.output_item.done".into()),
+            data: r#"{"item":{"id":"rs_a","type":"reasoning","summary":[{"type":"summary_text","text":"s"}],"encrypted_content":"enc_a"}}"#.into(),
+        };
+        let completed_dup = SseFrame {
+            event: Some("response.completed".into()),
+            data: r#"{"response":{"output":[{"id":"rs_a","type":"reasoning","summary":[],"encrypted_content":"enc_a"}],"usage":{"input_tokens":100,"output_tokens":20,"input_tokens_details":{"cached_tokens":50}}}}"#.into(),
+        };
+        let ev1 = s1.decode(&done_item).unwrap();
+        assert_eq!(ev1.len(), 1);
+        match &ev1[0] {
+            StreamEvent::Reasoning(r) => {
+                assert_eq!(r.id.as_deref(), Some("rs_a"));
+                assert_eq!(r.encrypted_content.as_deref(), Some("enc_a"));
+                assert_eq!(r.summary.len(), 1);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let ev2 = s1.decode(&completed_dup).unwrap();
+        assert!(!ev2.iter().any(|e| matches!(e, StreamEvent::Reasoning(_))));
+
+        let mut s2 = openai_responses::OpenAiResponsesStream::default();
+        let ev_fb = s2.decode(&completed_dup).unwrap();
+        assert_eq!(
+            ev_fb
+                .iter()
+                .filter(|e| matches!(e, StreamEvent::Reasoning(_)))
+                .count(),
+            1
+        );
+
+        let req = CompletionRequest {
+            model: "m".into(),
+            system_prompt: "sys".into(),
+            messages: vec![Message::assistant_blocks(vec![
+                aether_core::ContentBlock::Reasoning(aether_core::ReasoningBlock {
+                    id: Some("rs_1".into()),
+                    encrypted_content: Some("enc_1".into()),
+                    summary: vec![],
+                    model: None,
+                }),
+                aether_core::ContentBlock::Text { text: "hi".into() },
+            ])],
+            tools: vec![],
+            cache_anchor_index: None,
+            cache_breakpoint_index: None,
+            max_tokens: Some(64),
+            reasoning_effort: None,
+            prompt_cache_key: None,
+            service_tier: None,
+        };
+        assert_eq!(openai_chat::build_body(&req)["messages"][1]["content"], "hi");
+        assert_eq!(
+            anthropic::build_body(&req)["messages"][0]["content"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            google::build_body(&req)["contents"][0]["parts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn wire_client_responses_sends_session_id_header_from_prompt_cache_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let cap_srv = captured.clone();
+
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                *cap_srv.lock().await = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let sse = "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let vault = CredentialVault::new(dir.path());
+        vault
+            .upsert_account(AccountRecord {
+                id: "a1".into(),
+                provider: "openai".into(),
+                label: "a1".into(),
+                method: AuthMethod::ApiKey,
+                token: Some(TokenSet {
+                    access_token: "tok".into(),
+                    refresh_token: None,
+                    expires_at_epoch_s: None,
+                    token_type: None,
+                    scope: None,
+                }),
+                external_cmd: None,
+                model_override: None,
+                oauth_client_id: None,
+            })
+            .unwrap();
+        let mut specs = ProviderAuthSpec::builtin_registry();
+        let oai = specs.get_mut("openai").unwrap();
+        oai.wire = aether_auth::WireKind::OpenAiResponses;
+        oai.base_url = format!("http://{addr}/v1");
+
+        let http = reqwest::Client::new();
+        let pool = Arc::new(AccountPool::load(vault, specs, http.clone()).unwrap());
+        let client = WireClient::new(http, pool);
+
+        let mut req = test_req(None);
+        req.prompt_cache_key = Some("aether:s-1:e0".into());
+        let mut rx = client.stream_completion("openai", req).await.unwrap();
+        while let Some(item) = rx.recv().await {
+            let _ = item.unwrap();
+        }
+        let raw_req = captured.lock().await.to_ascii_lowercase();
+        assert!(
+            raw_req.contains("session_id: aether:s-1:e0"),
+            "missing session_id header in:\n{raw_req}"
+        );
+    }
 }

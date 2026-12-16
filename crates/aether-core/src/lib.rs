@@ -22,7 +22,7 @@ pub use task_state::{
     AttemptIdentity, DeterministicGate, PersistenceDrift, RequirementConflict, RequirementEntry,
     RequirementPolarity, TaskState, TaskStateError, ToolReceipt, ToolReceiptLedger,
 };
-pub use types::{ContentBlock, Message, Role, ToolCall, ToolResult, ToolSpec, Usage};
+pub use types::{ContentBlock, Message, ReasoningBlock, Role, ToolCall, ToolResult, ToolSpec, Usage};
 
 #[cfg(test)]
 mod tests {

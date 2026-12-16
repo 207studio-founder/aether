@@ -1,6 +1,6 @@
 use crate::error::WireError;
 use crate::sse::SseFrame;
-use aether_core::{ContentBlock, Message, Role, ToolCall, ToolSpec, Usage};
+use aether_core::{ContentBlock, Message, ReasoningBlock, Role, ToolCall, ToolSpec, Usage};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -21,6 +21,7 @@ pub struct CompletionRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
     TextDelta(String),
+    Reasoning(ReasoningBlock),
     ToolCall(ToolCall),
     Usage(Usage),
     Done,

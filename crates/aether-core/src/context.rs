@@ -202,6 +202,25 @@ fn hash_emitted_message(prev: [u8; 32], msg: &Message) -> [u8; 32] {
                 hasher.update(&(data_base64.len() as u64).to_le_bytes());
                 hasher.update(data_base64.as_bytes());
             }
+            ContentBlock::Reasoning(r) => {
+                hasher.update(b"E");
+                if let Some(id) = &r.id {
+                    hasher.update(id.as_bytes());
+                }
+                hasher.update(b"\0");
+                if let Some(enc) = &r.encrypted_content {
+                    hasher.update(&(enc.len() as u64).to_le_bytes());
+                    hasher.update(enc.as_bytes());
+                }
+                hasher.update(b"\0");
+                if let Some(model) = &r.model {
+                    hasher.update(model.as_bytes());
+                }
+                hasher.update(b"\0");
+                if let Ok(sum_json) = serde_json::to_string(&r.summary) {
+                    hasher.update(sum_json.as_bytes());
+                }
+            }
         }
     }
     *hasher.finalize().as_bytes()

@@ -54,6 +54,7 @@ pub fn build_body(req: &CompletionRequest) -> Value {
                         "data": data_base64,
                     }
                 }),
+                ContentBlock::Reasoning(_) => continue,
             };
             content_blocks.push(obj);
         }
