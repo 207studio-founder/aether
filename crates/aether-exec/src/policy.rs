@@ -152,8 +152,9 @@ fn has_shell_mutation_tokens(compact: &str) -> bool {
     let padded = format!(" {stripped_devnull} ");
     let mutating_words = [
         " rm ", " mv ", " cp ", " mkdir ", " touch ", " tee ", " ln ", " chmod ", " chown ",
-        " git commit", " git push", " git checkout", " git reset", " sed -i", " dd ",
-        " truncate ", "cargo build", "cargo test", "cargo fmt", "cargo fix",
+        " git commit", " git push", " git checkout", " git reset", " git apply", " patch ",
+        " install ", " sed -i", " dd ", " truncate ", " python", " python3", " perl ",
+        " ruby ", " node ", "cargo build", "cargo test", "cargo fmt", "cargo fix",
     ];
     mutating_words.iter().any(|tok| padded.contains(tok))
 }

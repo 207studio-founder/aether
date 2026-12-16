@@ -96,9 +96,11 @@ pub fn build_body(req: &CompletionRequest) -> Value {
         "instructions": req.system_prompt,
         "input": input,
         "stream": true,
-        "store": false,
-        "max_output_tokens": req.max_tokens
+        "store": false
     });
+    if let Some(max_tokens) = req.max_tokens {
+        body["max_output_tokens"] = json!(max_tokens);
+    }
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
     }

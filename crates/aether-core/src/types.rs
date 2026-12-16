@@ -1,3 +1,4 @@
+use crate::prompt::estimate_tokens;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -98,6 +99,91 @@ impl Message {
 
     pub fn serialized_len(&self) -> usize {
         serde_json::to_string(self).map(|s| s.len()).unwrap_or(0)
+    }
+
+    pub fn estimated_tokens(&self) -> usize {
+        let mut total = 6usize;
+        for block in &self.blocks {
+            total = total.saturating_add(block.estimated_tokens());
+        }
+        total
+    }
+
+    pub fn has_tool_use(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolUse(_)))
+    }
+
+    pub fn has_tool_result(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolResult(_)))
+    }
+
+    pub fn tool_use_ids(&self) -> Vec<&str> {
+        self.blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolUse(tc) => Some(tc.id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn tool_result_ids(&self) -> Vec<&str> {
+        self.blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolResult(tr) => Some(tr.tool_call_id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl ContentBlock {
+    pub fn estimated_tokens(&self) -> usize {
+        match self {
+            ContentBlock::Text { text } => estimate_tokens(text),
+            ContentBlock::ToolUse(tc) => estimate_tokens(&tc.name)
+                .saturating_add(estimate_json_bytes(&tc.arguments) / 4)
+                .saturating_add(16),
+            ContentBlock::ToolResult(tr) => estimate_tokens(&tr.output).saturating_add(12),
+            ContentBlock::Media { .. } => 1000,
+        }
+    }
+}
+
+fn estimate_json_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null => 4,
+        Value::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
+        Value::Number(_) => 8,
+        Value::String(s) => s.len().saturating_add(2),
+        Value::Array(arr) => {
+            let mut sum = 2usize;
+            for item in arr {
+                sum = sum.saturating_add(estimate_json_bytes(item)).saturating_add(1);
+            }
+            sum
+        }
+        Value::Object(map) => {
+            let mut sum = 2usize;
+            for (k, val) in map {
+                sum = sum
+                    .saturating_add(k.len())
+                    .saturating_add(estimate_json_bytes(val))
+                    .saturating_add(4);
+            }
+            sum
+        }
     }
 }
 

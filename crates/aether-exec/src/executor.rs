@@ -1,18 +1,59 @@
-use crate::hooks::HookRunner;
+use crate::hooks::{HookError, HookRunner};
 use crate::patch::{apply_patch, PatchOp};
 use crate::policy::{is_mutating_shell_cmd, PolicyGate, SandboxPolicy};
 use crate::sandbox::SandboxConfig;
-use crate::shell::run_shell;
+use crate::shell::{is_cancelled, run_shell_supervised_options, wait_cancelled, ShellError};
+use crate::supervisor::{CancelScope, SupervisorLauncher};
 use aether_core::{
     BlobStore, SessionTree, TaskState, ToolCall, ToolReceipt, ToolReceiptLedger, ToolResult,
 };
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::watch;
 use tokio::task::JoinSet;
+
+#[derive(Debug, Clone)]
+pub struct BatchOutcome {
+    pub results: Vec<ToolResult>,
+    pub cancelled: bool,
+    pub termination_confirmed: bool,
+    pub full_tree_verified: bool,
+    pub termination_scope: CancelScope,
+    pub unconfirmed_reasons: Vec<String>,
+}
+
+struct OneOutcome {
+    result: ToolResult,
+    cancelled: bool,
+    termination_confirmed: bool,
+    termination_scope: CancelScope,
+    unconfirmed_reason: Option<String>,
+}
+
+fn merge_cancel_scope(cur: CancelScope, next: CancelScope) -> CancelScope {
+    match (cur, next) {
+        (CancelScope::DirectChildAndPinnedPgid, _)
+        | (_, CancelScope::DirectChildAndPinnedPgid) => CancelScope::DirectChildAndPinnedPgid,
+        (CancelScope::ProcessTree, _) | (_, CancelScope::ProcessTree) => CancelScope::ProcessTree,
+        (CancelScope::NoSubprocess, CancelScope::NoSubprocess) => CancelScope::NoSubprocess,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovalDecision {
+    pub allow: bool,
+    pub reason: Option<String>,
+}
+
+pub type ApprovalFuture = Pin<Box<dyn Future<Output = Result<ApprovalDecision, String>> + Send>>;
+pub type ApprovalFn = Arc<dyn Fn(String, Value) -> ApprovalFuture + Send + Sync>;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -23,7 +64,6 @@ enum CtxOp {
     InspectBlob {
         blob: String,
         start_line: Option<usize>,
-        max_lines: Option<usize>,
     },
     Status,
 }
@@ -39,6 +79,11 @@ pub struct ExecContext {
     pub turn_id: Mutex<String>,
     pub attempt_id: Mutex<String>,
     pub call_seq: AtomicU64,
+    pub vault_dir: Option<PathBuf>,
+    pub approver: Option<ApprovalFn>,
+    pub supervisor: SupervisorLauncher,
+    pub default_shell_timeout_s: Mutex<Option<u64>>,
+    pub cancel_rx: Mutex<Option<watch::Receiver<bool>>>,
 }
 
 impl ExecContext {
@@ -54,10 +99,11 @@ impl ExecContext {
         task_state: TaskState,
         attempt_id: String,
     ) -> Self {
+        let ws = workspace.as_ref();
         Self {
-            gate: PolicyGate::new(workspace, policy),
+            gate: PolicyGate::new(ws, policy),
             sandbox,
-            hooks,
+            hooks: hooks.with_workspace_if_unset(ws),
             blobs,
             tree: Mutex::new(tree),
             ledger: Mutex::new(ledger),
@@ -65,13 +111,46 @@ impl ExecContext {
             turn_id: Mutex::new("turn_1".into()),
             attempt_id: Mutex::new(attempt_id),
             call_seq: AtomicU64::new(0),
+            vault_dir: None,
+            approver: None,
+            supervisor: SupervisorLauncher::resolve_default(),
+            default_shell_timeout_s: Mutex::new(Some(60)),
+            cancel_rx: Mutex::new(None),
         }
+    }
+
+    pub fn with_vault_dir(mut self, dir: PathBuf) -> Self {
+        self.vault_dir = Some(dir);
+        self
+    }
+
+    pub fn with_approver(mut self, approver: ApprovalFn) -> Self {
+        self.approver = Some(approver);
+        self
+    }
+
+    pub fn with_supervisor(mut self, supervisor: SupervisorLauncher) -> Self {
+        self.hooks = self.hooks.with_supervisor(supervisor.clone());
+        self.supervisor = supervisor;
+        self
     }
 
     pub fn set_turn_attempt(&self, turn_id: &str, attempt_id: &str) {
         *self.turn_id.lock().unwrap() = turn_id.to_string();
         *self.attempt_id.lock().unwrap() = attempt_id.to_string();
         self.call_seq.store(0, Ordering::SeqCst);
+    }
+
+    pub fn set_default_shell_timeout(&self, timeout_s: Option<u64>) {
+        *self.default_shell_timeout_s.lock().unwrap() = timeout_s.filter(|&s| s > 0);
+    }
+
+    pub fn default_shell_timeout(&self) -> Option<u64> {
+        *self.default_shell_timeout_s.lock().unwrap()
+    }
+
+    pub fn set_cancel_rx(&self, rx: Option<watch::Receiver<bool>>) {
+        *self.cancel_rx.lock().unwrap() = rx;
     }
 }
 
@@ -89,8 +168,36 @@ impl ToolExecutor {
     }
 
     pub async fn execute_one(&self, call: ToolCall) -> ToolResult {
-        let turn_id = self.ctx.turn_id.lock().unwrap().clone();
         let seq = self.ctx.call_seq.fetch_add(1, Ordering::SeqCst);
+        self.execute_one_with_seq(call, seq).await
+    }
+
+    pub async fn execute_one_with_seq(&self, call: ToolCall, seq: u64) -> ToolResult {
+        self.execute_one_cancellable(call, seq, None).await.result
+    }
+
+    async fn execute_one_cancellable(
+        &self,
+        call: ToolCall,
+        seq: u64,
+        cancel_rx: Option<watch::Receiver<bool>>,
+    ) -> OneOutcome {
+        if is_cancelled(&cancel_rx) {
+            return OneOutcome {
+                result: ToolResult {
+                    tool_call_id: call.id,
+                    name: call.name,
+                    output: "tool execution cancelled before start".into(),
+                    is_error: true,
+                },
+                cancelled: true,
+                termination_confirmed: true,
+                termination_scope: CancelScope::NoSubprocess,
+                unconfirmed_reason: None,
+            };
+        }
+
+        let turn_id = self.ctx.turn_id.lock().unwrap().clone();
         let receipt_key = ToolReceiptLedger::compute_key(&turn_id, &call.name, &call.arguments, seq);
         let is_receipt_eligible = is_receipt_eligible_call(&call);
 
@@ -98,7 +205,13 @@ impl ToolExecutor {
             if let Some(hit) = self.ctx.ledger.lock().unwrap().lookup(&receipt_key).cloned() {
                 let mut res = hit.result;
                 res.tool_call_id = call.id;
-                return res;
+                return OneOutcome {
+                    result: res,
+                    cancelled: false,
+                    termination_confirmed: true,
+                    termination_scope: CancelScope::NoSubprocess,
+                    unconfirmed_reason: None,
+                };
             }
         }
 
@@ -107,54 +220,275 @@ impl ToolExecutor {
             "tool": call.name,
             "arguments": call.arguments,
         });
-        if let Err(e) = self.ctx.hooks.run_pre(&hook_payload).await {
-            return ToolResult {
-                tool_call_id: call.id,
-                name: call.name,
-                output: format!("blocked by pre_tool hook: {e}"),
-                is_error: true,
+        match self
+            .ctx
+            .hooks
+            .run_pre_cancellable(&hook_payload, cancel_rx.clone())
+            .await
+        {
+            Ok(()) => {}
+            Err(HookError::Cancelled(scope)) => {
+                return OneOutcome {
+                    result: ToolResult {
+                        tool_call_id: call.id,
+                        name: call.name,
+                        output: format!("tool execution cancelled during pre_tool hook ({scope})"),
+                        is_error: true,
+                    },
+                    cancelled: true,
+                    termination_confirmed: true,
+                    termination_scope: scope,
+                    unconfirmed_reason: None,
+                };
+            }
+            Err(HookError::CancelUnconfirmed(reason)) => {
+                return OneOutcome {
+                    result: ToolResult {
+                        tool_call_id: call.id,
+                        name: call.name,
+                        output: format!("tool cancellation unconfirmed in pre_tool hook: {reason}"),
+                        is_error: true,
+                    },
+                    cancelled: true,
+                    termination_confirmed: false,
+                    termination_scope: CancelScope::DirectChildAndPinnedPgid,
+                    unconfirmed_reason: Some(reason),
+                };
+            }
+            Err(e) => {
+                return OneOutcome {
+                    result: ToolResult {
+                        tool_call_id: call.id,
+                        name: call.name,
+                        output: format!("blocked by pre_tool hook: {e}"),
+                        is_error: true,
+                    },
+                    cancelled: false,
+                    termination_confirmed: true,
+                    termination_scope: CancelScope::NoSubprocess,
+                    unconfirmed_reason: None,
+                };
+            }
+        }
+
+        if requires_approval(&call) {
+            if let Some(approver) = &self.ctx.approver {
+                enum ApWait {
+                    Cancelled,
+                    Done(Result<ApprovalDecision, String>),
+                }
+                let mut ap_cancel = cancel_rx.clone();
+                let ap_res = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut ap_cancel) => ApWait::Cancelled,
+                    res = approver(call.name.clone(), call.arguments.clone()) => ApWait::Done(res),
+                };
+                match ap_res {
+                    ApWait::Cancelled => {
+                        return OneOutcome {
+                            result: ToolResult {
+                                tool_call_id: call.id,
+                                name: call.name,
+                                output: "tool execution cancelled while awaiting approval".into(),
+                                is_error: true,
+                            },
+                            cancelled: true,
+                            termination_confirmed: true,
+                            termination_scope: CancelScope::NoSubprocess,
+                            unconfirmed_reason: None,
+                        };
+                    }
+                    ApWait::Done(Ok(ApprovalDecision { allow: true, .. })) => {}
+                    ApWait::Done(Ok(ApprovalDecision { allow: false, reason })) => {
+                        return OneOutcome {
+                            result: ToolResult {
+                                tool_call_id: call.id,
+                                name: call.name,
+                                output: format!(
+                                    "approval denied: {}",
+                                    reason.unwrap_or_else(|| "denied by approver".into())
+                                ),
+                                is_error: true,
+                            },
+                            cancelled: false,
+                            termination_confirmed: true,
+                            termination_scope: CancelScope::NoSubprocess,
+                            unconfirmed_reason: None,
+                        };
+                    }
+                    ApWait::Done(Err(err)) => {
+                        return OneOutcome {
+                            result: ToolResult {
+                                tool_call_id: call.id,
+                                name: call.name,
+                                output: format!("approval denied: {err}"),
+                                is_error: true,
+                            },
+                            cancelled: false,
+                            termination_confirmed: true,
+                            termination_scope: CancelScope::NoSubprocess,
+                            unconfirmed_reason: None,
+                        };
+                    }
+                }
+            }
+        }
+
+        if is_cancelled(&cancel_rx) {
+            return OneOutcome {
+                result: ToolResult {
+                    tool_call_id: call.id,
+                    name: call.name,
+                    output: "tool execution cancelled before dispatch".into(),
+                    is_error: true,
+                },
+                cancelled: true,
+                termination_confirmed: true,
+                termination_scope: CancelScope::NoSubprocess,
+                unconfirmed_reason: None,
             };
         }
 
-        let result = self.dispatch_raw(&call).await;
+        let mut outcome = self.dispatch_cancellable(&call, cancel_rx.clone()).await;
+        if outcome.cancelled {
+            return outcome;
+        }
+
+        if is_cancelled(&cancel_rx) {
+            if is_receipt_eligible && !outcome.result.is_error {
+                let attempt_id = self.ctx.attempt_id.lock().unwrap().clone();
+                let _ = self.ctx.ledger.lock().unwrap().record(ToolReceipt {
+                    key: receipt_key,
+                    attempt_id,
+                    tool_name: call.name.clone(),
+                    result: outcome.result.clone(),
+                });
+            }
+            outcome.cancelled = true;
+            return outcome;
+        }
 
         let post_payload = serde_json::json!({
             "phase": "post_tool",
             "tool": call.name,
-            "is_error": result.is_error,
+            "is_error": outcome.result.is_error,
         });
-        if let Err(e) = self.ctx.hooks.run_post(&post_payload).await {
-            return ToolResult {
-                tool_call_id: call.id,
-                name: call.name,
-                output: format!("blocked by post_tool hook: {e}\n{}", result.output),
-                is_error: true,
-            };
+        match self
+            .ctx
+            .hooks
+            .run_post_cancellable(&post_payload, cancel_rx)
+            .await
+        {
+            Ok(()) => {}
+            Err(HookError::Cancelled(scope)) => {
+                if is_receipt_eligible && !outcome.result.is_error {
+                    let attempt_id = self.ctx.attempt_id.lock().unwrap().clone();
+                    let _ = self.ctx.ledger.lock().unwrap().record(ToolReceipt {
+                        key: receipt_key,
+                        attempt_id,
+                        tool_name: call.name.clone(),
+                        result: outcome.result.clone(),
+                    });
+                }
+                outcome.cancelled = true;
+                outcome.termination_scope = merge_cancel_scope(outcome.termination_scope, scope);
+                return outcome;
+            }
+            Err(HookError::CancelUnconfirmed(reason)) => {
+                if is_receipt_eligible && !outcome.result.is_error {
+                    let attempt_id = self.ctx.attempt_id.lock().unwrap().clone();
+                    let _ = self.ctx.ledger.lock().unwrap().record(ToolReceipt {
+                        key: receipt_key,
+                        attempt_id,
+                        tool_name: call.name.clone(),
+                        result: outcome.result.clone(),
+                    });
+                }
+                outcome.cancelled = true;
+                outcome.termination_confirmed = false;
+                outcome.termination_scope = CancelScope::DirectChildAndPinnedPgid;
+                outcome.unconfirmed_reason = Some(reason);
+                return outcome;
+            }
+            Err(e) => {
+                return OneOutcome {
+                    result: ToolResult {
+                        tool_call_id: call.id,
+                        name: call.name,
+                        output: format!("blocked by post_tool hook: {e}\n{}", outcome.result.output),
+                        is_error: true,
+                    },
+                    cancelled: false,
+                    termination_confirmed: true,
+                    termination_scope: CancelScope::NoSubprocess,
+                    unconfirmed_reason: None,
+                };
+            }
         }
 
-        if is_receipt_eligible && !result.is_error {
+        if is_receipt_eligible && !outcome.result.is_error {
             let attempt_id = self.ctx.attempt_id.lock().unwrap().clone();
             let _ = self.ctx.ledger.lock().unwrap().record(ToolReceipt {
                 key: receipt_key,
                 attempt_id,
                 tool_name: call.name.clone(),
-                result: result.clone(),
+                result: outcome.result.clone(),
             });
         }
 
-        result
+        outcome
     }
 
     pub async fn execute_batch(&self, calls: Vec<ToolCall>) -> Vec<ToolResult> {
+        self.execute_batch_cancellable(calls, None).await.results
+    }
+
+    pub async fn execute_batch_cancellable(
+        &self,
+        calls: Vec<ToolCall>,
+        mut cancel_rx: Option<watch::Receiver<bool>>,
+    ) -> BatchOutcome {
         if calls.len() <= 1 || !can_parallelize(&self.ctx.gate, &calls) {
-            let mut out = Vec::with_capacity(calls.len());
+            let mut results = Vec::with_capacity(calls.len());
+            let mut cancelled = is_cancelled(&cancel_rx);
+            let mut termination_confirmed = true;
+            let mut termination_scope = CancelScope::NoSubprocess;
+            let mut unconfirmed_reasons = Vec::new();
             for c in calls {
-                out.push(self.execute_one(c).await);
+                if cancelled || is_cancelled(&cancel_rx) {
+                    cancelled = true;
+                    results.push(ToolResult {
+                        tool_call_id: c.id,
+                        name: c.name,
+                        output: "tool execution skipped: turn cancelled".into(),
+                        is_error: true,
+                    });
+                    continue;
+                }
+                let seq = self.ctx.call_seq.fetch_add(1, Ordering::SeqCst);
+                let one = self
+                    .execute_one_cancellable(c, seq, cancel_rx.clone())
+                    .await;
+                cancelled |= one.cancelled;
+                termination_confirmed &= one.termination_confirmed;
+                termination_scope = merge_cancel_scope(termination_scope, one.termination_scope);
+                if let Some(r) = one.unconfirmed_reason {
+                    unconfirmed_reasons.push(r);
+                }
+                results.push(one.result);
             }
-            return out;
+            return BatchOutcome {
+                results,
+                cancelled,
+                termination_confirmed,
+                full_tree_verified: termination_confirmed && termination_scope.full_tree_verified(),
+                termination_scope,
+                unconfirmed_reasons,
+            };
         }
 
         let total = calls.len();
+        let base_seq = self.ctx.call_seq.fetch_add(total as u64, Ordering::SeqCst);
         let meta: Vec<(String, String)> = calls
             .iter()
             .map(|c| (c.id.clone(), c.name.clone()))
@@ -165,86 +499,260 @@ impl ToolExecutor {
             let exec = Self {
                 ctx: self.ctx.clone(),
             };
+            let seq = base_seq + idx as u64;
+            let task_cancel = cancel_rx.clone();
             set.spawn(async move {
-                let res = exec.execute_one(call).await;
+                let res = exec.execute_one_cancellable(call, seq, task_cancel).await;
                 (idx, res)
             });
         }
 
-        let mut slots: Vec<Option<ToolResult>> = vec![None; total];
-        while let Some(joined) = set.join_next().await {
-            if let Ok((idx, res)) = joined {
-                if idx < slots.len() {
-                    slots[idx] = Some(res);
+        let mut slots: Vec<Option<OneOutcome>> = (0..total).map(|_| None).collect();
+        let mut cancel_seen = is_cancelled(&cancel_rx);
+        if !cancel_seen {
+            loop {
+                enum ParallelWait {
+                    Joined(Option<Result<(usize, OneOutcome), tokio::task::JoinError>>),
+                    Cancelled,
+                }
+                let waited = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => ParallelWait::Cancelled,
+                    joined = set.join_next() => ParallelWait::Joined(joined),
+                };
+                match waited {
+                    ParallelWait::Cancelled => {
+                        cancel_seen = true;
+                        break;
+                    }
+                    ParallelWait::Joined(None) => break,
+                    ParallelWait::Joined(Some(Ok((idx, out)))) => {
+                        if idx < slots.len() {
+                            slots[idx] = Some(out);
+                        }
+                    }
+                    ParallelWait::Joined(Some(Err(_))) => {}
                 }
             }
         }
 
-        slots
+        let mut timed_out_parallel = false;
+        if !set.is_empty() {
+            let drain = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(joined) = set.join_next().await {
+                    if let Ok((idx, out)) = joined {
+                        if idx < slots.len() {
+                            slots[idx] = Some(out);
+                        }
+                    }
+                }
+            })
+            .await;
+            if drain.is_err() {
+                timed_out_parallel = true;
+                set.abort_all();
+                while let Some(joined) = set.join_next().await {
+                    if let Ok((idx, out)) = joined {
+                        if idx < slots.len() {
+                            slots[idx] = Some(out);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut cancelled = cancel_seen || timed_out_parallel;
+        let mut termination_confirmed = !timed_out_parallel;
+        let mut termination_scope = CancelScope::NoSubprocess;
+        let mut unconfirmed_reasons = Vec::new();
+        if timed_out_parallel {
+            termination_scope = CancelScope::DirectChildAndPinnedPgid;
+            unconfirmed_reasons.push("parallel tool task did not exit within cancellation deadline".into());
+        }
+
+        let results = slots
             .into_iter()
             .enumerate()
-            .map(|(idx, slot)| {
-                slot.unwrap_or_else(|| ToolResult {
+            .map(|(idx, slot)| match slot {
+                Some(one) => {
+                    cancelled |= one.cancelled;
+                    termination_confirmed &= one.termination_confirmed;
+                    termination_scope =
+                        merge_cancel_scope(termination_scope, one.termination_scope);
+                    if let Some(r) = one.unconfirmed_reason {
+                        unconfirmed_reasons.push(r);
+                    }
+                    one.result
+                }
+                None => ToolResult {
                     tool_call_id: meta[idx].0.clone(),
                     name: meta[idx].1.clone(),
-                    output: "tool execution task aborted".into(),
+                    output: if timed_out_parallel {
+                        "tool cancellation unconfirmed: task did not exit within deadline".into()
+                    } else {
+                        "tool execution task aborted".into()
+                    },
                     is_error: true,
-                })
+                },
             })
-            .collect()
+            .collect();
+
+        BatchOutcome {
+            results,
+            cancelled,
+            termination_confirmed,
+            full_tree_verified: termination_confirmed && termination_scope.full_tree_verified(),
+            termination_scope,
+            unconfirmed_reasons,
+        }
     }
 
-    async fn dispatch_raw(&self, call: &ToolCall) -> ToolResult {
+    async fn dispatch_cancellable(
+        &self,
+        call: &ToolCall,
+        cancel_rx: Option<watch::Receiver<bool>>,
+    ) -> OneOutcome {
         match call.name.as_str() {
-            "sh" => self.exec_sh(call).await,
-            "patch" => self.exec_patch(call),
-            "ctx" => self.exec_ctx(call),
-            other => ToolResult {
-                tool_call_id: call.id.clone(),
-                name: call.name.clone(),
-                output: format!("unknown tool: {other}"),
-                is_error: true,
+            "sh" => self.exec_sh_cancellable(call, cancel_rx).await,
+            "patch" => OneOutcome {
+                result: self.exec_patch(call),
+                cancelled: false,
+                termination_confirmed: true,
+                termination_scope: CancelScope::NoSubprocess,
+                unconfirmed_reason: None,
+            },
+            "ctx" => OneOutcome {
+                result: self.exec_ctx(call),
+                cancelled: false,
+                termination_confirmed: true,
+                termination_scope: CancelScope::NoSubprocess,
+                unconfirmed_reason: None,
+            },
+            other => OneOutcome {
+                result: ToolResult {
+                    tool_call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    output: format!("unknown tool: {other}"),
+                    is_error: true,
+                },
+                cancelled: false,
+                termination_confirmed: true,
+                termination_scope: CancelScope::NoSubprocess,
+                unconfirmed_reason: None,
             },
         }
     }
 
-    async fn exec_sh(&self, call: &ToolCall) -> ToolResult {
+    async fn exec_sh_cancellable(
+        &self,
+        call: &ToolCall,
+        cancel_rx: Option<watch::Receiver<bool>>,
+    ) -> OneOutcome {
         let cmd = match call.arguments.get("cmd").and_then(Value::as_str) {
             Some(c) if !c.trim().is_empty() => c,
             _ => {
-                return ToolResult {
-                    tool_call_id: call.id.clone(),
-                    name: call.name.clone(),
-                    output: "missing required string field: cmd".into(),
-                    is_error: true,
+                return OneOutcome {
+                    result: ToolResult {
+                        tool_call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        output: "missing required string field: cmd".into(),
+                        is_error: true,
+                    },
+                    cancelled: false,
+                    termination_confirmed: true,
+                    termination_scope: CancelScope::NoSubprocess,
+                    unconfirmed_reason: None,
                 };
             }
         };
-        let timeout_s = call
-            .arguments
-            .get("timeout_s")
-            .and_then(Value::as_u64)
-            .unwrap_or(60)
-            .clamp(1, 3600);
+        let effective_cancel = cancel_rx.or_else(|| self.ctx.cancel_rx.lock().unwrap().clone());
+        let timeout_s = match parse_optional_u64_arg(
+            call.arguments.get("timeout_s"),
+            "timeout_s",
+            self.ctx.default_shell_timeout(),
+        ) {
+            Ok(v) => v,
+            Err(msg) => {
+                return OneOutcome {
+                    result: ToolResult {
+                        tool_call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        output: msg,
+                        is_error: true,
+                    },
+                    cancelled: false,
+                    termination_confirmed: true,
+                    termination_scope: CancelScope::NoSubprocess,
+                    unconfirmed_reason: None,
+                };
+            }
+        };
 
-        match run_shell(cmd, &self.ctx.gate, timeout_s, self.ctx.sandbox, &self.ctx.blobs).await {
+        match run_shell_supervised_options(
+            cmd,
+            &self.ctx.gate,
+            timeout_s,
+            self.ctx.sandbox,
+            &self.ctx.blobs,
+            self.ctx.vault_dir.as_deref(),
+            &self.ctx.supervisor,
+            effective_cancel,
+        )
+        .await
+        {
             Ok(outcome) => {
                 if outcome.exit_code == 0 && (cmd.contains("cargo test") || cmd.contains("cargo check")) {
                     let mut st = self.ctx.task_state.lock().unwrap();
                     st.record_verification(format!("{cmd}: exit=0 ({}ms)", outcome.elapsed_ms));
                 }
-                ToolResult {
-                    tool_call_id: call.id.clone(),
-                    name: call.name.clone(),
-                    output: outcome.output,
-                    is_error: outcome.exit_code != 0,
+                OneOutcome {
+                    result: ToolResult {
+                        tool_call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        output: outcome.output,
+                        is_error: outcome.exit_code != 0,
+                    },
+                    cancelled: false,
+                    termination_confirmed: true,
+                    termination_scope: CancelScope::NoSubprocess,
+                    unconfirmed_reason: None,
                 }
             }
-            Err(e) => ToolResult {
-                tool_call_id: call.id.clone(),
-                name: call.name.clone(),
-                output: format!("sh error: {e}"),
-                is_error: true,
+            Err(ShellError::Cancelled(scope)) => OneOutcome {
+                result: ToolResult {
+                    tool_call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    output: format!("tool execution cancelled ({scope})"),
+                    is_error: true,
+                },
+                cancelled: true,
+                termination_confirmed: true,
+                termination_scope: scope,
+                unconfirmed_reason: None,
+            },
+            Err(ShellError::CancelUnconfirmed(reason)) => OneOutcome {
+                result: ToolResult {
+                    tool_call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    output: format!("tool cancellation unconfirmed: {reason}"),
+                    is_error: true,
+                },
+                cancelled: true,
+                termination_confirmed: false,
+                termination_scope: CancelScope::DirectChildAndPinnedPgid,
+                unconfirmed_reason: Some(reason),
+            },
+            Err(e) => OneOutcome {
+                result: ToolResult {
+                    tool_call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    output: format!("sh error: {e}"),
+                    is_error: true,
+                },
+                cancelled: false,
+                termination_confirmed: true,
+                termination_scope: CancelScope::NoSubprocess,
+                unconfirmed_reason: None,
             },
         }
     }
@@ -353,16 +861,26 @@ impl ToolExecutor {
                     },
                 }
             }
-            CtxOp::InspectBlob {
-                blob,
-                start_line,
-                max_lines,
-            } => {
-                let clamped = max_lines.unwrap_or(120).clamp(1, 400);
+            CtxOp::InspectBlob { blob, start_line } => {
+                let limit = match parse_optional_usize_arg(
+                    call.arguments.get("max_lines"),
+                    "max_lines",
+                    Some(120),
+                ) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return ToolResult {
+                            tool_call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            output: msg,
+                            is_error: true,
+                        };
+                    }
+                };
                 match self
                     .ctx
                     .blobs
-                    .read_slice(&blob, start_line.unwrap_or(1), clamped)
+                    .read_slice_unbounded(&blob, start_line.unwrap_or(1), limit)
                 {
                     Ok(text) => ToolResult {
                         tool_call_id: call.id.clone(),
@@ -396,7 +914,21 @@ fn is_receipt_eligible_call(call: &ToolCall) -> bool {
     match call.name.as_str() {
         "ctx" => false,
         "patch" => call.arguments.get("op").and_then(Value::as_str) != Some("read"),
+        "sh" => call
+            .arguments
+            .get("cmd")
+            .and_then(Value::as_str)
+            .map(is_mutating_shell_cmd)
+            .unwrap_or(true),
         _ => true,
+    }
+}
+
+fn requires_approval(call: &ToolCall) -> bool {
+    match call.name.as_str() {
+        "sh" => true,
+        "patch" => call.arguments.get("op").and_then(Value::as_str) != Some("read"),
+        _ => false,
     }
 }
 
@@ -446,4 +978,50 @@ fn can_parallelize(gate: &PolicyGate, calls: &[ToolCall]) -> bool {
         return false;
     }
     true
+}
+
+fn parse_optional_u64_arg(
+    raw: Option<&Value>,
+    field: &str,
+    default: Option<u64>,
+) -> Result<Option<u64>, String> {
+    let Some(val) = raw else {
+        return Ok(default);
+    };
+    let err = || {
+        format!("invalid {field}: expected positive integer, 0, null, or \"unlimited\"")
+    };
+    match val {
+        Value::Null => Ok(None),
+        Value::Number(n) => {
+            let Some(u) = n.as_u64() else {
+                return Err(err());
+            };
+            Ok(if u == 0 { None } else { Some(u) })
+        }
+        Value::String(s) => {
+            let norm = s.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "0" | "unlimited" | "none" | "inf" | "infinity" => Ok(None),
+                _ => match s.trim().parse::<u64>() {
+                    Ok(v) if v > 0 => Ok(Some(v)),
+                    _ => Err(err()),
+                },
+            }
+        }
+        _ => Err(err()),
+    }
+}
+
+fn parse_optional_usize_arg(
+    raw: Option<&Value>,
+    field: &str,
+    default: Option<usize>,
+) -> Result<Option<usize>, String> {
+    match parse_optional_u64_arg(raw, field, default.map(|d| d as u64))? {
+        None => Ok(None),
+        Some(v) => usize::try_from(v)
+            .map(Some)
+            .map_err(|_| format!("invalid {field}: value exceeds usize::MAX")),
+    }
 }

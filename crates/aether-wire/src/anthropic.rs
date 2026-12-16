@@ -5,10 +5,26 @@ use aether_core::{ContentBlock, Role, ToolCall, Usage};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+pub const ANTHROPIC_REQUIRED_DEFAULT_MAX_TOKENS: u32 = 16_384;
+
+pub fn anthropic_default_max_tokens(model: &str) -> u32 {
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("claude-3-5") || lower.contains("claude-3.5") {
+        8_192
+    } else if lower.contains("claude-3-haiku")
+        || lower.contains("claude-3-opus")
+        || lower.contains("claude-3-sonnet")
+    {
+        4_096
+    } else {
+        ANTHROPIC_REQUIRED_DEFAULT_MAX_TOKENS
+    }
+}
+
 pub fn build_body(req: &CompletionRequest) -> Value {
-    let mut messages = Vec::new();
+    let mut messages: Vec<Value> = Vec::new();
     for (idx, m) in req.messages.iter().enumerate() {
-        let is_bp = req.cache_breakpoint_index == Some(idx);
+        let is_bp = req.cache_anchor_index == Some(idx) || req.cache_breakpoint_index == Some(idx);
         let role = match m.role {
             Role::User | Role::Tool => "user",
             Role::Assistant => "assistant",
@@ -41,17 +57,47 @@ pub fn build_body(req: &CompletionRequest) -> Value {
             };
             content_blocks.push(obj);
         }
+        if content_blocks.is_empty() {
+            continue;
+        }
         if is_bp {
             if let Some(last) = content_blocks.last_mut() {
                 last["cache_control"] = json!({ "type": "ephemeral" });
             }
         }
-        if !content_blocks.is_empty() {
+        let merged = if let Some(prev) = messages.last_mut() {
+            if prev.get("role").and_then(Value::as_str) == Some(role) {
+                if let Some(prev_arr) = prev.get_mut("content").and_then(Value::as_array_mut) {
+                    prev_arr.extend(content_blocks.clone());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !merged {
             messages.push(json!({
                 "role": role,
                 "content": content_blocks
             }));
         }
+    }
+    if messages
+        .first()
+        .and_then(|m| m.get("role").and_then(Value::as_str))
+        == Some("assistant")
+    {
+        messages.insert(
+            0,
+            json!({
+                "role": "user",
+                "content": [{ "type": "text", "text": "[continue]" }]
+            }),
+        );
     }
 
     let mut tools: Vec<Value> = req
@@ -71,7 +117,7 @@ pub fn build_body(req: &CompletionRequest) -> Value {
 
     let mut body = json!({
         "model": req.model,
-        "max_tokens": req.max_tokens,
+        "max_tokens": req.max_tokens.unwrap_or_else(|| anthropic_default_max_tokens(&req.model)),
         "stream": true,
         "system": [{
             "type": "text",

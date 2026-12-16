@@ -90,6 +90,10 @@ impl AccountPool {
         self.specs.get(provider)
     }
 
+    pub fn specs(&self) -> &HashMap<String, ProviderAuthSpec> {
+        &self.specs
+    }
+
     pub fn add_or_update(&self, record: AccountRecord) -> Result<(), AuthError> {
         self.vault.upsert_account(record.clone())?;
         let mut guard = self.entries.write().unwrap();
@@ -258,13 +262,7 @@ impl AccountPool {
             }
         };
 
-        Ok(AcquiredAuth {
-            account_id: record.id,
-            provider: record.provider,
-            header_name: spec.header_name,
-            header_value: format!("{}{}", spec.header_prefix, token_str),
-            token: token_str,
-        })
+        Ok(build_acquired_auth(spec, record, token_str))
     }
 
     pub async fn force_refresh(
@@ -337,13 +335,7 @@ impl AccountPool {
         }
         let _ = self.vault.upsert_account(record.clone());
 
-        Ok(AcquiredAuth {
-            account_id: record.id,
-            provider: record.provider,
-            header_name: spec.header_name,
-            header_value: format!("{}{}", spec.header_prefix, token_str),
-            token: token_str,
-        })
+        Ok(build_acquired_auth(spec, record, token_str))
     }
 
     async fn exec_external_cmd(&self, record: &mut AccountRecord) -> Result<String, AuthError> {
@@ -413,6 +405,30 @@ impl AccountPool {
         let chosen = healthy[*idx % healthy.len()];
         *idx = idx.wrapping_add(1);
         Ok((chosen.record.id.clone(), chosen.refresh_lock.clone()))
+    }
+}
+
+fn build_acquired_auth(
+    spec: ProviderAuthSpec,
+    record: AccountRecord,
+    token_str: String,
+) -> AcquiredAuth {
+    let is_google_api_key =
+        spec.wire == crate::config::WireKind::GoogleGenAi && record.method == AuthMethod::ApiKey;
+    let (header_name, header_value) = if is_google_api_key {
+        ("x-goog-api-key".to_string(), token_str.clone())
+    } else {
+        (
+            spec.header_name,
+            format!("{}{}", spec.header_prefix, token_str),
+        )
+    };
+    AcquiredAuth {
+        account_id: record.id,
+        provider: record.provider,
+        header_name,
+        header_value,
+        token: token_str,
     }
 }
 

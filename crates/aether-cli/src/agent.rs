@@ -1,30 +1,71 @@
 use aether_core::{
-    builtin_tools, AttemptIdentity, ContentBlock, ContextAssembler, Message, Meter, ModelPricing,
-    ToolCall, ToolResult, Usage,
+    auto_compact_conversation, build_prepared_compaction, builtin_tools, AttemptIdentity,
+    CompactionPolicy, ContentBlock, ContextAssembler, Message, Meter, ModelPricing,
+    PreparedCompaction, ToolCall, ToolResult, Usage, SYSTEM_PROMPT,
 };
-use aether_exec::{ExecContext, ToolExecutor};
-use aether_wire::{CompletionRequest, StreamEvent, WireClient};
+use aether_exec::{CancelScope, ExecContext, ToolExecutor};
+use aether_wire::{CompletionRequest, StreamEvent, WireClient, WireError};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
+
+pub const TURN_CANCELLED_ERR: &str = "turn cancelled";
+pub const TURN_CANCEL_UNCONFIRMED_PREFIX: &str = "turn cancellation unconfirmed: ";
 
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
     TextDelta(String),
-    ToolStart { name: String, id: String },
-    ToolEnd { name: String, id: String, is_error: bool, output: String },
+    ToolStart {
+        name: String,
+        id: String,
+        arguments: serde_json::Value,
+    },
+    ToolEnd {
+        name: String,
+        id: String,
+        is_error: bool,
+        output: String,
+    },
     MeterLine(String),
-    TurnDone { final_text: String, turns: u64, meter_line: String },
+    Usage {
+        model: String,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        context_tokens: u64,
+        cost_usd: f64,
+    },
+    TurnDone {
+        final_text: String,
+        turns: u64,
+        meter_line: String,
+    },
+    Steered {
+        text: String,
+        count: usize,
+    },
+    ContextCompacted {
+        before_tokens: usize,
+        after_tokens: usize,
+        compacted_count: usize,
+    },
     Error(String),
 }
 
 pub struct AgentConfig {
     pub provider: String,
     pub model: String,
-    pub max_turns: u64,
-    pub max_tokens: u32,
+    pub max_turns: Option<u64>,
+    pub max_tokens: Option<u32>,
     pub reasoning_effort: Option<String>,
     pub service_tier: Option<String>,
+    pub stream_idle_timeout_s: Option<Option<u64>>,
+    pub system_prompt: Option<String>,
+    pub turn_id: Option<String>,
+    pub compaction_threshold_tokens: Option<usize>,
+    pub compaction: CompactionPolicy,
 }
 
 pub struct AgentLoop {
@@ -32,8 +73,12 @@ pub struct AgentLoop {
     executor: Arc<ToolExecutor>,
     assembler: ContextAssembler,
     meter: Meter,
+    last_turn_usage: Usage,
+    last_cancel_scope: CancelScope,
     identity: AttemptIdentity,
     task_state_path: Option<PathBuf>,
+    bg_compaction: Option<tokio::task::JoinHandle<PreparedCompaction>>,
+    last_compaction_step: u64,
 }
 
 impl AgentLoop {
@@ -48,8 +93,12 @@ impl AgentLoop {
             executor: Arc::new(ToolExecutor::new(exec_ctx)),
             assembler: ContextAssembler::new(),
             meter: Meter::new(ModelPricing::default()),
+            last_turn_usage: Usage::default(),
+            last_cancel_scope: CancelScope::NoSubprocess,
             identity,
             task_state_path,
+            bg_compaction: None,
+            last_compaction_step: 0,
         }
     }
 
@@ -61,6 +110,15 @@ impl AgentLoop {
         &self.meter
     }
 
+    pub fn last_turn_usage(&self) -> Usage {
+        self.last_turn_usage
+    }
+
+    pub fn last_cancel_scope(&self) -> CancelScope {
+        self.last_cancel_scope
+    }
+
+    #[cfg(test)]
     pub async fn run_turn(
         &mut self,
         cfg: &AgentConfig,
@@ -78,6 +136,58 @@ impl AgentLoop {
         media: Vec<(String, String)>,
         events_tx: Option<mpsc::Sender<AgentEvent>>,
     ) -> Result<String, String> {
+        self.run_turn_cancellable(cfg, user_prompt, media, events_tx, None)
+            .await
+    }
+
+    pub async fn run_turn_cancellable(
+        &mut self,
+        cfg: &AgentConfig,
+        user_prompt: &str,
+        media: Vec<(String, String)>,
+        events_tx: Option<mpsc::Sender<AgentEvent>>,
+        cancel_rx: Option<watch::Receiver<bool>>,
+    ) -> Result<String, String> {
+        self.run_turn_cancellable_with_steer(
+            cfg,
+            user_prompt,
+            media,
+            events_tx,
+            cancel_rx,
+            None,
+        )
+        .await
+    }
+
+    pub async fn run_turn_cancellable_with_steer(
+        &mut self,
+        cfg: &AgentConfig,
+        user_prompt: &str,
+        media: Vec<(String, String)>,
+        events_tx: Option<mpsc::Sender<AgentEvent>>,
+        mut cancel_rx: Option<watch::Receiver<bool>>,
+        mut steer_rx: Option<mpsc::Receiver<String>>,
+    ) -> Result<String, String> {
+        if is_cancelled(&cancel_rx) {
+            return Err(TURN_CANCELLED_ERR.to_string());
+        }
+
+        let base_turn_id = cfg
+            .turn_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                let nodes = self.executor.context().tree.lock().unwrap().node_count();
+                let short = Uuid::new_v4().simple().to_string();
+                format!("t{nodes}-{}", &short[..8])
+            });
+        self.identity =
+            AttemptIdentity::new(&self.identity.task_id, &self.identity.run_id, base_turn_id);
+        self.last_turn_usage = Usage::default();
+        self.last_cancel_scope = CancelScope::NoSubprocess;
+
         {
             let ctx = self.executor.context();
             let mut tree = ctx.tree.lock().unwrap();
@@ -92,46 +202,217 @@ impl AgentLoop {
             st.latest_instruction = user_prompt.to_string();
         }
 
+        let _cancel_guard = CancelGuard::install(self.executor.context(), cancel_rx.clone());
+        let stream_idle_override = cfg
+            .stream_idle_timeout_s
+            .map(|opt| opt.map(|s| std::time::Duration::from_secs(s.max(1))));
+        let effective_system = match cfg.system_prompt.as_deref().map(str::trim) {
+            Some(extra) if !extra.is_empty() => format!("{SYSTEM_PROMPT}\n\n{extra}"),
+            _ => SYSTEM_PROMPT.to_string(),
+        };
         let tools = builtin_tools();
+        let effective_max_turns = cfg.max_turns.filter(|&n| n > 0);
+        let mut step = 1u64;
 
-        for step in 1..=cfg.max_turns {
+        loop {
+            if let Some(limit) = effective_max_turns {
+                if step > limit {
+                    self.record_cancelled_note(Some("[turn terminated: exceeded max_turns]"));
+                    return Err(format!("exceeded max_turns ({limit})"));
+                }
+            }
+            if is_cancelled(&cancel_rx) {
+                self.record_cancelled_note(None);
+                return Err(TURN_CANCELLED_ERR.to_string());
+            }
+
             let turn_id = format!("{}:s{step}", self.identity.turn_id);
             self.executor
                 .context()
                 .set_turn_attempt(&turn_id, &self.identity.attempt_id);
 
-            let assembled = {
+            let compacted = if let Some(threshold) = cfg.compaction_threshold_tokens.filter(|&t| t > 0)
+            {
+                let ctx = self.executor.context();
+                let st_snapshot = ctx.task_state.lock().unwrap().clone();
+                let mut tree = ctx.tree.lock().unwrap();
+                auto_compact_conversation(
+                    &mut tree,
+                    &effective_system,
+                    Some(&st_snapshot),
+                    threshold,
+                    4,
+                )
+                .map_err(|e| e.to_string())?
+            } else {
+                None
+            };
+            if let Some(c) = compacted {
+                self.last_compaction_step = step;
+                if let Some(tx) = &events_tx {
+                    let _ = tx
+                        .send(AgentEvent::ContextCompacted {
+                            before_tokens: c.before_tokens,
+                            after_tokens: c.after_tokens,
+                            compacted_count: c.compacted_count,
+                        })
+                        .await;
+                }
+            }
+
+            let mut assembled = {
                 let ctx = self.executor.context();
                 let tree = ctx.tree.lock().unwrap();
-                self.assembler.assemble(&tree)
+                self.assembler
+                    .assemble_with_system(&tree, &effective_system)
             };
 
+            if cfg.compaction.high_water_tokens > 0
+                && step.saturating_sub(self.last_compaction_step)
+                    >= cfg.compaction.min_turns_between_compactions
+            {
+                let before_tokens = assembled.estimated_tokens;
+                if self.bg_compaction.as_ref().is_some_and(|h| h.is_finished())
+                    && before_tokens >= cfg.compaction.pre_compact_tokens
+                {
+                    if let Some(handle) = self.bg_compaction.take() {
+                        if let Ok(prepared) = handle.await {
+                            if let Some(next_ctx) = self
+                                .try_commit_prepared(
+                                    prepared,
+                                    before_tokens,
+                                    &effective_system,
+                                    &events_tx,
+                                )
+                                .await
+                            {
+                                assembled = next_ctx;
+                                self.last_compaction_step = step;
+                            }
+                        }
+                    }
+                } else if self.bg_compaction.is_none()
+                    && before_tokens >= cfg.compaction.pre_compact_tokens
+                    && before_tokens < cfg.compaction.high_water_tokens
+                    && assembled.messages.len() > cfg.compaction.keep_recent_messages + 2
+                {
+                    let ctx = self.executor.context();
+                    let ts = ctx.task_state.lock().unwrap().clone();
+                    let snap = ctx
+                        .tree
+                        .lock()
+                        .unwrap()
+                        .prepare_compaction_snapshot(cfg.compaction.keep_recent_messages, &ts);
+                    if let Some(snapshot) = snap {
+                        self.bg_compaction = Some(tokio::task::spawn_blocking(move || {
+                            build_prepared_compaction(snapshot)
+                        }));
+                    }
+                } else if before_tokens >= cfg.compaction.high_water_tokens
+                    && assembled.messages.len() > cfg.compaction.keep_recent_messages + 2
+                {
+                    let mut committed = false;
+                    if let Some(handle) = self.bg_compaction.take() {
+                        if let Ok(prepared) = handle.await {
+                            if let Some(next_ctx) = self
+                                .try_commit_prepared(
+                                    prepared,
+                                    before_tokens,
+                                    &effective_system,
+                                    &events_tx,
+                                )
+                                .await
+                            {
+                                assembled = next_ctx;
+                                self.last_compaction_step = step;
+                                committed = true;
+                            }
+                        }
+                    }
+                    if !committed {
+                        if let Some(next_ctx) = self
+                            .run_sync_compaction(
+                                cfg.compaction.keep_recent_messages,
+                                before_tokens,
+                                &effective_system,
+                                &events_tx,
+                            )
+                            .await
+                        {
+                            assembled = next_ctx;
+                            self.last_compaction_step = step;
+                        }
+                    }
+                }
+            }
+
+            let mut emergency_compacted = false;
             let mut turn_text = String::new();
             let mut tool_calls: Vec<ToolCall> = Vec::new();
             let mut turn_usage = Usage::default();
             let mut stream_err: Option<String> = None;
 
             for stream_try in 0..3u64 {
+                if is_cancelled(&cancel_rx) {
+                    self.record_cancelled_note(None);
+                    return Err(TURN_CANCELLED_ERR.to_string());
+                }
+
                 turn_text.clear();
                 tool_calls.clear();
                 turn_usage = Usage::default();
                 stream_err = None;
+                let mut non_retryable = false;
 
                 let req = CompletionRequest {
                     model: cfg.model.clone(),
                     system_prompt: assembled.system_prompt.clone(),
                     messages: assembled.messages.clone(),
                     tools: tools.clone(),
+                    cache_anchor_index: assembled.cache_anchor_index,
                     cache_breakpoint_index: assembled.cache_breakpoint_index,
                     max_tokens: cfg.max_tokens,
                     reasoning_effort: cfg.reasoning_effort.clone(),
-                    prompt_cache_key: Some(format!("aether:{}", self.identity.task_id)),
+                    prompt_cache_key: Some(format!(
+                        "aether:{}:e{}",
+                        self.identity.task_id, assembled.compact_epoch
+                    )),
                     service_tier: cfg.service_tier.clone(),
                 };
 
-                let mut rx = match self.wire.stream_completion(&cfg.provider, req).await {
+                let stream_res = self
+                    .wire
+                    .stream_completion_with_options(
+                        &cfg.provider,
+                        req,
+                        stream_idle_override,
+                        cancel_rx.clone(),
+                    )
+                    .await;
+
+                let mut rx = match stream_res {
                     Ok(rx) => rx,
                     Err(e) => {
+                        if e.is_context_overflow() && !emergency_compacted {
+                            emergency_compacted = true;
+                            if let Some(next_ctx) = self
+                                .run_sync_compaction(
+                                    cfg.compaction.keep_recent_messages.max(2),
+                                    assembled.estimated_tokens,
+                                    &effective_system,
+                                    &events_tx,
+                                )
+                                .await
+                            {
+                                assembled = next_ctx;
+                                self.last_compaction_step = step;
+                                continue;
+                            }
+                        }
+                        if matches!(e, WireError::Cancelled) {
+                            self.record_cancelled_note(None);
+                            return Err(TURN_CANCELLED_ERR.to_string());
+                        }
                         let msg = e.to_string();
                         self.identity = self.identity.next_attempt();
                         self.executor
@@ -142,7 +423,9 @@ impl AgentLoop {
                     }
                 };
 
-                while let Some(ev_res) = rx.recv().await {
+                loop {
+                    let ev_opt = rx.recv().await;
+                    let Some(ev_res) = ev_opt else { break };
                     match ev_res {
                         Ok(StreamEvent::TextDelta(d)) => {
                             turn_text.push_str(&d);
@@ -157,7 +440,21 @@ impl AgentLoop {
                             turn_usage = u;
                         }
                         Ok(StreamEvent::Done) => break,
+                        Err(WireError::Cancelled) => {
+                            self.record_cancelled_note(None);
+                            return Err(TURN_CANCELLED_ERR.to_string());
+                        }
+                        Err(e @ WireError::StreamIdleTimeout(_)) => {
+                            non_retryable = true;
+                            stream_err = Some(e.to_string());
+                            break;
+                        }
                         Err(e) => {
+                            if let WireError::ApiStatus { status, .. } = &e {
+                                if (400..500).contains(status) && *status != 408 && *status != 429 {
+                                    non_retryable = true;
+                                }
+                            }
                             stream_err = Some(e.to_string());
                             break;
                         }
@@ -165,15 +462,25 @@ impl AgentLoop {
                 }
 
                 if let Some(ref _msg) = stream_err {
-                    if tool_calls.is_empty() && turn_text.is_empty() && stream_try < 2 {
+                    if !non_retryable
+                        && !is_cancelled(&cancel_rx)
+                        && tool_calls.is_empty()
+                        && turn_text.is_empty()
+                        && stream_try < 2
+                    {
                         self.identity = self.identity.next_attempt();
                         self.executor
                             .context()
                             .set_turn_attempt(&turn_id, &self.identity.attempt_id);
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            750 * (stream_try + 1),
-                        ))
-                        .await;
+                        tokio::select! {
+                            _ = wait_cancelled(&mut cancel_rx) => {
+                                self.record_cancelled_note(None);
+                                return Err(TURN_CANCELLED_ERR.to_string());
+                            }
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(
+                                750 * (stream_try + 1),
+                            )) => {}
+                        }
                         continue;
                     }
                 }
@@ -181,16 +488,30 @@ impl AgentLoop {
             }
 
             if let Some(msg) = stream_err {
+                self.record_cancelled_note(Some(&format!("[turn error: {msg}]")));
                 if let Some(tx) = &events_tx {
                     let _ = tx.send(AgentEvent::Error(msg.clone())).await;
                 }
                 return Err(msg);
             }
 
-            self.meter.record_turn(assembled.estimated_tokens as u64, turn_usage);
+            self.meter
+                .record_turn(assembled.estimated_tokens as u64, turn_usage);
+            self.last_turn_usage.add_assign(turn_usage);
             let meter_line = self.meter.format_line();
             if let Some(tx) = &events_tx {
                 let _ = tx.send(AgentEvent::MeterLine(meter_line.clone())).await;
+                let _ = tx
+                    .send(AgentEvent::Usage {
+                        model: cfg.model.clone(),
+                        input_tokens: turn_usage.input_tokens,
+                        output_tokens: turn_usage.output_tokens,
+                        cache_read_tokens: turn_usage.cache_read_tokens,
+                        cache_write_tokens: turn_usage.cache_write_tokens,
+                        context_tokens: assembled.estimated_tokens as u64,
+                        cost_usd: self.meter.estimated_cost_usd(),
+                    })
+                    .await;
             }
 
             let mut assistant_blocks = Vec::new();
@@ -208,6 +529,33 @@ impl AgentLoop {
                     let mut tree = self.executor.context().tree.lock().unwrap();
                     tree.append_message(Message::assistant_blocks(assistant_blocks))
                         .map_err(|e| e.to_string())?;
+                }
+                if !is_cancelled(&cancel_rx)
+                    && effective_max_turns.is_none_or(|limit| step < limit)
+                {
+                    if let Some((steer_text, count)) = drain_queued_steers(&mut steer_rx) {
+                        {
+                            let ctx = self.executor.context();
+                            let mut tree = ctx.tree.lock().unwrap();
+                            tree.append_message(Message::user_text(format!(
+                                "[user steer]\n{steer_text}"
+                            )))
+                            .map_err(|e| e.to_string())?;
+                            let mut st = ctx.task_state.lock().unwrap();
+                            st.latest_instruction = steer_text.clone();
+                        }
+                        self.persist_task_state();
+                        if let Some(tx) = &events_tx {
+                            let _ = tx
+                                .send(AgentEvent::Steered {
+                                    text: steer_text,
+                                    count,
+                                })
+                                .await;
+                        }
+                        step += 1;
+                        continue;
+                    }
                 }
                 self.persist_task_state();
                 if let Some(tx) = &events_tx {
@@ -228,15 +576,19 @@ impl AgentLoop {
                         .send(AgentEvent::ToolStart {
                             name: tc.name.clone(),
                             id: tc.id.clone(),
+                            arguments: tc.arguments.clone(),
                         })
                         .await;
                 }
             }
 
-            let results = self.executor.execute_batch(tool_calls.clone()).await;
+            let batch = self
+                .executor
+                .execute_batch_cancellable(tool_calls.clone(), cancel_rx.clone())
+                .await;
 
             if let Some(tx) = &events_tx {
-                for r in &results {
+                for r in &batch.results {
                     let _ = tx
                         .send(AgentEvent::ToolEnd {
                             name: r.name.clone(),
@@ -250,7 +602,7 @@ impl AgentLoop {
 
             let mut normalized_results: Vec<ToolResult> = Vec::with_capacity(tool_calls.len());
             for (idx, tc) in tool_calls.iter().enumerate() {
-                if let Some(res) = results.get(idx) {
+                if let Some(res) = batch.results.get(idx) {
                     normalized_results.push(res.clone());
                 } else {
                     normalized_results.push(ToolResult {
@@ -270,15 +622,163 @@ impl AgentLoop {
                     .map_err(|e| e.to_string())?;
             }
             self.persist_task_state();
-        }
 
-        Err(format!("exceeded max_turns ({})", cfg.max_turns))
+            if batch.cancelled || is_cancelled(&cancel_rx) {
+                self.last_cancel_scope = batch.termination_scope;
+                if batch.termination_confirmed {
+                    return Err(TURN_CANCELLED_ERR.to_string());
+                }
+                let detail = if batch.unconfirmed_reasons.is_empty() {
+                    "tool termination could not be verified".to_string()
+                } else {
+                    batch.unconfirmed_reasons.join("; ")
+                };
+                let msg = format!("{TURN_CANCEL_UNCONFIRMED_PREFIX}{detail}");
+                if let Some(tx) = &events_tx {
+                    let _ = tx.send(AgentEvent::Error(msg.clone())).await;
+                }
+                return Err(msg);
+            }
+
+            if let Some((steer_text, count)) = drain_queued_steers(&mut steer_rx) {
+                {
+                    let ctx = self.executor.context();
+                    let mut tree = ctx.tree.lock().unwrap();
+                    tree.append_message(Message::user_text(format!("[user steer]\n{steer_text}")))
+                        .map_err(|e| e.to_string())?;
+                    let mut st = ctx.task_state.lock().unwrap();
+                    st.latest_instruction = steer_text.clone();
+                }
+                self.persist_task_state();
+                if let Some(tx) = &events_tx {
+                    let _ = tx
+                        .send(AgentEvent::Steered {
+                            text: steer_text,
+                            count,
+                        })
+                        .await;
+                }
+            }
+            step += 1;
+        }
+    }
+
+    async fn try_commit_prepared(
+        &mut self,
+        prepared: PreparedCompaction,
+        before_tokens: usize,
+        system_prompt: &str,
+        events_tx: &Option<mpsc::Sender<AgentEvent>>,
+    ) -> Option<aether_core::AssembledContext> {
+        let ctx = self.executor.context();
+        let conflict_count = ctx.task_state.lock().unwrap().active_conflicts.len();
+        let report = {
+            let mut tree = ctx.tree.lock().unwrap();
+            tree.commit_prepared_compaction(prepared, conflict_count)
+                .ok()??
+        };
+        let next_ctx = {
+            let tree = ctx.tree.lock().unwrap();
+            self.assembler.assemble_with_system(&tree, system_prompt)
+        };
+        if let Some(tx) = events_tx {
+            let _ = tx
+                .send(AgentEvent::ContextCompacted {
+                    before_tokens,
+                    after_tokens: next_ctx.estimated_tokens,
+                    compacted_count: report.dropped_nodes,
+                })
+                .await;
+        }
+        Some(next_ctx)
+    }
+
+    async fn run_sync_compaction(
+        &mut self,
+        keep_recent: usize,
+        before_tokens: usize,
+        system_prompt: &str,
+        events_tx: &Option<mpsc::Sender<AgentEvent>>,
+    ) -> Option<aether_core::AssembledContext> {
+        let ctx = self.executor.context();
+        let ts = ctx.task_state.lock().unwrap().clone();
+        let snap = ctx
+            .tree
+            .lock()
+            .unwrap()
+            .prepare_compaction_snapshot(keep_recent, &ts)?;
+        let prepared = build_prepared_compaction(snap);
+        self.try_commit_prepared(prepared, before_tokens, system_prompt, events_tx)
+            .await
+    }
+
+    fn record_cancelled_note(&self, note: Option<&str>) {
+        let msg = note.unwrap_or("[turn cancelled before completion]");
+        {
+            let mut tree = self.executor.context().tree.lock().unwrap();
+            let _ = tree.append_message(Message::assistant_text(msg));
+        }
+        self.persist_task_state();
     }
 
     fn persist_task_state(&self) {
         if let Some(path) = &self.task_state_path {
             let st = self.executor.context().task_state.lock().unwrap().clone();
             let _ = st.save_atomic(path);
+        }
+    }
+}
+
+fn drain_queued_steers(steer_rx: &mut Option<mpsc::Receiver<String>>) -> Option<(String, usize)> {
+    let rx = steer_rx.as_mut()?;
+    let mut items = Vec::new();
+    while let Ok(raw) = rx.try_recv() {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            items.push(trimmed.to_string());
+        }
+    }
+    if items.is_empty() {
+        None
+    } else {
+        let count = items.len();
+        Some((items.join("\n"), count))
+    }
+}
+
+fn is_cancelled(cancel_rx: &Option<watch::Receiver<bool>>) -> bool {
+    cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
+}
+
+struct CancelGuard {
+    ctx: Arc<ExecContext>,
+}
+
+impl CancelGuard {
+    fn install(ctx: &Arc<ExecContext>, cancel: Option<watch::Receiver<bool>>) -> Self {
+        ctx.set_cancel_rx(cancel);
+        Self { ctx: ctx.clone() }
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        self.ctx.set_cancel_rx(None);
+    }
+}
+
+async fn wait_cancelled(cancel_rx: &mut Option<watch::Receiver<bool>>) {
+    let Some(rx) = cancel_rx.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+            return;
         }
     }
 }

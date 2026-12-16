@@ -1,8 +1,9 @@
-use crate::types::Message;
+use crate::task_state::TaskState;
+use crate::types::{ContentBlock, Message, Role, ToolResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -41,6 +42,14 @@ pub enum NodeKind {
     Message { message: Message },
     Checkpoint { label: String },
     RewindNote { from_head: NodeId, note: String },
+    CompactionSummary {
+        summary: String,
+        dropped_nodes: usize,
+        compact_epoch: u64,
+        summary_hash: [u8; 32],
+        #[serde(default)]
+        keep_from_node_id: Option<NodeId>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,9 +79,39 @@ pub struct BranchSummary {
     pub last_label: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactionReport {
+    pub compact_epoch: u64,
+    pub dropped_nodes: usize,
+    pub kept_nodes: usize,
+    pub summary_node_id: NodeId,
+    pub evicted_media: usize,
+    pub evicted_in_memory: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompactionSnapshot {
+    pub anchor_head_id: NodeId,
+    pub keep_from_node_id: Option<NodeId>,
+    pub dropped_nodes: usize,
+    pub dropped_messages: Vec<Message>,
+    pub task_state: TaskState,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedCompaction {
+    pub anchor_head_id: NodeId,
+    pub keep_from_node_id: Option<NodeId>,
+    pub dropped_nodes: usize,
+    pub summary: String,
+    pub task_state_rev: u64,
+    pub conflict_count: usize,
+}
+
 pub struct SessionTree {
     id: String,
     path: PathBuf,
+    writer: Option<BufWriter<File>>,
     nodes: HashMap<NodeId, SessionNode>,
     order: Vec<NodeId>,
     children: HashMap<NodeId, Vec<NodeId>>,
@@ -90,6 +129,7 @@ impl SessionTree {
         let mut tree = Self {
             id: session_id.to_string(),
             path: path.clone(),
+            writer: None,
             nodes: HashMap::new(),
             order: Vec::new(),
             children: HashMap::new(),
@@ -121,6 +161,7 @@ impl SessionTree {
                 }
             }
         }
+        tree.evict_before_compaction();
         Ok(tree)
     }
 
@@ -128,6 +169,7 @@ impl SessionTree {
         Self {
             id: session_id.to_string(),
             path: temp_path,
+            writer: None,
             nodes: HashMap::new(),
             order: Vec::new(),
             children: HashMap::new(),
@@ -224,6 +266,383 @@ impl SessionTree {
         let _ = self.persist_entry(&entry);
         self.apply_entry(entry);
         self.compact_epoch
+    }
+
+    pub fn active_compaction_boundary(&self) -> Option<(usize, &SessionNode, Option<&str>)> {
+        let chain = self.active_chain();
+        for (idx, node) in chain.iter().enumerate().rev() {
+            if let NodeKind::CompactionSummary {
+                keep_from_node_id, ..
+            } = &node.payload
+            {
+                return Some((idx, node, keep_from_node_id.as_deref()));
+            }
+        }
+        None
+    }
+
+    pub fn is_ancestor_of_head(&self, target_id: &str) -> bool {
+        let mut cursor = self.head.as_deref();
+        let mut seen = HashSet::new();
+        while let Some(id) = cursor {
+            if id == target_id {
+                return true;
+            }
+            if !seen.insert(id) {
+                break;
+            }
+            cursor = self.nodes.get(id).and_then(|n| n.parent.as_deref());
+        }
+        false
+    }
+
+    pub fn plan_compaction_cut(
+        &self,
+        keep_recent_messages: usize,
+    ) -> Option<(Option<NodeId>, usize, Vec<Message>)> {
+        let chain = self.active_chain();
+        let mut window: Vec<&SessionNode> = Vec::new();
+        let comp_pos = chain
+            .iter()
+            .rposition(|n| matches!(n.payload, NodeKind::CompactionSummary { .. }));
+
+        if let Some(ci) = comp_pos {
+            window.push(chain[ci]);
+            if let NodeKind::CompactionSummary {
+                keep_from_node_id: Some(kid),
+                ..
+            } = &chain[ci].payload
+            {
+                if let Some(k_pos) = chain[..ci].iter().position(|n| n.id == *kid) {
+                    for n in &chain[k_pos..ci] {
+                        if is_emittable_content_node(n) {
+                            window.push(n);
+                        }
+                    }
+                }
+            }
+            for n in &chain[(ci + 1)..] {
+                if is_emittable_content_node(n) {
+                    window.push(n);
+                }
+            }
+        } else {
+            for n in &chain {
+                if is_emittable_content_node(n) {
+                    window.push(n);
+                }
+            }
+        }
+
+        let min_keep = keep_recent_messages.max(1);
+        if window.len() <= min_keep + 1 {
+            return None;
+        }
+        let mut cut = window.len().saturating_sub(min_keep);
+        while cut > 0 {
+            let mut moved = false;
+            if let NodeKind::Message { message } = &window[cut].payload {
+                if message.role == Role::Tool {
+                    cut -= 1;
+                    moved = true;
+                }
+            }
+            if !moved {
+                let mut needed_ids: HashSet<&str> = HashSet::new();
+                for n in &window[cut..] {
+                    if let NodeKind::Message { message } = &n.payload {
+                        for id in message.tool_result_ids() {
+                            needed_ids.insert(id);
+                        }
+                    }
+                }
+                if !needed_ids.is_empty() {
+                    if let Some(earliest) = (0..cut).find(|&idx| {
+                        if let NodeKind::Message { message } = &window[idx].payload {
+                            message
+                                .tool_use_ids()
+                                .iter()
+                                .any(|id| needed_ids.contains(id))
+                        } else {
+                            false
+                        }
+                    }) {
+                        cut = earliest;
+                        moved = true;
+                    }
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+
+        let min_drop = if matches!(window.first().map(|n| &n.payload), Some(NodeKind::CompactionSummary { .. })) {
+            2
+        } else {
+            1
+        };
+        if cut < min_drop {
+            return None;
+        }
+
+        let keep_from = Some(window[cut].id.clone());
+        let mut dropped = Vec::new();
+        for n in &window[..cut] {
+            match &n.payload {
+                NodeKind::Message { message } if !message.blocks.is_empty() => {
+                    dropped.push(message.clone());
+                }
+                NodeKind::CompactionSummary { summary, .. } => {
+                    dropped.push(Message::user_text(summary.clone()));
+                }
+                NodeKind::RewindNote { from_head, note } => {
+                    dropped.push(Message::user_text(format!(
+                        "[rewind from {from_head}: {note}]"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Some((keep_from, cut, dropped))
+    }
+
+    pub fn prepare_compaction_snapshot(
+        &self,
+        keep_recent_messages: usize,
+        task_state: &TaskState,
+    ) -> Option<CompactionSnapshot> {
+        let anchor_head_id = self.head.clone()?;
+        let (keep_from_node_id, dropped_nodes, dropped_messages) =
+            self.plan_compaction_cut(keep_recent_messages)?;
+        Some(CompactionSnapshot {
+            anchor_head_id,
+            keep_from_node_id,
+            dropped_nodes,
+            dropped_messages,
+            task_state: task_state.clone(),
+        })
+    }
+
+    pub fn commit_prepared_compaction(
+        &mut self,
+        prepared: PreparedCompaction,
+        current_conflict_count: usize,
+    ) -> Result<Option<CompactionReport>, SessionError> {
+        if prepared.conflict_count != current_conflict_count {
+            return Ok(None);
+        }
+        if !self.is_ancestor_of_head(&prepared.anchor_head_id) {
+            return Ok(None);
+        }
+        if let Some(kid) = &prepared.keep_from_node_id {
+            if !self.is_ancestor_of_head(kid) {
+                return Ok(None);
+            }
+        }
+        let report = self.apply_compaction_commit(
+            prepared.keep_from_node_id,
+            prepared.dropped_nodes,
+            prepared.summary,
+        )?;
+        Ok(Some(report))
+    }
+
+    pub fn compact_active_chain(
+        &mut self,
+        keep_recent_messages: usize,
+        summary: String,
+    ) -> Result<CompactionReport, SessionError> {
+        let Some((keep_from, dropped_nodes, _)) = self.plan_compaction_cut(keep_recent_messages)
+        else {
+            let epoch = self.compact_epoch;
+            let kept_nodes = self.active_chain().len();
+            return Ok(CompactionReport {
+                compact_epoch: epoch,
+                dropped_nodes: 0,
+                kept_nodes,
+                summary_node_id: self.head.clone().unwrap_or_default(),
+                evicted_media: 0,
+                evicted_in_memory: 0,
+            });
+        };
+        self.apply_compaction_commit(keep_from, dropped_nodes, summary)
+    }
+
+    fn apply_compaction_commit(
+        &mut self,
+        keep_from_node_id: Option<NodeId>,
+        dropped_nodes: usize,
+        summary: String,
+    ) -> Result<CompactionReport, SessionError> {
+        let next_epoch = self.compact_epoch + 1;
+        let summary_hash = *blake3::hash(summary.as_bytes()).as_bytes();
+        let evicted_media = self.evict_stale_media(keep_from_node_id.as_deref());
+        let summary_node_id = self.append_payload(NodeKind::CompactionSummary {
+            summary,
+            dropped_nodes,
+            compact_epoch: next_epoch,
+            summary_hash,
+            keep_from_node_id: keep_from_node_id.clone(),
+        })?;
+        let epoch_entry = JournalEntry::CompactEpoch { epoch: next_epoch };
+        self.persist_entry(&epoch_entry)?;
+        self.apply_entry(epoch_entry);
+
+        let kept_nodes = self.count_kept_nodes(keep_from_node_id.as_deref(), &summary_node_id);
+        let evicted_in_memory = self.evict_before_compaction();
+        Ok(CompactionReport {
+            compact_epoch: next_epoch,
+            dropped_nodes,
+            kept_nodes,
+            summary_node_id,
+            evicted_media,
+            evicted_in_memory,
+        })
+    }
+
+    fn count_kept_nodes(&self, keep_from: Option<&str>, summary_id: &str) -> usize {
+        let chain = self.active_chain();
+        let Some(s_pos) = chain.iter().position(|n| n.id == summary_id) else {
+            return 0;
+        };
+        let start = keep_from
+            .and_then(|kid| chain[..s_pos].iter().position(|n| n.id == kid))
+            .unwrap_or(s_pos);
+        chain[start..s_pos]
+            .iter()
+            .filter(|n| is_emittable_content_node(n))
+            .count()
+    }
+
+    fn evict_stale_media(&mut self, keep_from: Option<&str>) -> usize {
+        let chain_ids: Vec<NodeId> = self.active_chain().iter().map(|n| n.id.clone()).collect();
+        let start = keep_from
+            .and_then(|kid| chain_ids.iter().position(|id| id == kid))
+            .unwrap_or(0);
+        let mut user_positions = Vec::new();
+        for (idx, id) in chain_ids.iter().enumerate().skip(start) {
+            if let Some(node) = self.nodes.get(id) {
+                if let NodeKind::Message { message } = &node.payload {
+                    if message.role == Role::User {
+                        user_positions.push(idx);
+                    }
+                }
+            }
+        }
+        let preserve_from = if user_positions.len() > 2 {
+            user_positions[user_positions.len() - 2]
+        } else {
+            start
+        };
+        let mut evicted = 0usize;
+        for id in &chain_ids[start..preserve_from] {
+            if let Some(node) = self.nodes.get_mut(id) {
+                if let NodeKind::Message { message } = &mut node.payload {
+                    for block in &mut message.blocks {
+                        if let ContentBlock::Media {
+                            mime_type,
+                            data_base64,
+                        } = block
+                        {
+                            let len = data_base64.len();
+                            let replacement = format!("[compacted media: {mime_type} ({len}B)]");
+                            *block = ContentBlock::Text { text: replacement };
+                            evicted += 1;
+                        }
+                    }
+                }
+            }
+        }
+        evicted
+    }
+
+    pub fn evict_before_compaction(&mut self) -> usize {
+        let chain_ids: Vec<NodeId> = self.active_chain().iter().map(|n| n.id.clone()).collect();
+        let Some(comp_idx) = chain_ids.iter().rposition(|id| {
+            self.nodes
+                .get(id)
+                .is_some_and(|n| matches!(n.payload, NodeKind::CompactionSummary { .. }))
+        }) else {
+            return 0;
+        };
+        let keep_idx = match self.nodes.get(&chain_ids[comp_idx]).map(|n| &n.payload) {
+            Some(NodeKind::CompactionSummary {
+                keep_from_node_id: Some(kid),
+                ..
+            }) => chain_ids[..comp_idx]
+                .iter()
+                .position(|id| id == kid)
+                .unwrap_or(comp_idx),
+            _ => comp_idx,
+        };
+        if keep_idx == 0 {
+            return 0;
+        }
+        let mut protected: HashSet<String> = HashSet::new();
+        let mut frontier: Vec<String> = self.labels.values().cloned().collect();
+        for (parent, kids) in &self.children {
+            if kids.len() > 1 {
+                frontier.push(parent.clone());
+            }
+        }
+        while let Some(id) = frontier.pop() {
+            if protected.insert(id.clone()) {
+                if let Some(parent) = self.nodes.get(&id).and_then(|n| n.parent.as_ref()) {
+                    frontier.push(parent.clone());
+                }
+            }
+        }
+        let mut evicted = 0usize;
+        for id in &chain_ids[..keep_idx] {
+            if protected.contains(id.as_str()) {
+                continue;
+            }
+            if let Some(node) = self.nodes.get_mut(id) {
+                if let NodeKind::Message { message } = &mut node.payload {
+                    if !message.blocks.is_empty() {
+                        message.blocks.clear();
+                        message.blocks.shrink_to_fit();
+                        evicted += 1;
+                    }
+                }
+            }
+        }
+        evicted
+    }
+
+    pub fn repair_dangling_tool_uses(&mut self) -> Result<usize, SessionError> {
+        let chain = self.active_chain();
+        let Some(last_msg_node) = chain
+            .iter()
+            .rev()
+            .find(|n| matches!(n.payload, NodeKind::Message { .. }))
+        else {
+            return Ok(0);
+        };
+        let NodeKind::Message { message } = &last_msg_node.payload else {
+            return Ok(0);
+        };
+        if message.role != Role::Assistant {
+            return Ok(0);
+        }
+        let mut dangling = Vec::new();
+        for block in &message.blocks {
+            if let ContentBlock::ToolUse(tc) = block {
+                dangling.push(ToolResult {
+                    tool_call_id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    output: "previous run terminated before tool completion".to_string(),
+                    is_error: true,
+                });
+            }
+        }
+        if dangling.is_empty() {
+            return Ok(0);
+        }
+        let count = dangling.len();
+        self.append_message(Message::tool_results(dangling))?;
+        Ok(count)
     }
 
     pub fn resolve_target(&self, target: &str) -> Result<NodeId, SessionError> {
@@ -351,6 +770,11 @@ impl SessionTree {
                     let fh: String = from_head.chars().take(8).collect();
                     format!("rewind(from={fh}, note={note})")
                 }
+                NodeKind::CompactionSummary {
+                    dropped_nodes,
+                    compact_epoch,
+                    ..
+                } => format!("compaction(epoch={compact_epoch}, dropped={dropped_nodes})"),
             };
             let nid: String = node.id.chars().take(8).collect();
             out.push_str(&format!("{indent}{connector}{nid}{head_mark}{masked_mark} {desc}\n"));
@@ -421,20 +845,26 @@ impl SessionTree {
         }
     }
 
-    fn persist_entry(&self, entry: &JournalEntry) -> Result<(), SessionError> {
+    fn persist_entry(&mut self, entry: &JournalEntry) -> Result<(), SessionError> {
         if self.path.as_os_str().is_empty() {
             return Ok(());
         }
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
+        if self.writer.is_none() {
+            if let Some(parent) = self.path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
+            self.writer = Some(BufWriter::new(file));
         }
         let line = serde_json::to_string(entry)?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        writeln!(file, "{line}")?;
-        file.sync_all()?;
+        if let Some(w) = self.writer.as_mut() {
+            writeln!(w, "{line}")?;
+            w.flush()?;
+            w.get_ref().sync_data()?;
+        }
         Ok(())
     }
 
@@ -442,6 +872,85 @@ impl SessionTree {
         let seq = self.order.len() + 1;
         let short_uuid = Uuid::new_v4().simple().to_string();
         format!("n{seq:04}-{}", &short_uuid[..8])
+    }
+}
+
+pub fn build_prepared_compaction(snapshot: CompactionSnapshot) -> PreparedCompaction {
+    let capsule = snapshot.task_state.render_handoff_capsule(1800);
+    let mut user_notes = Vec::new();
+    let mut tool_counts: HashMap<String, usize> = HashMap::new();
+    let mut errors = Vec::new();
+    for msg in &snapshot.dropped_messages {
+        match msg.role {
+            Role::User => {
+                let t = msg.text_content();
+                let trimmed = t.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with("[COMPACTED_CONTEXT]") {
+                    let short: String = trimmed.chars().take(120).collect();
+                    user_notes.push(short);
+                }
+            }
+            Role::Assistant => {
+                for b in &msg.blocks {
+                    if let ContentBlock::ToolUse(tc) = b {
+                        *tool_counts.entry(tc.name.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+            Role::Tool => {
+                for b in &msg.blocks {
+                    if let ContentBlock::ToolResult(tr) = b {
+                        if tr.is_error {
+                            let short: String = tr.output.chars().take(100).collect();
+                            errors.push(format!("{}: {short}", tr.name));
+                        }
+                    }
+                }
+            }
+            Role::System => {}
+        }
+    }
+
+    let mut summary = String::new();
+    summary.push_str("[COMPACTED_CONTEXT]\n");
+    summary.push_str(&capsule);
+    if !summary.ends_with('\n') {
+        summary.push('\n');
+    }
+    if !user_notes.is_empty() {
+        summary.push_str("earlier_user_requests:\n");
+        for note in user_notes.iter().rev().take(4).collect::<Vec<_>>().into_iter().rev() {
+            summary.push_str(&format!("- {note}\n"));
+        }
+    }
+    if !tool_counts.is_empty() {
+        let mut pairs: Vec<(String, usize)> = tool_counts.into_iter().collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let formatted: Vec<String> = pairs.into_iter().map(|(k, v)| format!("{k}x{v}")).collect();
+        summary.push_str(&format!("compacted_tools: {}\n", formatted.join(", ")));
+    }
+    if !errors.is_empty() {
+        summary.push_str("compacted_errors:\n");
+        for err in errors.iter().rev().take(3).collect::<Vec<_>>().into_iter().rev() {
+            summary.push_str(&format!("- {err}\n"));
+        }
+    }
+
+    PreparedCompaction {
+        anchor_head_id: snapshot.anchor_head_id,
+        keep_from_node_id: snapshot.keep_from_node_id,
+        dropped_nodes: snapshot.dropped_nodes,
+        summary,
+        task_state_rev: snapshot.task_state.revision,
+        conflict_count: snapshot.task_state.active_conflicts.len(),
+    }
+}
+
+fn is_emittable_content_node(node: &SessionNode) -> bool {
+    match &node.payload {
+        NodeKind::Message { message } => !message.blocks.is_empty(),
+        NodeKind::RewindNote { .. } => true,
+        NodeKind::Checkpoint { .. } | NodeKind::CompactionSummary { .. } => false,
     }
 }
 

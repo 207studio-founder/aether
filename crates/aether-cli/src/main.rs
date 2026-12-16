@@ -1,6 +1,7 @@
 mod agent;
 mod bench;
 mod config;
+mod limits;
 mod mcp;
 mod rpc;
 mod ui;
@@ -14,10 +15,12 @@ use aether_auth::{
 };
 use aether_core::{
     current_rss_bytes, turn_zero_overhead_tokens, validate_session_id, AttemptIdentity, BlobStore,
-    SessionTree, TaskState, ToolReceiptLedger, SYSTEM_PROMPT,
+    CompactionPolicy, SessionTree, TaskState, ToolReceiptLedger, SYSTEM_PROMPT,
 };
-use aether_exec::{builtin_manifests, ExecContext, HookRunner, SandboxConfig, SandboxPolicy};
-use aether_wire::WireClient;
+use aether_exec::{
+    builtin_manifests, ExecContext, HookRunner, SandboxConfig, SandboxPolicy, SupervisorLauncher,
+};
+use aether_wire::{WireClient, WireTimeouts};
 use base64::Engine as _;
 use clap::{Parser, Subcommand, ValueEnum};
 use config::AppPaths;
@@ -54,6 +57,33 @@ impl From<SandboxArg> for SandboxConfig {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum SandboxPolicyArg {
+    ReadOnly,
+    WorkspaceWrite,
+    FullAccess,
+}
+
+impl From<SandboxPolicyArg> for SandboxPolicy {
+    fn from(val: SandboxPolicyArg) -> Self {
+        match val {
+            SandboxPolicyArg::ReadOnly => SandboxPolicy::ReadOnly,
+            SandboxPolicyArg::WorkspaceWrite => SandboxPolicy::WorkspaceWrite,
+            SandboxPolicyArg::FullAccess => SandboxPolicy::FullAccess,
+        }
+    }
+}
+
+impl SandboxPolicyArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            SandboxPolicyArg::ReadOnly => "read_only",
+            SandboxPolicyArg::WorkspaceWrite => "workspace_write",
+            SandboxPolicyArg::FullAccess => "full_access",
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "aether", version, about = "OAuth-subscription universal Rust agent harness")]
 struct Cli {
@@ -73,16 +103,24 @@ enum Commands {
         workspace: PathBuf,
         #[arg(long)]
         session: Option<String>,
-        #[arg(long, default_value_t = 24)]
-        max_turns: u64,
+        #[arg(long, default_value = "0")]
+        max_turns: limits::LimitU64,
         #[arg(long, default_value_t = false)]
         json: bool,
         #[arg(long, value_enum, default_value = "auto")]
         sandbox: SandboxArg,
+        #[arg(long, value_enum, default_value = "workspace-write")]
+        sandbox_policy: SandboxPolicyArg,
         #[arg(long, default_value_t = false)]
         trust_hooks: bool,
-        #[arg(long, default_value_t = 16384)]
-        max_tokens: u32,
+        #[arg(long, default_value = "0")]
+        max_tokens: limits::LimitU32,
+        #[arg(long, default_value = "0")]
+        sh_timeout: limits::LimitU64,
+        #[arg(long, default_value = "300")]
+        stream_idle_timeout: limits::LimitU64,
+        #[arg(long, default_value = "15")]
+        connect_timeout: limits::LimitU64,
         #[arg(long)]
         reasoning_effort: Option<String>,
         #[arg(long)]
@@ -109,6 +147,18 @@ enum Commands {
         sandbox: SandboxArg,
         #[arg(long, default_value_t = false)]
         trust_hooks: bool,
+        #[arg(long, default_value = "0")]
+        max_turns: limits::LimitU64,
+        #[arg(long, default_value = "0")]
+        max_tokens: limits::LimitU32,
+        #[arg(long, default_value = "0")]
+        sh_timeout: limits::LimitU64,
+        #[arg(long, default_value = "300")]
+        stream_idle_timeout: limits::LimitU64,
+        #[arg(long, default_value = "15")]
+        connect_timeout: limits::LimitU64,
+        #[arg(long, default_value = "8388608")]
+        max_rpc_line_bytes: limits::LimitUsize,
     },
     Bench,
     InspectPrompt,
@@ -119,8 +169,12 @@ enum Commands {
         workspace: PathBuf,
         #[arg(long, value_enum, default_value = "auto")]
         sandbox: SandboxArg,
+        #[arg(long, value_enum, default_value = "workspace-write")]
+        sandbox_policy: SandboxPolicyArg,
         #[arg(long, default_value_t = false)]
         trust_hooks: bool,
+        #[arg(long, default_value = "0")]
+        sh_timeout: limits::LimitU64,
     },
     WrapClaude {
         prompt: String,
@@ -132,6 +186,8 @@ enum Commands {
         workspace: PathBuf,
         #[arg(long, value_enum, default_value = "auto")]
         sandbox: SandboxArg,
+        #[arg(long, value_enum, default_value = "workspace-write")]
+        sandbox_policy: SandboxPolicyArg,
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -210,9 +266,30 @@ enum DriverCmd {
     Inspect { id: String },
 }
 
-#[tokio::main]
-async fn main() {
-    if let Err(e) = real_main().await {
+pub(crate) fn default_cli_supervisor() -> SupervisorLauncher {
+    #[cfg(test)]
+    {
+        SupervisorLauncher::resolve_default()
+    }
+    #[cfg(not(test))]
+    {
+        SupervisorLauncher::resolve_for_cli_binary()
+    }
+}
+
+fn main() {
+    if std::env::args_os()
+        .nth(1)
+        .and_then(|s| s.to_str().map(|v| v == aether_exec::SUPERVISOR_SUBCOMMAND))
+        .unwrap_or(false)
+    {
+        std::process::exit(aether_exec::supervisor::run_supervisor_main());
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build tokio runtime");
+    if let Err(e) = rt.block_on(real_main()) {
         eprintln!("error: {e}");
         std::process::exit(1);
     }
@@ -258,7 +335,9 @@ async fn real_main() -> Result<(), String> {
         Commands::McpTools {
             workspace,
             sandbox,
+            sandbox_policy,
             trust_hooks,
+            sh_timeout,
         } => {
             let sid = format!("mcp-{}", &Uuid::new_v4().simple().to_string()[..12]);
             let blobs = BlobStore::new(&paths.blobs_dir).map_err(|e| e.to_string())?;
@@ -274,17 +353,22 @@ async fn real_main() -> Result<(), String> {
             let hooks =
                 HookRunner::load_from_workspace(&workspace, trust_hooks).map_err(|e| e.to_string())?;
             let identity = AttemptIdentity::new(&sid, "mcp_1", "turn_1");
-            let ctx = Arc::new(ExecContext::new(
-                workspace,
-                SandboxPolicy::WorkspaceWrite,
-                sandbox.into(),
-                hooks,
-                blobs,
-                tree,
-                ledger,
-                state,
-                identity.attempt_id.clone(),
-            ));
+            let ctx = Arc::new(
+                ExecContext::new(
+                    workspace,
+                    sandbox_policy.into(),
+                    sandbox.into(),
+                    hooks,
+                    blobs,
+                    tree,
+                    ledger,
+                    state,
+                    identity.attempt_id.clone(),
+                )
+                .with_vault_dir(paths.vault_dir.clone())
+                .with_supervisor(default_cli_supervisor()),
+            );
+            ctx.set_default_shell_timeout(sh_timeout.0);
             return mcp::run_mcp_tools_server(ctx).await;
         }
         Commands::WrapClaude {
@@ -293,10 +377,19 @@ async fn real_main() -> Result<(), String> {
             effort,
             workspace,
             sandbox,
+            sandbox_policy,
             json,
         } => {
-            return mcp::run_wrap_claude(&prompt, &model, &effort, &workspace, sandbox.as_str(), json)
-                .await;
+            return mcp::run_wrap_claude(
+                &prompt,
+                &model,
+                &effort,
+                &workspace,
+                sandbox.as_str(),
+                sandbox_policy.as_str(),
+                json,
+            )
+            .await;
         }
         _ => {}
     }
@@ -305,15 +398,34 @@ async fn real_main() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let vault = CredentialVault::new(&paths.vault_dir);
     let auth_http = build_auth_http_client().map_err(|e| e.to_string())?;
-    let wire_http = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(300))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let (connect_timeout_s, stream_idle_timeout_s) = match &cli.cmd {
+        Commands::Run {
+            connect_timeout,
+            stream_idle_timeout,
+            ..
+        }
+        | Commands::Serve {
+            connect_timeout,
+            stream_idle_timeout,
+            ..
+        } => (connect_timeout.0, stream_idle_timeout.0),
+        _ => (Some(15), Some(300)),
+    };
+    let mut wire_http_builder = reqwest::Client::builder();
+    if let Some(secs) = connect_timeout_s {
+        wire_http_builder = wire_http_builder.connect_timeout(std::time::Duration::from_secs(secs));
+    }
+    let wire_http = wire_http_builder.build().map_err(|e| e.to_string())?;
     let pool = Arc::new(
         AccountPool::load(vault, specs.clone(), auth_http.clone()).map_err(|e| e.to_string())?,
     );
-    let wire = Arc::new(WireClient::new(wire_http, pool.clone()));
+    let wire = Arc::new(WireClient::with_timeouts(
+        wire_http,
+        pool.clone(),
+        WireTimeouts {
+            stream_idle_timeout: stream_idle_timeout_s.map(std::time::Duration::from_secs),
+        },
+    ));
 
     match cli.cmd {
         Commands::Auth { sub } => match sub {
@@ -519,6 +631,11 @@ async fn real_main() -> Result<(), String> {
             workspace,
             sandbox,
             trust_hooks,
+            max_turns,
+            max_tokens,
+            sh_timeout,
+            max_rpc_line_bytes,
+            ..
         } => {
             rpc::run_rpc_stdio(
                 paths,
@@ -527,6 +644,12 @@ async fn real_main() -> Result<(), String> {
                 workspace,
                 sandbox.into(),
                 trust_hooks,
+                rpc::RpcLimits {
+                    default_max_turns: max_turns.0,
+                    default_max_tokens: max_tokens.0,
+                    default_shell_timeout_s: sh_timeout.0,
+                    max_rpc_line_bytes: max_rpc_line_bytes.0,
+                },
             )
             .await?;
         }
@@ -539,10 +662,14 @@ async fn real_main() -> Result<(), String> {
             max_turns,
             json,
             sandbox,
+            sandbox_policy,
             trust_hooks,
             reasoning_effort,
             service_tier,
             max_tokens,
+            sh_timeout,
+            stream_idle_timeout,
+            connect_timeout: _,
             attach,
         } => {
             let attachments = load_media_attachments(&attach, &provider)?;
@@ -572,17 +699,22 @@ async fn real_main() -> Result<(), String> {
             let hooks =
                 HookRunner::load_from_workspace(&workspace, trust_hooks).map_err(|e| e.to_string())?;
             let identity = AttemptIdentity::new(&sid, "run_1", "turn_1");
-            let ctx = Arc::new(ExecContext::new(
-                workspace,
-                SandboxPolicy::WorkspaceWrite,
-                sandbox.into(),
-                hooks,
-                blobs,
-                tree,
-                ledger,
-                state,
-                identity.attempt_id.clone(),
-            ));
+            let ctx = Arc::new(
+                ExecContext::new(
+                    workspace,
+                    sandbox_policy.into(),
+                    sandbox.into(),
+                    hooks,
+                    blobs,
+                    tree,
+                    ledger,
+                    state,
+                    identity.attempt_id.clone(),
+                )
+                .with_vault_dir(paths.vault_dir.clone())
+                .with_supervisor(default_cli_supervisor()),
+            );
+            ctx.set_default_shell_timeout(sh_timeout.0);
             let mut agent = AgentLoop::new(wire, ctx, identity, Some(task_state_path));
 
             let ui = Ui::detect();
@@ -599,7 +731,7 @@ async fn real_main() -> Result<(), String> {
                                 print!("{d}");
                                 let _ = std::io::stdout().flush();
                             }
-                            AgentEvent::ToolStart { name, id } => {
+                            AgentEvent::ToolStart { name, id, .. } => {
                                 ui.print_tool_start(&name, &id);
                             }
                             AgentEvent::ToolEnd { name, is_error, .. } => {
@@ -608,7 +740,10 @@ async fn real_main() -> Result<(), String> {
                             AgentEvent::MeterLine(m) => {
                                 ui.print_meter(&m);
                             }
-                            AgentEvent::TurnDone { .. } => {}
+                            AgentEvent::Usage { .. }
+                            | AgentEvent::TurnDone { .. }
+                            | AgentEvent::Steered { .. }
+                            | AgentEvent::ContextCompacted { .. } => {}
                             AgentEvent::Error(e) => {
                                 ui.print_error(&e);
                             }
@@ -621,10 +756,15 @@ async fn real_main() -> Result<(), String> {
             let cfg = AgentConfig {
                 provider,
                 model: resolved_model,
-                max_turns,
-                max_tokens,
+                max_turns: max_turns.0,
+                max_tokens: max_tokens.0,
                 reasoning_effort,
                 service_tier,
+                stream_idle_timeout_s: Some(stream_idle_timeout.0),
+                system_prompt: None,
+                turn_id: None,
+                compaction_threshold_tokens: Some(80_000),
+                compaction: CompactionPolicy::default(),
             };
             let ev_tx = printer.as_ref().map(|(tx, _)| tx.clone());
             let res = agent
@@ -907,9 +1047,9 @@ fn try_open_browser(url: &str) {
     }
 }
 
-struct MediaAttachments {
-    blocks: Vec<(String, String)>,
-    notes: Vec<String>,
+pub(crate) struct MediaAttachments {
+    pub(crate) blocks: Vec<(String, String)>,
+    pub(crate) notes: Vec<String>,
 }
 
 fn probe_video_duration_secs(path: &std::path::Path) -> f64 {
@@ -1049,7 +1189,7 @@ fn compress_video_skydive_grid(path: &std::path::Path) -> Result<(String, usize,
     ))
 }
 
-fn load_media_attachments(
+pub(crate) fn load_media_attachments(
     paths: &[PathBuf],
     provider: &str,
 ) -> Result<MediaAttachments, String> {
@@ -1063,16 +1203,15 @@ fn load_media_attachments(
             .unwrap_or_default();
         match ext.as_str() {
             "png" | "jpg" | "jpeg" | "webp" | "gif" => {
-                let mime = match ext.as_str() {
+                let raw_mime = match ext.as_str() {
                     "jpg" | "jpeg" => "image/jpeg",
                     "webp" => "image/webp",
                     "gif" => "image/gif",
                     _ => "image/png",
                 };
-                let bytes = std::fs::read(path)
-                    .map_err(|e| format!("read attachment {}: {e}", path.display()))?;
+                let (mime, bytes) = compress_image_if_needed(path, raw_mime)?;
                 media.push((
-                    mime.to_string(),
+                    mime,
                     base64::engine::general_purpose::STANDARD.encode(bytes),
                 ));
             }
@@ -1114,6 +1253,78 @@ fn load_media_attachments(
     })
 }
 
+fn compress_image_if_needed(path: &std::path::Path, raw_mime: &str) -> Result<(String, Vec<u8>), String> {
+    const TARGET_BYTES: usize = 1024 * 1024;
+    const HARD_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("read attachment {}: {e}", path.display()))?;
+    if bytes.len() <= TARGET_BYTES {
+        return Ok((raw_mime.to_string(), bytes));
+    }
+
+    if let Ok(tmp) = tempfile::tempdir() {
+        let dst = tmp.path().join("compressed.jpg");
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = std::process::Command::new("sips")
+                .args([
+                    "-Z",
+                    "2048",
+                    "-s",
+                    "format",
+                    "jpeg",
+                    "-s",
+                    "formatOptions",
+                    "82",
+                    &path.to_string_lossy(),
+                    "--out",
+                    &dst.to_string_lossy(),
+                ])
+                .output()
+            {
+                if out.status.success() {
+                    if let Ok(cbytes) = std::fs::read(&dst) {
+                        if !cbytes.is_empty() && cbytes.len() <= HARD_LIMIT_BYTES && cbytes.len() < bytes.len() {
+                            return Ok(("image/jpeg".to_string(), cbytes));
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(out) = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                &path.to_string_lossy(),
+                "-vf",
+                "scale='min(2048,iw)':-2",
+                "-q:v",
+                "4",
+                &dst.to_string_lossy(),
+            ])
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(cbytes) = std::fs::read(&dst) {
+                    if !cbytes.is_empty() && cbytes.len() <= HARD_LIMIT_BYTES && cbytes.len() < bytes.len() {
+                        return Ok(("image/jpeg".to_string(), cbytes));
+                    }
+                }
+            }
+        }
+    }
+
+    if bytes.len() <= HARD_LIMIT_BYTES {
+        return Ok((raw_mime.to_string(), bytes));
+    }
+    Err(format!(
+        "image attachment {} exceeds 4MB limit and could not be compressed",
+        path.display()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1122,7 +1333,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     #[tokio::test]
@@ -1237,10 +1448,15 @@ mod tests {
                 &AgentConfig {
                     provider: "anthropic".into(),
                     model: "claude-test".into(),
-                    max_turns: 10,
-                    max_tokens: 512,
+                    max_turns: Some(10),
+                    max_tokens: Some(512),
                     reasoning_effort: None,
                     service_tier: None,
+                    stream_idle_timeout_s: None,
+                    system_prompt: None,
+                    turn_id: None,
+                    compaction_threshold_tokens: None,
+                    compaction: CompactionPolicy::default(),
                 },
                 "create hello.txt and check it",
                 None,
@@ -1308,38 +1524,54 @@ mod tests {
         let pool = Arc::new(AccountPool::load(vault, specs, http.clone()).unwrap());
         let wire = Arc::new(WireClient::new(http, pool.clone()));
 
-        let mut input_bytes: Vec<u8> = Vec::new();
-        input_bytes.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n");
-        input_bytes.extend_from_slice(b"\xff\xff\n");
-        input_bytes.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":{}}\n");
-        input_bytes.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/create\",\"params\":{\"session_id\":\"../evil\"}}\n");
-        input_bytes.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/create\",\"params\":{\"session_id\":\"rpc-s1\",\"goal\":\"check rpc\"}}\n");
-        input_bytes.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/run\",\"params\":{\"session_id\":\"rpc-s1\",\"prompt\":\"ping\",\"provider\":\"openai\"}}\n");
-        input_bytes.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"task/state\",\"params\":{\"session_id\":\"rpc-s1\"}}\n");
-        input_bytes.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"shutdown\",\"params\":{}}\n");
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (srv_r, srv_w) = tokio::io::split(server_io);
+        let (cli_r, mut cli_w) = tokio::io::split(client_io);
+        let srv_handle = tokio::spawn(async move {
+            rpc::serve_streams(
+                srv_r,
+                srv_w,
+                paths,
+                pool,
+                wire,
+                dir.path().to_path_buf(),
+                SandboxConfig::None,
+                false,
+            )
+            .await
+        });
+        let mut lines = tokio::io::BufReader::new(cli_r).lines();
 
-        let mut out_buf: Vec<u8> = Vec::new();
-        rpc::serve_streams(
-            input_bytes.as_slice(),
-            &mut out_buf,
-            paths,
-            pool,
-            wire,
-            dir.path().to_path_buf(),
-            SandboxConfig::None,
-            false,
-        )
-        .await
-        .unwrap();
+        let mut pre_reqs = Vec::new();
+        pre_reqs.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n");
+        pre_reqs.extend_from_slice(b"\xff\xff\n");
+        pre_reqs.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":{}}\n");
+        pre_reqs.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/create\",\"params\":{\"session_id\":\"../evil\"}}\n");
+        pre_reqs.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/create\",\"params\":{\"session_id\":\"rpc-s1\",\"goal\":\"check rpc\"}}\n");
+        pre_reqs.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/run\",\"params\":{\"session_id\":\"rpc-s1\",\"prompt\":\"ping\",\"provider\":\"openai\"}}\n");
+        cli_w.write_all(&pre_reqs).await.unwrap();
 
-        let out_str = String::from_utf8(out_buf).unwrap();
         let mut responses = Vec::new();
-        for line in out_str.lines() {
-            let v: Value = serde_json::from_str(line).unwrap();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let v: Value = serde_json::from_str(&line).unwrap();
             if v.get("id").is_some() {
+                let done = v.get("id") == Some(&json!(4));
                 responses.push(v);
+                if done {
+                    break;
+                }
             }
         }
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"task/state\",\"params\":{\"session_id\":\"rpc-s1\"}}\n").await.unwrap();
+        let r5: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        responses.push(r5);
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"shutdown\",\"params\":{}}\n").await.unwrap();
+        let r6: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        responses.push(r6);
+        srv_handle.await.unwrap().unwrap();
+
         assert_eq!(responses.len(), 7);
         assert_eq!(responses[0]["result"]["protocol"], "ndjson-rpc-2.0");
         assert_eq!(responses[1]["error"]["code"], -32700);
@@ -1351,5 +1583,1589 @@ mod tests {
             .unwrap()
             .contains("check rpc"));
         assert_eq!(responses[6]["result"]["ok"], json!(true));
+    }
+
+    fn setup_rpc_test_env(
+        base_url: String,
+        wire_kind: WireKind,
+    ) -> (tempfile::TempDir, AppPaths, Arc<AccountPool>, Arc<WireClient>) {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::from_roots(dir.path().join("cfg"), dir.path().join("data"));
+        let mut specs: HashMap<String, ProviderAuthSpec> = ProviderAuthSpec::builtin_registry();
+        let oai = specs.get_mut("openai").unwrap();
+        oai.wire = wire_kind;
+        oai.base_url = base_url;
+
+        let vault = CredentialVault::new(&paths.vault_dir);
+        vault
+            .upsert_account(AccountRecord {
+                id: "oai-1".into(),
+                provider: "openai".into(),
+                label: "test".into(),
+                method: AuthMethod::ApiKey,
+                token: Some(TokenSet {
+                    access_token: "sk-oai-test".into(),
+                    refresh_token: None,
+                    expires_at_epoch_s: None,
+                    token_type: None,
+                    scope: None,
+                }),
+                external_cmd: None,
+                model_override: None,
+                oauth_client_id: None,
+            })
+            .unwrap();
+
+        let http = reqwest::Client::new();
+        let pool = Arc::new(AccountPool::load(vault, specs, http.clone()).unwrap());
+        let wire = Arc::new(WireClient::new(http, pool.clone()));
+        (dir, paths, pool, wire)
+    }
+
+    async fn read_http_body(sock: &mut tokio::net::TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut expected_len = None;
+        let mut header_end = None;
+        loop {
+            let n = sock.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let hdrs = String::from_utf8_lossy(&raw[..pos + 4]);
+                    for line in hdrs.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                expected_len = v.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                }
+            }
+            if let (Some(he), Some(len)) = (header_end, expected_len) {
+                if raw.len() >= he + len {
+                    return String::from_utf8_lossy(&raw[he..he + len]).into_owned();
+                }
+            }
+        }
+        String::new()
+    }
+
+    #[tokio::test]
+    async fn rpc_contract_propagates_system_prompt_effort_tool_args_and_usage() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let cap_srv = captured.clone();
+
+        tokio::spawn(async move {
+            for step in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let body = read_http_body(&mut sock).await;
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                cap_srv.lock().unwrap().push(parsed);
+                let sse = if step == 0 {
+                    concat!(
+                        "event: response.output_item.added\ndata: {\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"patch\"}}\n\n",
+                        "event: response.function_call_arguments.delta\ndata: {\"item_id\":\"fc_1\",\"delta\":\"{\\\"op\\\":\\\"write\\\",\\\"path\\\":\\\"note.txt\\\",\\\"content\\\":\\\"hi\\\"}\"}\n\n",
+                        "event: response.function_call_arguments.done\ndata: {\"item_id\":\"fc_1\"}\n\n",
+                        "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":120,\"output_tokens\":20,\"input_tokens_details\":{\"cached_tokens\":60}}}}\n\n"
+                    )
+                } else {
+                    concat!(
+                        "event: response.output_text.delta\ndata: {\"delta\":\"Wrote note\"}\n\n",
+                        "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":160,\"output_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":100}}}}\n\n"
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (dir, paths, pool, wire) =
+            setup_rpc_test_env(format!("http://{addr}/v1"), WireKind::OpenAiResponses);
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (srv_r, srv_w) = tokio::io::split(server_io);
+        let (cli_r, mut cli_w) = tokio::io::split(client_io);
+
+        let srv_handle = tokio::spawn(async move {
+            rpc::serve_streams(srv_r, srv_w, paths, pool, wire, ws, SandboxConfig::None, false).await
+        });
+
+        let mut lines = tokio::io::BufReader::new(cli_r).lines();
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n").await.unwrap();
+        let init: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(init["result"]["capabilities"]["system_prompt"], json!(true));
+        assert_eq!(init["result"]["capabilities"]["turn_cancel"], json!(true));
+        assert_eq!(init["result"]["capabilities"]["interactive_approval"], json!(true));
+        assert_eq!(init["result"]["capabilities"]["external_mcp"], json!(false));
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/create\",\"params\":{\"session_id\":\"s-contract\",\"system_prompt\":\"CUSTOM_PERSONA_TOKEN\",\"sandbox_policy\":\"workspace_write\"}}\n").await.unwrap();
+        let created: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(created["result"]["session_id"], "s-contract");
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/run\",\"params\":{\"session_id\":\"s-contract\",\"prompt\":\"do it\",\"provider\":\"openai\",\"effort\":\"high\",\"max_tokens\":2048}}\n").await.unwrap();
+        let mut saw_tool_args = false;
+        let mut saw_usage_update = false;
+        let mut turn_resp = None;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("method").and_then(Value::as_str) == Some("tool/start") {
+                assert_eq!(v["params"]["session_id"], "s-contract");
+                assert_eq!(v["params"]["arguments"]["path"], "note.txt");
+                saw_tool_args = true;
+            }
+            if v.get("method").and_then(Value::as_str) == Some("usage/update") {
+                assert_eq!(v["params"]["session_id"], "s-contract");
+                assert!(v["params"]["context_tokens"].as_u64().unwrap_or(0) > 0);
+                saw_usage_update = true;
+            }
+            if v.get("id") == Some(&json!(3)) {
+                turn_resp = Some(v);
+                break;
+            }
+        }
+        assert!(saw_tool_args);
+        assert!(saw_usage_update);
+        let resp3 = turn_resp.unwrap();
+        assert_eq!(resp3["result"]["final_text"], "Wrote note");
+        assert_eq!(resp3["result"]["usage"]["output_tokens"], json!(30));
+
+        let reqs = captured.lock().unwrap();
+        assert!(reqs[0]["instructions"].as_str().unwrap().contains("CUSTOM_PERSONA_TOKEN"));
+        assert_eq!(reqs[0]["reasoning"]["effort"], "high");
+        assert_eq!(reqs[0]["max_output_tokens"], json!(2048));
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\",\"params\":{}}\n").await.unwrap();
+        let _ = lines.next_line().await.unwrap().unwrap();
+        srv_handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rpc_turn_cancel_unblocks_and_recovers_cleanly_across_restart() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let c = calls_srv.fetch_add(1, Ordering::SeqCst);
+                let _body = read_http_body(&mut sock).await;
+                if c == 0 {
+                    let sse = "event: response.output_text.delta\ndata: {\"delta\":\"partial\"}\n\n";
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                } else {
+                    let sse = concat!(
+                        "event: response.output_text.delta\ndata: {\"delta\":\"RESUMED_OK\"}\n\n",
+                        "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":40,\"output_tokens\":8,\"input_tokens_details\":{\"cached_tokens\":20}}}}\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let (dir, paths, pool, wire) =
+            setup_rpc_test_env(format!("http://{addr}/v1"), WireKind::OpenAiResponses);
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (srv_r, srv_w) = tokio::io::split(server_io);
+            let (cli_r, mut cli_w) = tokio::io::split(client_io);
+            let (paths_c, pool_c, wire_c, ws_c) = (paths.clone(), pool.clone(), wire.clone(), ws.clone());
+            let srv_handle = tokio::spawn(async move {
+                rpc::serve_streams(srv_r, srv_w, paths_c, pool_c, wire_c, ws_c, SandboxConfig::None, false).await
+            });
+            let mut lines = tokio::io::BufReader::new(cli_r).lines();
+
+            cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/create\",\"params\":{\"session_id\":\"s-cancel\"}}\n").await.unwrap();
+            let _ = lines.next_line().await.unwrap().unwrap();
+
+            cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/run\",\"params\":{\"session_id\":\"s-cancel\",\"prompt\":\"hang\",\"provider\":\"openai\"}}\n").await.unwrap();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                if v.get("method").and_then(Value::as_str) == Some("turn/delta") {
+                    break;
+                }
+            }
+
+            cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/cancel\",\"params\":{\"session_id\":\"s-cancel\"}}\n").await.unwrap();
+            let mut saw_cancel_ok = false;
+            let mut saw_turn_cancelled = false;
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                if v.get("id") == Some(&json!(3)) {
+                    assert_eq!(v["result"]["cancelled"], json!(true));
+                    saw_cancel_ok = true;
+                }
+                if v.get("id") == Some(&json!(2)) {
+                    assert_eq!(v["error"]["code"], json!(-32004));
+                    saw_turn_cancelled = true;
+                }
+                if saw_cancel_ok && saw_turn_cancelled {
+                    break;
+                }
+            }
+            cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\",\"params\":{}}\n").await.unwrap();
+            let _ = lines.next_line().await.unwrap().unwrap();
+            srv_handle.await.unwrap().unwrap();
+        }
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (srv_r, srv_w) = tokio::io::split(server_io);
+        let (cli_r, mut cli_w) = tokio::io::split(client_io);
+        let srv_handle2 = tokio::spawn(async move {
+            rpc::serve_streams(srv_r, srv_w, paths, pool, wire, ws, SandboxConfig::None, false).await
+        });
+        let mut lines = tokio::io::BufReader::new(cli_r).lines();
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"task/state\",\"params\":{\"session_id\":\"s-cancel\"}}\n").await.unwrap();
+        let st: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(st["result"]["state"]["task_id"], "s-cancel");
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"turn/run\",\"params\":{\"session_id\":\"s-cancel\",\"prompt\":\"continue\",\"provider\":\"openai\"}}\n").await.unwrap();
+        let mut resumed_ok = false;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("id") == Some(&json!(11)) {
+                assert_eq!(v["result"]["final_text"], "RESUMED_OK");
+                resumed_ok = true;
+                break;
+            }
+        }
+        assert!(resumed_ok);
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"shutdown\",\"params\":{}}\n").await.unwrap();
+        let _ = lines.next_line().await.unwrap().unwrap();
+        srv_handle2.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rpc_turns_and_restarts_do_not_replay_stale_shell_results() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let step_num = Arc::new(AtomicUsize::new(0));
+        let step_srv = step_num.clone();
+
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let body = read_http_body(&mut sock).await;
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                let n = step_srv.fetch_add(1, Ordering::SeqCst);
+                let sse = match n {
+                    0 => concat!(
+                        "event: response.output_item.added\ndata: {\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"sh\"}}\n\n",
+                        "event: response.function_call_arguments.delta\ndata: {\"item_id\":\"fc_1\",\"delta\":\"{\\\"cmd\\\":\\\"cat counter.txt\\\"}\"}\n\n",
+                        "event: response.function_call_arguments.done\ndata: {\"item_id\":\"fc_1\"}\n\n",
+                        "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":20,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n"
+                    ).to_string(),
+                    1 => {
+                        let out = parsed["input"].as_array().unwrap().last().unwrap()["output"].as_str().unwrap().trim().to_string();
+                        format!(
+                            "event: response.output_text.delta\ndata: {{\"delta\":\"T1:{out}\"}}\n\nevent: response.completed\ndata: {{\"response\":{{\"usage\":{{\"input_tokens\":20,\"output_tokens\":5,\"input_tokens_details\":{{\"cached_tokens\":0}}}}}}}}\n\n"
+                        )
+                    }
+                    2 => concat!(
+                        "event: response.output_item.added\ndata: {\"item\":{\"id\":\"fc_2\",\"type\":\"function_call\",\"call_id\":\"c2\",\"name\":\"sh\"}}\n\n",
+                        "event: response.function_call_arguments.delta\ndata: {\"item_id\":\"fc_2\",\"delta\":\"{\\\"cmd\\\":\\\"cat counter.txt\\\"}\"}\n\n",
+                        "event: response.function_call_arguments.done\ndata: {\"item_id\":\"fc_2\"}\n\n",
+                        "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":20,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n"
+                    ).to_string(),
+                    _ => {
+                        let out = parsed["input"].as_array().unwrap().last().unwrap()["output"].as_str().unwrap().trim().to_string();
+                        format!(
+                            "event: response.output_text.delta\ndata: {{\"delta\":\"T2:{out}\"}}\n\nevent: response.completed\ndata: {{\"response\":{{\"usage\":{{\"input_tokens\":20,\"output_tokens\":5,\"input_tokens_details\":{{\"cached_tokens\":0}}}}}}}}\n\n"
+                        )
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (dir, paths, pool, wire) =
+            setup_rpc_test_env(format!("http://{addr}/v1"), WireKind::OpenAiResponses);
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("counter.txt"), "v1\n").unwrap();
+
+        for (turn_idx, expected) in [(1, "T1:v1"), (2, "T2:v2")] {
+            if turn_idx == 2 {
+                std::fs::write(ws.join("counter.txt"), "v2\n").unwrap();
+            }
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (srv_r, srv_w) = tokio::io::split(server_io);
+            let (cli_r, mut cli_w) = tokio::io::split(client_io);
+            let (paths_c, pool_c, wire_c, ws_c) =
+                (paths.clone(), pool.clone(), wire.clone(), ws.clone());
+            let srv_handle = tokio::spawn(async move {
+                rpc::serve_streams(srv_r, srv_w, paths_c, pool_c, wire_c, ws_c, SandboxConfig::None, false).await
+            });
+            let mut lines = tokio::io::BufReader::new(cli_r).lines();
+
+            let reqs = format!(
+                "{}\n{}\n",
+                r#"{"jsonrpc":"2.0","id":1,"method":"session/create","params":{"session_id":"s-stale"}}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"turn/run","params":{"session_id":"s-stale","prompt":"read","provider":"openai"}}"#,
+            );
+            cli_w.write_all(reqs.as_bytes()).await.unwrap();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                if v.get("id") == Some(&json!(2)) {
+                    assert_eq!(v["result"]["final_text"], expected);
+                    break;
+                }
+            }
+            cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\",\"params\":{}}\n").await.unwrap();
+            let shut: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(shut["result"]["ok"], json!(true));
+            srv_handle.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_interactive_approval_and_readonly_policy_enforce_decisions() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let step_num = Arc::new(AtomicUsize::new(0));
+        let step_srv = step_num.clone();
+
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let body = read_http_body(&mut sock).await;
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                let n = step_srv.fetch_add(1, Ordering::SeqCst);
+                let sse = match n {
+                    0 => concat!(
+                        "event: response.output_item.added\ndata: {\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"patch\"}}\n\n",
+                        "event: response.function_call_arguments.delta\ndata: {\"item_id\":\"fc_1\",\"delta\":\"{\\\"op\\\":\\\"write\\\",\\\"path\\\":\\\"blocked.txt\\\",\\\"content\\\":\\\"nope\\\"}\"}\n\n",
+                        "event: response.function_call_arguments.done\ndata: {\"item_id\":\"fc_1\"}\n\n",
+                        "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":20,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n"
+                    ).to_string(),
+                    1 => {
+                        let out = parsed["input"].as_array().unwrap().last().unwrap()["output"].as_str().unwrap().to_string();
+                        assert!(out.contains("approval denied"));
+                        concat!(
+                            "event: response.output_item.added\ndata: {\"item\":{\"id\":\"fc_2\",\"type\":\"function_call\",\"call_id\":\"c2\",\"name\":\"patch\"}}\n\n",
+                            "event: response.function_call_arguments.delta\ndata: {\"item_id\":\"fc_2\",\"delta\":\"{\\\"op\\\":\\\"write\\\",\\\"path\\\":\\\"allowed.txt\\\",\\\"content\\\":\\\"yes\\\"}\"}\n\n",
+                            "event: response.function_call_arguments.done\ndata: {\"item_id\":\"fc_2\"}\n\n",
+                            "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":20,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n"
+                        ).to_string()
+                    }
+                    _ => {
+                        let out = parsed["input"].as_array().unwrap().last().unwrap()["output"].as_str().unwrap().to_string();
+                        assert!(out.contains("wrote allowed.txt"));
+                        "event: response.output_text.delta\ndata: {\"delta\":\"APPROVAL_FLOW_OK\"}\n\nevent: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":20,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n".to_string()
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (dir, paths, pool, wire) =
+            setup_rpc_test_env(format!("http://{addr}/v1"), WireKind::OpenAiResponses);
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (srv_r, srv_w) = tokio::io::split(server_io);
+        let (cli_r, mut cli_w) = tokio::io::split(client_io);
+        let (paths_c, pool_c, wire_c, ws_c) = (paths.clone(), pool.clone(), wire.clone(), ws.clone());
+        let srv_handle = tokio::spawn(async move {
+            rpc::serve_streams(srv_r, srv_w, paths_c, pool_c, wire_c, ws_c, SandboxConfig::None, false).await
+        });
+        let mut lines = tokio::io::BufReader::new(cli_r).lines();
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/create\",\"params\":{\"session_id\":\"s-ap\",\"require_approval\":true}}\n").await.unwrap();
+        let _ = lines.next_line().await.unwrap().unwrap();
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/run\",\"params\":{\"session_id\":\"s-ap\",\"prompt\":\"write\",\"provider\":\"openai\"}}\n").await.unwrap();
+        let mut approval_count = 0usize;
+        let mut turn_final = None;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("method").and_then(Value::as_str) == Some("approval/request") {
+                approval_count += 1;
+                let aid = v["params"]["approval_id"].as_str().unwrap();
+                let allow = approval_count == 2;
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": 100 + approval_count,
+                    "method": "approval/respond",
+                    "params": { "approval_id": aid, "allow": allow, "reason": if allow { Value::Null } else { json!("no") } }
+                });
+                let mut msg = reply.to_string();
+                msg.push('\n');
+                cli_w.write_all(msg.as_bytes()).await.unwrap();
+            }
+            if v.get("id") == Some(&json!(2)) {
+                turn_final = Some(v["result"]["final_text"].as_str().unwrap().to_string());
+                break;
+            }
+        }
+        assert_eq!(approval_count, 2);
+        assert_eq!(turn_final.as_deref(), Some("APPROVAL_FLOW_OK"));
+        assert!(!ws.join("blocked.txt").exists());
+        assert_eq!(std::fs::read_to_string(ws.join("allowed.txt")).unwrap(), "yes");
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/create\",\"params\":{\"session_id\":\"s-ro\",\"sandbox_policy\":\"read_only\"}}\n").await.unwrap();
+        let ro_created: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(ro_created["result"]["sandbox_policy"], "read_only");
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"shutdown\",\"params\":{}}\n").await.unwrap();
+        let _ = lines.next_line().await.unwrap().unwrap();
+        srv_handle.await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rpc_turn_cancel_during_running_shell_kills_grandchild_and_prevents_marker() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let step_num = Arc::new(AtomicUsize::new(0));
+        let step_srv = step_num.clone();
+
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let body = read_http_body(&mut sock).await;
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                let n = step_srv.fetch_add(1, Ordering::SeqCst);
+                let sse = match n {
+                    0 => concat!(
+                        "event: response.output_item.added\ndata: {\"item\":{\"id\":\"fc_hang\",\"type\":\"function_call\",\"call_id\":\"c_hang\",\"name\":\"sh\"}}\n\n",
+                        "event: response.function_call_arguments.delta\ndata: {\"item_id\":\"fc_hang\",\"delta\":\"{\\\"cmd\\\":\\\"(echo started > rpc_ready.txt; sleep 0.6; echo leaked > rpc_marker.txt) & wait\\\"}\"}\n\n",
+                        "event: response.function_call_arguments.done\ndata: {\"item_id\":\"fc_hang\"}\n\n",
+                        "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":20,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n"
+                    ),
+                    _ => {
+                        let input = parsed["input"].as_array().unwrap();
+                        assert!(input.iter().any(|item| item["type"] == "function_call" && item["call_id"] == "c_hang"));
+                        assert!(input.iter().any(|item| item["type"] == "function_call_output" && item["call_id"] == "c_hang"));
+                        "event: response.output_text.delta\ndata: {\"delta\":\"RECOVERED_AFTER_SHELL_CANCEL\"}\n\nevent: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":20,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n"
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (dir, paths, pool, wire) =
+            setup_rpc_test_env(format!("http://{addr}/v1"), WireKind::OpenAiResponses);
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (srv_r, srv_w) = tokio::io::split(server_io);
+        let (cli_r, mut cli_w) = tokio::io::split(client_io);
+        let ws_c = ws.clone();
+        let srv_handle = tokio::spawn(async move {
+            rpc::serve_streams(srv_r, srv_w, paths, pool, wire, ws_c, SandboxConfig::None, false).await
+        });
+        let mut lines = tokio::io::BufReader::new(cli_r).lines();
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/create\",\"params\":{\"session_id\":\"s-sh-cancel\"}}\n").await.unwrap();
+        let _ = lines.next_line().await.unwrap().unwrap();
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/run\",\"params\":{\"session_id\":\"s-sh-cancel\",\"prompt\":\"run long\",\"provider\":\"openai\"}}\n").await.unwrap();
+        let ready = ws.join("rpc_ready.txt");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !ready.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(ready.exists(), "rpc shell grandchild did not signal readiness");
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/cancel\",\"params\":{\"session_id\":\"s-sh-cancel\"}}\n").await.unwrap();
+        let mut saw_cancel_ok = false;
+        let mut saw_turn_cancelled = false;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("id") == Some(&json!(3)) {
+                assert_eq!(v["result"]["cancelled"], json!(true));
+                assert_eq!(v["result"]["termination_confirmed"], json!(true));
+                assert_eq!(
+                    v["result"]["termination_scope"],
+                    json!("direct_child_and_pinned_pgid")
+                );
+                assert_eq!(v["result"]["full_tree_verified"], json!(false));
+                saw_cancel_ok = true;
+            }
+            if v.get("id") == Some(&json!(2)) {
+                assert_eq!(v["error"]["code"], json!(-32004));
+                saw_turn_cancelled = true;
+            }
+            if saw_cancel_ok && saw_turn_cancelled {
+                break;
+            }
+        }
+        assert!(saw_cancel_ok && saw_turn_cancelled);
+
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        assert!(!ws.join("rpc_marker.txt").exists(), "cancelled rpc shell grandchild wrote marker");
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/run\",\"params\":{\"session_id\":\"s-sh-cancel\",\"prompt\":\"resume\",\"provider\":\"openai\"}}\n").await.unwrap();
+        let mut recovered = false;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("id") == Some(&json!(4)) {
+                assert_eq!(v["result"]["final_text"], "RECOVERED_AFTER_SHELL_CANCEL");
+                recovered = true;
+                break;
+            }
+        }
+        assert!(recovered);
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"shutdown\",\"params\":{}}\n").await.unwrap();
+        let _ = lines.next_line().await.unwrap().unwrap();
+        srv_handle.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn rpc_unconfirmed_cancel_maps_to_error_32005() {
+        let msg = format!("{}process group still alive", crate::agent::TURN_CANCEL_UNCONFIRMED_PREFIX);
+        assert_eq!(rpc::outcome_error_code(&msg), -32005);
+        assert_eq!(rpc::outcome_error_code(crate::agent::TURN_CANCELLED_ERR), -32004);
+        assert_eq!(rpc::outcome_error_code("other failure"), -32002);
+    }
+
+    async fn read_http_req_headers_and_body(sock: &mut tokio::net::TcpStream) -> (String, String) {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut expected_len = None;
+        let mut header_end = None;
+        loop {
+            let n = sock.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let hdrs = String::from_utf8_lossy(&raw[..pos + 4]);
+                    for line in hdrs.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                expected_len = v.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                }
+            }
+            if let (Some(he), Some(len)) = (header_end, expected_len) {
+                if raw.len() >= he + len {
+                    let hdrs = String::from_utf8_lossy(&raw[..he]).into_owned();
+                    let body = String::from_utf8_lossy(&raw[he..he + len]).into_owned();
+                    return (hdrs, body);
+                }
+            }
+        }
+        (String::new(), String::new())
+    }
+
+    #[tokio::test]
+    async fn rpc_turn_steer_injects_between_steps_without_cancelling_and_preserves_order() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let cap_srv = captured.clone();
+
+        tokio::spawn(async move {
+            for step in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let body = read_http_body(&mut sock).await;
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                cap_srv.lock().unwrap().push(parsed);
+                let sse = if step == 0 {
+                    concat!(
+                        "event: response.output_item.added\ndata: {\"item\":{\"id\":\"fc_s1\",\"type\":\"function_call\",\"call_id\":\"c_s1\",\"name\":\"sh\"}}\n\n",
+                        "event: response.function_call_arguments.delta\ndata: {\"item_id\":\"fc_s1\",\"delta\":\"{\\\"cmd\\\":\\\"sleep 0.25 && echo TOOL_DONE\\\"}\"}\n\n",
+                        "event: response.function_call_arguments.done\ndata: {\"item_id\":\"fc_s1\"}\n\n",
+                        "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":30,\"output_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n"
+                    )
+                } else {
+                    concat!(
+                        "event: response.output_text.delta\ndata: {\"delta\":\"STEERED_FINAL\"}\n\n",
+                        "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":50,\"output_tokens\":8,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n"
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (dir, paths, pool, wire) =
+            setup_rpc_test_env(format!("http://{addr}/v1"), WireKind::OpenAiResponses);
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (srv_r, srv_w) = tokio::io::split(server_io);
+        let (cli_r, mut cli_w) = tokio::io::split(client_io);
+        let srv_handle = tokio::spawn(async move {
+            rpc::serve_streams(srv_r, srv_w, paths, pool, wire, ws, SandboxConfig::None, false).await
+        });
+        let mut lines = tokio::io::BufReader::new(cli_r).lines();
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n").await.unwrap();
+        let init: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(init["result"]["capabilities"]["turn_steer"], json!(true));
+        assert_eq!(init["result"]["capabilities"]["auto_compaction"], json!(true));
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/create\",\"params\":{\"session_id\":\"s-steer\"}}\n").await.unwrap();
+        let _ = lines.next_line().await.unwrap().unwrap();
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/run\",\"params\":{\"session_id\":\"s-steer\",\"prompt\":\"run sleep\",\"provider\":\"openai\"}}\n").await.unwrap();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("method").and_then(Value::as_str) == Some("tool/start") {
+                break;
+            }
+        }
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/steer\",\"params\":{\"session_id\":\"s-steer\",\"text\":\"first steer note\"}}\n").await.unwrap();
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"turn/steer\",\"params\":{\"session_id\":\"s-steer\",\"text\":\"second steer note\"}}\n").await.unwrap();
+
+        let mut steer_acks = 0usize;
+        let mut saw_steered_notif = false;
+        let mut saw_tool_ok = false;
+        let mut final_text = None;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("id") == Some(&json!(4)) || v.get("id") == Some(&json!(5)) {
+                assert_eq!(v["result"]["queued"], json!(true));
+                steer_acks += 1;
+            }
+            if v.get("method").and_then(Value::as_str) == Some("tool/end") {
+                assert_eq!(v["params"]["is_error"], json!(false));
+                assert!(v["params"]["output"].as_str().unwrap().contains("TOOL_DONE"));
+                saw_tool_ok = true;
+            }
+            if v.get("method").and_then(Value::as_str) == Some("turn/steered") {
+                assert_eq!(v["params"]["count"], json!(2));
+                assert!(v["params"]["text"].as_str().unwrap().contains("first steer note\nsecond steer note"));
+                saw_steered_notif = true;
+            }
+            if v.get("id") == Some(&json!(3)) {
+                final_text = Some(v["result"]["final_text"].as_str().unwrap().to_string());
+                break;
+            }
+        }
+        assert_eq!(steer_acks, 2);
+        assert!(saw_tool_ok);
+        assert!(saw_steered_notif);
+        assert_eq!(final_text.as_deref(), Some("STEERED_FINAL"));
+
+        let reqs = captured.lock().unwrap();
+        let input2 = reqs[1]["input"].to_string();
+        let p1 = input2.find("first steer note").expect("missing first steer");
+        let p2 = input2.find("second steer note").expect("missing second steer");
+        assert!(p1 < p2, "steer order not preserved");
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"shutdown\",\"params\":{}}\n").await.unwrap();
+        let _ = lines.next_line().await.unwrap().unwrap();
+        srv_handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rpc_turn_steer_during_final_stream_continues_and_cancel_recovers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let step_num = Arc::new(AtomicUsize::new(0));
+        let step_srv = step_num.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let _ = read_http_body(&mut sock).await;
+                let n = step_srv.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let s1 = "event: response.output_text.delta\ndata: {\"delta\":\"part1\"}\n\n";
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+                        s1.len(),
+                        s1
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    let s2 = concat!(
+                        "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":20,\"output_tokens\":4,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n"
+                    );
+                    let chunk2 = format!("{:x}\r\n{}\r\n0\r\n\r\n", s2.len(), s2);
+                    let _ = sock.write_all(chunk2.as_bytes()).await;
+                } else if n == 1 {
+                    let sse = "event: response.output_text.delta\ndata: {\"delta\":\"hang2\"}\n\n";
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                } else {
+                    let sse = concat!(
+                        "event: response.output_text.delta\ndata: {\"delta\":\"AFTER_STEER_CANCEL\"}\n\n",
+                        "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":25,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let (dir, paths, pool, wire) =
+            setup_rpc_test_env(format!("http://{addr}/v1"), WireKind::OpenAiResponses);
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (srv_r, srv_w) = tokio::io::split(server_io);
+        let (cli_r, mut cli_w) = tokio::io::split(client_io);
+        let srv_handle = tokio::spawn(async move {
+            rpc::serve_streams(srv_r, srv_w, paths, pool, wire, ws, SandboxConfig::None, false).await
+        });
+        let mut lines = tokio::io::BufReader::new(cli_r).lines();
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/create\",\"params\":{\"session_id\":\"s-st-cancel\"}}\n").await.unwrap();
+        let _ = lines.next_line().await.unwrap().unwrap();
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/run\",\"params\":{\"session_id\":\"s-st-cancel\",\"prompt\":\"start\",\"provider\":\"openai\"}}\n").await.unwrap();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("method").and_then(Value::as_str) == Some("turn/delta") {
+                break;
+            }
+        }
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/steer\",\"params\":{\"session_id\":\"s-st-cancel\",\"text\":\"redirect step\"}}\n").await.unwrap();
+        let mut saw_step2 = false;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("method").and_then(Value::as_str) == Some("turn/delta")
+                && v["params"]["delta"] == "hang2"
+            {
+                saw_step2 = true;
+                break;
+            }
+        }
+        assert!(saw_step2);
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/cancel\",\"params\":{\"session_id\":\"s-st-cancel\"}}\n").await.unwrap();
+        let mut cancel_done = false;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("id") == Some(&json!(2)) {
+                assert_eq!(v["error"]["code"], json!(-32004));
+                cancel_done = true;
+            }
+            if cancel_done && v.get("id") == Some(&json!(4)) {
+                assert_eq!(v["result"]["cancelled"], json!(true));
+                break;
+            }
+        }
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"turn/run\",\"params\":{\"session_id\":\"s-st-cancel\",\"prompt\":\"finish\",\"provider\":\"openai\"}}\n").await.unwrap();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("id") == Some(&json!(5)) {
+                assert_eq!(v["result"]["final_text"], "AFTER_STEER_CANCEL");
+                break;
+            }
+        }
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"shutdown\",\"params\":{}}\n").await.unwrap();
+        let _ = lines.next_line().await.unwrap().unwrap();
+        srv_handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rpc_auto_compaction_triggers_and_preserves_tool_pairs_and_task_state() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let cap_srv = captured.clone();
+
+        tokio::spawn(async move {
+            for step in 0..7 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let body = read_http_body(&mut sock).await;
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                cap_srv.lock().unwrap().push(parsed);
+                let sse = if step < 6 {
+                    let big_cmd = format!("echo STEP_{step}_{}", "PADDING_DATA_".repeat(12));
+                    format!(
+                        concat!(
+                            "event: response.output_item.added\ndata: {{\"item\":{{\"id\":\"fc_{0}\",\"type\":\"function_call\",\"call_id\":\"c_{0}\",\"name\":\"sh\"}}}}\n\n",
+                            "event: response.function_call_arguments.delta\ndata: {{\"item_id\":\"fc_{0}\",\"delta\":\"{{\\\"cmd\\\":\\\"{1}\\\"}}\"}}\n\n",
+                            "event: response.function_call_arguments.done\ndata: {{\"item_id\":\"fc_{0}\"}}\n\n",
+                            "event: response.completed\ndata: {{\"response\":{{\"usage\":{{\"input_tokens\":40,\"output_tokens\":10,\"input_tokens_details\":{{\"cached_tokens\":0}}}}}}}}\n\n"
+                        ),
+                        step, big_cmd
+                    )
+                } else {
+                    concat!(
+                        "event: response.output_text.delta\ndata: {\"delta\":\"COMPACTION_OK\"}\n\n",
+                        "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":50,\"output_tokens\":8,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n"
+                    )
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (dir, paths, pool, wire) =
+            setup_rpc_test_env(format!("http://{addr}/v1"), WireKind::OpenAiResponses);
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (srv_r, srv_w) = tokio::io::split(server_io);
+        let (cli_r, mut cli_w) = tokio::io::split(client_io);
+        let srv_handle = tokio::spawn(async move {
+            rpc::serve_streams(srv_r, srv_w, paths, pool, wire, ws, SandboxConfig::None, false).await
+        });
+        let mut lines = tokio::io::BufReader::new(cli_r).lines();
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/create\",\"params\":{\"session_id\":\"s-compact\",\"goal\":\"preserve compaction goal\"}}\n").await.unwrap();
+        let _ = lines.next_line().await.unwrap().unwrap();
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/run\",\"params\":{\"session_id\":\"s-compact\",\"prompt\":\"run multiple steps\",\"provider\":\"openai\",\"compaction_threshold_tokens\":350}}\n").await.unwrap();
+        let mut saw_compacted = false;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("method").and_then(Value::as_str) == Some("context/compacted") {
+                assert!(
+                    v["params"]["after_tokens"].as_u64().unwrap()
+                        < v["params"]["before_tokens"].as_u64().unwrap()
+                );
+                saw_compacted = true;
+            }
+            if v.get("id") == Some(&json!(2)) {
+                assert_eq!(v["result"]["final_text"], "COMPACTION_OK");
+                break;
+            }
+        }
+        assert!(saw_compacted, "expected context/compacted notification");
+
+        let reqs = captured.lock().unwrap();
+        let last_input = reqs.last().unwrap()["input"].to_string();
+        assert!(last_input.contains("[COMPACTED_CONTEXT]"));
+        assert!(last_input.contains("preserve compaction goal"));
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"shutdown\",\"params\":{}}\n").await.unwrap();
+        let _ = lines.next_line().await.unwrap().unwrap();
+        srv_handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rpc_media_attachment_and_auth_management_never_leak_secrets() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_hdrs = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_body = Arc::new(std::sync::Mutex::new(String::new()));
+        let h_srv = seen_hdrs.clone();
+        let b_srv = seen_body.clone();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (hdrs, body) = read_http_req_headers_and_body(&mut sock).await;
+            *h_srv.lock().unwrap() = hdrs;
+            *b_srv.lock().unwrap() = body;
+            let sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"GOOGLE_MEDIA_OK\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":5,\"cachedContentTokenCount\":0}}\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::from_roots(dir.path().join("cfg"), dir.path().join("data"));
+        let mut specs = ProviderAuthSpec::builtin_registry();
+        specs.get_mut("google").unwrap().base_url = format!("http://{addr}/v1beta");
+        let vault = CredentialVault::new(&paths.vault_dir);
+        let http = reqwest::Client::new();
+        let pool = Arc::new(AccountPool::load(vault, specs, http.clone()).unwrap());
+        let wire = Arc::new(WireClient::new(http, pool.clone()));
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (srv_r, srv_w) = tokio::io::split(server_io);
+        let (cli_r, mut cli_w) = tokio::io::split(client_io);
+        let srv_handle = tokio::spawn(async move {
+            rpc::serve_streams(srv_r, srv_w, paths, pool, wire, ws, SandboxConfig::None, false).await
+        });
+        let mut lines = tokio::io::BufReader::new(cli_r).lines();
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"auth/providers\",\"params\":{}}\n").await.unwrap();
+        let prov_line = lines.next_line().await.unwrap().unwrap();
+        let prov: Value = serde_json::from_str(&prov_line).unwrap();
+        assert!(prov["result"].as_array().unwrap().iter().any(|p| p["id"] == "google"));
+
+        let secret = "SECRET_GEMINI_KEY_XYZ";
+        let add_req = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"auth/add_key\",\"params\":{{\"provider\":\"google\",\"api_key\":\"{secret}\",\"label\":\"g-main\"}}}}\n"
+        );
+        cli_w.write_all(add_req.as_bytes()).await.unwrap();
+        let add_line = lines.next_line().await.unwrap().unwrap();
+        assert!(!add_line.contains(secret), "secret leaked in add_key response");
+        let add_resp: Value = serde_json::from_str(&add_line).unwrap();
+        let acct_id = add_resp["result"]["id"].as_str().unwrap().to_string();
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"auth/status\",\"params\":{}}\n").await.unwrap();
+        let st_line = lines.next_line().await.unwrap().unwrap();
+        assert!(!st_line.contains(secret), "secret leaked in auth/status");
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/run\",\"params\":{\"session_id\":\"s-media\",\"prompt\":\"bad\",\"provider\":\"google\",\"media\":[{\"mime_type\":\"image/svg+xml\",\"data_base64\":\"AAAA\"}]}}\n").await.unwrap();
+        let bad_media: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(bad_media["error"]["code"], json!(-32602));
+
+        let b64_png = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nFAKEPNG");
+        let media_req = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "turn/run",
+            "params": {
+                "session_id": "s-media",
+                "prompt": "inspect png",
+                "provider": "google",
+                "media": [{ "mime_type": "image/png", "data_base64": b64_png }]
+            }
+        });
+        let mut media_line = media_req.to_string();
+        media_line.push('\n');
+        cli_w.write_all(media_line.as_bytes()).await.unwrap();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("id") == Some(&json!(5)) {
+                assert_eq!(v["result"]["final_text"], "GOOGLE_MEDIA_OK");
+                break;
+            }
+        }
+        assert!(seen_hdrs.lock().unwrap().to_ascii_lowercase().contains(&format!("x-goog-api-key: {}", secret.to_ascii_lowercase())));
+        assert!(seen_body.lock().unwrap().contains("\"mimeType\":\"image/png\""));
+
+        let rm_req = format!("{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"auth/remove\",\"params\":{{\"id\":\"{acct_id}\"}}}}\n");
+        cli_w.write_all(rm_req.as_bytes()).await.unwrap();
+        let rm_resp: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(rm_resp["result"]["removed"], json!(true));
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\",\"params\":{}}\n").await.unwrap();
+        let _ = lines.next_line().await.unwrap().unwrap();
+        srv_handle.await.unwrap().unwrap();
+    }
+
+    async fn setup_mock_openai_chat_agent(
+        addr: std::net::SocketAddr,
+    ) -> (tempfile::TempDir, Arc<ExecContext>, AgentLoop) {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let mut specs = ProviderAuthSpec::builtin_registry();
+        let oai = specs.get_mut("openai").unwrap();
+        oai.wire = WireKind::OpenAiChat;
+        oai.base_url = format!("http://{addr}/v1");
+
+        let vault = CredentialVault::new(dir.path().join("vault"));
+        vault
+            .upsert_account(AccountRecord {
+                id: "oai-1".into(),
+                provider: "openai".into(),
+                label: "test".into(),
+                method: AuthMethod::ApiKey,
+                token: Some(TokenSet {
+                    access_token: "sk-oai-test".into(),
+                    refresh_token: None,
+                    expires_at_epoch_s: None,
+                    token_type: None,
+                    scope: None,
+                }),
+                external_cmd: None,
+                model_override: None,
+                oauth_client_id: None,
+            })
+            .unwrap();
+
+        let http = reqwest::Client::new();
+        let pool = Arc::new(AccountPool::load(vault, specs, http.clone()).unwrap());
+        let wire = Arc::new(WireClient::new(http, pool));
+        let blobs = BlobStore::new(dir.path().join("blobs")).unwrap();
+        let tree = SessionTree::open_or_create(dir.path().join("sessions"), "lim").unwrap();
+        let ledger = ToolReceiptLedger::open_or_create(dir.path().join("rec.jsonl")).unwrap();
+        let state = TaskState::new("lim", "limits test");
+        let id = AttemptIdentity::new("lim", "r1", "t1");
+        let ctx = Arc::new(ExecContext::new(
+            &ws,
+            SandboxPolicy::WorkspaceWrite,
+            SandboxConfig::None,
+            HookRunner::disabled(),
+            blobs,
+            tree,
+            ledger,
+            state,
+            id.attempt_id.clone(),
+        ));
+        let state_path = dir.path().join("lim.task.json");
+        let agent = AgentLoop::new(wire, ctx.clone(), id, Some(state_path));
+        (dir, ctx, agent)
+    }
+
+    #[test]
+    fn cli_parses_minimal_functional_defaults_and_unlimited_flags() {
+        let run_default = Cli::try_parse_from(["aether", "run", "hello"]).unwrap();
+        match run_default.cmd {
+            Commands::Run {
+                max_turns,
+                max_tokens,
+                sh_timeout,
+                stream_idle_timeout,
+                connect_timeout,
+                ..
+            } => {
+                assert_eq!(max_turns.0, None);
+                assert_eq!(max_tokens.0, None);
+                assert_eq!(sh_timeout.0, None);
+                assert_eq!(stream_idle_timeout.0, Some(300));
+                assert_eq!(connect_timeout.0, Some(15));
+            }
+            _ => panic!("expected Run"),
+        }
+
+        let run_custom = Cli::try_parse_from([
+            "aether",
+            "run",
+            "hello",
+            "--max-turns",
+            "unlimited",
+            "--max-tokens",
+            "250000",
+            "--sh-timeout",
+            "7200",
+            "--stream-idle-timeout",
+            "none",
+            "--connect-timeout",
+            "0",
+        ])
+        .unwrap();
+        match run_custom.cmd {
+            Commands::Run {
+                max_turns,
+                max_tokens,
+                sh_timeout,
+                stream_idle_timeout,
+                connect_timeout,
+                ..
+            } => {
+                assert_eq!(max_turns.0, None);
+                assert_eq!(max_tokens.0, Some(250_000));
+                assert_eq!(sh_timeout.0, Some(7200));
+                assert_eq!(stream_idle_timeout.0, None);
+                assert_eq!(connect_timeout.0, None);
+            }
+            _ => panic!("expected Run"),
+        }
+
+        assert!(Cli::try_parse_from(["aether", "run", "hello", "--max-tokens", "-1"]).is_err());
+        assert!(Cli::try_parse_from(["aether", "serve", "--max-rpc-line-bytes", "0"]).is_ok());
+
+        match Cli::try_parse_from(["aether", "mcp-tools"]).unwrap().cmd {
+            Commands::McpTools { sh_timeout, .. } => assert_eq!(sh_timeout.0, None),
+            _ => panic!("expected McpTools"),
+        }
+        match Cli::try_parse_from(["aether", "mcp-tools", "--sh-timeout", "7200"])
+            .unwrap()
+            .cmd
+        {
+            Commands::McpTools { sh_timeout, .. } => assert_eq!(sh_timeout.0, Some(7200)),
+            _ => panic!("expected McpTools"),
+        }
+        assert!(Cli::try_parse_from([
+            "aether",
+            "wrap-claude",
+            "hello",
+            "--unsafe-skip-permissions",
+        ])
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn unlimited_max_turns_exceeds_24_steps_and_bounded_enforces_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let step = calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = vec![0u8; 65536];
+                let _ = sock.read(&mut buf).await;
+                let sse = if step < 27 {
+                    let arg = json!({"cmd": format!("echo s{step}")}).to_string();
+                    let arg_esc = serde_json::to_string(&arg).unwrap();
+                    format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_{step}\",\"function\":{{\"name\":\"sh\",\"arguments\":{arg_esc}}}}}]}}}},{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+                    )
+                } else {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ALL_28_DONE\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (_dir, _ctx, mut agent) = setup_mock_openai_chat_agent(addr).await;
+        let answer = agent
+            .run_turn(
+                &AgentConfig {
+                    provider: "openai".into(),
+                    model: "gpt-test".into(),
+                    max_turns: None,
+                    max_tokens: None,
+                    reasoning_effort: None,
+                    service_tier: None,
+                    stream_idle_timeout_s: None,
+                    system_prompt: None,
+                    turn_id: None,
+                    compaction_threshold_tokens: None,
+                    compaction: CompactionPolicy::default(),
+                },
+                "run 28 steps",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer, "ALL_28_DONE");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 28);
+
+        let calls_bounded = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let cb2 = calls_bounded.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener2.accept().await {
+                let s = cb2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let sse = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"b_{s}\",\"function\":{{\"name\":\"sh\",\"arguments\":\"{{\\\"cmd\\\":\\\"echo x\\\"}}\"}}}}]}}}},{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (_dir2, _ctx2, mut agent2) = setup_mock_openai_chat_agent(addr2).await;
+        let err = agent2
+            .run_turn(
+                &AgentConfig {
+                    provider: "openai".into(),
+                    model: "gpt-test".into(),
+                    max_turns: Some(2),
+                    max_tokens: None,
+                    reasoning_effort: None,
+                    service_tier: None,
+                    stream_idle_timeout_s: None,
+                    system_prompt: None,
+                    turn_id: None,
+                    compaction_threshold_tokens: None,
+                    compaction: CompactionPolicy::default(),
+                },
+                "stop at 2",
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, "exceeded max_turns (2)");
+    }
+
+    #[tokio::test]
+    async fn unbounded_turn_and_shell_cancel_cleanly_and_provider_400_passes_through() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_sleep\",\"function\":{\"name\":\"sh\",\"arguments\":\"{\\\"cmd\\\":\\\"sleep 10\\\",\\\"timeout_s\\\":\\\"unlimited\\\"}\"}}]}},{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (_dir, _ctx, mut agent) = setup_mock_openai_chat_agent(addr).await;
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            let _ = tx.send(true);
+        });
+        let started = std::time::Instant::now();
+        let err = agent
+            .run_turn_cancellable(
+                &AgentConfig {
+                    provider: "openai".into(),
+                    model: "gpt-test".into(),
+                    max_turns: None,
+                    max_tokens: None,
+                    reasoning_effort: None,
+                    service_tier: None,
+                    stream_idle_timeout_s: Some(None),
+                    system_prompt: None,
+                    turn_id: None,
+                    compaction_threshold_tokens: None,
+                    compaction: CompactionPolicy::default(),
+                },
+                "cancel sleeping sh",
+                Vec::new(),
+                None,
+                Some(rx),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, "turn cancelled");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        let listener_err = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_err = listener_err.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener_err.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"error":"max_tokens 250000 exceeds model limit 128000"}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let (_dir2, _ctx2, mut agent2) = setup_mock_openai_chat_agent(addr_err).await;
+        let err400 = agent2
+            .run_turn(
+                &AgentConfig {
+                    provider: "openai".into(),
+                    model: "gpt-test".into(),
+                    max_turns: None,
+                    max_tokens: Some(250_000),
+                    reasoning_effort: None,
+                    service_tier: None,
+                    stream_idle_timeout_s: None,
+                    system_prompt: None,
+                    turn_id: None,
+                    compaction_threshold_tokens: None,
+                    compaction: CompactionPolicy::default(),
+                },
+                "huge max tokens",
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err400.contains("400"));
+        assert!(err400.contains("exceeds model limit 128000"));
+    }
+
+    #[tokio::test]
+    async fn rpc_configurable_limits_omit_forward_reject_invalid_and_enforce_line_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let captured_srv = captured_bodies.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                if let Some(v) = read_http_json_body(&mut sock).await {
+                    captured_srv.lock().unwrap().push(v);
+                }
+                let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::from_roots(dir.path().join("cfg"), dir.path().join("data"));
+        let mut specs: HashMap<String, ProviderAuthSpec> = ProviderAuthSpec::builtin_registry();
+        let oai = specs.get_mut("openai").unwrap();
+        oai.wire = WireKind::OpenAiChat;
+        oai.base_url = format!("http://{addr}/v1");
+
+        let vault = CredentialVault::new(&paths.vault_dir);
+        vault
+            .upsert_account(AccountRecord {
+                id: "oai-1".into(),
+                provider: "openai".into(),
+                label: "test".into(),
+                method: AuthMethod::ApiKey,
+                token: Some(TokenSet {
+                    access_token: "sk-oai-test".into(),
+                    refresh_token: None,
+                    expires_at_epoch_s: None,
+                    token_type: None,
+                    scope: None,
+                }),
+                external_cmd: None,
+                model_override: None,
+                oauth_client_id: None,
+            })
+            .unwrap();
+
+        let http = reqwest::Client::new();
+        let pool = Arc::new(AccountPool::load(vault, specs, http.clone()).unwrap());
+        let wire = Arc::new(WireClient::new(http, pool.clone()));
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (srv_r, srv_w) = tokio::io::split(server_io);
+        let (cli_r, mut cli_w) = tokio::io::split(client_io);
+        let srv_paths = paths.clone();
+        let srv_pool = pool.clone();
+        let srv_wire = wire.clone();
+        let srv_ws = dir.path().to_path_buf();
+        let srv_handle = tokio::spawn(async move {
+            rpc::serve_streams_with_limits(
+                srv_r,
+                srv_w,
+                srv_paths,
+                srv_pool,
+                srv_wire,
+                srv_ws,
+                SandboxConfig::None,
+                false,
+                rpc::RpcLimits {
+                    default_max_turns: None,
+                    default_max_tokens: None,
+                    default_shell_timeout_s: None,
+                    max_rpc_line_bytes: Some(256),
+                },
+            )
+            .await
+        });
+        let mut lines = tokio::io::BufReader::new(cli_r).lines();
+
+        let mut resps = Vec::new();
+        cli_w
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        resps.push(serde_json::from_str::<Value>(&lines.next_line().await.unwrap().unwrap()).unwrap());
+
+        cli_w
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/run\",\"params\":{\"session_id\":\"rpc-lim\",\"prompt\":\"unbounded\",\"provider\":\"openai\",\"max_turns\":\"unlimited\",\"max_tokens\":0,\"shell_timeout_s\":null}}\n")
+            .await
+            .unwrap();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("id") == Some(&json!(2)) {
+                resps.push(v);
+                break;
+            }
+        }
+
+        cli_w
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/run\",\"params\":{\"session_id\":\"rpc-lim\",\"prompt\":\"big\",\"provider\":\"openai\",\"max_tokens\":250000}}\n")
+            .await
+            .unwrap();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("id") == Some(&json!(3)) {
+                resps.push(v);
+                break;
+            }
+        }
+
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/run\",\"params\":{\"session_id\":\"rpc-lim\",\"prompt\":\"bad1\",\"max_tokens\":-1}}\n").await.unwrap();
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"turn/run\",\"params\":{\"session_id\":\"rpc-lim\",\"prompt\":\"bad2\",\"max_turns\":\"bad\"}}\n").await.unwrap();
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"turn/run\",\"params\":{\"session_id\":\"rpc-lim\",\"prompt\":\"bad3\",\"shell_timeout_s\":true}}\n").await.unwrap();
+        cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\",\"params\":{}}\n").await.unwrap();
+        while resps.len() < 7 {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("id").is_some() {
+                resps.push(v);
+            }
+        }
+        srv_handle.await.unwrap().unwrap();
+
+        assert_eq!(resps.len(), 7);
+        assert_eq!(resps[0]["result"]["capabilities"]["configurable_limits"], json!(true));
+        assert_eq!(resps[1]["result"]["final_text"], json!("OK"));
+        assert_eq!(resps[2]["result"]["final_text"], json!("OK"));
+        assert_eq!(resps[3]["error"]["code"], -32602);
+        assert_eq!(resps[4]["error"]["code"], -32602);
+        assert_eq!(resps[5]["error"]["code"], -32602);
+
+        {
+            let bodies = captured_bodies.lock().unwrap();
+            assert_eq!(bodies.len(), 2);
+            assert!(bodies[0].get("max_tokens").is_none());
+            assert_eq!(bodies[1]["max_tokens"], json!(250_000));
+        }
+
+        let big_line = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"turn/run\",\"params\":{{\"session_id\":\"rpc-lim\",\"prompt\":\"{}\",\"provider\":\"openai\"}}}}\n",
+            "x".repeat(400)
+        );
+        let mut out_bounded = Vec::new();
+        rpc::serve_streams_with_limits(
+            big_line.as_bytes(),
+            &mut out_bounded,
+            paths.clone(),
+            pool.clone(),
+            wire.clone(),
+            dir.path().to_path_buf(),
+            SandboxConfig::None,
+            false,
+            rpc::RpcLimits {
+                max_rpc_line_bytes: Some(256),
+                ..rpc::RpcLimits::default()
+            },
+        )
+        .await
+        .unwrap();
+        let err_line: Value =
+            serde_json::from_str(String::from_utf8(out_bounded).unwrap().trim()).unwrap();
+        assert_eq!(err_line["error"]["code"], -32600);
+
+        let (client_unb, server_unb) = tokio::io::duplex(64 * 1024);
+        let (srv_r, srv_w) = tokio::io::split(server_unb);
+        let (cli_r, mut cli_w) = tokio::io::split(client_unb);
+        let srv_ws = dir.path().to_path_buf();
+        let unb_handle = tokio::spawn(async move {
+            rpc::serve_streams_with_limits(
+                srv_r,
+                srv_w,
+                paths,
+                pool,
+                wire,
+                srv_ws,
+                SandboxConfig::None,
+                false,
+                rpc::RpcLimits {
+                    max_rpc_line_bytes: None,
+                    ..rpc::RpcLimits::default()
+                },
+            )
+            .await
+        });
+        let mut unb_lines = tokio::io::BufReader::new(cli_r).lines();
+        cli_w.write_all(big_line.as_bytes()).await.unwrap();
+        let mut ok_99 = None;
+        while let Some(line) = unb_lines.next_line().await.unwrap() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("id") == Some(&json!(99)) {
+                ok_99 = Some(v);
+                break;
+            }
+        }
+        assert_eq!(ok_99.unwrap()["result"]["final_text"], json!("OK"));
+        cli_w
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"shutdown\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        let _ = unb_lines.next_line().await.unwrap().unwrap();
+        unb_handle.await.unwrap().unwrap();
+    }
+
+    async fn read_http_json_body(sock: &mut tokio::net::TcpStream) -> Option<Value> {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            if let Some(hend) = header_end {
+                if raw.len() >= hend + content_len {
+                    return serde_json::from_slice(&raw[hend..hend + content_len]).ok();
+                }
+            }
+            let n = sock.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hend = pos + 4;
+                    let headers = String::from_utf8_lossy(&raw[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    header_end = Some(hend);
+                }
+            }
+        }
     }
 }

@@ -6,7 +6,8 @@ pub mod openai_chat;
 pub mod openai_responses;
 pub mod sse;
 
-pub use client::{build_endpoint_and_body, WireClient};
+pub use anthropic::{anthropic_default_max_tokens, ANTHROPIC_REQUIRED_DEFAULT_MAX_TOKENS};
+pub use client::{build_endpoint_and_body, WireClient, WireTimeouts};
 pub use error::WireError;
 pub use openai_chat::{CompletionRequest, StreamEvent};
 pub use sse::{SseDecoder, SseFrame};
@@ -88,8 +89,9 @@ mod tests {
             system_prompt: "sys".into(),
             messages: vec![Message::user_text("hi")],
             tools: vec![],
+            cache_anchor_index: None,
             cache_breakpoint_index: None,
-            max_tokens: 1024,
+            max_tokens: Some(1024),
             reasoning_effort: Some("medium".into()),
             prompt_cache_key: Some("aether:s-1".into()),
             service_tier: Some("priority".into()),
@@ -147,8 +149,9 @@ mod tests {
             system_prompt: "sys".into(),
             messages: vec![Message::user_text("u1"), Message::assistant_text("a1"), Message::user_text("u2")],
             tools: vec![],
+            cache_anchor_index: None,
             cache_breakpoint_index: Some(1),
-            max_tokens: 1024,
+            max_tokens: Some(1024),
             reasoning_effort: None,
             prompt_cache_key: None,
             service_tier: None,
@@ -291,8 +294,9 @@ mod tests {
                     system_prompt: "sys".into(),
                     messages: vec![Message::user_text("hi")],
                     tools: vec![],
-                    cache_breakpoint_index: None,
-                    max_tokens: 128,
+                    cache_anchor_index: None,
+            cache_breakpoint_index: None,
+                    max_tokens: Some(128),
                     reasoning_effort: None,
                     prompt_cache_key: None,
                     service_tier: None,
@@ -375,8 +379,9 @@ mod tests {
                     system_prompt: "sys".into(),
                     messages: vec![Message::user_text("hi")],
                     tools: vec![],
-                    cache_breakpoint_index: None,
-                    max_tokens: 64,
+                    cache_anchor_index: None,
+            cache_breakpoint_index: None,
+                    max_tokens: Some(64),
                     reasoning_effort: None,
                     prompt_cache_key: None,
                     service_tier: None,
@@ -468,8 +473,9 @@ mod tests {
                     system_prompt: "sys".into(),
                     messages: vec![Message::user_text("hi")],
                     tools: vec![],
-                    cache_breakpoint_index: None,
-                    max_tokens: 64,
+                    cache_anchor_index: None,
+            cache_breakpoint_index: None,
+                    max_tokens: Some(64),
                     reasoning_effort: None,
                     prompt_cache_key: None,
                     service_tier: None,
@@ -496,8 +502,9 @@ mod tests {
             system_prompt: "sys".into(),
             messages: vec![msg],
             tools: aether_core::builtin_tools(),
+            cache_anchor_index: None,
             cache_breakpoint_index: Some(0),
-            max_tokens: 256,
+            max_tokens: Some(256),
             reasoning_effort: None,
             prompt_cache_key: None,
             service_tier: None,
@@ -540,5 +547,332 @@ mod tests {
         let evs = incomplete_stream.decode(&inc).unwrap();
         assert!(evs.contains(&StreamEvent::Done));
         assert!(incomplete_stream.is_complete());
+    }
+
+    fn test_req(max_tokens: Option<u32>) -> CompletionRequest {
+        CompletionRequest {
+            model: "test-model".into(),
+            system_prompt: "sys".into(),
+            messages: vec![Message::user_text("hi")],
+            tools: vec![],
+            cache_anchor_index: None,
+            cache_breakpoint_index: None,
+            max_tokens,
+            reasoning_effort: None,
+            prompt_cache_key: None,
+            service_tier: None,
+        }
+    }
+
+    #[test]
+    fn wire_builders_omit_or_forward_unclamped_max_tokens_correctly() {
+        let unbounded = test_req(None);
+        let oai_chat = openai_chat::build_body(&unbounded);
+        assert!(oai_chat.get("max_tokens").is_none());
+
+        let oai_resp = openai_responses::build_body(&unbounded);
+        assert!(oai_resp.get("max_output_tokens").is_none());
+
+        let goog = google::build_body(&unbounded);
+        assert!(goog.get("generationConfig").is_none());
+
+        let ant = anthropic::build_body(&unbounded);
+        assert_eq!(ant["max_tokens"], json!(ANTHROPIC_REQUIRED_DEFAULT_MAX_TOKENS));
+
+        let large = test_req(Some(250_000));
+        assert_eq!(openai_chat::build_body(&large)["max_tokens"], json!(250_000));
+        assert_eq!(
+            openai_responses::build_body(&large)["max_output_tokens"],
+            json!(250_000)
+        );
+        assert_eq!(
+            google::build_body(&large)["generationConfig"]["maxOutputTokens"],
+            json!(250_000)
+        );
+        assert_eq!(anthropic::build_body(&large)["max_tokens"], json!(250_000));
+    }
+
+    async fn setup_wire_client(
+        addr: std::net::SocketAddr,
+        timeouts: WireTimeouts,
+    ) -> (tempfile::TempDir, WireClient) {
+        let dir = tempdir().unwrap();
+        let vault = CredentialVault::new(dir.path());
+        vault
+            .upsert_account(AccountRecord {
+                id: "a1".into(),
+                provider: "openai".into(),
+                label: "a1".into(),
+                method: AuthMethod::ApiKey,
+                token: Some(TokenSet {
+                    access_token: "tok".into(),
+                    refresh_token: None,
+                    expires_at_epoch_s: None,
+                    token_type: None,
+                    scope: None,
+                }),
+                external_cmd: None,
+                model_override: None,
+                oauth_client_id: None,
+            })
+            .unwrap();
+        let mut specs = ProviderAuthSpec::builtin_registry();
+        let oai = specs.get_mut("openai").unwrap();
+        oai.wire = aether_auth::WireKind::OpenAiChat;
+        oai.base_url = format!("http://{addr}/v1");
+
+        let http = reqwest::Client::new();
+        let pool = Arc::new(AccountPool::load(vault, specs, http.clone()).unwrap());
+        (dir, WireClient::with_timeouts(http, pool, timeouts))
+    }
+
+    #[tokio::test]
+    async fn wire_client_provider_400_cap_error_fails_fast_without_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                calls_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"error":{"message":"max_tokens exceeds provider limit"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (_dir, client) = setup_wire_client(addr, WireTimeouts::default()).await;
+        let err = client
+            .stream_completion("openai", test_req(Some(250_000)))
+            .await
+            .unwrap_err();
+        match err {
+            WireError::ApiStatus { status, body } => {
+                assert_eq!(status, 400);
+                assert!(body.contains("max_tokens exceeds provider limit"));
+            }
+            other => panic!("expected ApiStatus 400, got {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn wire_client_stream_idle_timeout_vs_unlimited_and_cancel() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let sse1 = "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n";
+                let sse2 = "data: {\"choices\":[{\"delta\":{\"content\":\" second\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let total_len = sse1.len() + sse2.len();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n{sse1}"
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+                let _ = sock.write_all(sse2.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let (_dir1, bounded_client) = setup_wire_client(
+            addr,
+            WireTimeouts {
+                stream_idle_timeout: Some(std::time::Duration::from_millis(80)),
+            },
+        )
+        .await;
+        let mut rx_bounded = bounded_client
+            .stream_completion("openai", test_req(None))
+            .await
+            .unwrap();
+        let mut saw_idle_err = false;
+        while let Some(item) = rx_bounded.recv().await {
+            if matches!(item, Err(WireError::StreamIdleTimeout(_))) {
+                saw_idle_err = true;
+            }
+        }
+        assert!(saw_idle_err);
+
+        let (_dir2, unbounded_client) = setup_wire_client(
+            addr,
+            WireTimeouts {
+                stream_idle_timeout: None,
+            },
+        )
+        .await;
+        let mut rx_unbounded = unbounded_client
+            .stream_completion("openai", test_req(None))
+            .await
+            .unwrap();
+        let mut text = String::new();
+        while let Some(item) = rx_unbounded.recv().await {
+            if let StreamEvent::TextDelta(d) = item.unwrap() {
+                text.push_str(&d);
+            }
+        }
+        assert_eq!(text, "first second");
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut rx_cancel = unbounded_client
+            .stream_completion_with_options("openai", test_req(None), Some(None), Some(cancel_rx))
+            .await
+            .unwrap();
+        let _ = rx_cancel.recv().await.unwrap().unwrap();
+        let _ = cancel_tx.send(true);
+        let mut saw_cancel = false;
+        while let Some(item) = rx_cancel.recv().await {
+            if matches!(item, Err(WireError::Cancelled)) {
+                saw_cancel = true;
+                break;
+            }
+        }
+        assert!(saw_cancel);
+    }
+
+    #[tokio::test]
+    async fn wire_client_ttfb_hang_times_out_or_cancels_and_anthropic_default_tracks_model() {
+        assert_eq!(anthropic_default_max_tokens("claude-3-haiku-20240307"), 4_096);
+        assert_eq!(anthropic_default_max_tokens("claude-3-5-haiku-20241022"), 8_192);
+        assert_eq!(anthropic_default_max_tokens("claude-sonnet-5-5"), 16_384);
+        assert_eq!(
+            anthropic::build_body(&test_req(Some(64_000)))["max_tokens"],
+            json!(64_000)
+        );
+
+        let goog_with_tools = google::build_body(&CompletionRequest {
+            tools: aether_core::builtin_tools(),
+            ..test_req(None)
+        });
+        let decls = goog_with_tools["tools"][0]["functionDeclarations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(decls[0]["parameters"]["properties"]["timeout_s"]["type"], json!("integer"));
+        assert_eq!(decls[2]["parameters"]["properties"]["max_lines"]["type"], json!("integer"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                held.push(sock);
+            }
+        });
+
+        let (_dir1, bounded_client) = setup_wire_client(
+            addr,
+            WireTimeouts {
+                stream_idle_timeout: Some(std::time::Duration::from_millis(80)),
+            },
+        )
+        .await;
+        let ttfb_err = bounded_client
+            .stream_completion("openai", test_req(None))
+            .await
+            .unwrap_err();
+        assert!(matches!(ttfb_err, WireError::StreamIdleTimeout(_)));
+
+        let (_dir2, unbounded_client) = setup_wire_client(
+            addr,
+            WireTimeouts {
+                stream_idle_timeout: None,
+            },
+        )
+        .await;
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            let _ = tx.send(true);
+        });
+        let cancel_err = unbounded_client
+            .stream_completion_with_options("openai", test_req(None), Some(None), Some(rx))
+            .await
+            .unwrap_err();
+        assert!(matches!(cancel_err, WireError::Cancelled));
+    }
+
+    #[test]
+    fn anthropic_merges_consecutive_user_roles_after_compaction_and_steer() {
+        let req = CompletionRequest {
+            model: "claude-sonnet-5-5".into(),
+            system_prompt: "sys".into(),
+            messages: vec![
+                Message::user_text("[COMPACTED_CONTEXT]\nsummary"),
+                Message::user_text("kept user msg"),
+                Message::assistant_blocks(vec![aether_core::ContentBlock::ToolUse(ToolCall {
+                    id: "c1".into(),
+                    name: "sh".into(),
+                    arguments: json!({"cmd": "ls"}),
+                })]),
+                Message::tool_results(vec![aether_core::ToolResult {
+                    tool_call_id: "c1".into(),
+                    name: "sh".into(),
+                    output: "ok".into(),
+                    is_error: false,
+                }]),
+                Message::user_text("[Additional guidance]\ncheck edge cases"),
+            ],
+            tools: aether_core::builtin_tools(),
+            cache_anchor_index: Some(0),
+            cache_breakpoint_index: Some(4),
+            max_tokens: Some(1024),
+            reasoning_effort: None,
+            prompt_cache_key: None,
+            service_tier: None,
+        };
+        let body = anthropic::build_body(&req);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[0]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(msgs[0]["content"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[2]["role"], "user");
+        assert_eq!(msgs[2]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(msgs[2]["content"][1]["cache_control"]["type"], "ephemeral");
+
+        let mut total_cc = 0usize;
+        if body["system"][0].get("cache_control").is_some() {
+            total_cc += 1;
+        }
+        for t in body["tools"].as_array().unwrap() {
+            if t.get("cache_control").is_some() {
+                total_cc += 1;
+            }
+        }
+        for m in msgs {
+            for b in m["content"].as_array().unwrap() {
+                if b.get("cache_control").is_some() {
+                    total_cc += 1;
+                }
+            }
+        }
+        assert!(total_cc <= 4, "exceeded 4 cache_control blocks: {total_cc}");
+    }
+
+    #[test]
+    fn wire_error_detects_context_overflow() {
+        let overflow = WireError::ApiStatus {
+            status: 400,
+            body: r#"{"error":{"code":"context_length_exceeded"}}"#.into(),
+        };
+        assert!(overflow.is_context_overflow());
+        let other = WireError::ApiStatus {
+            status: 500,
+            body: "internal".into(),
+        };
+        assert!(!other.is_context_overflow());
     }
 }

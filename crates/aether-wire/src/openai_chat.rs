@@ -10,8 +10,9 @@ pub struct CompletionRequest {
     pub system_prompt: String,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
+    pub cache_anchor_index: Option<usize>,
     pub cache_breakpoint_index: Option<usize>,
-    pub max_tokens: u32,
+    pub max_tokens: Option<u32>,
     pub reasoning_effort: Option<String>,
     pub prompt_cache_key: Option<String>,
     pub service_tier: Option<String>,
@@ -130,8 +131,10 @@ pub fn build_body(req: &CompletionRequest) -> Value {
         "messages": msgs,
         "stream": true,
         "stream_options": { "include_usage": true },
-        "max_tokens": req.max_tokens,
     });
+    if let Some(max_tokens) = req.max_tokens {
+        body["max_tokens"] = json!(max_tokens);
+    }
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
     }

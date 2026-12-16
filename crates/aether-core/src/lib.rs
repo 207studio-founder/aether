@@ -7,11 +7,21 @@ pub mod task_state;
 pub mod types;
 
 pub use blob::{BlobError, BlobStore, SpillOutcome, DEFAULT_SPILL_THRESHOLD};
-pub use context::{AssembledContext, ContextAssembler};
+pub use context::{
+    auto_compact_conversation, AssembledContext, CompactionPolicy, CompactionResult,
+    ContextAssembler,
+};
 pub use meter::{current_rss_bytes, Meter, ModelPricing};
 pub use prompt::{builtin_tools, estimate_tokens, turn_zero_overhead_tokens, SYSTEM_PROMPT};
-pub use session::{validate_session_id, BranchSummary, NodeId, NodeKind, SessionError, SessionNode, SessionTree};
-pub use task_state::{AttemptIdentity, DeterministicGate, TaskState, TaskStateError, ToolReceipt, ToolReceiptLedger};
+pub use session::{
+    build_prepared_compaction, validate_session_id, BranchSummary, CompactionReport,
+    CompactionSnapshot, NodeId, NodeKind, PreparedCompaction, SessionError, SessionNode,
+    SessionTree,
+};
+pub use task_state::{
+    AttemptIdentity, DeterministicGate, PersistenceDrift, RequirementConflict, RequirementEntry,
+    RequirementPolarity, TaskState, TaskStateError, ToolReceipt, ToolReceiptLedger,
+};
 pub use types::{ContentBlock, Message, Role, ToolCall, ToolResult, ToolSpec, Usage};
 
 #[cfg(test)]
@@ -263,5 +273,274 @@ mod tests {
             store.read_slice(&handle, 1, 10),
             Err(BlobError::IntegrityMismatch(_))
         ));
+    }
+
+    #[test]
+    fn context_assembler_sanitizes_dangling_tool_use_without_bricking_session() {
+        let dir = tempdir().unwrap();
+        let mut tree = SessionTree::open_or_create(dir.path(), "dangling").unwrap();
+        tree.append_message(Message::user_text("run")).unwrap();
+        tree.append_message(Message::assistant_blocks(vec![ContentBlock::ToolUse(
+            ToolCall {
+                id: "call_dangling".into(),
+                name: "sh".into(),
+                arguments: serde_json::json!({"cmd": "sleep 10"}),
+            },
+        )]))
+        .unwrap();
+        tree.append_message(Message::user_text("retry")).unwrap();
+
+        let mut assembler = ContextAssembler::new();
+        let ctx = assembler.assemble_with_system(&tree, "CUSTOM_SYS");
+        assert_eq!(ctx.system_prompt, "CUSTOM_SYS");
+        assert_eq!(ctx.messages.len(), 4);
+        assert_eq!(ctx.messages[1].role, Role::Assistant);
+        assert_eq!(ctx.messages[2].role, Role::Tool);
+        match &ctx.messages[2].blocks[0] {
+            ContentBlock::ToolResult(tr) => {
+                assert_eq!(tr.tool_call_id, "call_dangling");
+                assert!(tr.is_error);
+            }
+            other => panic!("expected synthetic ToolResult, got {other:?}"),
+        }
+        assert_eq!(ctx.messages[3].role, Role::User);
+    }
+
+    #[test]
+    fn auto_compaction_shrinks_tokens_preserves_tool_pairs_and_keeps_rewind_history() {
+        let dir = tempdir().unwrap();
+        let mut tree = SessionTree::open_or_create(dir.path(), "compact-s1").unwrap();
+        tree.append_message(Message::user_text("initial task: inspect auth"))
+            .unwrap();
+        let cp = tree.checkpoint("pre-compact-cp").unwrap();
+        for i in 0..8 {
+            tree.append_message(Message::user_text(format!(
+                "turn {i}: {}",
+                "detailed log payload ".repeat(18)
+            )))
+            .unwrap();
+            tree.append_message(Message::assistant_blocks(vec![ContentBlock::ToolUse(
+                ToolCall {
+                    id: format!("tc_{i}"),
+                    name: "sh".into(),
+                    arguments: serde_json::json!({"cmd": format!("echo {i}")}),
+                },
+            )]))
+            .unwrap();
+            tree.append_message(Message::tool_results(vec![ToolResult {
+                tool_call_id: format!("tc_{i}"),
+                name: "sh".into(),
+                output: format!("out_{i}"),
+                is_error: false,
+            }]))
+            .unwrap();
+            tree.append_message(Message::assistant_text(format!("done {i}")))
+                .unwrap();
+        }
+
+        let mut task_state = TaskState::new("compact-s1", "Inspect auth");
+        task_state.decisions.push("Keep OAuth PKCE strict".into());
+
+        let compact = auto_compact_conversation(&mut tree, "SYS", Some(&task_state), 400, 4)
+            .unwrap()
+            .expect("expected compaction above 400 tokens threshold");
+        assert!(
+            compact.after_tokens < compact.before_tokens,
+            "before={} after={}",
+            compact.before_tokens,
+            compact.after_tokens
+        );
+
+        let mut assembler = ContextAssembler::new();
+        let ctx = assembler.assemble_with_system(&tree, "SYS");
+        assert!(ctx.messages[0].text_content().contains("Keep OAuth PKCE strict"));
+        assert!(ctx.messages.last().unwrap().text_content().contains("done 7"));
+        for w in ctx.messages.windows(2) {
+            if w[1].role == Role::Tool {
+                assert_eq!(w[0].role, Role::Assistant);
+            }
+        }
+
+        let reloaded = SessionTree::open_or_create(dir.path(), "compact-s1").unwrap();
+        let ctx2 = ContextAssembler::new().assemble_with_system(&reloaded, "SYS");
+        assert_eq!(ctx.messages.len(), ctx2.messages.len());
+
+        let mut rw = reloaded;
+        rw.rewind("pre-compact-cp", "test rewind").unwrap();
+        let rw_ctx = ContextAssembler::new().assemble_with_system(&rw, "SYS");
+        assert_eq!(rw_ctx.messages.len(), 2, "{:?}", rw_ctx.messages);
+        assert!(
+            rw_ctx.messages[0].text_content().contains("initial task"),
+            "{:?}",
+            rw_ctx.messages
+        );
+        assert!(
+            rw_ctx.messages[1].text_content().contains("test rewind"),
+            "{:?}",
+            rw_ctx.messages
+        );
+        let _ = cp;
+    }
+
+    #[test]
+    fn compaction_preserves_tool_pairs_and_post_compaction_prefix_stability() {
+        let dir = tempdir().unwrap();
+        let mut tree = SessionTree::open_or_create(dir.path(), "compact-edge").unwrap();
+        let mut assembler = ContextAssembler::new();
+
+        tree.append_message(Message::user_text("initial goal")).unwrap();
+        for i in 1..=6 {
+            tree.append_message(Message::assistant_blocks(vec![ContentBlock::ToolUse(
+                ToolCall {
+                    id: format!("call_{i}"),
+                    name: "sh".into(),
+                    arguments: serde_json::json!({ "cmd": format!("echo {i}") }),
+                },
+            )]))
+            .unwrap();
+            tree.append_message(Message::tool_results(vec![ToolResult {
+                tool_call_id: format!("call_{i}"),
+                name: "sh".into(),
+                output: format!("output_{i}"),
+                is_error: false,
+            }]))
+            .unwrap();
+        }
+        let _ = assembler.assemble(&tree);
+
+        let report = tree
+            .compact_active_chain(3, "[COMPACTED_CONTEXT]\ngoal: initial goal\n".into())
+            .unwrap();
+        assert!(report.dropped_nodes >= 1);
+        assert_eq!(report.compact_epoch, 1);
+
+        let after_compact = assembler.assemble(&tree);
+        assert_eq!(after_compact.cache_anchor_index, Some(0));
+        assert_eq!(after_compact.compact_epoch, 1);
+        let mut seen_tool_uses = std::collections::HashSet::new();
+        for msg in &after_compact.messages {
+            for id in msg.tool_use_ids() {
+                seen_tool_uses.insert(id.to_string());
+            }
+            for id in msg.tool_result_ids() {
+                assert!(
+                    seen_tool_uses.contains(id),
+                    "orphaned tool_result {id} after compaction"
+                );
+            }
+        }
+        assert!(after_compact.messages.len() >= 5);
+
+        let frozen_prefix = after_compact.messages.clone();
+        tree.append_message(Message::user_text("follow up 1")).unwrap();
+        let t1 = assembler.assemble(&tree);
+        assert_eq!(t1.messages[..frozen_prefix.len()], frozen_prefix[..]);
+        assert!(t1.prefix_stability_ratio >= 0.8);
+
+        tree.append_message(Message::assistant_text("reply 1")).unwrap();
+        let t2 = assembler.assemble(&tree);
+        assert_eq!(t2.messages[..frozen_prefix.len()], frozen_prefix[..]);
+        assert!(t2.prefix_stability_ratio >= 0.85);
+    }
+
+    #[test]
+    fn background_compaction_snapshot_commits_forward_turns_and_rejects_rewind() {
+        let dir = tempdir().unwrap();
+        let mut tree = SessionTree::open_or_create(dir.path(), "bg-compact").unwrap();
+        let ts = TaskState::new("bg-compact", "Long task");
+        for i in 1..=12 {
+            tree.append_message(Message::user_text(format!("u{i}"))).unwrap();
+            if i == 3 {
+                tree.checkpoint("before-bg").unwrap();
+            }
+            tree.append_message(Message::assistant_text(format!("a{i}"))).unwrap();
+        }
+        let snap = tree.prepare_compaction_snapshot(4, &ts).unwrap();
+        let prepared = build_prepared_compaction(snap);
+
+        tree.append_message(Message::user_text("u13-concurrent")).unwrap();
+        let committed = tree
+            .commit_prepared_compaction(prepared.clone(), ts.active_conflicts.len())
+            .unwrap();
+        assert!(committed.is_some());
+        let mut assembler = ContextAssembler::new();
+        let ctx = assembler.assemble(&tree);
+        assert!(ctx
+            .messages
+            .iter()
+            .any(|m| m.text_content().contains("u13-concurrent")));
+
+        let stale_snap = tree.prepare_compaction_snapshot(4, &ts).unwrap();
+        let stale_prepared = build_prepared_compaction(stale_snap);
+        tree.rewind("before-bg", "rewind").unwrap();
+        let rejected = tree
+            .commit_prepared_compaction(stale_prepared, ts.active_conflicts.len())
+            .unwrap();
+        assert!(rejected.is_none());
+    }
+
+    #[test]
+    fn compaction_evicts_stale_media_and_repairs_dangling_tool_use() {
+        let dir = tempdir().unwrap();
+        let mut tree = SessionTree::open_or_create(dir.path(), "media-repair").unwrap();
+        tree.append_message(Message::user_with_media(
+            "img1",
+            vec![("image/png".into(), "AAAA".repeat(200))],
+        ))
+        .unwrap();
+        tree.append_message(Message::assistant_text("ok1")).unwrap();
+        tree.append_message(Message::user_with_media(
+            "img2",
+            vec![("image/png".into(), "BBBB".repeat(200))],
+        ))
+        .unwrap();
+        tree.append_message(Message::assistant_text("ok2")).unwrap();
+        tree.append_message(Message::user_with_media(
+            "img3",
+            vec![("image/png".into(), "CCCC".repeat(200))],
+        ))
+        .unwrap();
+        tree.append_message(Message::assistant_text("ok3")).unwrap();
+        tree.append_message(Message::user_text("u4")).unwrap();
+        tree.append_message(Message::assistant_blocks(vec![ContentBlock::ToolUse(
+            ToolCall {
+                id: "dangling_1".into(),
+                name: "sh".into(),
+                arguments: serde_json::json!({ "cmd": "pwd" }),
+            },
+        )]))
+        .unwrap();
+
+        let repaired = tree.repair_dangling_tool_uses().unwrap();
+        assert_eq!(repaired, 1);
+
+        let report = tree.compact_active_chain(7, "summary".into()).unwrap();
+        assert!(report.evicted_media >= 1);
+    }
+
+    #[test]
+    fn requirement_conflict_and_persistence_drift_are_detected_and_pinned() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("lib.rs");
+        std::fs::write(&file_path, b"pub fn a() {}\n").unwrap();
+        let orig_hash = blake3::hash(b"pub fn a() {}\n").to_hex().to_string();
+
+        let mut ts = TaskState::new("conflict-1", "Keep standalone CLI");
+        ts.record_changed_file("lib.rs", orig_hash);
+        assert!(ts
+            .ingest_instruction("always keep standalone CLI independent", "user")
+            .is_empty());
+        let conflicts = ts.ingest_instruction("never keep standalone CLI independent", "steer");
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(ts.active_conflicts.len(), 1);
+
+        std::fs::write(&file_path, b"pub fn b() {}\n").unwrap();
+        let drifts = ts.detect_persistence_drift(dir.path());
+        assert_eq!(drifts.len(), 1);
+        assert_eq!(drifts[0].kind, "modified_externally");
+
+        let capsule = ts.render_handoff_capsule(2000);
+        assert!(capsule.contains("active_conflicts:"));
+        assert!(capsule.contains("persistence_drifts:"));
     }
 }

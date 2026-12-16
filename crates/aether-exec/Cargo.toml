@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "aether-supervisor"
+path = "src/bin/aether-supervisor.rs"
+
 [dependencies]
 aether-core = { path = "../aether-core" }
 aether-auth = { path = "../aether-auth" }

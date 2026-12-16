@@ -64,11 +64,13 @@ pub fn build_body(req: &CompletionRequest) -> Value {
         "systemInstruction": {
             "parts": [{ "text": req.system_prompt }]
         },
-        "contents": contents,
-        "generationConfig": {
-            "maxOutputTokens": req.max_tokens
-        }
+        "contents": contents
     });
+    if let Some(max_tokens) = req.max_tokens {
+        body["generationConfig"] = json!({
+            "maxOutputTokens": max_tokens
+        });
+    }
     if !declarations.is_empty() {
         body["tools"] = json!([{ "functionDeclarations": declarations }]);
     }

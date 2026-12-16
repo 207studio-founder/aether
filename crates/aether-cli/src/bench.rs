@@ -1,13 +1,14 @@
 use aether_core::{
-    current_rss_bytes, estimate_tokens, turn_zero_overhead_tokens, AttemptIdentity, BlobStore,
-    ContextAssembler, DeterministicGate, Message, SessionTree, TaskState, ToolCall,
-    ToolReceiptLedger, ToolResult,
+    build_prepared_compaction, current_rss_bytes, estimate_tokens, turn_zero_overhead_tokens,
+    AttemptIdentity, BlobStore, ContextAssembler, DeterministicGate, Message, SessionTree,
+    TaskState, ToolCall, ToolReceiptLedger, ToolResult,
 };
 use aether_exec::{
     apply_patch, compact_shell_output, verify_native_zero_tax, ExecContext, HookRunner,
     HooksConfig, InjectionMode, PatchOp, PolicyGate, SandboxConfig, SandboxPolicy, ToolExecutor,
 };
 use serde_json::json;
+use std::collections::HashSet;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
@@ -258,6 +259,187 @@ pub async fn run_bench_suite() -> Result<(), String> {
     println!(
         "[9] Parallel Tool Batch (8x 50ms tasks): seq={seq_ms:.1}ms vs parallel={par_ms:.1}ms ({speedup:.2}x speedup, outputs={})",
         par_res.len()
+    );
+
+    let rss_before_long = current_rss_bytes() as f64 / (1024.0 * 1024.0);
+    let mut long_tree = SessionTree::open_or_create(dir.path().join("sessions_long"), "long200")
+        .map_err(|e| e.to_string())?;
+    let mut long_ts = TaskState::new("long200", "Keep standalone CLI independent");
+    long_ts.ingest_instruction("always keep standalone CLI independent", "user");
+    let mut long_asm = ContextAssembler::new();
+    long_tree
+        .append_message(Message::user_text("Start 200-turn long task"))
+        .map_err(|e| e.to_string())?;
+
+    let mut assemble_us = Vec::with_capacity(200);
+    let mut bg_job: Option<tokio::task::JoinHandle<aether_core::PreparedCompaction>> = None;
+    let mut commit_us_samples = Vec::new();
+    let mut compactions = 0usize;
+    let mut total_evicted_ram = 0usize;
+    let mut post_compact_stabilities = Vec::new();
+    let mut turns_since_compact: Option<usize> = None;
+    let mut last_compact_step = 0usize;
+
+    for step in 1..=200usize {
+        let call_id = format!("long_c_{step}");
+        long_tree
+            .append_message(Message::assistant_blocks(vec![
+                aether_core::ContentBlock::ToolUse(ToolCall {
+                    id: call_id.clone(),
+                    name: "sh".into(),
+                    arguments: json!({"cmd": format!("cargo test --step {step}")}),
+                }),
+            ]))
+            .map_err(|e| e.to_string())?;
+        let out_payload = if step % 3 == 0 {
+            format!("step {step} ok\n{}", "trace_line_payload ".repeat(220))
+        } else {
+            format!("step {step} ok")
+        };
+        long_tree
+            .append_message(Message::tool_results(vec![ToolResult {
+                tool_call_id: call_id,
+                name: "sh".into(),
+                output: out_payload,
+                is_error: false,
+            }]))
+            .map_err(|e| e.to_string())?;
+
+        let t_asm = Instant::now();
+        let ctx = long_asm.assemble(&long_tree);
+        assemble_us.push(t_asm.elapsed().as_micros() as u64);
+
+        let mut seen_uses = HashSet::new();
+        for msg in &ctx.messages {
+            for id in msg.tool_use_ids() {
+                seen_uses.insert(id.to_string());
+            }
+            for id in msg.tool_result_ids() {
+                if !seen_uses.contains(id) {
+                    return Err(format!("orphaned tool_result {id} at step {step}"));
+                }
+            }
+        }
+
+        if let Some(n) = turns_since_compact.as_mut() {
+            *n += 1;
+            if *n >= 2 && *n <= 10 {
+                post_compact_stabilities.push(ctx.prefix_stability_ratio);
+            }
+        }
+
+        if step.saturating_sub(last_compact_step) >= 8 {
+            if let Some(h) = bg_job.take() {
+                if h.is_finished() && ctx.estimated_tokens >= 6000 {
+                    let prepared = h.await.map_err(|e| e.to_string())?;
+                    let t_commit = Instant::now();
+                    if let Some(rep) = long_tree
+                        .commit_prepared_compaction(prepared, long_ts.active_conflicts.len())
+                        .map_err(|e| e.to_string())?
+                    {
+                        commit_us_samples.push(t_commit.elapsed().as_micros() as u64);
+                        compactions += 1;
+                        total_evicted_ram += rep.evicted_in_memory;
+                        last_compact_step = step;
+                        turns_since_compact = Some(0);
+                    }
+                } else {
+                    bg_job = Some(h);
+                }
+            } else if ctx.estimated_tokens >= 6000 {
+                if let Some(snap) = long_tree.prepare_compaction_snapshot(8, &long_ts) {
+                    bg_job = Some(tokio::task::spawn_blocking(move || {
+                        build_prepared_compaction(snap)
+                    }));
+                }
+            }
+        }
+        if step % 20 == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+    if let Some(h) = bg_job.take() {
+        let _ = h.await;
+    }
+
+    assemble_us.sort_unstable();
+    let asm_p50 = assemble_us[assemble_us.len() / 2];
+    let asm_p95 = assemble_us[(assemble_us.len() * 95) / 100];
+    let avg_post_stab = if post_compact_stabilities.is_empty() {
+        100.0
+    } else {
+        (post_compact_stabilities.iter().sum::<f64>() / post_compact_stabilities.len() as f64)
+            * 100.0
+    };
+    let avg_commit_us = if commit_us_samples.is_empty() {
+        0
+    } else {
+        commit_us_samples.iter().sum::<u64>() / commit_us_samples.len() as u64
+    };
+    let rss_after_long = current_rss_bytes() as f64 / (1024.0 * 1024.0);
+    let reopened_long = SessionTree::open_or_create(dir.path().join("sessions_long"), "long200")
+        .map_err(|e| e.to_string())?;
+    let reopened_ctx = ContextAssembler::new().assemble(&reopened_long);
+    println!(
+        "[10] Long-Run 200-Turn + BG Compaction: compactions={compactions} epoch={} post_compact_stability(T+2..T+10)={avg_post_stab:.1}% | commit_avg={avg_commit_us}us | assemble p50={asm_p50}us p95={asm_p95}us | evicted_ram={total_evicted_ram} | reopened_msgs={} | rss={rss_before_long:.2}->{rss_after_long:.2} MB",
+        long_tree.compact_epoch(),
+        reopened_ctx.messages.len()
+    );
+
+    let before_steer = long_asm.assemble(&long_tree);
+    let prev_len = before_steer.messages.len();
+    long_tree
+        .append_message(Message::user_text("[Additional guidance]\nKeep CLI fast"))
+        .map_err(|e| e.to_string())?;
+    let after_steer = long_asm.assemble(&long_tree);
+    let steer_prefix_preserved = after_steer.messages[..prev_len] == before_steer.messages[..];
+
+    let drift_file = dir.path().join("tracked.rs");
+    std::fs::write(&drift_file, b"fn v1() {}\n").map_err(|e| e.to_string())?;
+    let v1_hash = "00000000000000000000000000000000".to_string();
+    long_ts.record_changed_file("tracked.rs", v1_hash);
+    std::fs::write(&drift_file, b"fn v2() {}\n").map_err(|e| e.to_string())?;
+    let t_detect = Instant::now();
+    let ko_conflicts = long_ts.ingest_instruction("독립 CLI 유지 금지", "steer");
+    let drifts = long_ts.detect_persistence_drift(dir.path());
+    let detect_us = t_detect.elapsed().as_micros();
+
+    let mut big_ledger = ToolReceiptLedger::in_memory();
+    for i in 0..500u64 {
+        let k = ToolReceiptLedger::compute_key("t_cap", "sh", &json!({"i": i}), i);
+        big_ledger
+            .record(aether_core::ToolReceipt {
+                key: k,
+                attempt_id: "att".into(),
+                tool_name: "sh".into(),
+                result: ToolResult {
+                    tool_call_id: format!("c{i}"),
+                    name: "sh".into(),
+                    output: "ok".into(),
+                    is_error: false,
+                },
+            })
+            .map_err(|e| e.to_string())?;
+    }
+
+    let prune_store = BlobStore::new(dir.path().join("prune_blobs")).map_err(|e| e.to_string())?;
+    let mut keep_set = HashSet::new();
+    for i in 0..6u8 {
+        let payload = vec![b'a' + i; 4096];
+        let h = prune_store.put(&payload).map_err(|e| e.to_string())?;
+        if i == 0 {
+            keep_set.insert(h);
+        }
+    }
+    let pruned = prune_store
+        .prune(8192, &keep_set)
+        .map_err(|e| e.to_string())?;
+
+    println!(
+        "[11] Steer, Conflict/Drift & Hygiene: steer_prefix_preserved={steer_prefix_preserved} | conflicts={} drifts={} ({detect_us}us) | ledger_len={} (<=256) | pruned_blobs={pruned}",
+        ko_conflicts.len(),
+        drifts.len(),
+        big_ledger.len()
     );
 
     Ok(())

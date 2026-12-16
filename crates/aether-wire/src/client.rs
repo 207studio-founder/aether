@@ -8,11 +8,25 @@ use aether_auth::{AccountPool, ProviderAuthSpec, WireKind};
 use futures::StreamExt;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireTimeouts {
+    pub stream_idle_timeout: Option<Duration>,
+}
+
+impl Default for WireTimeouts {
+    fn default() -> Self {
+        Self {
+            stream_idle_timeout: Some(Duration::from_secs(300)),
+        }
+    }
+}
 
 pub struct WireClient {
     http: reqwest::Client,
     pool: Arc<AccountPool>,
+    timeouts: WireTimeouts,
 }
 
 enum ProtocolDecoder {
@@ -62,7 +76,23 @@ impl ProtocolDecoder {
 
 impl WireClient {
     pub fn new(http: reqwest::Client, pool: Arc<AccountPool>) -> Self {
-        Self { http, pool }
+        Self::with_timeouts(http, pool, WireTimeouts::default())
+    }
+
+    pub fn with_timeouts(
+        http: reqwest::Client,
+        pool: Arc<AccountPool>,
+        timeouts: WireTimeouts,
+    ) -> Self {
+        Self {
+            http,
+            pool,
+            timeouts,
+        }
+    }
+
+    pub fn stream_idle_timeout(&self) -> Option<Duration> {
+        self.timeouts.stream_idle_timeout
     }
 
     pub async fn stream_completion(
@@ -70,6 +100,21 @@ impl WireClient {
         provider: &str,
         req: CompletionRequest,
     ) -> Result<mpsc::Receiver<Result<StreamEvent, WireError>>, WireError> {
+        self.stream_completion_with_options(provider, req, None, None)
+            .await
+    }
+
+    pub async fn stream_completion_with_options(
+        &self,
+        provider: &str,
+        req: CompletionRequest,
+        stream_idle_override: Option<Option<Duration>>,
+        mut cancel: Option<watch::Receiver<bool>>,
+    ) -> Result<mpsc::Receiver<Result<StreamEvent, WireError>>, WireError> {
+        if is_cancelled(&cancel) {
+            return Err(WireError::Cancelled);
+        }
+
         let spec = self
             .pool
             .spec(provider)
@@ -78,13 +123,20 @@ impl WireClient {
 
         let acct_count = self.pool.provider_account_count(provider).max(1);
         let max_attempts = acct_count.saturating_add(4);
+        let effective_idle = stream_idle_override.unwrap_or(self.timeouts.stream_idle_timeout);
         let (endpoint, body) = build_endpoint_and_body(&spec, &req);
 
         let mut last_resp = None;
         let mut refreshed_401 = false;
         let mut rate_limited = false;
         for attempt in 0..max_attempts {
-            let auth = self.pool.acquire(provider).await?;
+            if is_cancelled(&cancel) {
+                return Err(WireError::Cancelled);
+            }
+            let auth = tokio::select! {
+                _ = wait_cancelled(&mut cancel) => return Err(WireError::Cancelled),
+                res = self.pool.acquire(provider) => res?,
+            };
             let mut builder = self
                 .http
                 .post(&endpoint)
@@ -98,11 +150,19 @@ impl WireClient {
                 builder = builder.header(k, v);
             }
 
-            let resp = match builder.json(&body).send().await {
+            let send_res = await_with_idle_and_cancel(
+                builder.json(&body).send(),
+                effective_idle,
+                &mut cancel,
+            )
+            .await?;
+            let resp = match send_res {
                 Ok(r) => r,
                 Err(e) => {
                     if attempt + 1 < max_attempts {
-                        tokio::time::sleep(backoff_delay(attempt)).await;
+                        if sleep_or_cancel(backoff_delay(attempt), &mut cancel).await {
+                            return Err(WireError::Cancelled);
+                        }
                         continue;
                     }
                     return Err(WireError::Http(e));
@@ -112,7 +172,11 @@ impl WireClient {
             let code = status.as_u16();
             if code == 401 && !refreshed_401 {
                 refreshed_401 = true;
-                if self.pool.force_refresh(provider, &auth.account_id).await.is_ok() {
+                let refreshed = tokio::select! {
+                    _ = wait_cancelled(&mut cancel) => return Err(WireError::Cancelled),
+                    res = self.pool.force_refresh(provider, &auth.account_id) => res.is_ok(),
+                };
+                if refreshed {
                     continue;
                 }
             }
@@ -132,17 +196,28 @@ impl WireClient {
                         continue;
                     }
                 } else if attempt + 1 < max_attempts {
-                    tokio::time::sleep(retry_after.min(Duration::from_secs(30))).await;
+                    if sleep_or_cancel(retry_after.min(Duration::from_secs(30)), &mut cancel).await
+                    {
+                        return Err(WireError::Cancelled);
+                    }
                     continue;
                 }
                 return Err(WireError::RateLimited);
             }
             if is_transient_status(code) && attempt + 1 < max_attempts {
-                tokio::time::sleep(backoff_delay(attempt)).await;
+                if sleep_or_cancel(backoff_delay(attempt), &mut cancel).await {
+                    return Err(WireError::Cancelled);
+                }
                 continue;
             }
             if !status.is_success() {
-                let bytes = resp.bytes().await.unwrap_or_default();
+                let bytes = await_with_idle_and_cancel(
+                    resp.bytes(),
+                    effective_idle,
+                    &mut cancel,
+                )
+                .await?
+                .unwrap_or_default();
                 let capped = &bytes[..bytes.len().min(65_536)];
                 let text = String::from_utf8_lossy(capped).into_owned();
                 return Err(WireError::ApiStatus { status: code, body: text });
@@ -163,7 +238,24 @@ impl WireClient {
             let mut sse = SseDecoder::new();
             let mut decoder = ProtocolDecoder::for_wire(wire);
             let mut stream = resp.bytes_stream();
-            while let Some(chunk_res) = stream.next().await {
+            let mut task_cancel = cancel;
+            loop {
+                let next_chunk = tokio::select! {
+                    _ = wait_cancelled(&mut task_cancel) => {
+                        let _ = tx.send(Err(WireError::Cancelled)).await;
+                        return;
+                    }
+                    res = next_with_idle_timeout(&mut stream, effective_idle) => res,
+                };
+                let Some(chunk_res) = (match next_chunk {
+                    Ok(item) => item,
+                    Err(idle_s) => {
+                        let _ = tx.send(Err(WireError::StreamIdleTimeout(idle_s))).await;
+                        return;
+                    }
+                }) else {
+                    break;
+                };
                 match chunk_res {
                     Ok(bytes) => {
                         let frames = match sse.push(&bytes) {
@@ -260,4 +352,65 @@ fn is_transient_status(code: u16) -> bool {
 fn backoff_delay(attempt: usize) -> Duration {
     let shift = (attempt as u32).min(4);
     Duration::from_millis(500u64.saturating_mul(1u64 << shift)).min(Duration::from_secs(8))
+}
+
+fn is_cancelled(cancel: &Option<watch::Receiver<bool>>) -> bool {
+    cancel.as_ref().is_some_and(|rx| *rx.borrow())
+}
+
+async fn wait_cancelled(cancel: &mut Option<watch::Receiver<bool>>) {
+    let Some(rx) = cancel.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn sleep_or_cancel(dur: Duration, cancel: &mut Option<watch::Receiver<bool>>) -> bool {
+    tokio::select! {
+        _ = wait_cancelled(cancel) => true,
+        _ = tokio::time::sleep(dur) => false,
+    }
+}
+
+async fn await_with_idle_and_cancel<F, T>(
+    fut: F,
+    idle_timeout: Option<Duration>,
+    cancel: &mut Option<watch::Receiver<bool>>,
+) -> Result<T, WireError>
+where
+    F: std::future::Future<Output = T>,
+{
+    match idle_timeout {
+        Some(dur) => tokio::select! {
+            _ = wait_cancelled(cancel) => Err(WireError::Cancelled),
+            res = tokio::time::timeout(dur, fut) => res.map_err(|_| WireError::StreamIdleTimeout(dur.as_secs().max(1))),
+        },
+        None => tokio::select! {
+            _ = wait_cancelled(cancel) => Err(WireError::Cancelled),
+            res = fut => Ok(res),
+        },
+    }
+}
+
+async fn next_with_idle_timeout<S, T>(
+    stream: &mut S,
+    idle_timeout: Option<Duration>,
+) -> Result<Option<T>, u64>
+where
+    S: futures::Stream<Item = T> + Unpin,
+{
+    match idle_timeout {
+        Some(dur) => tokio::time::timeout(dur, stream.next())
+            .await
+            .map_err(|_| dur.as_secs().max(1)),
+        None => Ok(stream.next().await),
+    }
 }

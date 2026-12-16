@@ -24,7 +24,7 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "cmd": { "type": "string" },
-                    "timeout_s": { "type": "integer", "minimum": 1, "maximum": 3600 }
+                    "timeout_s": { "type": "integer", "minimum": 0 }
                 },
                 "required": ["cmd"]
             }),
@@ -63,7 +63,7 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
                     "node_id": { "type": "string" },
                     "blob": { "type": "string" },
                     "start_line": { "type": "integer", "minimum": 1 },
-                    "max_lines": { "type": "integer", "minimum": 1, "maximum": 400 }
+                    "max_lines": { "type": "integer", "minimum": 0 }
                 },
                 "required": ["op"]
             }),

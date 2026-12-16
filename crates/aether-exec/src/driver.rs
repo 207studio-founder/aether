@@ -1,13 +1,24 @@
+use crate::shell::{verify_stdio_eof_and_abort, AbortOnDrop};
+use crate::supervisor::{
+    CancelScope, ControlCmd, SpawnSpec, SupervisedProcess, SupervisorEvent, SupervisorLauncher,
+};
 use aether_core::Usage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot, watch};
+
+const MAX_DRIVER_LINE_BYTES: usize = 64 * 1024;
+const DRIVER_CANCEL_GRACE_MS: u64 = 2_000;
+const DRIVER_DRAIN_GRACE_MS: u64 = 1_000;
+const DRIVER_HELPER_WAIT: Duration =
+    Duration::from_millis(DRIVER_CANCEL_GRACE_MS + DRIVER_DRAIN_GRACE_MS + 500);
 
 #[derive(Debug, Error)]
 pub enum DriverError {
@@ -21,6 +32,10 @@ pub enum DriverError {
     NativeTaxViolation(String),
     #[error("session not open")]
     NotOpen,
+    #[error("supervisor error: {0}")]
+    Supervisor(String),
+    #[error("driver cancellation unconfirmed: {0}")]
+    CancelUnconfirmed(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +215,15 @@ pub enum DriverEvent {
     ToolNotice(String),
     Usage(Usage),
     Done(i32),
+    Cancelled {
+        scope: CancelScope,
+        full_tree_verified: bool,
+    },
+    TimedOut {
+        scope: CancelScope,
+        full_tree_verified: bool,
+    },
+    CancelUnconfirmed(String),
 }
 
 pub fn compose_prompt(user_prompt: &str, mode: InjectionMode) -> String {
@@ -275,15 +299,26 @@ pub fn parse_transport_line(transport: TransportKind, line: &str) -> Option<Driv
 
 pub struct SubprocessDriver {
     manifest: DriverManifest,
-    active_child: Option<Child>,
+    active_cancel: Option<watch::Sender<bool>>,
+    active_done: Option<oneshot::Receiver<Result<CancelScope, String>>>,
+    active_running: Arc<AtomicBool>,
+    launcher: SupervisorLauncher,
 }
 
 impl SubprocessDriver {
     pub fn new(manifest: DriverManifest) -> Self {
         Self {
             manifest,
-            active_child: None,
+            active_cancel: None,
+            active_done: None,
+            active_running: Arc::new(AtomicBool::new(false)),
+            launcher: SupervisorLauncher::resolve_default(),
         }
+    }
+
+    pub fn with_supervisor(mut self, launcher: SupervisorLauncher) -> Self {
+        self.launcher = launcher;
+        self
     }
 
     pub fn manifest(&self) -> &DriverManifest {
@@ -295,67 +330,609 @@ impl SubprocessDriver {
     }
 
     pub fn active_process_count(&self) -> usize {
-        if self.active_child.is_some() { 1 } else { 0 }
+        if self.active_running.load(Ordering::SeqCst) {
+            1
+        } else {
+            0
+        }
     }
 
     pub async fn run_once(&mut self, spec: DriverSessionSpec) -> Result<mpsc::Receiver<DriverEvent>, DriverError> {
+        if self.active_cancel.is_some() || self.active_done.is_some() || self.active_process_count() > 0 {
+            self.close().await?;
+        }
         let prompt = compose_prompt(&spec.prompt, spec.mode);
         let _ = verify_native_zero_tax(&spec.prompt, spec.mode)?;
 
-        let mut cmd = Command::new(&self.manifest.binary);
-        cmd.args(&self.manifest.args)
-            .current_dir(&spec.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        let spawn_spec = SpawnSpec {
+            program: self.manifest.binary.clone(),
+            args: self.manifest.args.clone(),
+            cwd: spec.cwd.display().to_string(),
+            env: std::env::vars().collect(),
+            timeout_ms: 300_000,
+            cancel_grace_ms: DRIVER_CANCEL_GRACE_MS,
+            drain_grace_ms: DRIVER_DRAIN_GRACE_MS,
+        };
+        let mut sup = SupervisedProcess::spawn(&self.launcher, spawn_spec, true)
+            .await
+            .map_err(DriverError::Supervisor)?;
 
-        let mut child = cmd.spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(prompt.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+        let stdin = sup.take_stdin();
+        let stdout = sup.take_stdout();
+        let stderr = sup.take_stderr();
         let transport = self.manifest.transport;
+        let prompt_bytes = prompt.into_bytes();
         let (tx, rx) = mpsc::channel(64);
-        let child_arc = std::sync::Arc::new(tokio::sync::Mutex::new(Some(child)));
-        let child_wait = child_arc.clone();
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let (done_tx, done_rx) = oneshot::channel();
+        self.active_running.store(true, Ordering::SeqCst);
+        let active_running = self.active_running.clone();
+        self.active_cancel = Some(cancel_tx);
+        self.active_done = Some(done_rx);
 
         tokio::spawn(async move {
-            let err_drain = tokio::spawn(async move {
-                if let Some(err) = stderr {
-                    let mut lines = BufReader::new(err).lines();
-                    while let Ok(Some(_)) = lines.next_line().await {}
+            let (drain_mode_tx, mut drain_mode_rx) = watch::channel(false);
+            let mut stdin_task = AbortOnDrop::new(tokio::spawn(async move {
+                if let Some(mut s) = stdin {
+                    let _ = s.write_all(&prompt_bytes).await;
+                    let _ = s.shutdown().await;
                 }
-            });
-            if let Some(out) = stdout {
-                let mut lines = BufReader::new(out).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(ev) = parse_transport_line(transport, &line) {
-                        if tx.send(ev).await.is_err() {
-                            break;
+            }));
+            let mut err_drain = AbortOnDrop::new(tokio::spawn(async move {
+                drain_raw_bytes(stderr).await
+            }));
+            let out_tx = tx.clone();
+            let mut out_drain = AbortOnDrop::new(tokio::spawn(async move {
+                drain_driver_stdout(stdout, transport, out_tx, &mut drain_mode_rx).await
+            }));
+
+            let terminal = loop {
+                enum Step {
+                    Cancel,
+                    Event(Result<Option<SupervisorEvent>, String>),
+                }
+                let step = tokio::select! {
+                    biased;
+                    _ = async {
+                        loop {
+                            if *cancel_rx.borrow() {
+                                break;
+                            }
+                            if cancel_rx.changed().await.is_err() {
+                                break;
+                            }
                         }
+                    } => Step::Cancel,
+                    ev = sup.next_event() => Step::Event(ev),
+                };
+                match step {
+                    Step::Cancel => {
+                        stdin_task.abort();
+                        let _ = drain_mode_tx.send(true);
+                        break finish_driver_cancel_wait(&mut sup, &mut out_drain, &mut err_drain).await;
+                    }
+                    Step::Event(Ok(Some(SupervisorEvent::Spawned))) => continue,
+                    Step::Event(Ok(Some(SupervisorEvent::ChildExited))) => {
+                        let _ = drain_mode_tx.send(true);
+                        let (out_res, err_res) = tokio::join!(
+                            out_drain.join_with_timeout(Duration::from_millis(100)),
+                            err_drain.join_with_timeout(Duration::from_millis(100)),
+                        );
+                        let mut io_failed = matches!(out_res, Ok(Err(_)) | Err(true))
+                            || matches!(err_res, Ok(Err(_)) | Err(true));
+                        let out_pending = matches!(out_res, Err(false));
+                        let err_pending = matches!(err_res, Err(false));
+                        let mut pipes_closed_cleanly = !io_failed;
+                        let mut pre_reaped: Option<(i32, bool)> = None;
+                        if out_pending || err_pending {
+                            if let Err(send_err) = sup.send_cmd(&ControlCmd::KillGroup).await {
+                                match await_driver_reaped(&mut sup).await {
+                                    Ok((code, true)) => {
+                                        pre_reaped = Some((code, true));
+                                    }
+                                    Ok((_, false)) => {
+                                        stdin_task.abort();
+                                        out_drain.abort();
+                                        err_drain.abort();
+                                        sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
+                                        break DriverTerminal::Unconfirmed(
+                                            "driver child reaped without pinned process-group cleanup signal".into(),
+                                        );
+                                    }
+                                    Err(ev_err) => {
+                                        stdin_task.abort();
+                                        out_drain.abort();
+                                        err_drain.abort();
+                                        sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
+                                        break DriverTerminal::Unconfirmed(
+                                            if ev_err.contains("before confirming driver reap") {
+                                                send_err
+                                            } else {
+                                                ev_err
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            let wait_out = async {
+                                if out_pending {
+                                    Some(out_drain.join_with_timeout(Duration::from_millis(250)).await)
+                                } else {
+                                    None
+                                }
+                            };
+                            let wait_err = async {
+                                if err_pending {
+                                    Some(err_drain.join_with_timeout(Duration::from_millis(250)).await)
+                                } else {
+                                    None
+                                }
+                            };
+                            let (out_retry, err_retry) = tokio::join!(wait_out, wait_err);
+                            if let Some(res) = out_retry {
+                                match res {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(_)) | Err(true) => {
+                                        io_failed = true;
+                                        pipes_closed_cleanly = false;
+                                    }
+                                    Err(false) => {
+                                        pipes_closed_cleanly = false;
+                                        out_drain.abort();
+                                    }
+                                }
+                            }
+                            if let Some(res) = err_retry {
+                                match res {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(_)) | Err(true) => {
+                                        io_failed = true;
+                                        pipes_closed_cleanly = false;
+                                    }
+                                    Err(false) => {
+                                        pipes_closed_cleanly = false;
+                                        err_drain.abort();
+                                    }
+                                }
+                            }
+                        }
+                        let _ = io_failed;
+                        stdin_task.abort();
+                        if *cancel_rx.borrow() {
+                            if let Some((_, signaled)) = pre_reaped {
+                                sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
+                                if signaled && pipes_closed_cleanly {
+                                    break DriverTerminal::Cancelled(
+                                        CancelScope::DirectChildAndPinnedPgid,
+                                    );
+                                }
+                                break DriverTerminal::Unconfirmed(
+                                    "driver child reaped during cancellation with incomplete process-group cleanup".into(),
+                                );
+                            }
+                            break finish_driver_cancel_wait(&mut sup, &mut out_drain, &mut err_drain).await;
+                        }
+                        let exit_code = if let Some((code, signaled)) = pre_reaped {
+                            sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
+                            if !signaled {
+                                break DriverTerminal::Unconfirmed(
+                                    "driver child reaped without pinned process-group cleanup signal".into(),
+                                );
+                            }
+                            code
+                        } else {
+                            let send_res = sup.send_cmd(&ControlCmd::CleanupAndReap).await;
+                            let reaped_res = await_driver_reaped(&mut sup).await;
+                            sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
+                            match reaped_res {
+                                Ok((code, true)) => code,
+                                Ok((_, false)) => {
+                                    break DriverTerminal::Unconfirmed(
+                                        "driver child reaped without pinned process-group cleanup signal".into(),
+                                    );
+                                }
+                                Err(ev_err) => {
+                                    if let Err(send_err) = send_res {
+                                        break DriverTerminal::Unconfirmed(
+                                            if ev_err.contains("before confirming driver reap") {
+                                                send_err
+                                            } else {
+                                                ev_err
+                                            },
+                                        );
+                                    }
+                                    break DriverTerminal::Unconfirmed(ev_err);
+                                }
+                            }
+                        };
+                        if !pipes_closed_cleanly {
+                            break DriverTerminal::Unconfirmed(
+                                "driver child exited but stdio pipe remained open after process-group cleanup; escaped descendant suspected".into(),
+                            );
+                        }
+                        break DriverTerminal::Exited(exit_code);
+                    }
+                    Step::Event(Ok(Some(SupervisorEvent::Reaped {
+                        exit_code,
+                        pgid_signaled,
+                    }))) => {
+                        stdin_task.abort();
+                        let _ = drain_mode_tx.send(true);
+                        let eof_ok = verify_stdio_eof_and_abort(&mut out_drain, &mut err_drain).await;
+                        sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
+                        if !pgid_signaled {
+                            break DriverTerminal::Unconfirmed(
+                                "driver child reaped without pinned process-group cleanup signal".into(),
+                            );
+                        }
+                        if eof_ok {
+                            break DriverTerminal::Exited(exit_code);
+                        }
+                        break DriverTerminal::Unconfirmed(
+                            "driver child reaped but stdio pipe remained open; escaped descendant suspected".into(),
+                        );
+                    }
+                    Step::Event(Ok(Some(SupervisorEvent::TimedOut {
+                        direct_child_reaped: true,
+                        pgid_signaled: true,
+                        scope,
+                        ..
+                    }))) => {
+                        stdin_task.abort();
+                        let _ = drain_mode_tx.send(true);
+                        let eof_ok = verify_stdio_eof_and_abort(&mut out_drain, &mut err_drain).await;
+                        sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
+                        if eof_ok {
+                            break DriverTerminal::TimedOut(scope);
+                        }
+                        break DriverTerminal::Unconfirmed(
+                            "driver timed out and stdio pipe remained open; escaped descendant suspected".into(),
+                        );
+                    }
+                    Step::Event(Ok(Some(SupervisorEvent::Cancelled {
+                        direct_child_reaped: true,
+                        pgid_signaled: true,
+                        scope,
+                        ..
+                    }))) => {
+                        stdin_task.abort();
+                        let _ = drain_mode_tx.send(true);
+                        let eof_ok = verify_stdio_eof_and_abort(&mut out_drain, &mut err_drain).await;
+                        sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
+                        if eof_ok {
+                            break DriverTerminal::Cancelled(scope);
+                        }
+                        break DriverTerminal::Unconfirmed(
+                            "driver stdio pipe remained open after cancellation; escaped descendant suspected".into(),
+                        );
+                    }
+                    Step::Event(Ok(Some(SupervisorEvent::Unconfirmed { reason }))) => {
+                        stdin_task.abort();
+                        let _ = drain_mode_tx.send(true);
+                        out_drain.abort();
+                        err_drain.abort();
+                        sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
+                        break DriverTerminal::Unconfirmed(reason);
+                    }
+                    Step::Event(Ok(Some(other))) => {
+                        stdin_task.abort();
+                        let _ = drain_mode_tx.send(true);
+                        out_drain.abort();
+                        err_drain.abort();
+                        sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
+                        break DriverTerminal::Unconfirmed(format!(
+                            "unexpected supervisor event during driver run: {other:?}"
+                        ));
+                    }
+                    Step::Event(Ok(None)) => {
+                        stdin_task.abort();
+                        let _ = drain_mode_tx.send(true);
+                        out_drain.abort();
+                        err_drain.abort();
+                        sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
+                        break DriverTerminal::Unconfirmed(
+                            "supervisor exited prematurely without terminal driver status".into(),
+                        );
+                    }
+                    Step::Event(Err(reason)) => {
+                        stdin_task.abort();
+                        let _ = drain_mode_tx.send(true);
+                        out_drain.abort();
+                        err_drain.abort();
+                        sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
+                        break DriverTerminal::Unconfirmed(reason);
                     }
                 }
-            }
-            let _ = err_drain.await;
-            let code = if let Some(mut c) = child_wait.lock().await.take() {
-                c.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1)
-            } else {
-                -1
             };
-            let _ = tx.send(DriverEvent::Done(code)).await;
+
+            let (terminal_event, done_status) = match terminal {
+                DriverTerminal::Exited(code) => {
+                    (DriverEvent::Done(code), Ok(CancelScope::NoSubprocess))
+                }
+                DriverTerminal::Cancelled(scope) => (
+                    DriverEvent::Cancelled {
+                        scope,
+                        full_tree_verified: scope.full_tree_verified(),
+                    },
+                    Ok(scope),
+                ),
+                DriverTerminal::TimedOut(scope) => (
+                    DriverEvent::TimedOut {
+                        scope,
+                        full_tree_verified: scope.full_tree_verified(),
+                    },
+                    Ok(scope),
+                ),
+                DriverTerminal::Unconfirmed(reason) => {
+                    (DriverEvent::CancelUnconfirmed(reason.clone()), Err(reason))
+                }
+            };
+            active_running.store(false, Ordering::SeqCst);
+            let _ = drain_mode_tx.send(true);
+            drop(cancel_rx);
+            let _ = done_tx.send(done_status);
+            let _ = tokio::time::timeout(Duration::from_millis(250), tx.send(terminal_event)).await;
         });
 
         Ok(rx)
     }
 
     pub async fn close(&mut self) -> Result<(), DriverError> {
-        if let Some(mut child) = self.active_child.take() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        if let Some(cancel_tx) = self.active_cancel.take() {
+            let _ = cancel_tx.send(true);
         }
-        Ok(())
+        let res = if let Some(done_rx) = self.active_done.take() {
+            match tokio::time::timeout(Duration::from_secs(4), done_rx).await {
+                Ok(Ok(Ok(_scope))) => Ok(()),
+                Ok(Ok(Err(reason))) => Err(DriverError::CancelUnconfirmed(reason)),
+                Ok(Err(_)) => Err(DriverError::CancelUnconfirmed(
+                    "driver monitor task dropped before confirming termination".into(),
+                )),
+                Err(_) => Err(DriverError::CancelUnconfirmed(
+                    "timed out waiting for driver supervisor termination confirmation".into(),
+                )),
+            }
+        } else {
+            Ok(())
+        };
+        if res.is_ok() {
+            self.active_running.store(false, Ordering::SeqCst);
+        }
+        res
+    }
+}
+
+async fn drain_raw_bytes<R: AsyncRead + Unpin>(reader_opt: Option<R>) -> Result<(), String> {
+    let Some(mut reader) = reader_opt else {
+        return Ok(());
+    };
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("driver stderr read error: {e}")),
+        }
+    }
+}
+
+async fn send_driver_event(
+    out_tx: &mpsc::Sender<DriverEvent>,
+    drain_mode_rx: &mut watch::Receiver<bool>,
+    tx_open: &mut bool,
+    ev: DriverEvent,
+) {
+    if !*tx_open {
+        return;
+    }
+    if *drain_mode_rx.borrow() {
+        if let Err(mpsc::error::TrySendError::Closed(_)) = out_tx.try_send(ev) {
+            *tx_open = false;
+        }
+        return;
+    }
+    tokio::select! {
+        biased;
+        _ = drain_mode_rx.changed() => {
+            if let Err(mpsc::error::TrySendError::Closed(_)) = out_tx.try_send(ev) {
+                *tx_open = false;
+            }
+        }
+        permit = out_tx.reserve() => {
+            match permit {
+                Ok(p) => p.send(ev),
+                Err(_) => *tx_open = false,
+            }
+        }
+    }
+}
+
+async fn drain_driver_stdout<R: AsyncRead + Unpin>(
+    reader_opt: Option<R>,
+    transport: TransportKind,
+    out_tx: mpsc::Sender<DriverEvent>,
+    drain_mode_rx: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
+    let Some(mut reader) = reader_opt else {
+        return Ok(());
+    };
+    let mut tx_open = true;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => {
+                if !pending.is_empty() {
+                    let line = String::from_utf8_lossy(&pending).into_owned();
+                    pending.clear();
+                    if let Some(ev) = parse_transport_line(transport, &line) {
+                        send_driver_event(&out_tx, drain_mode_rx, &mut tx_open, ev).await;
+                    }
+                }
+                return Ok(());
+            }
+            Ok(n) => {
+                for &b in &chunk[..n] {
+                    if b == b'\n' {
+                        let line = String::from_utf8_lossy(&pending).into_owned();
+                        pending.clear();
+                        if let Some(ev) = parse_transport_line(transport, &line) {
+                            send_driver_event(&out_tx, drain_mode_rx, &mut tx_open, ev).await;
+                        }
+                    } else {
+                        pending.push(b);
+                        if pending.len() >= MAX_DRIVER_LINE_BYTES {
+                            let line = String::from_utf8_lossy(&pending).into_owned();
+                            pending.clear();
+                            if let Some(ev) = parse_transport_line(transport, &line) {
+                                send_driver_event(&out_tx, drain_mode_rx, &mut tx_open, ev).await;
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("driver stdout read error: {e}")),
+        }
+    }
+}
+
+enum DriverTerminal {
+    Exited(i32),
+    Cancelled(CancelScope),
+    TimedOut(CancelScope),
+    Unconfirmed(String),
+}
+
+async fn await_driver_reaped(sup: &mut SupervisedProcess) -> Result<(i32, bool), String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Err("timed out waiting for driver supervisor Reaped event".into());
+        }
+        match tokio::time::timeout(rem, sup.next_event()).await {
+            Ok(Ok(Some(SupervisorEvent::Reaped {
+                exit_code,
+                pgid_signaled,
+            }))) => return Ok((exit_code, pgid_signaled)),
+            Ok(Ok(Some(SupervisorEvent::ChildExited | SupervisorEvent::Spawned))) => continue,
+            Ok(Ok(Some(SupervisorEvent::Unconfirmed { reason }))) => return Err(reason),
+            Ok(Ok(Some(other))) => return Err(format!("unexpected supervisor event: {other:?}")),
+            Ok(Ok(None)) => return Err("supervisor exited before confirming driver reap".into()),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err("timed out waiting for driver supervisor Reaped event".into()),
+        }
+    }
+}
+
+async fn finish_driver_cancel_wait(
+    sup: &mut SupervisedProcess,
+    out_drain: &mut AbortOnDrop<Result<(), String>>,
+    err_drain: &mut AbortOnDrop<Result<(), String>>,
+) -> DriverTerminal {
+    let send_err = sup.send_cancel_once().await.err();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            out_drain.abort();
+            err_drain.abort();
+            sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
+            return DriverTerminal::Unconfirmed(
+                send_err.unwrap_or_else(|| {
+                    "timed out waiting for driver supervisor cancellation confirmation".into()
+                }),
+            );
+        }
+        match tokio::time::timeout(rem, sup.next_event()).await {
+            Ok(Ok(Some(SupervisorEvent::ChildExited | SupervisorEvent::Spawned))) => continue,
+            Ok(Ok(Some(SupervisorEvent::Cancelled {
+                direct_child_reaped: true,
+                pgid_signaled: true,
+                scope,
+                ..
+            })))
+            | Ok(Ok(Some(SupervisorEvent::TimedOut {
+                direct_child_reaped: true,
+                pgid_signaled: true,
+                scope,
+                ..
+            }))) => {
+                let eof_ok = verify_stdio_eof_and_abort(out_drain, err_drain).await;
+                sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
+                if eof_ok {
+                    return DriverTerminal::Cancelled(scope);
+                }
+                return DriverTerminal::Unconfirmed(
+                    "driver stdio pipe remained open after cancellation; escaped descendant suspected".into(),
+                );
+            }
+            Ok(Ok(Some(SupervisorEvent::Reaped {
+                pgid_signaled: true,
+                ..
+            }))) => {
+                let eof_ok = verify_stdio_eof_and_abort(out_drain, err_drain).await;
+                sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
+                if eof_ok {
+                    return DriverTerminal::Cancelled(CancelScope::DirectChildAndPinnedPgid);
+                }
+                return DriverTerminal::Unconfirmed(
+                    "driver stdio pipe remained open after child reap; escaped descendant suspected".into(),
+                );
+            }
+            Ok(Ok(Some(SupervisorEvent::Reaped {
+                pgid_signaled: false,
+                ..
+            }))) => {
+                out_drain.abort();
+                err_drain.abort();
+                sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
+                return DriverTerminal::Unconfirmed(
+                    "driver child exited and reaped before pinned process-group cancel signal was applied".into(),
+                );
+            }
+            Ok(Ok(Some(SupervisorEvent::Unconfirmed { reason }))) => {
+                out_drain.abort();
+                err_drain.abort();
+                sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
+                return DriverTerminal::Unconfirmed(reason);
+            }
+            Ok(Ok(Some(other))) => {
+                out_drain.abort();
+                err_drain.abort();
+                sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
+                return DriverTerminal::Unconfirmed(format!(
+                    "unexpected supervisor driver cancel event: {other:?}"
+                ));
+            }
+            Ok(Ok(None)) => {
+                out_drain.abort();
+                err_drain.abort();
+                sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
+                return DriverTerminal::Unconfirmed(
+                    send_err.unwrap_or_else(|| {
+                        "supervisor exited before confirming driver cancellation".into()
+                    }),
+                );
+            }
+            Ok(Err(reason)) => {
+                out_drain.abort();
+                err_drain.abort();
+                sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
+                return DriverTerminal::Unconfirmed(reason);
+            }
+            Err(_) => {
+                out_drain.abort();
+                err_drain.abort();
+                sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
+                return DriverTerminal::Unconfirmed(
+                    send_err.unwrap_or_else(|| {
+                        "timed out waiting for driver supervisor cancellation confirmation".into()
+                    }),
+                );
+            }
+        }
     }
 }

@@ -480,5 +480,37 @@ mod tests {
         assert_eq!(refreshed.token, "forced-fresh-tok");
         let after = pool.acquire("google").await.unwrap();
         assert_eq!(after.token, "forced-fresh-tok");
+        assert_eq!(after.header_name, "authorization");
+        assert_eq!(after.header_value, "Bearer forced-fresh-tok");
+    }
+
+    #[tokio::test]
+    async fn google_api_key_uses_x_goog_api_key_while_oauth_uses_bearer() {
+        let dir = tempdir().unwrap();
+        let vault = CredentialVault::new(dir.path());
+        vault
+            .upsert_account(AccountRecord {
+                id: "google-key-1".into(),
+                provider: "google".into(),
+                label: "api-key".into(),
+                method: AuthMethod::ApiKey,
+                token: Some(TokenSet {
+                    access_token: "AIzaTestKey123".into(),
+                    refresh_token: None,
+                    expires_at_epoch_s: None,
+                    token_type: Some("Bearer".into()),
+                    scope: None,
+                }),
+                external_cmd: None,
+                model_override: None,
+                oauth_client_id: None,
+            })
+            .unwrap();
+
+        let specs = ProviderAuthSpec::builtin_registry();
+        let pool = AccountPool::load(vault, specs, reqwest::Client::new()).unwrap();
+        let auth = pool.acquire("google").await.unwrap();
+        assert_eq!(auth.header_name, "x-goog-api-key");
+        assert_eq!(auth.header_value, "AIzaTestKey123");
     }
 }

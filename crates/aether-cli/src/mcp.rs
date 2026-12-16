@@ -182,12 +182,45 @@ async fn dispatch_mcp_request(
     }
 }
 
+pub fn build_wrap_claude_args(
+    prompt: &str,
+    model: &str,
+    effort: &str,
+    mcp_cfg_str: &str,
+) -> Vec<String> {
+    vec![
+        "-p".to_string(),
+        prompt.to_string(),
+        "--model".to_string(),
+        model.to_string(),
+        "--effort".to_string(),
+        effort.to_string(),
+        "--setting-sources".to_string(),
+        String::new(),
+        "--strict-mcp-config".to_string(),
+        "--disable-slash-commands".to_string(),
+        "--no-chrome".to_string(),
+        "--no-session-persistence".to_string(),
+        "--tools".to_string(),
+        String::new(),
+        "--mcp-config".to_string(),
+        mcp_cfg_str.to_string(),
+        "--allowedTools".to_string(),
+        "mcp__aether__sh,mcp__aether__patch,mcp__aether__ctx".to_string(),
+        "--system-prompt".to_string(),
+        CLAUDE_WRAP_SYSTEM_PROMPT.to_string(),
+        "--output-format".to_string(),
+        "json".to_string(),
+    ]
+}
+
 pub async fn run_wrap_claude(
     prompt: &str,
     model: &str,
     effort: &str,
     workspace: &Path,
     sandbox_name: &str,
+    sandbox_policy_name: &str,
     json_output: bool,
 ) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("resolve current_exe: {e}"))?;
@@ -208,41 +241,20 @@ pub async fn run_wrap_claude(
                     "--workspace",
                     ws_str,
                     "--sandbox",
-                    sandbox_name
+                    sandbox_name,
+                    "--sandbox-policy",
+                    sandbox_policy_name
                 ]
             }
         }
     });
     let mcp_cfg_str = serde_json::to_string(&mcp_config).map_err(|e| e.to_string())?;
+    let args = build_wrap_claude_args(prompt, model, effort, &mcp_cfg_str);
 
     let t0 = std::time::Instant::now();
     let out = Command::new("claude")
         .current_dir(&ws_abs)
-        .args([
-            "-p",
-            prompt,
-            "--model",
-            model,
-            "--effort",
-            effort,
-            "--setting-sources",
-            "",
-            "--strict-mcp-config",
-            "--disable-slash-commands",
-            "--no-chrome",
-            "--no-session-persistence",
-            "--tools",
-            "",
-            "--mcp-config",
-            &mcp_cfg_str,
-            "--permission-mode",
-            "bypassPermissions",
-            "--dangerously-skip-permissions",
-            "--system-prompt",
-            CLAUDE_WRAP_SYSTEM_PROMPT,
-            "--output-format",
-            "json",
-        ])
+        .args(&args)
         .output()
         .await
         .map_err(|e| format!("failed to spawn `claude`: {e}"))?;
@@ -373,5 +385,14 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("MCP_ECHO_OK"));
+    }
+
+    #[test]
+    fn wrap_claude_never_emits_permission_bypass_flags() {
+        let args = build_wrap_claude_args("hi", "sonnet", "medium", "{}");
+        assert!(args.contains(&"--allowedTools".to_string()));
+        assert!(!args.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(!args.contains(&"bypassPermissions".to_string()));
+        assert!(!args.contains(&"--permission-mode".to_string()));
     }
 }
