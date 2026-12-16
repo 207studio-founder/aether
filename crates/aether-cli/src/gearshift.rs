@@ -13,9 +13,9 @@ pub enum EffortMode {
 pub struct StepFeedback {
     pub has_error: bool,
     pub is_test_failure: bool,
-    pub has_mutation: bool,
     pub loop_or_rollback: bool,
     pub contract_intercept: bool,
+    pub prev_output_tokens: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -28,11 +28,27 @@ pub struct GearshiftEntry {
 pub struct GearshiftController {
     ceiling: Option<String>,
     mode: EffortMode,
-    consecutive_readonly: usize,
     consecutive_failures: usize,
-    has_mutated: bool,
     synthesis_done: bool,
+    steps_since_ceiling: usize,
+    recovery_hold: usize,
     pub history: Vec<GearshiftEntry>,
+}
+
+fn tier_down(ceil_lower: &str) -> &'static str {
+    match ceil_lower {
+        "xhigh" => "high",
+        "high" => "medium",
+        "medium" => "low",
+        _ => "low",
+    }
+}
+
+fn orient_tier(ceil_lower: &str) -> &'static str {
+    match ceil_lower {
+        "xhigh" | "high" => "medium",
+        _ => "low",
+    }
 }
 
 impl GearshiftController {
@@ -40,10 +56,10 @@ impl GearshiftController {
         Self {
             ceiling,
             mode,
-            consecutive_readonly: 0,
             consecutive_failures: 0,
-            has_mutated: false,
             synthesis_done: false,
+            steps_since_ceiling: 0,
+            recovery_hold: 0,
             history: Vec::new(),
         }
     }
@@ -70,41 +86,50 @@ impl GearshiftController {
         }
 
         let (chosen, reason) = if step <= 1 || last.is_none() {
-            ("medium".to_string(), "init_orient")
+            self.steps_since_ceiling = 1;
+            (orient_tier(&ceil_lower).to_string(), "init_orient")
         } else if let Some(fb) = last {
             if fb.loop_or_rollback || fb.contract_intercept {
-                self.consecutive_readonly = 0;
+                self.steps_since_ceiling = 0;
                 self.consecutive_failures += 1;
-                (ceil.to_string(), "escalate_recovery")
+                self.recovery_hold = 1;
+                (ceil.clone(), "escalate_recovery")
             } else if fb.has_error {
-                self.consecutive_readonly = 0;
                 self.consecutive_failures += 1;
                 if fb.is_test_failure || self.consecutive_failures >= 2 || ceil_lower == "medium" {
-                    (ceil.to_string(), "escalate_failure")
+                    self.steps_since_ceiling = 0;
+                    self.recovery_hold = 1;
+                    (ceil.clone(), "escalate_failure")
                 } else {
-                    ("high".to_string(), "first_error")
+                    self.steps_since_ceiling += 1;
+                    (tier_down(&ceil_lower).to_string(), "first_error")
                 }
             } else {
                 self.consecutive_failures = 0;
-                if fb.has_mutation {
-                    self.has_mutated = true;
-                    self.consecutive_readonly = 0;
-                    ("medium".to_string(), "clean_impl")
-                } else if !self.has_mutated {
-                    self.consecutive_readonly += 1;
-                    if self.consecutive_readonly >= 2 && !self.synthesis_done {
-                        self.synthesis_done = true;
-                        (ceil.to_string(), "synthesis_pivot")
-                    } else {
-                        ("low".to_string(), "readonly_explore")
-                    }
+                if self.recovery_hold > 0 {
+                    self.recovery_hold -= 1;
+                    self.steps_since_ceiling = 0;
+                    (ceil.clone(), "recovery_verify")
+                } else if step == 2 {
+                    self.steps_since_ceiling += 1;
+                    (orient_tier(&ceil_lower).to_string(), "early_orient")
+                } else if !self.synthesis_done {
+                    self.synthesis_done = true;
+                    self.steps_since_ceiling = 0;
+                    (ceil.clone(), "synthesis_pivot")
+                } else if fb.prev_output_tokens >= 800 {
+                    self.steps_since_ceiling = 0;
+                    (ceil.clone(), "post_impl_audit")
+                } else if self.steps_since_ceiling >= 4 {
+                    self.steps_since_ceiling = 0;
+                    (ceil.clone(), "periodic_audit")
                 } else {
-                    self.consecutive_readonly += 1;
-                    ("low".to_string(), "readonly_check")
+                    self.steps_since_ceiling += 1;
+                    (tier_down(&ceil_lower).to_string(), "cruise")
                 }
             }
         } else {
-            (ceil.to_string(), "default")
+            (ceil.clone(), "default")
         };
 
         self.record(step, &chosen, reason);
@@ -138,34 +163,41 @@ mod tests {
         let (e1, r1) = gs.next_effort(1, None);
         assert_eq!(e1.as_deref(), Some("xhigh"));
         assert_eq!(r1, "fixed");
-        let (e2, r2) = gs.next_effort(2, Some(&StepFeedback { has_mutation: true, ..Default::default() }));
+        let (e2, r2) = gs.next_effort(2, Some(&StepFeedback::default()));
         assert_eq!(e2.as_deref(), Some("xhigh"));
         assert_eq!(r2, "fixed");
     }
 
     #[test]
-    fn adaptive_shifts_across_explore_pivot_impl_and_failure() {
+    fn adaptive_cruises_high_with_synthesis_and_audit_pulses() {
         let mut gs = GearshiftController::new(Some("xhigh".into()), EffortMode::Adaptive);
-        assert_eq!(gs.next_effort(1, None).0.as_deref(), Some("medium"));
-        assert_eq!(gs.next_effort(2, Some(&StepFeedback::default())).0.as_deref(), Some("low"));
-        let (e3, r3) = gs.next_effort(3, Some(&StepFeedback::default()));
-        assert_eq!(e3.as_deref(), Some("xhigh"));
-        assert_eq!(r3, "synthesis_pivot");
+        assert_eq!(gs.next_effort(1, None), (Some("medium".into()), "init_orient"));
+        assert_eq!(gs.next_effort(2, Some(&StepFeedback::default())), (Some("medium".into()), "early_orient"));
+        assert_eq!(gs.next_effort(3, Some(&StepFeedback::default())), (Some("xhigh".into()), "synthesis_pivot"));
+        for step in 4..=7 {
+            assert_eq!(gs.next_effort(step, Some(&StepFeedback::default())), (Some("high".into()), "cruise"));
+        }
+        assert_eq!(gs.next_effort(8, Some(&StepFeedback::default())), (Some("xhigh".into()), "periodic_audit"));
         assert_eq!(
-            gs.next_effort(4, Some(&StepFeedback { has_mutation: true, ..Default::default() })).0.as_deref(),
-            Some("medium")
+            gs.next_effort(9, Some(&StepFeedback { prev_output_tokens: 900, ..Default::default() })),
+            (Some("xhigh".into()), "post_impl_audit")
         );
         assert_eq!(
-            gs.next_effort(5, Some(&StepFeedback { has_error: true, is_test_failure: true, ..Default::default() })).0.as_deref(),
-            Some("xhigh")
+            gs.next_effort(10, Some(&StepFeedback { has_error: true, is_test_failure: true, ..Default::default() })),
+            (Some("xhigh".into()), "escalate_failure")
         );
         assert_eq!(
-            gs.next_effort(6, Some(&StepFeedback { loop_or_rollback: true, ..Default::default() })).0.as_deref(),
-            Some("xhigh")
+            gs.next_effort(11, Some(&StepFeedback::default())),
+            (Some("xhigh".into()), "recovery_verify")
+        );
+        assert_eq!(
+            gs.next_effort(12, Some(&StepFeedback::default())),
+            (Some("high".into()), "cruise")
         );
         let counts = gs.counts_by_effort();
         assert_eq!(counts.get("medium"), Some(&2));
-        assert_eq!(counts.get("low"), Some(&1));
-        assert_eq!(counts.get("xhigh"), Some(&3));
+        assert_eq!(counts.get("high"), Some(&5));
+        assert_eq!(counts.get("xhigh"), Some(&5));
+        assert_eq!(counts.get("low"), None);
     }
 }

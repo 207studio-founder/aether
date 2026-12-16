@@ -824,7 +824,7 @@ impl AgentLoop {
             self.persist_task_state();
 
             let mut step_fb = StepFeedback {
-                has_mutation: batch_has_mutation,
+                prev_output_tokens: turn_usage.output_tokens,
                 ..Default::default()
             };
             let mut saw_verify = false;
