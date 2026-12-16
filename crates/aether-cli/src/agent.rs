@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 pub const TURN_CANCELLED_ERR: &str = "turn cancelled";
 pub const TURN_CANCEL_UNCONFIRMED_PREFIX: &str = "turn cancellation unconfirmed: ";
+pub const TURN_LOOP_DETECTED_PREFIX: &str = "loop_detected";
 
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
@@ -51,6 +52,11 @@ pub enum AgentEvent {
         before_tokens: usize,
         after_tokens: usize,
         compacted_count: usize,
+    },
+    LoopFallback {
+        kind: String,
+        stage: u8,
+        summary: String,
     },
     Error(String),
 }
@@ -215,6 +221,7 @@ impl AgentLoop {
         let tools = builtin_tools();
         let effective_max_turns = cfg.max_turns.filter(|&n| n > 0);
         let mut step = 1u64;
+        let mut loop_guard = crate::loop_guard::LoopGuard::default();
 
         loop {
             if let Some(limit) = effective_max_turns {
@@ -548,6 +555,7 @@ impl AgentLoop {
                             st.latest_instruction = steer_text.clone();
                         }
                         self.persist_task_state();
+                        loop_guard.reset();
                         if let Some(tx) = &events_tx {
                             let _ = tx
                                 .send(AgentEvent::Steered {
@@ -621,7 +629,7 @@ impl AgentLoop {
                 let mut tree = self.executor.context().tree.lock().unwrap();
                 tree.append_message(Message::assistant_blocks(assistant_blocks))
                     .map_err(|e| e.to_string())?;
-                tree.append_message(Message::tool_results(normalized_results))
+                tree.append_message(Message::tool_results(normalized_results.clone()))
                     .map_err(|e| e.to_string())?;
             }
             self.persist_task_state();
@@ -652,6 +660,7 @@ impl AgentLoop {
                     let mut st = ctx.task_state.lock().unwrap();
                     st.latest_instruction = steer_text.clone();
                 }
+                loop_guard.reset();
                 self.persist_task_state();
                 if let Some(tx) = &events_tx {
                     let _ = tx
@@ -660,6 +669,49 @@ impl AgentLoop {
                             count,
                         })
                         .await;
+                }
+            } else {
+                match loop_guard.record_step(&tool_calls, &normalized_results) {
+                    crate::loop_guard::LoopDecision::Continue => {}
+                    crate::loop_guard::LoopDecision::FallbackNudge {
+                        kind,
+                        summary,
+                        instruction,
+                    } => {
+                        {
+                            let mut tree = self.executor.context().tree.lock().unwrap();
+                            tree.append_message(Message::user_text(instruction))
+                                .map_err(|e| e.to_string())?;
+                        }
+                        self.persist_task_state();
+                        if let Some(tx) = &events_tx {
+                            let _ = tx
+                                .send(AgentEvent::LoopFallback {
+                                    kind: kind.as_str().to_string(),
+                                    stage: 1,
+                                    summary,
+                                })
+                                .await;
+                        }
+                    }
+                    crate::loop_guard::LoopDecision::Abort { kind, summary } => {
+                        let msg = format!(
+                            "{TURN_LOOP_DETECTED_PREFIX} ({}): {summary}",
+                            kind.as_str()
+                        );
+                        self.record_cancelled_note(Some(&format!("[turn stopped: {msg}]")));
+                        if let Some(tx) = &events_tx {
+                            let _ = tx
+                                .send(AgentEvent::LoopFallback {
+                                    kind: kind.as_str().to_string(),
+                                    stage: 2,
+                                    summary,
+                                })
+                                .await;
+                            let _ = tx.send(AgentEvent::Error(msg.clone())).await;
+                        }
+                        return Err(msg);
+                    }
                 }
             }
             step += 1;

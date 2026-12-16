@@ -1478,6 +1478,20 @@ fn event_to_notification(session_id: &str, ev: &AgentEvent) -> RpcNotification {
                 "compacted_count": compacted_count,
             }),
         },
+        AgentEvent::LoopFallback {
+            kind,
+            stage,
+            summary,
+        } => RpcNotification {
+            jsonrpc: "2.0",
+            method: "turn/loop_fallback",
+            params: json!({
+                "session_id": session_id,
+                "kind": kind,
+                "stage": stage,
+                "summary": summary,
+            }),
+        },
         AgentEvent::Error(e) => RpcNotification {
             jsonrpc: "2.0",
             method: "turn/error",

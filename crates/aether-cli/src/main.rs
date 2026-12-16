@@ -2,6 +2,7 @@ mod agent;
 mod bench;
 mod config;
 mod limits;
+mod loop_guard;
 mod mcp;
 mod rpc;
 mod ui;
@@ -745,6 +746,9 @@ async fn real_main() -> Result<(), String> {
                             | AgentEvent::TurnDone { .. }
                             | AgentEvent::Steered { .. }
                             | AgentEvent::ContextCompacted { .. } => {}
+                            AgentEvent::LoopFallback { kind, stage, summary } => {
+                                eprintln!("[loop-guard stage {stage} ({kind})] {summary}");
+                            }
                             AgentEvent::Error(e) => {
                                 ui.print_error(&e);
                             }
@@ -3311,5 +3315,133 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn loop_guard_nudges_once_and_allows_recovery() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_fallback = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_fallback_srv = saw_fallback.clone();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let step = calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = read_http_json_body(&mut sock).await;
+                if step == 3 {
+                    let has_nudge = body.as_ref().is_some_and(|v| {
+                        v.to_string().contains("[loop guard fallback]")
+                    });
+                    saw_fallback_srv.store(has_nudge, std::sync::atomic::Ordering::SeqCst);
+                }
+                let sse = if step < 3 {
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_stuck\",\"function\":{\"name\":\"sh\",\"arguments\":\"{\\\"cmd\\\":\\\"echo stuck\\\"}\"}}]}},{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+                } else {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"RECOVERED\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (_dir, _ctx, mut agent) = setup_mock_openai_chat_agent(addr).await;
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        let answer = agent
+            .run_turn(
+                &AgentConfig {
+                    provider: "openai".into(),
+                    model: "gpt-test".into(),
+                    billing_policy: BillingPolicy::StrictIsolated,
+                    max_turns: None,
+                    max_tokens: None,
+                    reasoning_effort: None,
+                    service_tier: None,
+                    stream_idle_timeout_s: None,
+                    system_prompt: None,
+                    turn_id: None,
+                    compaction_threshold_tokens: None,
+                    compaction: CompactionPolicy::default(),
+                },
+                "trigger loop recovery",
+                Some(ev_tx),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(answer, "RECOVERED");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert!(saw_fallback.load(std::sync::atomic::Ordering::SeqCst));
+        let mut stage1 = 0;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let AgentEvent::LoopFallback { stage: 1, .. } = ev {
+                stage1 += 1;
+            }
+        }
+        assert_eq!(stage1, 1);
+    }
+
+    #[tokio::test]
+    async fn loop_guard_aborts_cleanly_if_loop_continues_after_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let s = calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = read_http_json_body(&mut sock).await;
+                let sse = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"c_{s}\",\"function\":{{\"name\":\"sh\",\"arguments\":\"{{\\\"cmd\\\":\\\"echo stuck\\\"}}\"}}}}]}}}},{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (dir, _ctx, mut agent) = setup_mock_openai_chat_agent(addr).await;
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        let err = agent
+            .run_turn(
+                &AgentConfig {
+                    provider: "openai".into(),
+                    model: "gpt-test".into(),
+                    billing_policy: BillingPolicy::StrictIsolated,
+                    max_turns: None,
+                    max_tokens: None,
+                    reasoning_effort: None,
+                    service_tier: None,
+                    stream_idle_timeout_s: None,
+                    system_prompt: None,
+                    turn_id: None,
+                    compaction_threshold_tokens: None,
+                    compaction: CompactionPolicy::default(),
+                },
+                "stay stuck forever",
+                Some(ev_tx),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(err.starts_with("loop_detected (direct_repeat):"), "got {err}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 6);
+        assert!(dir.path().join("lim.task.json").exists());
+        let mut stages = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let AgentEvent::LoopFallback { stage, .. } = ev {
+                stages.push(stage);
+            }
+        }
+        assert_eq!(stages, vec![1, 2]);
     }
 }
