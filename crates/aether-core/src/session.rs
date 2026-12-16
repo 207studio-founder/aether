@@ -1,5 +1,5 @@
 use crate::task_state::TaskState;
-use crate::types::{ContentBlock, Message, Role, ToolResult};
+use crate::types::{ContentBlock, Message, Role, ToolCall, ToolResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -881,24 +881,54 @@ impl SessionTree {
 }
 
 pub fn build_prepared_compaction(snapshot: CompactionSnapshot) -> PreparedCompaction {
+    build_prepared_compaction_with_handoff(snapshot, None)
+}
+
+pub fn build_prepared_compaction_with_handoff(
+    snapshot: CompactionSnapshot,
+    model_handoff: Option<&str>,
+) -> PreparedCompaction {
     let capsule = snapshot.task_state.render_handoff_capsule(1800);
     let mut user_notes = Vec::new();
     let mut tool_counts: HashMap<String, usize> = HashMap::new();
     let mut errors = Vec::new();
+    let mut prior_handoff: Option<String> = None;
+    let mut findings = Vec::new();
+    let mut actions = Vec::new();
+
     for msg in &snapshot.dropped_messages {
         match msg.role {
             Role::User => {
                 let t = msg.text_content();
                 let trimmed = t.trim();
-                if !trimmed.is_empty() && !trimmed.starts_with("[COMPACTED_CONTEXT]") {
+                if trimmed.starts_with("[COMPACTED_CONTEXT]") {
+                    let (h, pf, pa) = extract_prior_compaction_memory(trimmed);
+                    if let Some(ht) = h {
+                        prior_handoff = Some(ht);
+                    }
+                    findings.extend(pf);
+                    actions.extend(pa);
+                } else if !trimmed.is_empty() {
                     let short: String = trimmed.chars().take(120).collect();
                     user_notes.push(short);
                 }
             }
             Role::Assistant => {
                 for b in &msg.blocks {
-                    if let ContentBlock::ToolUse(tc) = b {
-                        *tool_counts.entry(tc.name.clone()).or_insert(0) += 1;
+                    match b {
+                        ContentBlock::Text { text } => {
+                            let clean = collapse_ws(text);
+                            if !clean.is_empty() {
+                                findings.push(truncate_chars(&clean, 200));
+                            }
+                        }
+                        ContentBlock::ToolUse(tc) => {
+                            *tool_counts.entry(tc.name.clone()).or_insert(0) += 1;
+                            if let Some(desc) = describe_tool_action(tc) {
+                                actions.push(desc);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -922,6 +952,36 @@ pub fn build_prepared_compaction(snapshot: CompactionSnapshot) -> PreparedCompac
     if !summary.ends_with('\n') {
         summary.push('\n');
     }
+
+    let chosen_handoff = model_handoff
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, 3200))
+        .or_else(|| prior_handoff.map(|s| truncate_chars(&s, 2400)));
+    if let Some(handoff) = chosen_handoff {
+        summary.push_str("handoff_summary:\n");
+        summary.push_str(&handoff);
+        if !summary.ends_with('\n') {
+            summary.push('\n');
+        }
+    }
+
+    let kept_findings = dedup_recent_bounded(&findings, 6, 700);
+    if !kept_findings.is_empty() {
+        summary.push_str("assistant_findings:\n");
+        for f in kept_findings {
+            summary.push_str(&format!("- {f}\n"));
+        }
+    }
+
+    let kept_actions = dedup_recent_bounded(&actions, 16, 1100);
+    if !kept_actions.is_empty() {
+        summary.push_str("inspected_or_executed:\n");
+        for a in kept_actions {
+            summary.push_str(&format!("- {a}\n"));
+        }
+    }
+
     if !user_notes.is_empty() {
         summary.push_str("earlier_user_requests:\n");
         for note in user_notes.iter().rev().take(4).collect::<Vec<_>>().into_iter().rev() {
@@ -949,6 +1009,152 @@ pub fn build_prepared_compaction(snapshot: CompactionSnapshot) -> PreparedCompac
         task_state_rev: snapshot.task_state.revision,
         conflict_count: snapshot.task_state.active_conflicts.len(),
     }
+}
+
+fn collapse_ws(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_ws = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws && !out.is_empty() {
+                out.push(' ');
+            }
+            prev_ws = true;
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut out: String = s.chars().take(max_chars).collect();
+    if s.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
+}
+
+fn describe_tool_action(tc: &ToolCall) -> Option<String> {
+    match tc.name.as_str() {
+        "sh" => {
+            let cmd = tc.arguments.get("cmd").and_then(|v| v.as_str())?;
+            let clean = collapse_ws(cmd);
+            if clean.is_empty() {
+                None
+            } else {
+                Some(format!("sh: {}", truncate_chars(&clean, 96)))
+            }
+        }
+        "patch" => {
+            let op = tc
+                .arguments
+                .get("op")
+                .and_then(|v| v.as_str())
+                .unwrap_or("op");
+            let path = tc
+                .arguments
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            match (
+                tc.arguments.get("start_line").and_then(|v| v.as_u64()),
+                tc.arguments.get("end_line").and_then(|v| v.as_u64()),
+            ) {
+                (Some(s), Some(e)) => Some(format!("patch({op} {path} L{s}..{e})")),
+                (Some(s), None) => Some(format!("patch({op} {path} L{s})")),
+                _ => Some(format!("patch({op} {path})")),
+            }
+        }
+        "ctx" => {
+            let op = tc
+                .arguments
+                .get("op")
+                .and_then(|v| v.as_str())
+                .unwrap_or("op");
+            let extra = tc
+                .arguments
+                .get("label")
+                .or_else(|| tc.arguments.get("blob"))
+                .or_else(|| tc.arguments.get("target"))
+                .and_then(|v| v.as_str());
+            match extra {
+                Some(v) if !v.is_empty() => Some(format!("ctx({op} {v})")),
+                _ => Some(format!("ctx({op})")),
+            }
+        }
+        other => {
+            let args = serde_json::to_string(&tc.arguments).unwrap_or_default();
+            Some(format!("{other}({})", truncate_chars(&collapse_ws(&args), 80)))
+        }
+    }
+}
+
+fn dedup_recent_bounded(items: &[String], max_items: usize, max_chars: usize) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut rev_kept = Vec::new();
+    let mut used_chars = 0usize;
+    for item in items.iter().rev() {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+            continue;
+        }
+        let len = trimmed.chars().count();
+        if !rev_kept.is_empty() && (rev_kept.len() >= max_items || used_chars + len > max_chars) {
+            break;
+        }
+        used_chars += len;
+        rev_kept.push(trimmed.to_string());
+    }
+    rev_kept.reverse();
+    rev_kept
+}
+
+fn extract_prior_compaction_memory(text: &str) -> (Option<String>, Vec<String>, Vec<String>) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        None,
+        Handoff,
+        Findings,
+        Actions,
+    }
+    let mut section = Section::None;
+    let mut handoff_lines = Vec::new();
+    let mut findings = Vec::new();
+    let mut actions = Vec::new();
+    for line in text.lines() {
+        match line {
+            "handoff_summary:" => section = Section::Handoff,
+            "assistant_findings:" => section = Section::Findings,
+            "inspected_or_executed:" => section = Section::Actions,
+            "earlier_user_requests:" => section = Section::None,
+            _ if line.starts_with("compacted_tools:") || line == "compacted_errors:" => {
+                section = Section::None;
+            }
+            _ => match section {
+                Section::None => {}
+                Section::Handoff => {
+                    if !line.trim().is_empty() || !handoff_lines.is_empty() {
+                        handoff_lines.push(line);
+                    }
+                }
+                Section::Findings => {
+                    if let Some(item) = line.strip_prefix("- ") {
+                        findings.push(item.to_string());
+                    }
+                }
+                Section::Actions => {
+                    if let Some(item) = line.strip_prefix("- ") {
+                        actions.push(item.to_string());
+                    }
+                }
+            },
+        }
+    }
+    let handoff_str = handoff_lines.join("\n").trim().to_string();
+    let handoff = (!handoff_str.is_empty()).then_some(handoff_str);
+    (handoff, findings, actions)
 }
 
 fn is_emittable_content_node(node: &SessionNode) -> bool {

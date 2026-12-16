@@ -1,13 +1,15 @@
 use aether_auth::BillingPolicy;
 use aether_core::{
-    auto_compact_conversation, build_prepared_compaction, builtin_tools, AttemptIdentity,
-    CompactionPolicy, ContentBlock, ContextAssembler, Message, Meter, ModelPricing,
-    PreparedCompaction, ToolCall, ToolResult, Usage, SYSTEM_PROMPT,
+    auto_compact_conversation, build_prepared_compaction, build_prepared_compaction_with_handoff,
+    builtin_tools, AttemptIdentity, CompactionPolicy, CompactionSnapshot, ContentBlock,
+    ContextAssembler, Message, Meter, ModelPricing, PreparedCompaction, Role, ToolCall,
+    ToolResult, Usage, SYSTEM_PROMPT,
 };
 use aether_exec::{CancelScope, ExecContext, ToolExecutor};
 use aether_wire::{CompletionRequest, StreamEvent, WireClient, WireError};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
@@ -313,8 +315,23 @@ impl AgentLoop {
                         .unwrap()
                         .prepare_compaction_snapshot(cfg.compaction.keep_recent_messages, &ts);
                     if let Some(snapshot) = snap {
-                        self.bg_compaction = Some(tokio::task::spawn_blocking(move || {
-                            build_prepared_compaction(snapshot)
+                        let wire = self.wire.clone();
+                        let provider = cfg.provider.clone();
+                        let model = cfg.model.clone();
+                        let billing_policy = cfg.billing_policy;
+                        let service_tier = cfg.service_tier.clone();
+                        let cancel_rx_bg = cancel_rx.clone();
+                        self.bg_compaction = Some(tokio::spawn(async move {
+                            summarize_and_prepare_compaction(
+                                wire,
+                                provider,
+                                model,
+                                billing_policy,
+                                service_tier,
+                                snapshot,
+                                cancel_rx_bg,
+                            )
+                            .await
                         }));
                     }
                 } else if before_tokens >= cfg.compaction.high_water_tokens
@@ -341,10 +358,13 @@ impl AgentLoop {
                     if !committed {
                         if let Some(next_ctx) = self
                             .run_sync_compaction(
+                                cfg,
                                 cfg.compaction.keep_recent_messages,
                                 before_tokens,
                                 &effective_system,
                                 &events_tx,
+                                &cancel_rx,
+                                true,
                             )
                             .await
                         {
@@ -407,10 +427,13 @@ impl AgentLoop {
                             emergency_compacted = true;
                             if let Some(next_ctx) = self
                                 .run_sync_compaction(
+                                    cfg,
                                     cfg.compaction.keep_recent_messages.max(2),
                                     assembled.estimated_tokens,
                                     &effective_system,
                                     &events_tx,
+                                    &cancel_rx,
+                                    false,
                                 )
                                 .await
                             {
@@ -748,12 +771,16 @@ impl AgentLoop {
         Some(next_ctx)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_sync_compaction(
         &mut self,
+        cfg: &AgentConfig,
         keep_recent: usize,
         before_tokens: usize,
         system_prompt: &str,
         events_tx: &Option<mpsc::Sender<AgentEvent>>,
+        cancel_rx: &Option<watch::Receiver<bool>>,
+        use_model_handoff: bool,
     ) -> Option<aether_core::AssembledContext> {
         let ctx = self.executor.context();
         let ts = ctx.task_state.lock().unwrap().clone();
@@ -762,7 +789,20 @@ impl AgentLoop {
             .lock()
             .unwrap()
             .prepare_compaction_snapshot(keep_recent, &ts)?;
-        let prepared = build_prepared_compaction(snap);
+        let prepared = if use_model_handoff {
+            summarize_and_prepare_compaction(
+                self.wire.clone(),
+                cfg.provider.clone(),
+                cfg.model.clone(),
+                cfg.billing_policy,
+                cfg.service_tier.clone(),
+                snap,
+                cancel_rx.clone(),
+            )
+            .await
+        } else {
+            build_prepared_compaction(snap)
+        };
         self.try_commit_prepared(prepared, before_tokens, system_prompt, events_tx)
             .await
     }
@@ -782,6 +822,163 @@ impl AgentLoop {
             let _ = st.save_atomic(path);
         }
     }
+}
+
+fn build_compaction_digest(snapshot: &CompactionSnapshot) -> String {
+    const MAX_DIGEST_CHARS: usize = 24_000;
+    let mut prior_compacted = Vec::new();
+    let mut tail_entries = Vec::new();
+    for msg in &snapshot.dropped_messages {
+        let role_label = match msg.role {
+            Role::User => "USER",
+            Role::Assistant => "ASSISTANT",
+            Role::Tool => "TOOL",
+            Role::System => "SYSTEM",
+        };
+        let mut parts = Vec::new();
+        for b in &msg.blocks {
+            match b {
+                ContentBlock::Text { text } => {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        if msg.role == Role::User && trimmed.starts_with("[COMPACTED_CONTEXT]") {
+                            prior_compacted.push(trimmed.chars().take(4000).collect::<String>());
+                            continue;
+                        }
+                        parts.push(trimmed.chars().take(600).collect::<String>());
+                    }
+                }
+                ContentBlock::ToolUse(tc) => {
+                    let args = serde_json::to_string(&tc.arguments).unwrap_or_default();
+                    let short: String = args.chars().take(240).collect();
+                    parts.push(format!("call {}({short})", tc.name));
+                }
+                ContentBlock::ToolResult(tr) => {
+                    let short: String = tr.output.trim().chars().take(280).collect();
+                    let status = if tr.is_error { "ERR" } else { "OK" };
+                    parts.push(format!("result {}[{status}]: {short}", tr.name));
+                }
+                ContentBlock::Media { mime_type, .. } => {
+                    parts.push(format!("[media:{mime_type}]"));
+                }
+            }
+        }
+        if !parts.is_empty() {
+            tail_entries.push(format!("[{role_label}] {}", parts.join(" | ")));
+        }
+    }
+
+    let mut out = String::new();
+    let capsule = snapshot.task_state.render_handoff_capsule(1800);
+    out.push_str(&capsule);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if let Some(last_prior) = prior_compacted.last() {
+        out.push_str("\n[PRIOR_COMPACTED]\n");
+        out.push_str(last_prior);
+        out.push('\n');
+    }
+    let remaining_budget = MAX_DIGEST_CHARS.saturating_sub(out.len() + 32);
+    let mut kept_tail = Vec::new();
+    let mut used = 0usize;
+    for entry in tail_entries.iter().rev() {
+        let len = entry.len() + 1;
+        if !kept_tail.is_empty() && used + len > remaining_budget {
+            break;
+        }
+        used += len;
+        kept_tail.push(entry.as_str());
+    }
+    kept_tail.reverse();
+    if !kept_tail.is_empty() {
+        out.push_str("\n[DROPPED_STEPS]\n");
+        for line in kept_tail {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+async fn request_compaction_handoff(
+    wire: &WireClient,
+    provider: &str,
+    model: &str,
+    billing_policy: BillingPolicy,
+    service_tier: Option<String>,
+    snapshot: &CompactionSnapshot,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Option<String> {
+    if is_cancelled(&cancel_rx) || snapshot.dropped_messages.is_empty() {
+        return None;
+    }
+    let digest = build_compaction_digest(snapshot);
+    let req = CompletionRequest {
+        model: model.to_string(),
+        system_prompt: "Write a concise working-memory handoff note in plain bullets covering: (1) inspected files and exact line ranges already read (do not re-read), (2) confirmed findings and decisions, (3) files already edited, and (4) the immediate next concrete step.".to_string(),
+        messages: vec![Message::user_text(digest)],
+        tools: Vec::new(),
+        cache_anchor_index: None,
+        cache_breakpoint_index: None,
+        max_tokens: Some(1500),
+        reasoning_effort: None,
+        prompt_cache_key: None,
+        service_tier,
+    };
+    let timeout = Duration::from_secs(45);
+    let text = tokio::time::timeout(timeout, async {
+        let mut rx = wire
+            .stream_completion_with_billing(
+                provider,
+                req,
+                billing_policy,
+                Some(Some(timeout)),
+                cancel_rx,
+            )
+            .await
+            .ok()?;
+        let mut collected = String::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                Ok(StreamEvent::TextDelta(delta)) => {
+                    collected.push_str(&delta);
+                    if collected.len() >= 12_000 {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+        let trimmed = collected.trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    })
+    .await
+    .ok()??;
+    Some(text)
+}
+
+async fn summarize_and_prepare_compaction(
+    wire: Arc<WireClient>,
+    provider: String,
+    model: String,
+    billing_policy: BillingPolicy,
+    service_tier: Option<String>,
+    snapshot: CompactionSnapshot,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> PreparedCompaction {
+    let handoff = request_compaction_handoff(
+        &wire,
+        &provider,
+        &model,
+        billing_policy,
+        service_tier,
+        &snapshot,
+        cancel_rx,
+    )
+    .await;
+    build_prepared_compaction_with_handoff(snapshot, handoff.as_deref())
 }
 
 fn drain_queued_steers(steer_rx: &mut Option<mpsc::Receiver<String>>) -> Option<(String, usize)> {

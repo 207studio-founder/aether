@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 const MAX_RAM_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 const CANCEL_EVENT_WAIT: Duration = Duration::from_secs(3);
 const HELPER_EXIT_WAIT: Duration = Duration::from_millis(2_500);
-const STDIO_EOF_VERIFY_WAIT: Duration = Duration::from_millis(250);
+const STDIO_EOF_VERIFY_WAIT: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Error)]
 pub enum ShellError {

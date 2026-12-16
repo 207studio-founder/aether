@@ -3482,4 +3482,211 @@ mod tests {
             "expired (5s ago)"
         );
     }
+
+    #[tokio::test]
+    async fn model_assisted_compaction_preserves_handoff_and_falls_back_on_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let summary_saw_no_tools = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let summary_saw_no_tools_srv = summary_saw_no_tools.clone();
+        let post_compact_body = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let post_compact_body_srv = post_compact_body.clone();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let idx = calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = read_http_json_body(&mut sock).await.unwrap();
+                let has_tools = body.get("tools").is_some();
+                let resp = if !has_tools {
+                    summary_saw_no_tools_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"1) Inspected target.rs L1-50\\n2) Keep security tests\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    )
+                } else {
+                    match idx {
+                        0 => {
+                            let finding = format!("Checked L1-50 of target.rs {}", "FINDING_PAD_".repeat(45));
+                            let payload = serde_json::json!({
+                                "choices": [{
+                                    "delta": {
+                                        "content": finding,
+                                        "tool_calls": [{
+                                            "index": 0,
+                                            "id": "call_s0",
+                                            "function": {
+                                                "name": "sh",
+                                                "arguments": "{\"cmd\":\"sed -n '1,50p' target.rs || true\"}"
+                                            }
+                                        }]
+                                    },
+                                    "finish_reason": Value::Null
+                                }]
+                            });
+                            let sse = format!(
+                                "data: {payload}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+                            );
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                sse.len(),
+                                sse
+                            )
+                        }
+                        1 => {
+                            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Checked L51-100\",\"tool_calls\":[{\"index\":0,\"id\":\"call_s1\",\"function\":{\"name\":\"sh\",\"arguments\":\"{\\\"cmd\\\":\\\"echo STEP1_DONE\\\"}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                sse.len(),
+                                sse
+                            )
+                        }
+                        _ => {
+                            *post_compact_body_srv.lock().unwrap() = body.to_string();
+                            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"MODEL_HANDOFF_OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                sse.len(),
+                                sse
+                            )
+                        }
+                    }
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (_dir, _ctx, mut agent) = setup_mock_openai_chat_agent(addr).await;
+        let policy = CompactionPolicy {
+            high_water_tokens: 120,
+            pre_compact_tokens: 120,
+            keep_recent_messages: 2,
+            min_turns_between_compactions: 1,
+        };
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        let ans = agent
+            .run_turn(
+                &AgentConfig {
+                    provider: "openai".into(),
+                    model: "gpt-test".into(),
+                    billing_policy: BillingPolicy::StrictIsolated,
+                    max_turns: None,
+                    max_tokens: None,
+                    reasoning_effort: None,
+                    service_tier: None,
+                    stream_idle_timeout_s: None,
+                    system_prompt: None,
+                    turn_id: None,
+                    compaction_threshold_tokens: None,
+                    compaction: policy,
+                },
+                "inspect target.rs thoroughly",
+                Some(ev_tx),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ans, "MODEL_HANDOFF_OK");
+        assert!(summary_saw_no_tools.load(std::sync::atomic::Ordering::SeqCst));
+        let req_str = post_compact_body.lock().unwrap().clone();
+        assert!(req_str.contains("[COMPACTED_CONTEXT]"), "missing compacted header: {req_str}");
+        assert!(req_str.contains("1) Inspected target.rs L1-50"), "missing model handoff: {req_str}");
+        assert!(req_str.contains("Checked L1-50 of target.rs"), "missing assistant finding: {req_str}");
+        assert!(req_str.contains("sed -n '1,50p' target.rs"), "missing action trace: {req_str}");
+        let mut compacted_events = 0usize;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if matches!(ev, AgentEvent::ContextCompacted { .. }) {
+                compacted_events += 1;
+            }
+        }
+        assert!(compacted_events >= 1);
+
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let fallback_body = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let fallback_body_srv = fallback_body.clone();
+        let calls2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls2_srv = calls2.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener2.accept().await {
+                let idx = calls2_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = read_http_json_body(&mut sock).await.unwrap();
+                let resp = if body.get("tools").is_none() {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail".to_string()
+                } else if idx == 0 {
+                    let finding = format!("KEEP_THIS_FINDING {}", "FALLBACK_PAD_".repeat(45));
+                    let payload = serde_json::json!({
+                        "choices": [{
+                            "delta": {
+                                "content": finding,
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_f0",
+                                    "function": {
+                                        "name": "sh",
+                                        "arguments": "{\"cmd\":\"echo PROBE_KEEP_CMD\"}"
+                                    }
+                                }]
+                            },
+                            "finish_reason": Value::Null
+                        }]
+                    });
+                    let sse = format!(
+                        "data: {payload}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    )
+                } else if idx == 1 {
+                    let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_f1\",\"function\":{\"name\":\"sh\",\"arguments\":\"{\\\"cmd\\\":\\\"echo F1\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    )
+                } else {
+                    *fallback_body_srv.lock().unwrap() = body.to_string();
+                    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"FALLBACK_HANDOFF_OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (_dir2, _ctx2, mut agent2) = setup_mock_openai_chat_agent(addr2).await;
+        let ans2 = agent2
+            .run_turn(
+                &AgentConfig {
+                    provider: "openai".into(),
+                    model: "gpt-test".into(),
+                    billing_policy: BillingPolicy::StrictIsolated,
+                    max_turns: None,
+                    max_tokens: None,
+                    reasoning_effort: None,
+                    service_tier: None,
+                    stream_idle_timeout_s: None,
+                    system_prompt: None,
+                    turn_id: None,
+                    compaction_threshold_tokens: None,
+                    compaction: policy,
+                },
+                "test deterministic fallback",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ans2, "FALLBACK_HANDOFF_OK");
+        let fb_str = fallback_body.lock().unwrap().clone();
+        assert!(fb_str.contains("KEEP_THIS_FINDING"), "missing fallback finding: {fb_str}");
+        assert!(fb_str.contains("sh: echo PROBE_KEEP_CMD"), "missing fallback action trace: {fb_str}");
+    }
 }

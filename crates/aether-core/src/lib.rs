@@ -14,9 +14,9 @@ pub use context::{
 pub use meter::{current_rss_bytes, Meter, ModelPricing};
 pub use prompt::{builtin_tools, estimate_tokens, turn_zero_overhead_tokens, SYSTEM_PROMPT};
 pub use session::{
-    build_prepared_compaction, validate_session_id, BranchSummary, CompactionReport,
-    CompactionSnapshot, NodeId, NodeKind, PreparedCompaction, SessionError, SessionNode,
-    SessionTree,
+    build_prepared_compaction, build_prepared_compaction_with_handoff, validate_session_id,
+    BranchSummary, CompactionReport, CompactionSnapshot, NodeId, NodeKind, PreparedCompaction,
+    SessionError, SessionNode, SessionTree,
 };
 pub use task_state::{
     AttemptIdentity, DeterministicGate, PersistenceDrift, RequirementConflict, RequirementEntry,
@@ -576,5 +576,109 @@ mod tests {
             panic!("missing early_msg node");
         }
         let _ = mid_msg;
+    }
+
+    #[test]
+    fn compaction_policy_defaults_fit_large_context_windows() {
+        let p = CompactionPolicy::default();
+        assert_eq!(p.pre_compact_tokens, 120_000);
+        assert_eq!(p.high_water_tokens, 160_000);
+        assert_eq!(p.keep_recent_messages, 16);
+        assert_eq!(p.min_turns_between_compactions, 4);
+    }
+
+    #[test]
+    fn compaction_preserves_findings_action_trace_and_carries_forward_prior_handoff() {
+        let dir = tempdir().unwrap();
+        let mut tree = SessionTree::open_or_create(dir.path(), "handoff-mem").unwrap();
+        let ts = TaskState::new("t-mem", "Audit auth.rs cleanly");
+
+        tree.append_message(Message::user_text("Inspect auth.rs"))
+            .unwrap();
+        tree.append_message(Message::assistant_blocks(vec![
+            ContentBlock::Text {
+                text: "Verified lines 3506..4100 contain session issuance tests".into(),
+            },
+            ContentBlock::ToolUse(ToolCall {
+                id: "c1".into(),
+                name: "sh".into(),
+                arguments: serde_json::json!({"cmd": "sed -n '3506,4100p' auth.rs"}),
+            }),
+        ]))
+        .unwrap();
+        tree.append_message(Message::tool_results(vec![ToolResult {
+            tool_call_id: "c1".into(),
+            name: "sh".into(),
+            output: "ok".into(),
+            is_error: false,
+        }]))
+        .unwrap();
+        tree.append_message(Message::assistant_blocks(vec![ContentBlock::ToolUse(
+            ToolCall {
+                id: "c2".into(),
+                name: "patch".into(),
+                arguments: serde_json::json!({"op": "read", "path": "auth.rs", "start_line": 4101, "end_line": 4400}),
+            },
+        )]))
+        .unwrap();
+        tree.append_message(Message::tool_results(vec![ToolResult {
+            tool_call_id: "c2".into(),
+            name: "patch".into(),
+            output: "ok".into(),
+            is_error: false,
+        }]))
+        .unwrap();
+        tree.append_message(Message::user_text("continue")).unwrap();
+
+        let snap1 = tree.prepare_compaction_snapshot(1, &ts).unwrap();
+        let prep1 = build_prepared_compaction_with_handoff(
+            snap1,
+            Some("1) Read auth.rs L3506-4400\n2) Keep what_needs_nothing test"),
+        );
+        assert!(prep1.summary.contains("handoff_summary:"));
+        assert!(prep1.summary.contains("1) Read auth.rs L3506-4400"));
+        assert!(prep1
+            .summary
+            .contains("Verified lines 3506..4100 contain session issuance tests"));
+        assert!(prep1
+            .summary
+            .contains("sh: sed -n '3506,4100p' auth.rs"));
+        assert!(prep1
+            .summary
+            .contains("patch(read auth.rs L4101..4400)"));
+
+        tree.commit_prepared_compaction(prep1, 0).unwrap();
+
+        tree.append_message(Message::assistant_blocks(vec![
+            ContentBlock::Text {
+                text: "Confirmed lines 4401..5000 duplicates ready to prune".into(),
+            },
+            ContentBlock::ToolUse(ToolCall {
+                id: "c3".into(),
+                name: "sh".into(),
+                arguments: serde_json::json!({"cmd": "sed -n '4401,5000p' auth.rs"}),
+            }),
+        ]))
+        .unwrap();
+        tree.append_message(Message::tool_results(vec![ToolResult {
+            tool_call_id: "c3".into(),
+            name: "sh".into(),
+            output: "ok".into(),
+            is_error: false,
+        }]))
+        .unwrap();
+        tree.append_message(Message::user_text("next batch")).unwrap();
+
+        let snap2 = tree.prepare_compaction_snapshot(1, &ts).unwrap();
+        let prep2 = build_prepared_compaction(snap2);
+        assert!(prep2.summary.contains("1) Read auth.rs L3506-4400"));
+        assert!(prep2
+            .summary
+            .contains("Verified lines 3506..4100 contain session issuance tests"));
+        assert!(prep2
+            .summary
+            .contains("Confirmed lines 4401..5000 duplicates ready to prune"));
+        assert!(prep2.summary.contains("sh: sed -n '3506,4100p' auth.rs"));
+        assert!(prep2.summary.contains("sh: sed -n '4401,5000p' auth.rs"));
     }
 }
