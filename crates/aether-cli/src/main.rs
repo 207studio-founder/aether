@@ -213,6 +213,8 @@ enum Commands {
         connect_timeout: limits::LimitU64,
         #[arg(long, default_value = "8388608")]
         max_rpc_line_bytes: limits::LimitUsize,
+        #[arg(long, value_enum)]
+        effort_mode: Option<EffortModeArg>,
     },
     Bench,
     InspectPrompt,
@@ -746,8 +748,20 @@ async fn real_main() -> Result<(), String> {
             max_tokens,
             sh_timeout,
             max_rpc_line_bytes,
+            effort_mode,
             ..
         } => {
+            let resolved_effort_mode = match effort_mode {
+                Some(mode) => mode.into(),
+                None => match std::env::var("AETHER_EFFORT_MODE")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim)
+                {
+                    Some(v) if v.eq_ignore_ascii_case("fixed") => EffortMode::Fixed,
+                    _ => EffortMode::Adaptive,
+                },
+            };
             rpc::run_rpc_stdio(
                 paths,
                 pool,
@@ -760,6 +774,7 @@ async fn real_main() -> Result<(), String> {
                     default_max_tokens: max_tokens.0,
                     default_shell_timeout_s: sh_timeout.0,
                     max_rpc_line_bytes: max_rpc_line_bytes.0,
+                    effort_mode: resolved_effort_mode,
                 },
             )
             .await?;
@@ -3293,6 +3308,7 @@ mod tests {
                     default_max_tokens: None,
                     default_shell_timeout_s: None,
                     max_rpc_line_bytes: Some(256),
+                    effort_mode: EffortMode::Fixed,
                 },
             )
             .await

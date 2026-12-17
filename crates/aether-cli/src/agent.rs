@@ -462,7 +462,7 @@ impl AgentLoop {
             let mut turn_usage = Usage::default();
             let mut stream_err: Option<String> = None;
 
-            for stream_try in 0..3u64 {
+            for stream_try in 0..4u64 {
                 if is_cancelled(&cancel_rx) {
                     self.record_cancelled_note(None);
                     return Err(TURN_CANCELLED_ERR.to_string());
@@ -593,7 +593,7 @@ impl AgentLoop {
                         && !is_cancelled(&cancel_rx)
                         && tool_calls.is_empty()
                         && turn_text.is_empty()
-                        && stream_try < 2
+                        && stream_try < 3
                     {
                         self.identity = self.identity.next_attempt();
                         self.executor
@@ -605,7 +605,7 @@ impl AgentLoop {
                                 return Err(TURN_CANCELLED_ERR.to_string());
                             }
                             _ = tokio::time::sleep(std::time::Duration::from_millis(
-                                750 * (stream_try + 1),
+                                (1500 * (stream_try + 1)).min(6000),
                             )) => {}
                         }
                         continue;

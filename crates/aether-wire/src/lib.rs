@@ -1088,4 +1088,29 @@ mod tests {
             "missing session_id header in:\n{raw_req}"
         );
     }
+
+    #[test]
+    fn openai_responses_classifies_overloaded_sse_error_as_503() {
+        let mut dec = openai_responses::OpenAiResponsesStream::default();
+        let err_frame = SseFrame {
+            event: Some("error".into()),
+            data: r#"{"type":"error","sequence_number":3,"error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","param":null,"code":"server_is_overloaded"}}"#.into(),
+        };
+        let err = dec.decode(&err_frame).unwrap_err();
+        match err {
+            WireError::ApiStatus { status, .. } => assert_eq!(status, 503),
+            other => panic!("expected ApiStatus 503, got {other:?}"),
+        }
+
+        let invalid_frame = SseFrame {
+            event: Some("error".into()),
+            data: r#"{"type":"error","error":{"type":"invalid_request_error","code":"invalid_model"}}"#
+                .into(),
+        };
+        let err400 = dec.decode(&invalid_frame).unwrap_err();
+        match err400 {
+            WireError::ApiStatus { status, .. } => assert_eq!(status, 400),
+            other => panic!("expected ApiStatus 400, got {other:?}"),
+        }
+    }
 }

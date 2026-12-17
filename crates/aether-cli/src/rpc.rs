@@ -2,6 +2,7 @@ use crate::agent::{
     AgentConfig, AgentEvent, AgentLoop, TURN_CANCELLED_ERR, TURN_CANCEL_UNCONFIRMED_PREFIX,
 };
 use crate::config::AppPaths;
+use crate::gearshift::EffortMode;
 use crate::limits::{parse_json_u32_limit, parse_json_u64_limit};
 use aether_auth::{AccountPool, AccountRecord, AuthMethod, BillingPolicy, TokenSet};
 use aether_core::{
@@ -36,6 +37,7 @@ pub struct RpcLimits {
     pub default_max_tokens: Option<u32>,
     pub default_shell_timeout_s: Option<u64>,
     pub max_rpc_line_bytes: Option<usize>,
+    pub effort_mode: EffortMode,
 }
 
 impl Default for RpcLimits {
@@ -45,6 +47,7 @@ impl Default for RpcLimits {
             default_max_tokens: None,
             default_shell_timeout_s: None,
             max_rpc_line_bytes: Some(MAX_RPC_LINE_BYTES),
+            effort_mode: EffortMode::Fixed,
         }
     }
 }
@@ -1353,7 +1356,8 @@ fn build_agent_loop(
         Arc::new(ctx),
         identity,
         Some(task_state_path),
-    ))
+    )
+    .with_effort_mode(limits.effort_mode))
 }
 
 struct ShellTimeoutGuard {

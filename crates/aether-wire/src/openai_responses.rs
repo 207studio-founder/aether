@@ -319,7 +319,7 @@ impl OpenAiResponsesStream {
             }
             "response.failed" | "error" => {
                 return Err(WireError::ApiStatus {
-                    status: 400,
+                    status: classify_sse_error_status(&v),
                     body: frame.data.clone(),
                 });
             }
@@ -359,4 +359,37 @@ fn decode_reasoning_item(item: &Value) -> Option<ReasoningBlock> {
         summary,
         model: None,
     })
+}
+
+fn classify_sse_error_status(v: &Value) -> u16 {
+    let err = v
+        .get("error")
+        .or_else(|| v.pointer("/response/error"))
+        .unwrap_or(v);
+    let err_type = err
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let err_code = err
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if err_type.contains("service_unavailable")
+        || err_type.contains("overloaded")
+        || err_code.contains("overloaded")
+        || err_code.contains("unavailable")
+    {
+        503
+    } else if err_type.contains("rate_limit") || err_code.contains("rate_limit") {
+        429
+    } else if err_type.contains("server_error")
+        || err_code.contains("server_error")
+        || err_code.contains("internal_error")
+    {
+        500
+    } else {
+        400
+    }
 }
