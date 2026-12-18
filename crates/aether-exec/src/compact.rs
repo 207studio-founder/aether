@@ -55,6 +55,40 @@ fn is_unpiped_git_diff(trimmed: &str) -> bool {
         || (trimmed.starts_with("git ") && trimmed.contains(" diff") && !trimmed.contains("grep"))
 }
 
+fn is_exact_audit_command(cmd: &str) -> bool {
+    let mut segment_start = true;
+    for raw_tok in cmd.split_whitespace() {
+        if matches!(raw_tok, "|" | "&&" | "||" | ";") {
+            segment_start = true;
+            continue;
+        }
+        let tok = raw_tok.trim_start_matches(|c| matches!(c, '(' | '{'));
+        let bin = tok.rsplit('/').next().unwrap_or(tok);
+        if segment_start {
+            if bin.contains('=') && !bin.starts_with('=') {
+                continue;
+            }
+            if matches!(bin, "env" | "command" | "time" | "nice") {
+                continue;
+            }
+            if matches!(
+                bin,
+                "sed" | "cat" | "nl" | "head" | "tail" | "awk" | "grep" | "rg" | "uniq" | "diff" | "wc"
+            ) {
+                return true;
+            }
+            if bin == "git" && (cmd.contains(" diff") || cmd.contains(" show")) {
+                return true;
+            }
+            segment_start = false;
+        }
+        if raw_tok.ends_with(';') || raw_tok.ends_with('|') {
+            segment_start = true;
+        }
+    }
+    false
+}
+
 pub fn compact_shell_output(cmd: &str, raw: &[u8], exit_code: i32, blobs: &BlobStore) -> String {
     let trimmed = cmd.trim();
     if raw.len() > heavy_spill_threshold() {
@@ -79,10 +113,15 @@ pub fn compact_shell_output(cmd: &str, raw: &[u8], exit_code: i32, blobs: &BlobS
         }
     }
 
-    fold_output_lossless(raw, blobs)
+    let _ = blobs;
+    fold_output_with_mode(raw, is_exact_audit_command(trimmed))
 }
 
 pub fn fold_output_lossless(raw: &[u8], _blobs: &BlobStore) -> String {
+    fold_output_with_mode(raw, false)
+}
+
+fn fold_output_with_mode(raw: &[u8], preserve_similar_lines: bool) -> String {
     let raw_text = String::from_utf8_lossy(raw);
     let cleaned = normalize_terminal_frames(&raw_text);
     let lines: Vec<&str> = cleaned.lines().collect();
@@ -90,12 +129,25 @@ pub fn fold_output_lossless(raw: &[u8], _blobs: &BlobStore) -> String {
         return String::new();
     }
 
-    let folded_lines = fold_repetitive_runs(&lines);
+    let folded_lines: Vec<String> = if preserve_similar_lines {
+        lines.iter().map(|l| (*l).to_string()).collect()
+    } else {
+        fold_repetitive_runs(&lines)
+    };
+    let did_inline_fold = !preserve_similar_lines && folded_lines.len() < lines.len();
     let folded_text = folded_lines.join("\n");
 
     let char_limit = fold_char_limit();
     let line_limit = fold_line_limit();
     if folded_text.len() <= char_limit && folded_lines.len() <= line_limit {
+        if did_inline_fold {
+            let path_note = overflow_handle(raw);
+            return format!(
+                "[folded: raw {}B/{} lines -> full output at {path_note}]\n{folded_text}",
+                raw.len(),
+                lines.len()
+            );
+        }
         return folded_text;
     }
 
@@ -608,5 +660,34 @@ mod tests {
         assert!(!piped_diff.contains("[compacted:"), "{piped_diff}");
         let grep_diff = compact_shell_output("grep 'git diff' src/a.rs", diff_raw.as_bytes(), 0, &blobs);
         assert!(!grep_diff.contains("[compacted:"), "{grep_diff}");
+    }
+
+    #[test]
+    fn exact_audit_reads_and_diffs_never_fold_similar_lines_and_folded_runs_always_emit_log_path() {
+        let dir = tempdir().unwrap();
+        let blobs = BlobStore::new(dir.path()).unwrap();
+
+        let braces = "fn demo() {\n    if a {\n        if b {\n            x();\n        }\n        }\n        }\n        }\n    }\n}\n";
+        for cmd in [
+            "sed -n '1,20p' src/lib.rs",
+            "cat src/lib.rs",
+            "git diff src/lib.rs | sed -n '1,40p'",
+            "git show HEAD -- src/lib.rs",
+            "sort list.txt | uniq -c",
+        ] {
+            let out = compact_shell_output(cmd, braces.as_bytes(), 0, &blobs);
+            assert!(!out.contains("similar lines folded"), "{cmd}:\n{out}");
+            assert_eq!(out, braces.trim_end_matches('\n'), "{cmd}");
+        }
+
+        let mut noisy = String::new();
+        for i in 1..=10 {
+            noisy.push_str(&format!("   Compiling crate_{i} v0.1.{i}\n"));
+        }
+        let folded = compact_shell_output("cargo check", noisy.as_bytes(), 0, &blobs);
+        assert!(folded.contains("similar lines folded"), "{folded}");
+        assert!(folded.contains("full output at "), "{folded}");
+        let path = header_path(&folded.replace("full output at ", ""));
+        assert_eq!(fs::read(&path).unwrap(), noisy.as_bytes());
     }
 }

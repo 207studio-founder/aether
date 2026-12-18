@@ -124,7 +124,11 @@ fn format_expiry_status(expires_in_s: Option<i64>, method: &AuthMethod) -> Strin
 }
 
 #[derive(Parser)]
-#[command(name = "aether", version, about = "OAuth-subscription universal Rust agent harness")]
+#[command(
+    name = "aether",
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("AETHER_GIT_HASH"), ")"),
+    about = "OAuth-subscription universal Rust agent harness"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Commands,
