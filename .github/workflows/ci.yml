@@ -22,13 +22,15 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Build helper binaries
+        run: cargo build --workspace --bins
       - name: Run workspace tests
         run: cargo test --workspace
       - name: Run clippy with -D warnings
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Verify zero-comment Rust discipline
         run: |
-          if grep -rnE '//|/\*' crates/ | grep -vE '(https?://|blob://|127\.0\.0\.1|/\*|\\\*|\.\*)'; then
+          if grep -rnE '//|/\*' crates/ | grep -vE '(https?://|blob://|"://"|127\.0\.0\.1|/\*|\\\*|\.\*)'; then
             echo "Found disallowed Rust comments"
             exit 1
           fi

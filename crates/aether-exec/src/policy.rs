@@ -558,10 +558,8 @@ fn curl_output_token(args: &[String]) -> Option<String> {
             Some((arg, args.get(i).map(String::as_str).unwrap_or("")))
         } else if let Some(dest) = arg.strip_prefix("--output=") {
             Some(("--output", dest))
-        } else if let Some(dest) = arg.strip_prefix("-o") {
-            Some(("-o", dest))
         } else {
-            None
+            arg.strip_prefix("-o").map(|dest| ("-o", dest))
         };
         if let Some((flag, dest)) = target {
             if dest != "-" && !SAFE_REDIRECT_SINKS.contains(&dest) {

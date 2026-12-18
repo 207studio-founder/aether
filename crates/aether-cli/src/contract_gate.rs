@@ -130,7 +130,7 @@ fn extract_missing_target_paths(prompt: &str, workspace: &Path) -> Vec<PathBuf> 
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for raw_tok in prompt.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'' | '`')) {
-        let tok = raw_tok.trim_end_matches(|c: char| matches!(c, '.' | ':' | '!' | '?'));
+        let tok = raw_tok.trim_end_matches(['.', ':', '!', '?']);
         if tok.is_empty() || tok.contains("://") || tok.starts_with("http") {
             continue;
         }

@@ -1960,10 +1960,12 @@ mod tests {
         assert_eq!(resp3["result"]["final_text"], "Wrote note");
         assert_eq!(resp3["result"]["usage"]["output_tokens"], json!(30));
 
-        let reqs = captured.lock().unwrap();
-        assert!(reqs[0]["instructions"].as_str().unwrap().contains("CUSTOM_PERSONA_TOKEN"));
-        assert_eq!(reqs[0]["reasoning"]["effort"], "high");
-        assert_eq!(reqs[0]["max_output_tokens"], json!(2048));
+        {
+            let reqs = captured.lock().unwrap();
+            assert!(reqs[0]["instructions"].as_str().unwrap().contains("CUSTOM_PERSONA_TOKEN"));
+            assert_eq!(reqs[0]["reasoning"]["effort"], "high");
+            assert_eq!(reqs[0]["max_output_tokens"], json!(2048));
+        }
 
         cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\",\"params\":{}}\n").await.unwrap();
         let _ = lines.next_line().await.unwrap().unwrap();
@@ -2517,11 +2519,13 @@ mod tests {
         assert!(saw_steered_notif);
         assert_eq!(final_text.as_deref(), Some("STEERED_FINAL"));
 
-        let reqs = captured.lock().unwrap();
-        let input2 = reqs[1]["input"].to_string();
-        let p1 = input2.find("first steer note").expect("missing first steer");
-        let p2 = input2.find("second steer note").expect("missing second steer");
-        assert!(p1 < p2, "steer order not preserved");
+        {
+            let reqs = captured.lock().unwrap();
+            let input2 = reqs[1]["input"].to_string();
+            let p1 = input2.find("first steer note").expect("missing first steer");
+            let p2 = input2.find("second steer note").expect("missing second steer");
+            assert!(p1 < p2, "steer order not preserved");
+        }
 
         cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"shutdown\",\"params\":{}}\n").await.unwrap();
         let _ = lines.next_line().await.unwrap().unwrap();
@@ -2549,9 +2553,7 @@ mod tests {
                     );
                     let _ = sock.write_all(header.as_bytes()).await;
                     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                    let s2 = concat!(
-                        "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":20,\"output_tokens\":4,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n"
-                    );
+                    let s2 = "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":20,\"output_tokens\":4,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n";
                     let chunk2 = format!("{:x}\r\n{}\r\n0\r\n\r\n", s2.len(), s2);
                     let _ = sock.write_all(chunk2.as_bytes()).await;
                 } else if n == 1 {
@@ -2716,10 +2718,12 @@ mod tests {
         }
         assert!(saw_compacted, "expected context/compacted notification");
 
-        let reqs = captured.lock().unwrap();
-        let last_input = reqs.last().unwrap()["input"].to_string();
-        assert!(last_input.contains("[COMPACTED_CONTEXT]"));
-        assert!(last_input.contains("preserve compaction goal"));
+        {
+            let reqs = captured.lock().unwrap();
+            let last_input = reqs.last().unwrap()["input"].to_string();
+            assert!(last_input.contains("[COMPACTED_CONTEXT]"));
+            assert!(last_input.contains("preserve compaction goal"));
+        }
 
         cli_w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"shutdown\",\"params\":{}}\n").await.unwrap();
         let _ = lines.next_line().await.unwrap().unwrap();

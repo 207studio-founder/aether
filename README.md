@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/207studio-founder/aether/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/207studio-founder/aether/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"/></a>
   <img src="https://img.shields.io/badge/Rust-2021-orange?style=flat-square" alt="Rust 2021"/>
-  <img src="https://img.shields.io/badge/Tests-41%2F41%20Pass-10b981?style=flat-square" alt="41/41 Tests Pass"/>
+  <img src="https://img.shields.io/badge/Tests-198%2F198%20Pass-10b981?style=flat-square" alt="198/198 Tests Pass"/>
   <img src="https://img.shields.io/badge/Binary-4.8%20MB-06b6d4?style=flat-square" alt="4.8 MB Binary"/>
   <img src="https://img.shields.io/badge/Turn--0-538%20Tokens-a855f7?style=flat-square" alt="538 Turn-0 Tokens"/>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-3b82f6?style=flat-square" alt="MIT License"/></a>

@@ -243,13 +243,13 @@ fn parse_unified_diff(lines: &[&str]) -> Result<Vec<FilePatchOp>, String> {
 
     while idx < lines.len() {
         let line = lines[idx];
-        if line.starts_with("--- ") {
-            let old_path = normalize_diff_path(&line[4..]);
+        if let Some(old_raw) = line.strip_prefix("--- ") {
+            let old_path = normalize_diff_path(old_raw);
             idx += 1;
-            if idx >= lines.len() || !lines[idx].starts_with("+++ ") {
+            let Some(new_raw) = lines.get(idx).and_then(|l| l.strip_prefix("+++ ")) else {
                 return Err("unified diff missing +++ header".into());
-            }
-            let new_path = normalize_diff_path(&lines[idx][4..]);
+            };
+            let new_path = normalize_diff_path(new_raw);
             idx += 1;
 
             let mut hunks = Vec::new();

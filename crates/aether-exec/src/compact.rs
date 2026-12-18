@@ -62,7 +62,7 @@ fn is_exact_audit_command(cmd: &str) -> bool {
             segment_start = true;
             continue;
         }
-        let tok = raw_tok.trim_start_matches(|c| matches!(c, '(' | '{'));
+        let tok = raw_tok.trim_start_matches(['(', '{']);
         let bin = tok.rsplit('/').next().unwrap_or(tok);
         if segment_start {
             if bin.contains('=') && !bin.starts_with('=') {
@@ -251,17 +251,15 @@ fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            while let Some(&nc) = chars.peek() {
                 chars.next();
-                while let Some(&nc) = chars.peek() {
-                    chars.next();
-                    if nc.is_ascii_alphabetic() || nc == '@' || nc == '`' {
-                        break;
-                    }
+                if nc.is_ascii_alphabetic() || nc == '@' || nc == '`' {
+                    break;
                 }
-                continue;
             }
+            continue;
         }
         out.push(c);
     }
@@ -333,8 +331,8 @@ fn fold_repetitive_runs(lines: &[&str]) -> Vec<String> {
             out.push(format!("  [... ×{} similar lines folded ...]", run_len - 2));
             out.push(lines[j - 1].to_string());
         } else {
-            for k in i..j {
-                out.push(lines[k].to_string());
+            for line in &lines[i..j] {
+                out.push((*line).to_string());
             }
         }
         i = j;
