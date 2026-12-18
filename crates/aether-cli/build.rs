@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 
 fn git_short_hash() -> String {
@@ -13,27 +13,37 @@ fn git_short_hash() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+fn git_path(rel: &str) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--git-path", rel])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
 fn emit_git_rerun_hints() {
-    let Ok(out) = Command::new("git").args(["rev-parse", "--git-dir"]).output() else {
+    let Some(head) = git_path("HEAD") else {
         return;
     };
-    if !out.status.success() {
-        return;
-    }
-    let git_dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if git_dir.is_empty() {
-        return;
-    }
-    let head = Path::new(&git_dir).join("HEAD");
     if head.exists() {
         println!("cargo:rerun-if-changed={}", head.display());
         if let Ok(content) = std::fs::read_to_string(&head) {
             if let Some(rel) = content.trim().strip_prefix("ref: ") {
-                let ref_path = Path::new(&git_dir).join(rel.trim());
-                if ref_path.exists() {
-                    println!("cargo:rerun-if-changed={}", ref_path.display());
+                if let Some(ref_path) = git_path(rel.trim()) {
+                    if ref_path.exists() {
+                        println!("cargo:rerun-if-changed={}", ref_path.display());
+                    }
                 }
             }
+        }
+    }
+    if let Some(packed) = git_path("packed-refs") {
+        if packed.exists() {
+            println!("cargo:rerun-if-changed={}", packed.display());
         }
     }
 }
