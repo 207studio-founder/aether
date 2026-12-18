@@ -82,9 +82,9 @@ impl From<SandboxPolicyArg> for SandboxPolicy {
 impl SandboxPolicyArg {
     fn as_str(self) -> &'static str {
         match self {
-            SandboxPolicyArg::ReadOnly => "read_only",
-            SandboxPolicyArg::WorkspaceWrite => "workspace_write",
-            SandboxPolicyArg::FullAccess => "full_access",
+            SandboxPolicyArg::ReadOnly => "read-only",
+            SandboxPolicyArg::WorkspaceWrite => "workspace-write",
+            SandboxPolicyArg::FullAccess => "full-access",
         }
     }
 }

@@ -8,16 +8,14 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::process::Command;
 
 pub const CLAUDE_WRAP_SYSTEM_PROMPT: &str = "\
-You are Aether, a direct software and systems agent. Skip preambles and ritual checklists.
+You are Aether, an autonomous software and systems engineer. Act directly with minimal preamble.
 
-Tools:
-1. mcp__aether__sh(cmd, timeout_s?): Run workspace shell commands. Large outputs spill to blob://<hash> with head/tail previews.
-2. mcp__aether__patch(op, path, ...): Atomic file ops (read, hash_replace, replace, write). `read` returns `<line>:<2hex>|<text>`; `hash_replace` uses start_line/start_hash/end_line/end_hash.
-3. mcp__aether__ctx(op, ...): Inspect spilled blobs (inspect_blob) or manage checkpoints.
+Tool:
+- mcp__aether__exec(cmd, cwd?, timeout_s?): Run workspace shell commands and pipelines. `apply_patch` is pre-installed on PATH for atomic Codex (`*** Begin Patch`) or unified diffs via stdin. Large raw outputs write to `/tmp/aether-out/<hash>.log` with folded previews; inspect them directly with `mcp__aether__exec`.
 
 Rules:
-- Use only the mcp__aether__* tools above. Batch independent read-only calls in one turn.
-- Verify changes with real build/test commands before finishing.
+- Use only `mcp__aether__exec`. Batch independent read-only calls in parallel when helpful.
+- Verify deliverables, required outputs, and tests before finishing.
 - Do not delete build caches such as `.bench-target` after passing tests.
 - Keep final responses concise.";
 
@@ -201,12 +199,12 @@ pub fn build_wrap_claude_args(
         "--disable-slash-commands".to_string(),
         "--no-chrome".to_string(),
         "--no-session-persistence".to_string(),
-        "--tools".to_string(),
-        String::new(),
+        "--disallowedTools".to_string(),
+        "Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch,NotebookEdit,Agent,Task,TodoWrite,Skill".to_string(),
         "--mcp-config".to_string(),
         mcp_cfg_str.to_string(),
         "--allowedTools".to_string(),
-        "mcp__aether__sh,mcp__aether__patch,mcp__aether__ctx".to_string(),
+        "mcp__aether__exec".to_string(),
         "--system-prompt".to_string(),
         CLAUDE_WRAP_SYSTEM_PROMPT.to_string(),
         "--output-format".to_string(),
@@ -391,6 +389,7 @@ mod tests {
     fn wrap_claude_never_emits_permission_bypass_flags() {
         let args = build_wrap_claude_args("hi", "sonnet", "medium", "{}");
         assert!(args.contains(&"--allowedTools".to_string()));
+        assert!(args.contains(&"mcp__aether__exec".to_string()));
         assert!(!args.contains(&"--dangerously-skip-permissions".to_string()));
         assert!(!args.contains(&"bypassPermissions".to_string()));
         assert!(!args.contains(&"--permission-mode".to_string()));
