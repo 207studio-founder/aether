@@ -358,7 +358,7 @@ async fn supervisor_child_runs_in_own_pgid_distinct_from_parent_and_helper() {
     let parent_pgid = unsafe { libc::getpgrp() };
 
     let out = run_shell_supervised(
-        "python3 -c 'import os; print(f\"{os.getpid()} {os.getpgrp()} {os.getppid()}\")'",
+        "exec python3 -c 'import os; print(f\"{os.getpid()} {os.getpgrp()} {os.getppid()}\")'",
         &gate,
         5,
         SandboxConfig::None,
