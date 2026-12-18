@@ -2,7 +2,7 @@ use aether_core::BlobStore;
 use aether_exec::{
     run_shell_supervised, AuthBoundary, CancelScope, ControlCmd, DriverError, DriverEvent,
     DriverManifest, DriverSessionSpec, HookError, HookRunner, HooksConfig, InjectionMode,
-    PolicyError, PolicyGate, SandboxConfig, SandboxPolicy, ShellError, SpawnSpec,
+    PolicyGate, SandboxConfig, SandboxPolicy, ShellError, SpawnSpec,
     SubprocessDriver, SupervisedProcess, SupervisorEvent, SupervisorLauncher, TransportKind,
 };
 use serde_json::json;
@@ -294,7 +294,9 @@ async fn supervisor_macos_seatbelt_enforces_readonly_and_vault_denial() {
         None,
     )
     .await;
-    assert!(matches!(ro_res, Err(ShellError::Policy(PolicyError::ReadOnlyViolation(_)))), "{ro_res:?}");
+    let ro_out = ro_res.unwrap();
+    assert_ne!(ro_out.exit_code, 0, "Seatbelt must deny touch under ReadOnly: {ro_out:?}");
+    assert!(!dir.path().join("blocked.txt").exists());
 
     let ws_gate = PolicyGate::new(dir.path(), SandboxPolicy::WorkspaceWrite);
     let vault_cmd = format!("cat {}", vault.join("secret.txt").display());
