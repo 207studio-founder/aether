@@ -343,15 +343,9 @@ enum RedirectKind {
 }
 
 fn classify_redirect(chars: &[char], at: usize) -> RedirectKind {
-    if at > 0 && chars[at - 1] == '=' {
-        return RedirectKind::Benign(at + 1);
-    }
     let mut j = at + 1;
     if chars.get(j) == Some(&'>') {
         j += 1;
-    }
-    if chars.get(j) == Some(&'=') {
-        return RedirectKind::Benign(j + 1);
     }
     if chars.get(j) == Some(&'&') {
         return match chars.get(j + 1) {
@@ -664,6 +658,9 @@ mod tests {
             ("echo \"$(touch a)\"", "touch"),
             ("find . -exec mv {} /tmp \\;", "mv"),
             ("cd sub && tee log", "tee"),
+            ("echo x=>out.txt", ">"),
+            ("cat a =>b", ">"),
+            ("echo x>=out.txt", ">"),
         ] {
             let err = ro.check_shell(cmd).unwrap_err();
             assert!(

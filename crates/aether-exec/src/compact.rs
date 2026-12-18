@@ -39,23 +39,40 @@ fn overflow_handle(raw: &[u8]) -> String {
         .unwrap_or_else(|| "unavailable".to_string())
 }
 
+fn heavy_spill_threshold() -> usize {
+    parse_positive_limit(
+        std::env::var(FOLD_CHAR_LIMIT_ENV).ok().as_deref(),
+        DEFAULT_SPILL_THRESHOLD,
+    )
+}
+
+fn is_unpiped_git_diff(trimmed: &str) -> bool {
+    if trimmed.contains('|') {
+        return false;
+    }
+    trimmed == "git diff"
+        || trimmed.starts_with("git diff ")
+        || (trimmed.starts_with("git ") && trimmed.contains(" diff") && !trimmed.contains("grep"))
+}
+
 pub fn compact_shell_output(cmd: &str, raw: &[u8], exit_code: i32, blobs: &BlobStore) -> String {
     let trimmed = cmd.trim();
-    if raw.len() > DEFAULT_SPILL_THRESHOLD {
-        if trimmed.contains("cargo test")
-            || trimmed.contains("cargo check")
-            || trimmed.contains("cargo build")
+    if raw.len() > heavy_spill_threshold() {
+        if !trimmed.contains('|')
+            && (trimmed.contains("cargo test")
+                || trimmed.contains("cargo check")
+                || trimmed.contains("cargo build"))
         {
             let text = String::from_utf8_lossy(raw);
             let handle = overflow_handle(raw);
             return compact_cargo_text(&text, raw.len(), exit_code, &handle);
         }
-        if trimmed.contains("git diff") {
+        if is_unpiped_git_diff(trimmed) {
             let text = String::from_utf8_lossy(raw);
             let handle = overflow_handle(raw);
             return compact_git_diff_text(&text, raw.len(), &handle);
         }
-        if trimmed.starts_with("rg ") || trimmed.contains(" rg ") {
+        if !trimmed.contains('|') && (trimmed.starts_with("rg ") || trimmed.contains(" rg ")) {
             let text = String::from_utf8_lossy(raw);
             let handle = overflow_handle(raw);
             return compact_rg_text(&text, raw.len(), &handle);
@@ -586,5 +603,10 @@ mod tests {
             assert!(path.is_absolute(), "{cmd}: {out}");
             assert_eq!(fs::read(&path).unwrap(), raw.as_bytes(), "{cmd}");
         }
+
+        let piped_diff = compact_shell_output("git diff | nl -ba", diff_raw.as_bytes(), 0, &blobs);
+        assert!(!piped_diff.contains("[compacted:"), "{piped_diff}");
+        let grep_diff = compact_shell_output("grep 'git diff' src/a.rs", diff_raw.as_bytes(), 0, &blobs);
+        assert!(!grep_diff.contains("[compacted:"), "{grep_diff}");
     }
 }
