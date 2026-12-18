@@ -525,7 +525,7 @@ fn create_cloexec_pipe() -> Result<(FdGuard, FdGuard), String> {
         if rc != 0 {
             return Err(format!("pipe2 failed: {}", std::io::Error::last_os_error()));
         }
-        return Ok((FdGuard(Some(fds[0])), FdGuard(Some(fds[1]))));
+        Ok((FdGuard(Some(fds[0])), FdGuard(Some(fds[1]))))
     }
     #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
