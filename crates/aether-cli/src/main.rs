@@ -35,7 +35,14 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-#[derive(Clone, Copy, ValueEnum)]
+fn value_enum_name<T: ValueEnum>(value: &T) -> String {
+    value
+        .to_possible_value()
+        .map(|v| v.get_name().to_string())
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum SandboxArg {
     Auto,
     Strict,
@@ -43,12 +50,8 @@ enum SandboxArg {
 }
 
 impl SandboxArg {
-    fn as_str(self) -> &'static str {
-        match self {
-            SandboxArg::Auto => "auto",
-            SandboxArg::Strict => "strict",
-            SandboxArg::None => "none",
-        }
+    fn cli_name(self) -> String {
+        value_enum_name(&self)
     }
 }
 
@@ -62,7 +65,7 @@ impl From<SandboxArg> for SandboxConfig {
     }
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum SandboxPolicyArg {
     ReadOnly,
     WorkspaceWrite,
@@ -80,12 +83,8 @@ impl From<SandboxPolicyArg> for SandboxPolicy {
 }
 
 impl SandboxPolicyArg {
-    fn as_str(self) -> &'static str {
-        match self {
-            SandboxPolicyArg::ReadOnly => "read-only",
-            SandboxPolicyArg::WorkspaceWrite => "workspace-write",
-            SandboxPolicyArg::FullAccess => "full-access",
-        }
+    fn cli_name(self) -> String {
+        value_enum_name(&self)
     }
 }
 
@@ -246,6 +245,27 @@ enum Commands {
         sandbox_policy: SandboxPolicyArg,
         #[arg(long, default_value_t = false, help = "Print a single final JSON summary object on stdout after the run finishes")]
         json: bool,
+        #[arg(
+            long,
+            default_value_t = 0,
+            help = "Default shell timeout in seconds forwarded to mcp-tools (0 = unlimited)"
+        )]
+        sh_timeout: u64,
+        #[arg(
+            long,
+            help = "Append every raw stream-json line from claude to this JSONL file"
+        )]
+        events: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Resume an existing claude session id instead of starting a non-persistent one"
+        )]
+        resume: Option<String>,
+        #[arg(
+            last = true,
+            help = "Extra arguments passed through to claude after `--` (permission-bypass flags are always dropped)"
+        )]
+        claude_args: Vec<String>,
     },
 }
 
@@ -320,6 +340,25 @@ enum SessionCmd {
 enum DriverCmd {
     List,
     Inspect { id: String },
+}
+
+fn cleanup_mcp_session_state(paths: &AppPaths, sid: &str) {
+    if !sid.starts_with("mcp-") {
+        return;
+    }
+    let files = [
+        paths.state_dir.join(format!("{sid}.receipts.jsonl")),
+        paths.state_dir.join(format!("{sid}.task.json")),
+        paths.sessions_dir.join(format!("{sid}.jsonl")),
+    ];
+    for file in files {
+        let _ = std::fs::remove_file(file);
+    }
+    for dir in [paths.state_dir.join(sid), paths.sessions_dir.join(sid)] {
+        if dir.is_dir() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 pub(crate) fn default_cli_supervisor() -> SupervisorLauncher {
@@ -477,7 +516,11 @@ async fn real_main() -> Result<(), String> {
                 .with_supervisor(default_cli_supervisor()),
             );
             ctx.set_default_shell_timeout(sh_timeout.0);
-            return mcp::run_mcp_tools_server(ctx).await;
+            let served = mcp::run_mcp_tools_server(ctx).await;
+            if served.is_ok() {
+                cleanup_mcp_session_state(&paths, &sid);
+            }
+            return served;
         }
         Commands::WrapClaude {
             prompt,
@@ -487,16 +530,26 @@ async fn real_main() -> Result<(), String> {
             sandbox,
             sandbox_policy,
             json,
+            sh_timeout,
+            events,
+            resume,
+            claude_args,
         } => {
-            return mcp::run_wrap_claude(
-                &prompt,
-                &model,
-                &effort,
-                &workspace,
-                sandbox.as_str(),
-                sandbox_policy.as_str(),
-                json,
-            )
+            let sandbox_name = sandbox.cli_name();
+            let sandbox_policy_name = sandbox_policy.cli_name();
+            return mcp::run_wrap_claude(mcp::WrapClaudeOptions {
+                prompt: &prompt,
+                model: &model,
+                effort: &effort,
+                workspace: &workspace,
+                sandbox_name: &sandbox_name,
+                sandbox_policy_name: &sandbox_policy_name,
+                json_output: json,
+                sh_timeout,
+                events_path: events.as_deref(),
+                resume: resume.as_deref(),
+                claude_args: &claude_args,
+            })
             .await;
         }
         _ => {}
@@ -3038,6 +3091,156 @@ mod tests {
             "--unsafe-skip-permissions",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn sandbox_arg_names_round_trip_through_value_enum() {
+        let variants = SandboxArg::value_variants();
+        assert_eq!(variants.len(), 3);
+        for variant in variants {
+            let name = variant.cli_name();
+            assert!(!name.is_empty());
+            let parsed = <SandboxArg as ValueEnum>::from_str(&name, false).unwrap();
+            assert_eq!(parsed, *variant);
+            assert_eq!(parsed.cli_name(), name);
+        }
+        let names: Vec<String> = variants.iter().map(|v| v.cli_name()).collect();
+        assert_eq!(names, vec!["auto", "strict", "none"]);
+    }
+
+    #[test]
+    fn sandbox_policy_arg_names_round_trip_through_value_enum() {
+        let variants = SandboxPolicyArg::value_variants();
+        assert_eq!(variants.len(), 3);
+        for variant in variants {
+            let name = variant.cli_name();
+            assert!(!name.is_empty());
+            let parsed = <SandboxPolicyArg as ValueEnum>::from_str(&name, false).unwrap();
+            assert_eq!(parsed, *variant);
+            assert_eq!(parsed.cli_name(), name);
+        }
+        let names: Vec<String> = variants.iter().map(|v| v.cli_name()).collect();
+        assert_eq!(names, vec!["read-only", "workspace-write", "full-access"]);
+    }
+
+    #[test]
+    fn every_sandbox_name_is_accepted_by_mcp_tools_and_wrap_claude() {
+        for sandbox in SandboxArg::value_variants() {
+            for policy in SandboxPolicyArg::value_variants() {
+                for sub in ["mcp-tools", "wrap-claude"] {
+                    let mut argv: Vec<String> = vec!["aether".to_string(), sub.to_string()];
+                    if sub == "wrap-claude" {
+                        argv.push("hello".to_string());
+                    }
+                    argv.extend([
+                        "--sandbox".to_string(),
+                        sandbox.cli_name(),
+                        "--sandbox-policy".to_string(),
+                        policy.cli_name(),
+                    ]);
+                    assert!(Cli::try_parse_from(argv).is_ok());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrap_claude_parses_new_options_and_passthrough() {
+        match Cli::try_parse_from(["aether", "wrap-claude", "hello"]).unwrap().cmd {
+            Commands::WrapClaude {
+                sh_timeout,
+                events,
+                resume,
+                claude_args,
+                json,
+                ..
+            } => {
+                assert_eq!(sh_timeout, 0);
+                assert_eq!(events, None);
+                assert_eq!(resume, None);
+                assert!(claude_args.is_empty());
+                assert!(!json);
+            }
+            _ => panic!("expected WrapClaude"),
+        }
+        match Cli::try_parse_from([
+            "aether",
+            "wrap-claude",
+            "do the thing",
+            "--sh-timeout",
+            "120",
+            "--events",
+            "/tmp/aether-events.jsonl",
+            "--resume",
+            "abc-123",
+            "--json",
+            "--",
+            "--max-budget-usd",
+            "5",
+            "--dangerously-skip-permissions",
+        ])
+        .unwrap()
+        .cmd
+        {
+            Commands::WrapClaude {
+                prompt,
+                sh_timeout,
+                events,
+                resume,
+                claude_args,
+                json,
+                ..
+            } => {
+                assert_eq!(prompt, "do the thing");
+                assert_eq!(sh_timeout, 120);
+                assert_eq!(events, Some(PathBuf::from("/tmp/aether-events.jsonl")));
+                assert_eq!(resume.as_deref(), Some("abc-123"));
+                assert_eq!(
+                    claude_args,
+                    vec![
+                        "--max-budget-usd".to_string(),
+                        "5".to_string(),
+                        "--dangerously-skip-permissions".to_string()
+                    ]
+                );
+                assert!(json);
+            }
+            _ => panic!("expected WrapClaude"),
+        }
+        assert!(Cli::try_parse_from(["aether", "wrap-claude", "hello", "--sh-timeout", "-5"]).is_err());
+    }
+
+    #[test]
+    fn cleanup_mcp_session_state_removes_only_the_per_run_files() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::from_roots(dir.path().join("cfg"), dir.path().join("data"));
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        std::fs::create_dir_all(&paths.sessions_dir).unwrap();
+        let sid = "mcp-abc123def456";
+        let other = "mcp-0000keep0000";
+        for name in [sid, other] {
+            std::fs::write(paths.state_dir.join(format!("{name}.receipts.jsonl")), "r").unwrap();
+            std::fs::write(paths.state_dir.join(format!("{name}.task.json")), "t").unwrap();
+            std::fs::write(paths.sessions_dir.join(format!("{name}.jsonl")), "s").unwrap();
+        }
+        std::fs::create_dir_all(paths.sessions_dir.join(sid).join("nested")).unwrap();
+        std::fs::write(paths.sessions_dir.join(sid).join("nested").join("x"), "x").unwrap();
+        std::fs::write(paths.state_dir.join("regular.task.json"), "keep").unwrap();
+        std::fs::write(paths.sessions_dir.join("regular.jsonl"), "keep").unwrap();
+
+        cleanup_mcp_session_state(&paths, sid);
+        assert!(!paths.state_dir.join(format!("{sid}.receipts.jsonl")).exists());
+        assert!(!paths.state_dir.join(format!("{sid}.task.json")).exists());
+        assert!(!paths.sessions_dir.join(format!("{sid}.jsonl")).exists());
+        assert!(!paths.sessions_dir.join(sid).exists());
+        assert!(paths.state_dir.join(format!("{other}.receipts.jsonl")).exists());
+        assert!(paths.state_dir.join(format!("{other}.task.json")).exists());
+        assert!(paths.sessions_dir.join(format!("{other}.jsonl")).exists());
+
+        cleanup_mcp_session_state(&paths, "regular");
+        assert!(paths.state_dir.join("regular.task.json").exists());
+        assert!(paths.sessions_dir.join("regular.jsonl").exists());
+        cleanup_mcp_session_state(&paths, sid);
     }
 
     #[tokio::test]
