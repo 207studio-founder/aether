@@ -6,7 +6,7 @@ use crate::supervisor::{
 };
 use aether_core::BlobStore;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -17,6 +17,12 @@ const MAX_RAM_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 const CANCEL_EVENT_WAIT: Duration = Duration::from_secs(3);
 const HELPER_EXIT_WAIT: Duration = Duration::from_millis(2_500);
 const STDIO_EOF_VERIFY_WAIT: Duration = Duration::from_millis(400);
+const TIMEOUT_EXIT_CODE: i32 = 124;
+const ENV_PASSTHROUGH_VAR: &str = "AETHER_ENV_PASSTHROUGH";
+const SHIM_DIR_PREFIX: &str = "aether-red-bin-";
+
+type CaptureSink = Arc<Mutex<Vec<u8>>>;
+type CaptureResult = Result<(Vec<u8>, bool), String>;
 
 #[derive(Debug, Error)]
 pub enum ShellError {
@@ -30,6 +36,8 @@ pub enum ShellError {
     Io(#[from] std::io::Error),
     #[error("command timed out after {0}s")]
     TimedOut(u64),
+    #[error("command timed out after {secs}s\n{partial}")]
+    TimedOutWithPartial { secs: u64, partial: String },
     #[error("command cancelled ({0})")]
     Cancelled(CancelScope),
     #[error("command cancellation unconfirmed: {0}")]
@@ -281,7 +289,6 @@ pub async fn run_shell_supervised_in_cwd(
     if is_cancelled(&cancel_rx) {
         return Err(ShellError::Cancelled(CancelScope::NoSubprocess));
     }
-    gate.check_shell(cmd)?;
     let started = Instant::now();
     let effective_timeout_s = timeout_s.filter(|&s| s > 0);
 
@@ -295,6 +302,7 @@ pub async fn run_shell_supervised_in_cwd(
         }
         SandboxConfig::Auto => macos_seatbelt_available(),
     };
+    gate.check_shell_with_seatbelt(cmd, use_seatbelt && cfg!(target_os = "macos"))?;
 
     let (program, args) = if use_seatbelt && cfg!(target_os = "macos") {
         let profile = build_macos_sbpl_with_vault(gate.workspace(), gate.policy(), vault_dir)?;
@@ -315,7 +323,7 @@ pub async fn run_shell_supervised_in_cwd(
         )
     };
 
-    let mut env = Vec::new();
+    let mut env: Vec<(String, String)> = Vec::new();
     for var in [
         "PATH",
         "HOME",
@@ -334,6 +342,18 @@ pub async fn run_shell_supervised_in_cwd(
     ] {
         if let Ok(val) = std::env::var(var) {
             env.push((var.to_string(), val));
+        }
+    }
+    if let Ok(extra) = std::env::var(ENV_PASSTHROUGH_VAR) {
+        for name in extra.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            if matches!(name, "AETHER_WORKSPACE" | "AETHER_SANDBOX_POLICY")
+                || env.iter().any(|(k, _)| k == name)
+            {
+                continue;
+            }
+            if let Ok(val) = std::env::var(name) {
+                env.push((name.to_string(), val));
+            }
         }
     }
     if use_seatbelt && cfg!(target_os = "macos") {
@@ -375,10 +395,16 @@ pub async fn run_shell_supervised_in_cwd(
 
     let stdout = sup.take_stdout();
     let stderr = sup.take_stderr();
-    let mut out_task =
-        AbortOnDrop::new(tokio::spawn(async move { read_capped(stdout, MAX_RAM_CAPTURE_BYTES).await }));
-    let mut err_task =
-        AbortOnDrop::new(tokio::spawn(async move { read_capped(stderr, MAX_RAM_CAPTURE_BYTES).await }));
+    let out_sink: CaptureSink = Arc::new(Mutex::new(Vec::new()));
+    let err_sink: CaptureSink = Arc::new(Mutex::new(Vec::new()));
+    let out_task_sink = Arc::clone(&out_sink);
+    let err_task_sink = Arc::clone(&err_sink);
+    let mut out_task = AbortOnDrop::new(tokio::spawn(async move {
+        read_capped_into(stdout, MAX_RAM_CAPTURE_BYTES, out_task_sink).await
+    }));
+    let mut err_task = AbortOnDrop::new(tokio::spawn(async move {
+        read_capped_into(stderr, MAX_RAM_CAPTURE_BYTES, err_task_sink).await
+    }));
 
     loop {
         enum WaitStep {
@@ -616,14 +642,19 @@ pub async fn run_shell_supervised_in_cwd(
                 pgid_signaled: true,
                 ..
             }))) => {
-                let eof_ok = verify_stdio_eof_and_abort(&mut out_task, &mut err_task).await;
+                let (out_res, err_res) = tokio::join!(
+                    out_task.join_with_timeout(STDIO_EOF_VERIFY_WAIT),
+                    err_task.join_with_timeout(STDIO_EOF_VERIFY_WAIT),
+                );
+                let (out_eof, out_partial) = settle_capture(out_res, &mut out_task, &out_sink);
+                let (err_eof, err_partial) = settle_capture(err_res, &mut err_task, &err_sink);
                 sup.wait_helper_exit(HELPER_EXIT_WAIT).await;
-                if eof_ok {
-                    return Err(ShellError::TimedOut(effective_timeout_s.unwrap_or(0)));
+                let secs = effective_timeout_s.unwrap_or(0);
+                if out_eof && err_eof {
+                    return Err(timed_out_error(cmd, secs, out_partial, err_partial, blobs));
                 }
                 return Err(ShellError::CancelUnconfirmed(format!(
-                    "command timed out after {}s and stdio pipe remained open; escaped descendant suspected",
-                    effective_timeout_s.unwrap_or(0)
+                    "command timed out after {secs}s and stdio pipe remained open; escaped descendant suspected"
                 )));
             }
             WaitStep::Event(Ok(Some(SupervisorEvent::Cancelled {
@@ -706,13 +737,7 @@ fn format_shell_outcome(
     blobs: &BlobStore,
     started: Instant,
 ) -> ShellOutcome {
-    let mut combined = out_bytes;
-    if !err_bytes.is_empty() {
-        if !combined.is_empty() && !combined.ends_with(b"\n") {
-            combined.push(b'\n');
-        }
-        combined.extend_from_slice(&err_bytes);
-    }
+    let combined = combine_streams(out_bytes, err_bytes);
     let compacted = compact_shell_output(cmd, &combined, exit_code, blobs);
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let body = if exit_code == 0 {
@@ -730,6 +755,60 @@ fn format_shell_outcome(
         elapsed_ms,
         truncated_ram_cap: out_capped || err_capped,
     }
+}
+
+fn combine_streams(out_bytes: Vec<u8>, err_bytes: Vec<u8>) -> Vec<u8> {
+    let mut combined = out_bytes;
+    if !err_bytes.is_empty() {
+        if !combined.is_empty() && !combined.ends_with(b"\n") {
+            combined.push(b'\n');
+        }
+        combined.extend_from_slice(&err_bytes);
+    }
+    combined
+}
+
+fn take_capture(sink: &CaptureSink) -> Vec<u8> {
+    std::mem::take(&mut *sink.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn settle_capture(
+    res: Result<CaptureResult, bool>,
+    task: &mut AbortOnDrop<CaptureResult>,
+    sink: &CaptureSink,
+) -> (bool, Vec<u8>) {
+    let eof = match &res {
+        Ok(v) => v.is_ok(),
+        Err(false) => false,
+        Err(true) => task.was_completed_ok(),
+    };
+    if !eof {
+        task.abort();
+    }
+    let bytes = match res {
+        Ok(Ok((bytes, _))) => bytes,
+        _ => take_capture(sink),
+    };
+    (eof, bytes)
+}
+
+fn timed_out_error(
+    cmd: &str,
+    secs: u64,
+    out_bytes: Vec<u8>,
+    err_bytes: Vec<u8>,
+    blobs: &BlobStore,
+) -> ShellError {
+    let combined = combine_streams(out_bytes, err_bytes);
+    if combined.is_empty() {
+        return ShellError::TimedOut(secs);
+    }
+    let folded = compact_shell_output(cmd, &combined, TIMEOUT_EXIT_CODE, blobs);
+    let partial = folded.trim_end().to_string();
+    if partial.is_empty() {
+        return ShellError::TimedOut(secs);
+    }
+    ShellError::TimedOutWithPartial { secs, partial }
 }
 
 pub(crate) async fn verify_stdio_eof_and_abort<T: DrainStatus>(
@@ -868,16 +947,24 @@ pub(crate) async fn read_capped<R: AsyncRead + Unpin>(
     reader_opt: Option<R>,
     cap: usize,
 ) -> Result<(Vec<u8>, bool), String> {
+    read_capped_into(reader_opt, cap, Arc::new(Mutex::new(Vec::new()))).await
+}
+
+async fn read_capped_into<R: AsyncRead + Unpin>(
+    reader_opt: Option<R>,
+    cap: usize,
+    sink: CaptureSink,
+) -> Result<(Vec<u8>, bool), String> {
     let Some(mut reader) = reader_opt else {
         return Ok((Vec::new(), false));
     };
-    let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut capped = false;
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) => break,
             Ok(n) => {
+                let mut buf = sink.lock().unwrap_or_else(|e| e.into_inner());
                 if buf.len() < cap {
                     let take = (cap - buf.len()).min(n);
                     buf.extend_from_slice(&chunk[..take]);
@@ -892,7 +979,57 @@ pub(crate) async fn read_capped<R: AsyncRead + Unpin>(
             Err(e) => return Err(format!("pipe read error: {e}")),
         }
     }
-    Ok((buf, capped))
+    Ok((take_capture(&sink), capped))
+}
+
+fn shim_dir_key(exe: &Path) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(exe.to_string_lossy().as_bytes());
+    if let Ok(meta) = std::fs::metadata(exe) {
+        hasher.update(&meta.len().to_le_bytes());
+        if let Some(nanos) = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+        {
+            hasher.update(&nanos.to_le_bytes());
+        }
+    }
+    let hex = hasher.finalize().to_hex().to_string();
+    hex[..12].to_string()
+}
+
+fn shim_dir_for_exe(base: &Path, exe: &Path) -> Option<PathBuf> {
+    let dir = base.join(format!("{SHIM_DIR_PREFIX}{}", shim_dir_key(exe)));
+    std::fs::create_dir_all(&dir).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::metadata(&dir).ok()?;
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return None;
+        }
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let link = dir.join("apply_patch");
+    #[cfg(unix)]
+    {
+        if std::fs::read_link(&link).is_ok_and(|target| target == exe) {
+            return Some(dir);
+        }
+        let staging = dir.join(format!(".apply_patch-{}", uuid::Uuid::new_v4()));
+        std::os::unix::fs::symlink(exe, &staging).ok()?;
+        if std::fs::rename(&staging, &link).is_err() {
+            let _ = std::fs::remove_file(&staging);
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = &link;
+    }
+    Some(dir)
 }
 
 fn ensure_apply_patch_shim() -> Option<PathBuf> {
@@ -900,15 +1037,175 @@ fn ensure_apply_patch_shim() -> Option<PathBuf> {
     SHIM_DIR
         .get_or_init(|| {
             let exe = std::env::current_exe().ok()?;
-            let dir = std::env::temp_dir().join(format!("aether-red-bin-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).ok()?;
-            let link = dir.join("apply_patch");
-            if link.symlink_metadata().is_ok() {
-                let _ = std::fs::remove_file(&link);
-            }
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&exe, &link).ok()?;
-            Some(dir)
+            shim_dir_for_exe(&std::env::temp_dir(), &exe)
         })
         .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+
+        fn clear(key: &'static str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::remove_var(key);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn timeout_returns_folded_partial_stdout_and_stderr() {
+        let dir = tempdir().unwrap();
+        let blobs = BlobStore::new(dir.path().join("blobs")).unwrap();
+        let gate = PolicyGate::new(dir.path(), SandboxPolicy::WorkspaceWrite);
+
+        let res = run_shell_with_options(
+            "echo PARTIAL_TIMEOUT_OK; sleep 5",
+            &gate,
+            Some(1),
+            SandboxConfig::None,
+            &blobs,
+            None,
+        )
+        .await;
+        let err = res.unwrap_err();
+        assert!(
+            matches!(&err, ShellError::TimedOutWithPartial { secs: 1, partial } if partial.contains("PARTIAL_TIMEOUT_OK")),
+            "{err:?}"
+        );
+        let text = err.to_string();
+        assert!(text.starts_with("command timed out after 1s\n"), "{text}");
+        assert!(text.contains("PARTIAL_TIMEOUT_OK"), "{text}");
+
+        let both = run_shell_with_options(
+            "echo OUT_PARTIAL; echo ERR_PARTIAL >&2; sleep 5",
+            &gate,
+            Some(1),
+            SandboxConfig::None,
+            &blobs,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(both.contains("OUT_PARTIAL") && both.contains("ERR_PARTIAL"), "{both}");
+
+        let silent = run_shell_with_options(
+            "sleep 5",
+            &gate,
+            Some(1),
+            SandboxConfig::None,
+            &blobs,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(silent, ShellError::TimedOut(1)), "{silent:?}");
+        assert_eq!(silent.to_string(), "command timed out after 1s");
+    }
+
+    #[test]
+    fn apply_patch_shim_dir_is_stable_and_keyed_by_exe_identity() {
+        let base = tempdir().unwrap();
+        let exe = base.path().join("fake-aether");
+        std::fs::write(&exe, b"bin").unwrap();
+
+        let first = shim_dir_for_exe(base.path(), &exe).unwrap();
+        let second = shim_dir_for_exe(base.path(), &exe).unwrap();
+        assert_eq!(first, second);
+        let name = first.file_name().unwrap().to_string_lossy().into_owned();
+        let key = name.strip_prefix("aether-red-bin-").unwrap();
+        assert_eq!(key.len(), 12);
+        assert!(key.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
+        #[cfg(unix)]
+        assert_eq!(std::fs::read_link(first.join("apply_patch")).unwrap(), exe);
+
+        let shim_dirs = || {
+            std::fs::read_dir(base.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().starts_with("aether-red-bin-"))
+                .count()
+        };
+        assert_eq!(shim_dirs(), 1);
+
+        let other = base.path().join("other-aether");
+        std::fs::write(&other, b"bin").unwrap();
+        assert_ne!(shim_dir_for_exe(base.path(), &other).unwrap(), first);
+
+        std::fs::write(&exe, b"a much longer binary image").unwrap();
+        assert_ne!(shim_dir_for_exe(base.path(), &exe).unwrap(), first);
+
+        let live_a = ensure_apply_patch_shim();
+        let live_b = ensure_apply_patch_shim();
+        assert_eq!(live_a, live_b);
+        if let Some(dir) = live_a {
+            assert!(dir
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("aether-red-bin-"));
+        }
+    }
+
+    #[tokio::test]
+    async fn env_passthrough_is_opt_in_and_trims_names() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempdir().unwrap();
+        let blobs = BlobStore::new(dir.path().join("blobs")).unwrap();
+        let gate = PolicyGate::new(dir.path(), SandboxPolicy::WorkspaceWrite);
+        let _alpha = EnvGuard::set("AETHER_PT_ALPHA", "alpha-ok");
+        let _beta = EnvGuard::set("AETHER_PT_BETA", "beta-ok");
+        let _hidden = EnvGuard::set("AETHER_PT_HIDDEN", "hidden-leak");
+        let probe = "echo \"A=$AETHER_PT_ALPHA B=$AETHER_PT_BETA H=$AETHER_PT_HIDDEN\"";
+
+        {
+            let _off = EnvGuard::clear("AETHER_ENV_PASSTHROUGH");
+            let out = run_shell(probe, &gate, 10, SandboxConfig::None, &blobs)
+                .await
+                .unwrap();
+            assert_eq!(out.output.trim(), "A= B= H=", "{}", out.output);
+        }
+
+        {
+            let _on = EnvGuard::set(
+                "AETHER_ENV_PASSTHROUGH",
+                " AETHER_PT_ALPHA , ,AETHER_PT_BETA,AETHER_PT_MISSING,",
+            );
+            let out = run_shell(probe, &gate, 10, SandboxConfig::None, &blobs)
+                .await
+                .unwrap();
+            assert_eq!(
+                out.output.trim(),
+                "A=alpha-ok B=beta-ok H=",
+                "{}",
+                out.output
+            );
+            assert!(!out.output.contains("hidden-leak"));
+        }
+    }
 }

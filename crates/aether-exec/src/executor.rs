@@ -176,6 +176,15 @@ impl ToolExecutor {
         self.execute_one_cancellable(call, seq, None).await.result
     }
 
+    pub async fn execute_one_with_cancel(
+        &self,
+        call: ToolCall,
+        cancel_rx: Option<watch::Receiver<bool>>,
+    ) -> ToolResult {
+        let seq = self.ctx.call_seq.fetch_add(1, Ordering::SeqCst);
+        self.execute_one_cancellable(call, seq, cancel_rx).await.result
+    }
+
     async fn execute_one_cancellable(
         &self,
         call: ToolCall,
@@ -784,7 +793,7 @@ impl ToolExecutor {
                 result: ToolResult {
                     tool_call_id: call.id.clone(),
                     name: call.name.clone(),
-                    output: format!("sh error: {e}"),
+                    output: format!("exec error: {e}"),
                     is_error: true,
                 },
                 cancelled: false,

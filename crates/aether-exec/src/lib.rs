@@ -198,7 +198,8 @@ mod tests {
         assert!(compacted.len() < cargo_log.len() / 3);
         assert!(compacted.contains("error[E0425]"));
         assert!(compacted.contains("FAILED"));
-        assert!(compacted.contains("blob://"));
+        assert!(!compacted.contains("blob://"));
+        assert!(compacted.contains("aether-out"), "{compacted}");
     }
 
     #[test]

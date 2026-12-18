@@ -5,35 +5,59 @@ use std::io::Write;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-const FOLD_OUTPUT_CHAR_LIMIT: usize = 12_000;
-const FOLD_OUTPUT_LINE_LIMIT: usize = 240;
+const DEFAULT_FOLD_CHAR_LIMIT: usize = 12_000;
+const DEFAULT_FOLD_LINE_LIMIT: usize = 240;
 const FOLD_RUN_MIN: usize = 4;
-const HEAD_KEEP_LINES: usize = 80;
-const TAIL_KEEP_LINES: usize = 60;
+const FOLD_CHAR_LIMIT_ENV: &str = "AETHER_FOLD_MAX_CHARS";
+const FOLD_LINE_LIMIT_ENV: &str = "AETHER_FOLD_MAX_LINES";
+const HEAD_KEEP_DIVISOR: usize = 3;
+const TAIL_KEEP_DIVISOR: usize = 4;
 
-pub fn compact_shell_output(
-    cmd: &str,
-    raw: &[u8],
-    exit_code: i32,
-    blobs: &BlobStore,
-) -> String {
-    let text = String::from_utf8_lossy(raw);
+fn parse_positive_limit(raw: Option<&str>, default: usize) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default)
+}
+
+pub fn fold_char_limit() -> usize {
+    parse_positive_limit(
+        std::env::var(FOLD_CHAR_LIMIT_ENV).ok().as_deref(),
+        DEFAULT_FOLD_CHAR_LIMIT,
+    )
+}
+
+pub fn fold_line_limit() -> usize {
+    parse_positive_limit(
+        std::env::var(FOLD_LINE_LIMIT_ENV).ok().as_deref(),
+        DEFAULT_FOLD_LINE_LIMIT,
+    )
+}
+
+fn overflow_handle(raw: &[u8]) -> String {
+    write_overflow_log(raw)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "unavailable".to_string())
+}
+
+pub fn compact_shell_output(cmd: &str, raw: &[u8], exit_code: i32, blobs: &BlobStore) -> String {
     let trimmed = cmd.trim();
     if raw.len() > DEFAULT_SPILL_THRESHOLD {
-        let handle = blobs
-            .put(raw)
-            .map(|h| format!("blob://{}", &h[..12.min(h.len())]))
-            .unwrap_or_else(|_| "blob://error".to_string());
         if trimmed.contains("cargo test")
             || trimmed.contains("cargo check")
             || trimmed.contains("cargo build")
         {
+            let text = String::from_utf8_lossy(raw);
+            let handle = overflow_handle(raw);
             return compact_cargo_text(&text, raw.len(), exit_code, &handle);
         }
         if trimmed.contains("git diff") {
+            let text = String::from_utf8_lossy(raw);
+            let handle = overflow_handle(raw);
             return compact_git_diff_text(&text, raw.len(), &handle);
         }
         if trimmed.starts_with("rg ") || trimmed.contains(" rg ") {
+            let text = String::from_utf8_lossy(raw);
+            let handle = overflow_handle(raw);
             return compact_rg_text(&text, raw.len(), &handle);
         }
     }
@@ -41,7 +65,7 @@ pub fn compact_shell_output(
     fold_output_lossless(raw, blobs)
 }
 
-pub fn fold_output_lossless(raw: &[u8], blobs: &BlobStore) -> String {
+pub fn fold_output_lossless(raw: &[u8], _blobs: &BlobStore) -> String {
     let raw_text = String::from_utf8_lossy(raw);
     let cleaned = normalize_terminal_frames(&raw_text);
     let lines: Vec<&str> = cleaned.lines().collect();
@@ -52,18 +76,21 @@ pub fn fold_output_lossless(raw: &[u8], blobs: &BlobStore) -> String {
     let folded_lines = fold_repetitive_runs(&lines);
     let folded_text = folded_lines.join("\n");
 
-    if folded_text.len() <= FOLD_OUTPUT_CHAR_LIMIT && folded_lines.len() <= FOLD_OUTPUT_LINE_LIMIT {
+    let char_limit = fold_char_limit();
+    let line_limit = fold_line_limit();
+    if folded_text.len() <= char_limit && folded_lines.len() <= line_limit {
         return folded_text;
     }
 
-    let _ = blobs.put(raw);
     let overflow_path = write_overflow_log(raw);
     let anchor_indices = collect_anchor_window(&folded_lines);
 
     let mut out_lines: Vec<String> = Vec::new();
     let total_folded = folded_lines.len();
-    let head_end = HEAD_KEEP_LINES.min(total_folded);
-    let tail_start = total_folded.saturating_sub(TAIL_KEEP_LINES).max(head_end);
+    let head_keep = (line_limit / HEAD_KEEP_DIVISOR).max(1);
+    let tail_keep = (line_limit / TAIL_KEEP_DIVISOR).max(1);
+    let head_end = head_keep.min(total_folded);
+    let tail_start = total_folded.saturating_sub(tail_keep).max(head_end);
 
     let mut emitted: HashSet<usize> = HashSet::new();
     for i in 0..head_end {
@@ -91,8 +118,8 @@ pub fn fold_output_lossless(raw: &[u8], blobs: &BlobStore) -> String {
     }
 
     let mut preview = out_lines.join("\n");
-    if preview.len() > FOLD_OUTPUT_CHAR_LIMIT {
-        preview = truncate_chars_safe(&preview, FOLD_OUTPUT_CHAR_LIMIT);
+    if preview.len() > char_limit {
+        preview = truncate_chars_safe(&preview, char_limit);
     }
     let path_note = overflow_path
         .map(|p| p.display().to_string())
@@ -227,10 +254,7 @@ fn fold_repetitive_runs(lines: &[&str]) -> Vec<String> {
         let tpl = &templates[i];
         let mut j = i + 1;
         if !is_diagnostic_anchor(lines[i]) && !tpl.is_empty() {
-            while j < lines.len()
-                && !is_diagnostic_anchor(lines[j])
-                && templates[j] == *tpl
-            {
+            while j < lines.len() && !is_diagnostic_anchor(lines[j]) && templates[j] == *tpl {
                 j += 1;
             }
         }
@@ -311,7 +335,14 @@ pub fn compact_cargo_text(text: &str, total_bytes: usize, exit_code: i32, handle
         out.push('\n');
     }
     if keep.is_empty() {
-        for tail in lines.iter().rev().take(12).collect::<Vec<_>>().into_iter().rev() {
+        for tail in lines
+            .iter()
+            .rev()
+            .take(12)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
             out.push_str(tail);
             out.push('\n');
         }
@@ -399,4 +430,161 @@ pub fn compact_rg_text(text: &str, total_bytes: usize, handle: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tempfile::tempdir;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+    }
+
+    impl EnvGuard {
+        fn clear(key: &'static str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::remove_var(key);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn distinct_rows(count: usize) -> String {
+        (0..count)
+            .map(|i| {
+                let a = (b'a' + (i / 26) as u8) as char;
+                let b = (b'a' + (i % 26) as u8) as char;
+                format!("row_{a}{b}_payload\n")
+            })
+            .collect()
+    }
+
+    fn header_path(out: &str) -> PathBuf {
+        let first = out.lines().next().unwrap();
+        let after = first.split("-> ").nth(1).unwrap();
+        PathBuf::from(after.trim_end_matches(']'))
+    }
+
+    #[test]
+    fn parse_positive_limit_ignores_zero_and_invalid_values() {
+        assert_eq!(parse_positive_limit(None, 240), 240);
+        assert_eq!(parse_positive_limit(Some("0"), 240), 240);
+        assert_eq!(parse_positive_limit(Some("abc"), 240), 240);
+        assert_eq!(parse_positive_limit(Some("-5"), 240), 240);
+        assert_eq!(parse_positive_limit(Some(" 37 "), 240), 37);
+    }
+
+    #[test]
+    fn fold_env_overrides_change_line_and_char_limits() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clear_lines = EnvGuard::clear("AETHER_FOLD_MAX_LINES");
+        let _clear_chars = EnvGuard::clear("AETHER_FOLD_MAX_CHARS");
+        let dir = tempdir().unwrap();
+        let blobs = BlobStore::new(dir.path()).unwrap();
+        let raw = distinct_rows(40);
+
+        let unfolded = fold_output_lossless(raw.as_bytes(), &blobs);
+        assert!(!unfolded.contains("[folded:"), "{unfolded}");
+        assert_eq!(unfolded.lines().count(), 40);
+
+        {
+            let _lines = EnvGuard::set("AETHER_FOLD_MAX_LINES", "12");
+            assert_eq!(fold_line_limit(), 12);
+            let folded = fold_output_lossless(raw.as_bytes(), &blobs);
+            assert!(folded.starts_with("[folded:"), "{folded}");
+            assert!(folded.contains("full output at"), "{folded}");
+            assert!(folded.contains("row_aa_payload"));
+            assert!(folded.contains("row_ad_payload"));
+            assert!(!folded.contains("row_ae_payload"), "{folded}");
+            assert!(!folded.contains("row_at_payload"), "{folded}");
+            assert!(!folded.contains("row_bk_payload"), "{folded}");
+            assert!(folded.contains("row_bl_payload"));
+            assert!(folded.contains("row_bn_payload"));
+            assert!(folded.contains("lines omitted"));
+            let path = header_path(&folded.replace("full output at ", ""));
+            assert_eq!(fs::read(&path).unwrap(), raw.as_bytes());
+        }
+
+        {
+            let _chars = EnvGuard::set("AETHER_FOLD_MAX_CHARS", "100");
+            assert_eq!(fold_char_limit(), 100);
+            let folded = fold_output_lossless(raw.as_bytes(), &blobs);
+            assert!(folded.starts_with("[folded:"), "{folded}");
+        }
+
+        {
+            let _zero_lines = EnvGuard::set("AETHER_FOLD_MAX_LINES", "0");
+            let _bad_chars = EnvGuard::set("AETHER_FOLD_MAX_CHARS", "not-a-number");
+            assert_eq!(fold_line_limit(), DEFAULT_FOLD_LINE_LIMIT);
+            assert_eq!(fold_char_limit(), DEFAULT_FOLD_CHAR_LIMIT);
+            let still_unfolded = fold_output_lossless(raw.as_bytes(), &blobs);
+            assert!(!still_unfolded.contains("[folded:"), "{still_unfolded}");
+        }
+
+        assert_eq!(fold_line_limit(), DEFAULT_FOLD_LINE_LIMIT);
+        assert_eq!(fold_char_limit(), DEFAULT_FOLD_CHAR_LIMIT);
+    }
+
+    #[test]
+    fn heavy_compactors_point_at_real_overflow_file_instead_of_blob_handle() {
+        let dir = tempdir().unwrap();
+        let blobs = BlobStore::new(dir.path()).unwrap();
+        let unique = Uuid::new_v4();
+
+        let mut cargo_raw = String::new();
+        for i in 0..120 {
+            cargo_raw.push_str(&format!("   Compiling dep_{i} v0.1.0 {unique}\n"));
+        }
+        cargo_raw.push_str("error[E0425]: cannot find value `foo` in this scope\n");
+
+        let mut diff_raw =
+            format!("diff --git a/f.rs b/f.rs\n--- a/f.rs\n+++ b/f.rs\n@@ -1,2 +1,2 @@ {unique}\n");
+        for i in 0..150 {
+            diff_raw.push_str(&format!("-old_{i}();\n+new_{i}();\n"));
+        }
+
+        let mut rg_raw = String::new();
+        for i in 0..120 {
+            rg_raw.push_str(&format!("src/a.rs:{i}:match body {unique}\n"));
+        }
+
+        for (cmd, raw) in [
+            ("cargo test", &cargo_raw),
+            ("git diff", &diff_raw),
+            ("rg match src", &rg_raw),
+        ] {
+            assert!(raw.len() > DEFAULT_SPILL_THRESHOLD, "{cmd}");
+            let out = compact_shell_output(cmd, raw.as_bytes(), 101, &blobs);
+            assert!(!out.contains("blob://"), "{cmd}: {out}");
+            assert!(out.contains("compacted:"), "{cmd}: {out}");
+            let path = header_path(&out);
+            assert!(
+                path.to_string_lossy().contains("aether-out"),
+                "{cmd}: {out}"
+            );
+            assert!(path.is_absolute(), "{cmd}: {out}");
+            assert_eq!(fs::read(&path).unwrap(), raw.as_bytes(), "{cmd}");
+        }
+    }
 }
