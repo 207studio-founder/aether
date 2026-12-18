@@ -135,29 +135,32 @@ impl SupervisorLauncher {
         };
         if let Some(exe) = current_exe {
             if let Some(dir) = exe.parent() {
-                let sibling = dir.join(exe_name);
-                if sibling.is_file() {
-                    return Self::HelperBinary(sibling);
-                }
+                let mut search_dirs: Vec<&Path> = vec![dir];
                 if let Some(parent_dir) = dir.parent() {
-                    let parent_sibling = parent_dir.join(exe_name);
-                    if parent_sibling.is_file() {
-                        return Self::HelperBinary(parent_sibling);
+                    search_dirs.push(parent_dir);
+                }
+                let in_build_out = dir.file_name().and_then(|s| s.to_str()) == Some("out")
+                    && dir
+                        .ancestors()
+                        .nth(3)
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        == Some("build");
+                if let Some(profile_dir) = in_build_out.then(|| dir.ancestors().nth(4)).flatten() {
+                    search_dirs.push(profile_dir);
+                }
+                for candidate_dir in &search_dirs {
+                    let candidate = candidate_dir.join(exe_name);
+                    if candidate.is_file() {
+                        return Self::HelperBinary(candidate);
                     }
                 }
                 let cli_name = if cfg!(windows) { "aether.exe" } else { "aether" };
-                let sibling_cli = dir.join(cli_name);
-                if sibling_cli.is_file() {
-                    return Self::SelfSubcommand {
-                        exe: sibling_cli,
-                        subcommand: SUPERVISOR_SUBCOMMAND.to_string(),
-                    };
-                }
-                if let Some(parent_dir) = dir.parent() {
-                    let parent_cli = parent_dir.join(cli_name);
-                    if parent_cli.is_file() {
+                for candidate_dir in &search_dirs {
+                    let candidate = candidate_dir.join(cli_name);
+                    if candidate.is_file() {
                         return Self::SelfSubcommand {
-                            exe: parent_cli,
+                            exe: candidate,
                             subcommand: SUPERVISOR_SUBCOMMAND.to_string(),
                         };
                     }

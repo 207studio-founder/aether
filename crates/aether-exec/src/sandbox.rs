@@ -1,6 +1,7 @@
 use crate::policy::SandboxPolicy;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use thiserror::Error;
 
