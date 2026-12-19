@@ -6,12 +6,12 @@ All notable changes to **Aether** are documented in this file.
 
 ### Added
 - **Explicit background-reap notice (`aether-exec`)**: `exec` is foreground-only; background `&` jobs are reaped when the command returns, and the result now says so explicitly instead of dropping them silently.
-- **Isolated read-only scratch dir (`aether-exec`)**: commands get a private `0700` read-only-policy scratch directory exposed as `TMPDIR` and `TMPPREFIX`, plus a `mktemp` shim that resolves inside it, so temp-file tools keep working without widening write access.
-- **Live running-command progress & advisory `StaleRepeat` hint (`aether-exec`, `aether-cli`)**: commands still running after 30 s report live progress, and repeated calls get an advisory (non-blocking) `StaleRepeat` hint.
+- **Isolated read-only scratch dir (`aether-exec`)**: under macOS Seatbelt `ReadOnly`, commands get a private `0700` scratch directory exposed as `TMPDIR` and `TMPPREFIX`, plus a `mktemp` shim that resolves inside it, so temp-file tools keep working without widening write access (`/tmp` and `/var/tmp` stay denied; `WorkspaceWrite` keeps the shared `/tmp`). The scratch path is only allowed when it is a real canonical directory outside the workspace and vault, and the scratch root is pinned against removal, rename, chmod, and symlink swap. macOS `/bin/sh` heredocs ignore `TMPDIR` and fail there with a one-line hint; use `zsh -fc` or `mktemp`.
+- **Live running-command progress & advisory `StaleRepeat` hint (`aether-cli` `wrap-claude`)**: commands still running after 30 s report live progress, and repeated identical calls get an advisory (non-blocking) `StaleRepeat` hint.
 - **Accurate partial-message progress (`aether-cli`)**: turn and output token progress is accurate for partial messages.
-- **Redacted one-line stderr failure reasons (`aether-exec`, `aether-cli`)**: failed commands report a one-line stderr reason with secrets redacted.
+- **Redacted one-line failure reasons (`aether-cli` `wrap-claude`)**: failed runs report a one-line reason with secrets redacted.
 - **OS host hint (`aether-core`)**: the `exec` tool description names the host (`macOS (BSD)`, `Linux (GNU)`, or `Unix`) and states `foreground-only, `&` jobs die on return`. Tool-schema estimate stays `<= 81` tokens (`80` at this revision; system prompt untouched at `145`).
-- **Full-access `/bin/ps` Seatbelt allowance (`aether-exec`)**: the macOS Seatbelt profile allows `/bin/ps` under `FullAccess` only.
+- **Full-access `/bin/ps` Seatbelt allowance (`aether-exec`)**: the macOS Seatbelt profile runs `/bin/ps` unsandboxed (`(with no-sandbox)`) under `FullAccess` only.
 - **Stdin prompt support (`aether-cli`)**: prompts can be supplied on stdin instead of `argv`.
 
 ### Changed

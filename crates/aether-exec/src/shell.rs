@@ -352,7 +352,8 @@ pub async fn run_shell_supervised_in_cwd(
     gate.check_shell_with_seatbelt(cmd, use_seatbelt && cfg!(target_os = "macos"))?;
 
     let seatbelt_on = use_seatbelt && cfg!(target_os = "macos");
-    let ro_scratch = (seatbelt_on && gate.policy() == SandboxPolicy::ReadOnly)
+    let ro_seatbelt = seatbelt_on && gate.policy() == SandboxPolicy::ReadOnly;
+    let ro_scratch = ro_seatbelt
         .then(ensure_session_tmp)
         .flatten()
         .filter(|dir| {
@@ -651,6 +652,7 @@ pub async fn run_shell_supervised_in_cwd(
                     err_capped,
                     exit_code,
                     reaped_background,
+                    ro_seatbelt,
                     blobs,
                     started,
                 ));
@@ -705,6 +707,7 @@ pub async fn run_shell_supervised_in_cwd(
                     err_capped,
                     exit_code,
                     lingering,
+                    ro_seatbelt,
                     blobs,
                     started,
                 ));
@@ -799,6 +802,10 @@ async fn await_reaped(sup: &mut SupervisedProcess) -> Result<(i32, bool, u32), S
     }
 }
 
+const HEREDOC_FAILURE_MARKER: &str = "cannot create temp file for here document";
+const HEREDOC_HINT: &str =
+    "[hint: macOS /bin/sh heredocs ignore TMPDIR; use zsh -fc '...' or printf ... | cmd]";
+
 #[allow(clippy::too_many_arguments)]
 fn format_shell_outcome(
     cmd: &str,
@@ -808,6 +815,7 @@ fn format_shell_outcome(
     err_capped: bool,
     exit_code: i32,
     reaped_background: u32,
+    ro_seatbelt: bool,
     blobs: &BlobStore,
     started: Instant,
 ) -> ShellOutcome {
@@ -823,6 +831,12 @@ fn format_shell_outcome(
     } else {
         format!("[exit={exit_code}, {elapsed_ms}ms]\n{compacted}")
     };
+    if ro_seatbelt && body.contains(HEREDOC_FAILURE_MARKER) {
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str(HEREDOC_HINT);
+    }
     if reaped_background > 0 {
         if !body.ends_with('\n') {
             body.push('\n');
@@ -1518,6 +1532,58 @@ mod tests {
         let dir = first.expect("session tmp must be creatable in the system temp dir");
         assert!(dir.is_dir());
         assert!(SESSION_TMP_CLEANUP.get().is_some_and(|p| *p == dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_tmp_singleton_is_a_real_canonical_directory() {
+        let dir = ensure_session_tmp().expect("session tmp must be creatable");
+        let meta = std::fs::symlink_metadata(&dir).unwrap();
+        assert!(meta.file_type().is_dir());
+        assert_eq!(dir.canonicalize().unwrap(), dir);
+    }
+
+    fn outcome_with(
+        stderr: &str,
+        exit_code: i32,
+        ro_seatbelt: bool,
+        reaped_background: u32,
+    ) -> ShellOutcome {
+        let dir = tempdir().unwrap();
+        let blobs = BlobStore::new(dir.path().join("blobs")).unwrap();
+        format_shell_outcome(
+            "cat <<EOF",
+            Vec::new(),
+            false,
+            stderr.as_bytes().to_vec(),
+            false,
+            exit_code,
+            reaped_background,
+            ro_seatbelt,
+            &blobs,
+            Instant::now(),
+        )
+    }
+
+    #[test]
+    fn heredoc_hint_is_appended_once_only_for_readonly_seatbelt_heredoc_failures() {
+        let failure = "sh: cannot create temp file for here document: Operation not permitted";
+        let hinted = outcome_with(failure, 1, true, 0);
+        assert_eq!(hinted.output.matches(HEREDOC_HINT).count(), 1, "{}", hinted.output);
+        assert!(hinted.output.ends_with(HEREDOC_HINT), "{}", hinted.output);
+        assert_eq!(
+            HEREDOC_HINT,
+            "[hint: macOS /bin/sh heredocs ignore TMPDIR; use zsh -fc '...' or printf ... | cmd]"
+        );
+
+        assert!(!outcome_with(failure, 1, false, 0).output.contains("[hint:"));
+        assert!(!outcome_with("sh: other failure", 1, true, 0).output.contains("[hint:"));
+        assert!(!outcome_with("", 0, true, 0).output.contains("[hint:"));
+
+        let with_reap = outcome_with(failure, 1, true, 2);
+        let hint_at = with_reap.output.find(HEREDOC_HINT).unwrap();
+        let reap_at = with_reap.output.find("[reaped:").unwrap();
+        assert!(hint_at < reap_at, "{}", with_reap.output);
     }
 
     #[cfg(unix)]

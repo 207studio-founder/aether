@@ -1638,9 +1638,14 @@ async fn macos_readonly_seatbelt_sh_heredoc_only_fails_on_hosts_whose_bash_ignor
     let heredoc = run_ro_seatbelt(&gate, &blobs, None, "cat <<'EOF'\nsh-heredoc-ok\nEOF").await;
     if heredoc.exit_code == 0 {
         assert!(heredoc.output.contains("sh-heredoc-ok"), "{}", heredoc.output);
+        assert!(!heredoc.output.contains("[hint:"), "{}", heredoc.output);
     } else {
         assert!(
             heredoc.output.contains("cannot create temp file for here document"),
+            "{heredoc:?}"
+        );
+        assert!(
+            heredoc.output.contains("[hint: macOS /bin/sh heredocs ignore TMPDIR; use zsh -fc '...' or printf ... | cmd]"),
             "{heredoc:?}"
         );
     }

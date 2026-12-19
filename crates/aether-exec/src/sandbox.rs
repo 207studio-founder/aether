@@ -56,8 +56,10 @@ pub(crate) fn readonly_scratch_is_isolated(
     if !scratch.is_absolute() || sanitize_sbpl_path(scratch).is_err() {
         return false;
     }
-    let scratch_canon = canonical_or_self(scratch);
-    if sanitize_sbpl_path(&scratch_canon).is_err() {
+    let real_dir = scratch
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_dir());
+    if !real_dir || scratch.canonicalize().ok().as_deref() != Some(scratch) {
         return false;
     }
     let mut protected: Vec<PathBuf> = vec![workspace.to_path_buf(), canonical_or_self(workspace)];
@@ -65,9 +67,9 @@ pub(crate) fn readonly_scratch_is_isolated(
         protected.push(vault.to_path_buf());
         protected.push(canonical_or_self(vault));
     }
-    protected.iter().all(|guarded| {
-        !paths_overlap(scratch, guarded) && !paths_overlap(&scratch_canon, guarded)
-    })
+    protected
+        .iter()
+        .all(|guarded| !paths_overlap(scratch, guarded))
 }
 
 pub(crate) fn build_macos_sbpl_scoped(
@@ -104,15 +106,16 @@ pub(crate) fn build_macos_sbpl_scoped(
         }
         SandboxPolicy::ReadOnly => {
             let mut allow = String::from("(literal \"/dev/null\")");
+            let mut pin: Option<String> = None;
             if let Some(dir) = scratch.filter(|s| readonly_scratch_is_isolated(workspace, vault_dir, s)) {
                 let raw = sanitize_sbpl_path(dir)?;
-                let canon = sanitize_sbpl_path(&canonical_or_self(dir))?;
                 allow.push_str(&format!(" (subpath \"{raw}\")"));
-                if canon != raw {
-                    allow.push_str(&format!(" (subpath \"{canon}\")"));
-                }
+                pin = Some(raw);
             }
             profile.push_str(&format!("(deny file-write*)\n(allow file-write* {allow})\n"));
+            if let Some(raw) = pin {
+                profile.push_str(&format!("(deny file-write* (literal \"{raw}\"))\n"));
+            }
             Ok(profile)
         }
         SandboxPolicy::WorkspaceWrite => {

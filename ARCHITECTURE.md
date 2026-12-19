@@ -45,9 +45,9 @@ crates/
 ## 4a. `exec` Runtime Contract
 
 - **Foreground-only**: the `exec` tool description declares the host (`macOS (BSD)` / `Linux (GNU)` / `Unix`, chosen by `cfg!(target_os)`) and that `&` jobs die on return; background jobs are reaped on return and the result says so.
-- **Scratch isolation**: commands receive a private `0700` scratch dir exposed through `TMPDIR`, `TMPPREFIX`, and a `mktemp` shim, so read-only policies still support temp files.
-- **Feedback**: commands running past 30 s emit live progress, repeated identical calls get an advisory `StaleRepeat` hint, and failures carry a redacted one-line stderr reason.
-- **Sandbox**: `/bin/ps` is allowed by Seatbelt only under `FullAccess`.
+- **Scratch isolation (macOS Seatbelt `ReadOnly` only)**: commands receive a private `0700` scratch dir exposed through `TMPDIR`, `TMPPREFIX`, and a `mktemp` shim, so temp files work while `/tmp` and `/var/tmp` stay denied. The Seatbelt profile allows writes under the scratch dir only when it is a real, canonical directory outside the workspace and vault, and pins the scratch root itself against removal, rename, and chmod. `WorkspaceWrite` keeps using the shared `/tmp`. macOS `/bin/sh` heredocs ignore `TMPDIR` and fail under `ReadOnly` (the result then carries a one-line hint); use `zsh -fc '...'`, `printf ... | cmd`, or `mktemp`.
+- **Feedback (`aether-cli` `wrap-claude`)**: commands running past 30 s emit live progress, repeated identical calls get an advisory `StaleRepeat` hint, and failures carry a redacted one-line reason.
+- **Sandbox**: `/bin/ps` runs unsandboxed (`(with no-sandbox)`) by Seatbelt only under `FullAccess`.
 - **Prompt input**: prompts may arrive on stdin to stay off `argv`.
 
 ## 5. Measured Benchmark Results (Post-Audit Hardened Release Build)

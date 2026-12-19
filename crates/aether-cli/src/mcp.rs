@@ -715,6 +715,9 @@ impl StreamProgress {
     }
 
     fn observe_assistant(&mut self, event: &Value, wall_s: f64) -> Vec<String> {
+        if !is_top_level(event) {
+            return Vec::new();
+        }
         let message = event.get("message");
         let tally = message
             .and_then(|m| m.get("usage"))
@@ -783,6 +786,9 @@ impl StreamProgress {
     }
 
     fn drift_warning(&self, result: &Value) -> Vec<String> {
+        if !self.saw_stream_event {
+            return Vec::new();
+        }
         let Some(usage) = result.get("usage") else {
             return Vec::new();
         };
@@ -1334,9 +1340,22 @@ fn redact_known_prefixes(input: &str) -> String {
     out
 }
 
+fn pathish_span(chars: &[char], start: usize, end: usize) -> (usize, usize) {
+    let mut left = start;
+    while left > 0 && is_pathish_char(chars[left - 1]) {
+        left -= 1;
+    }
+    let mut right = end;
+    while right < chars.len() && is_pathish_char(chars[right]) {
+        right += 1;
+    }
+    (left, right)
+}
+
 fn redact_opaque_runs(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
+    let mut span: Option<(usize, bool)> = None;
     let mut i = 0;
     while i < chars.len() {
         if !chars[i].is_ascii_alphanumeric() {
@@ -1349,18 +1368,20 @@ fn redact_opaque_runs(input: &str) -> String {
             .take_while(|c| c.is_ascii_alphanumeric())
             .count();
         let run = &chars[i..end];
-        let mixed = run.iter().any(|c| c.is_ascii_alphabetic())
+        let opaque = run.len() >= MIN_OPAQUE_RUN
+            && run.iter().any(|c| c.is_ascii_alphabetic())
             && run.iter().any(|c| c.is_ascii_digit());
-        let mut left = i;
-        while left > 0 && is_pathish_char(chars[left - 1]) {
-            left -= 1;
-        }
-        let mut right = end;
-        while right < chars.len() && is_pathish_char(chars[right]) {
-            right += 1;
-        }
-        let pathlike = chars[left..right].contains(&'/');
-        if run.len() >= MIN_OPAQUE_RUN && mixed && !pathlike {
+        let pathlike = opaque
+            && match span {
+                Some((span_end, pathlike)) if i < span_end => pathlike,
+                _ => {
+                    let (left, right) = pathish_span(&chars, i, end);
+                    let pathlike = chars[left..right].contains(&'/');
+                    span = Some((right, pathlike));
+                    pathlike
+                }
+            };
+        if opaque && !pathlike {
             out.push_str(REDACTED);
         } else {
             out.extend(run);
@@ -2222,6 +2243,50 @@ mod tests {
     }
 
     #[test]
+    fn drift_warning_is_skipped_in_fallback_mode_without_stream_events() {
+        let mut progress = StreamProgress::default();
+        let printed = feed(
+            &mut progress,
+            &[
+                ev_init(),
+                ev_assistant("m1", json!([]), usage_json(3, 100, 0, 5)),
+            ],
+        );
+        assert_eq!(printed.len(), 1);
+        assert!(printed[0].contains("out>="), "{}", printed[0]);
+        assert!(!progress.saw_stream_event);
+        let out = progress
+            .observe(&ev_result(1, usage_json(3, 100, 0, 99)), 5.0)
+            .unwrap();
+        assert!(out.is_empty(), "{out:?}");
+        assert!(progress.final_result.is_some());
+    }
+
+    #[test]
+    fn sub_agent_assistant_events_do_not_count_or_track_tool_calls() {
+        let mut progress = StreamProgress::default();
+        let nested = json!({
+            "type": "assistant",
+            "message": {
+                "id": "sub1",
+                "content": [tool_use("sub-t1", "rm -rf nested")],
+                "usage": usage_json(50, 500, 0, 40)
+            },
+            "parent_tool_use_id": "toolu_parent"
+        })
+        .to_string();
+        assert!(progress.observe(&nested, 1.0).unwrap().is_empty());
+        assert!(progress.running.is_empty());
+        assert!(progress.per_message.is_empty());
+        assert_eq!(progress.totals(), UsageTally::default());
+
+        let top = ev_assistant("m1", json!([tool_use("t1", "ls")]), usage_json(1, 2, 0, 3));
+        assert_eq!(progress.observe(&top, 2.0).unwrap().len(), 1);
+        assert_eq!(progress.running.len(), 1);
+        assert_eq!(progress.totals().output, 3);
+    }
+
+    #[test]
     fn stream_progress_merges_usage_by_message_id_and_ignores_garbage() {
         let mut progress = StreamProgress::default();
         let printed = feed(
@@ -2786,6 +2851,30 @@ exit 3
         ] {
             assert_eq!(redact_secrets(plain), plain);
         }
+    }
+
+    #[test]
+    fn opaque_run_path_context_is_scoped_per_span_and_scales_linearly() {
+        let run = "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE";
+        assert_eq!(redact_secrets(&format!("{run}/file.log")), format!("{run}/file.log"));
+        assert_eq!(redact_secrets(&format!("dir/{run}")), format!("dir/{run}"));
+        assert_eq!(
+            redact_secrets(&format!("{run}-{run} then x/{run}")),
+            format!("{REDACTED}-{REDACTED} then x/{run}")
+        );
+        assert_eq!(
+            redact_secrets(&format!("{run}-{run}/tail {run}")),
+            format!("{run}-{run}/tail {REDACTED}")
+        );
+
+        let started = Instant::now();
+        let short_runs = "a1-".repeat(70_000);
+        assert_eq!(redact_secrets(&short_runs), short_runs);
+        let chained = format!("{run}-").repeat(6_000);
+        assert_eq!(redact_secrets(&chained), format!("{REDACTED}-").repeat(6_000));
+        let anchored = format!("{chained}x/");
+        assert_eq!(redact_secrets(&anchored), anchored);
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     }
 
     #[test]

@@ -2091,11 +2091,16 @@ sys.exit(0)
             sandbox::build_macos_sbpl_scoped(&ws, SandboxPolicy::ReadOnly, Some(&vault), Some(&canon))
                 .unwrap();
         let allow = format!(
-            "(deny file-write*)\n(allow file-write* (literal \"/dev/null\") (subpath \"{}\"))\n",
+            "(deny file-write*)\n(allow file-write* (literal \"/dev/null\") (subpath \"{0}\"))\n(deny file-write* (literal \"{0}\"))\n",
             canon.display()
         );
         assert!(sbpl.ends_with(&allow), "{sbpl}");
         assert_eq!(sbpl.matches("(allow file-write*").count(), 1, "{sbpl}");
+        assert_eq!(
+            sbpl.matches(&format!("(subpath \"{}\")", canon.display())).count(),
+            1,
+            "{sbpl}"
+        );
         assert!(sbpl.contains("(deny file-read* (subpath"), "{sbpl}");
         assert!(!sbpl.contains("no-sandbox"));
     }
@@ -2136,7 +2141,49 @@ sys.exit(0)
                 &outside.canonicalize().unwrap()
             ));
         }
-        assert_ne!(build(&outside), strict);
+        assert_ne!(build(&outside.canonicalize().unwrap()), strict);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_scratch_symlink_or_non_canonical_or_non_dir_yields_strict_profile() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        let vault = root.join("vault");
+        let outside = root.join("outside");
+        for d in [&ws, &vault, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let strict =
+            sandbox::build_macos_sbpl_scoped(&ws, SandboxPolicy::ReadOnly, Some(&vault), None).unwrap();
+        let build = |scratch: &std::path::Path| {
+            sandbox::build_macos_sbpl_scoped(&ws, SandboxPolicy::ReadOnly, Some(&vault), Some(scratch))
+                .unwrap()
+        };
+
+        let link = root.join("scratch-link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert_eq!(build(&link), strict);
+        assert!(!sandbox::readonly_scratch_is_isolated(&ws, Some(&vault), &link));
+        assert!(sandbox::readonly_scratch_is_isolated(&ws, Some(&vault), &outside));
+
+        let dotdot = outside.join("..").join("outside");
+        assert_eq!(build(&dotdot), strict);
+        assert!(!sandbox::readonly_scratch_is_isolated(&ws, Some(&vault), &dotdot));
+
+        let file = root.join("scratch-file");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(build(&file), strict);
+
+        assert_eq!(build(&root.join("absent")), strict);
+
+        let pinned = build(&outside);
+        assert_ne!(pinned, strict);
+        let raw = outside.display();
+        assert!(pinned.contains(&format!("(subpath \"{raw}\")")), "{pinned}");
+        assert!(pinned.contains(&format!("(deny file-write* (literal \"{raw}\"))")), "{pinned}");
+        assert!(pinned.find("(allow file-write*").unwrap() < pinned.find("(deny file-write* (literal").unwrap());
     }
 
     #[test]
