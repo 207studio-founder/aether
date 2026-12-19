@@ -14,8 +14,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -30,13 +33,17 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Verify zero-comment Rust discipline
         run: |
-          if grep -rnE '//|/\*' crates/ | grep -vE '(https?://|blob://|"://"|127\.0\.0\.1|/\*|\\\*|\.\*)'; then
+          if grep -rnE '//|/\*' crates/ \
+            | grep -vE '(https?://|blob://|"://"|127\.0\.0\.1)' \
+            | grep -vE '^[^:]+:[0-9]+:[[:space:]]*"[^"]*/\*[^"]*",?$'; then
             echo "Found disallowed Rust comments"
             exit 1
           fi
       - name: Build release binary & verify microbenchmarks
         run: |
           cargo build --release --target-dir target
-          ./target/release/aether --version
-          ./target/release/aether bench
-          ./target/release/aether doctor
+          EXE=aether
+          if [ "$RUNNER_OS" = "Windows" ]; then EXE=aether.exe; fi
+          "./target/release/$EXE" --version
+          "./target/release/$EXE" bench
+          "./target/release/$EXE" doctor

@@ -456,9 +456,9 @@ fn main() {
         .next()
         .and_then(|s| {
             std::path::Path::new(&s)
-                .file_name()
+                .file_stem()
                 .and_then(|n| n.to_str())
-                .map(|n| n == "apply_patch")
+                .map(|n| n.eq_ignore_ascii_case("apply_patch"))
         })
         .unwrap_or(false)
     {
@@ -1126,14 +1126,73 @@ async fn perform_oauth_login(
     })
 }
 
-fn find_in_path(bin: &str) -> bool {
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&paths).any(|dir| {
-        let candidate = dir.join(bin);
-        candidate.is_file()
+fn executable_suffixes() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let raw = std::env::var("PATHEXT").unwrap_or_default();
+        let mut exts: Vec<String> = raw
+            .split(';')
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(str::to_string)
+            .collect();
+        if exts.is_empty() {
+            exts = [".EXE", ".CMD", ".BAT", ".COM"]
+                .iter()
+                .map(|e| e.to_string())
+                .collect();
+        }
+        exts
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+fn resolve_in_dirs(
+    bin: &str,
+    dirs: &[std::path::PathBuf],
+    suffixes: &[String],
+) -> Option<std::path::PathBuf> {
+    let lower = bin.to_ascii_lowercase();
+    let literal_ok = suffixes.is_empty()
+        || suffixes
+            .iter()
+            .any(|ext| lower.ends_with(&ext.to_ascii_lowercase()));
+    dirs.iter().find_map(|dir| {
+        let literal = literal_ok.then(|| dir.join(bin));
+        literal
+            .into_iter()
+            .chain(suffixes.iter().map(|ext| dir.join(format!("{bin}{ext}"))))
+            .find(|candidate| candidate.is_file())
     })
+}
+
+pub(crate) fn resolve_in_path(bin: &str) -> Option<std::path::PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&paths).collect();
+    resolve_in_dirs(bin, &dirs, &executable_suffixes())
+}
+
+fn find_in_path(bin: &str) -> bool {
+    if resolve_in_path(bin).is_some() {
+        return true;
+    }
+    cfg!(windows) && bin == "python3" && resolve_in_path("python").is_some()
+}
+
+#[cfg(windows)]
+fn find_posix_sh() -> Option<std::path::PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&paths)
+        .filter(|dir| {
+            !dir.to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("system32")
+        })
+        .collect();
+    resolve_in_dirs("sh", &dirs, &executable_suffixes())
 }
 
 fn run_doctor(paths: &AppPaths, pool: &AccountPool) {
@@ -1156,11 +1215,21 @@ fn run_doctor(paths: &AppPaths, pool: &AccountPool) {
                 println!("{} Vault file permissions {:o} (expected 600)", ui.fail_badge(), mode);
             }
         }
-        #[cfg(not(unix))]
-        println!("{} Vault file present", ui.ok_badge());
+        #[cfg(windows)]
+        println!(
+            "{} Vault file present (access relies on the user profile ACL; no POSIX mode bits)",
+            ui.ok_badge()
+        );
     } else {
         println!("{} Vault not initialized yet (run `aether setup`)", ui.warn_badge());
     }
+
+    #[cfg(windows)]
+    println!(
+        "{} Vault protection: user profile ACL on %LOCALAPPDATA%\\aether\\vault ({})",
+        ui.warn_badge(),
+        paths.vault_dir.display()
+    );
 
     let accounts = pool.list_status();
     if accounts.is_empty() {
@@ -1179,10 +1248,32 @@ fn run_doctor(paths: &AppPaths, pool: &AccountPool) {
         }
     }
 
-    if aether_exec::macos_seatbelt_available() {
-        println!("{} Sandbox: macOS Seatbelt available", ui.ok_badge());
-    } else {
-        println!("{} Sandbox: PolicyGate active (OS Seatbelt unavailable)", ui.warn_badge());
+    #[cfg(windows)]
+    {
+        println!(
+            "{} Sandbox: none (PolicyGate static filter only; no OS sandbox on Windows)",
+            ui.warn_badge()
+        );
+        println!(
+            "{} Process isolation: Job Object lifetime isolation (kill-on-close; not a sandbox)",
+            ui.ok_badge()
+        );
+        match find_posix_sh() {
+            Some(sh) => println!("{} POSIX sh found: {}", ui.ok_badge(), sh.display()),
+            None => println!(
+                "{} POSIX `sh.exe` not found in PATH outside System32 (install Git for Windows and add its usr\\bin to PATH; the shell tool needs it)",
+                ui.fail_badge()
+            ),
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if aether_exec::macos_seatbelt_available() {
+            println!("{} Sandbox: macOS Seatbelt available", ui.ok_badge());
+        } else {
+            println!("{} Sandbox: PolicyGate active (OS Seatbelt unavailable)", ui.warn_badge());
+        }
     }
 
     for tool in ["git", "cargo", "go", "python3", "node"] {
@@ -1306,6 +1397,12 @@ fn try_open_browser(url: &str) {
     #[cfg(target_os = "linux")]
     {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn();
     }
 }
 
@@ -1597,6 +1694,62 @@ mod tests {
     use tempfile::tempdir;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn resolve_in_dirs_honours_pathext_style_suffixes_and_skips_extensionless_shims() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("claude"), "#!/bin/sh").unwrap();
+        std::fs::write(dir.path().join("claude.cmd"), "@echo off").unwrap();
+        let dirs = vec![dir.path().to_path_buf()];
+        let suffixes = vec![".exe".to_string(), ".cmd".to_string()];
+        let found = resolve_in_dirs("claude", &dirs, &suffixes).unwrap();
+        assert_eq!(found.file_name().unwrap(), "claude.cmd");
+        let literal = resolve_in_dirs("claude.cmd", &dirs, &suffixes).unwrap();
+        assert_eq!(literal.file_name().unwrap(), "claude.cmd");
+        assert!(resolve_in_dirs("missing", &dirs, &suffixes).is_none());
+    }
+
+    #[test]
+    fn resolve_in_dirs_without_suffixes_matches_the_literal_name_only() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("tool"), "x").unwrap();
+        std::fs::write(dir.path().join("other.exe"), "x").unwrap();
+        let dirs = vec![dir.path().to_path_buf()];
+        assert!(resolve_in_dirs("tool", &dirs, &[]).is_some());
+        assert!(resolve_in_dirs("other", &dirs, &[]).is_none());
+    }
+
+    #[test]
+    fn resolve_in_dirs_prefers_earlier_dirs_and_earlier_suffixes() {
+        let first = tempdir().unwrap();
+        let second = tempdir().unwrap();
+        std::fs::write(first.path().join("t.bat"), "x").unwrap();
+        std::fs::write(second.path().join("t.exe"), "x").unwrap();
+        std::fs::write(second.path().join("t.bat"), "x").unwrap();
+        let dirs = vec![first.path().to_path_buf(), second.path().to_path_buf()];
+        let suffixes = vec![".exe".to_string(), ".bat".to_string()];
+        let found = resolve_in_dirs("t", &dirs, &suffixes).unwrap();
+        assert_eq!(found, first.path().join("t.bat"));
+        let only_second = vec![second.path().to_path_buf()];
+        let found = resolve_in_dirs("t", &only_second, &suffixes).unwrap();
+        assert_eq!(found, second.path().join("t.exe"));
+    }
+
+    #[test]
+    fn apply_patch_stem_match_is_case_insensitive_and_extension_agnostic() {
+        for name in ["apply_patch", "apply_patch.exe", "APPLY_PATCH.EXE"] {
+            let stem = std::path::Path::new(name)
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case("apply_patch"));
+            assert_eq!(stem, Some(true), "{name}");
+        }
+        let other = std::path::Path::new("aether.exe")
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("apply_patch"));
+        assert_eq!(other, Some(false));
+    }
 
     #[tokio::test]
     async fn end_to_end_agent_loop_runs_anthropic_tools_checkpoint_and_rewind() {

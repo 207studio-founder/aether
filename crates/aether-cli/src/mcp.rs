@@ -989,6 +989,49 @@ struct ClaudeCall<'a> {
     heartbeat: Duration,
 }
 
+const WINDOWS_CMDLINE_LIMIT: usize = 32_767;
+const WINDOWS_CMD_SHIM_LIMIT: usize = 8_191;
+
+fn windows_cmdline_len(bin: &str, args: &[String]) -> usize {
+    let quoted = |s: &str| {
+        s.encode_utf16().count()
+            + s.chars().filter(|c| *c == '"' || *c == '\\').count()
+            + 3
+    };
+    quoted(bin) + args.iter().map(|a| quoted(a)).sum::<usize>()
+}
+
+fn check_argv_limit(bin: &str, args: &[String]) -> Result<(), String> {
+    let lower = bin.to_ascii_lowercase();
+    let via_cmd_shim = lower.ends_with(".cmd") || lower.ends_with(".bat");
+    let limit = if via_cmd_shim {
+        WINDOWS_CMD_SHIM_LIMIT
+    } else {
+        WINDOWS_CMDLINE_LIMIT
+    };
+    let len = windows_cmdline_len(bin, args);
+    if len > limit {
+        let hint = if via_cmd_shim {
+            " (cmd.exe shims such as claude.cmd allow far fewer; install the native claude.exe)"
+        } else {
+            ""
+        };
+        return Err(format!(
+            "claude command line is ~{len} chars, over the Windows limit of {limit}{hint}; the prompt is already piped via stdin, so shorten the workspace path or trim --claude-arg passthrough flags"
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_claude_bin() -> String {
+    if cfg!(windows) {
+        if let Some(path) = crate::resolve_in_path("claude") {
+            return path.to_string_lossy().into_owned();
+        }
+    }
+    "claude".to_string()
+}
+
 async fn stream_claude(
     call: ClaudeCall<'_>,
     emit: &mut (dyn FnMut(&str) + Send),
@@ -1005,6 +1048,9 @@ async fn stream_claude(
         Some(path) => Some(open_events_file(path).await?),
         None => None,
     };
+    if cfg!(windows) {
+        check_argv_limit(bin, args)?;
+    }
     let mut signals = TermSignals::new()?;
     let t0 = Instant::now();
     let mut child = Command::new(bin)
@@ -1591,10 +1637,11 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
         &passthrough,
     );
 
+    let claude_bin = resolve_claude_bin();
     let mut emit = |message: &str| eprintln!("{message}");
     let run = stream_claude(
         ClaudeCall {
-            bin: "claude",
+            bin: &claude_bin,
             args: &args,
             prompt: opts.prompt,
             cwd: &ws_abs,
@@ -2951,6 +2998,33 @@ exit 3
         assert!(args.iter().all(|a| !a.contains("UNIQUE-PROMPT-SENTINEL")));
         assert!(!args.iter().any(|a| a == prompt));
         assert_eq!(args.iter().filter(|a| a.as_str() == "-p").count(), 1);
+    }
+
+    #[test]
+    fn argv_limit_rejects_oversized_windows_command_lines_and_accepts_normal_ones() {
+        let normal = vec!["-p".to_string(), "--model".to_string(), "sonnet".to_string()];
+        assert!(check_argv_limit("claude.exe", &normal).is_ok());
+        let huge = vec!["x".repeat(WINDOWS_CMDLINE_LIMIT)];
+        let err = check_argv_limit("claude.exe", &huge).unwrap_err();
+        assert!(err.contains("Windows limit of 32767"));
+        assert!(err.contains("piped via stdin"));
+        assert!(!err.contains("cmd.exe shims"));
+    }
+
+    #[test]
+    fn argv_limit_is_stricter_for_cmd_shims() {
+        let mid = vec!["y".repeat(10_000)];
+        assert!(check_argv_limit("claude.exe", &mid).is_ok());
+        let err = check_argv_limit("C:\\npm\\claude.CMD", &mid).unwrap_err();
+        assert!(err.contains("8191"));
+        assert!(err.contains("native claude.exe"));
+    }
+
+    #[test]
+    fn argv_len_counts_escaped_quotes_and_backslashes() {
+        let plain = windows_cmdline_len("c", &["abc".to_string()]);
+        let escaped = windows_cmdline_len("c", &["a\"\\".to_string()]);
+        assert_eq!(escaped, plain + 2);
     }
 
     #[tokio::test]

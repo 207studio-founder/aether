@@ -5,15 +5,16 @@
 <p align="center">
   <a href="https://github.com/207studio-founder/aether/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/207studio-founder/aether/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"/></a>
   <img src="https://img.shields.io/badge/Rust-2021-orange?style=flat-square" alt="Rust 2021"/>
-  <img src="https://img.shields.io/badge/Tests-198%2F198%20Pass-10b981?style=flat-square" alt="198/198 Tests Pass"/>
-  <img src="https://img.shields.io/badge/Binary-4.8%20MB-06b6d4?style=flat-square" alt="4.8 MB Binary"/>
-  <img src="https://img.shields.io/badge/Turn--0-538%20Tokens-a855f7?style=flat-square" alt="538 Turn-0 Tokens"/>
+  <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-0ea5e9?style=flat-square" alt="macOS, Linux, Windows"/>
+  <img src="https://img.shields.io/badge/Tests-269%2B%20macOS%20Pass-10b981?style=flat-square" alt="269+ macOS Tests Pass"/>
+  <img src="https://img.shields.io/badge/Binary-5.85%20MiB-06b6d4?style=flat-square" alt="5.85 MiB Binary"/>
+  <img src="https://img.shields.io/badge/Turn--0-225%20Tokens-a855f7?style=flat-square" alt="225 Turn-0 Tokens"/>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-3b82f6?style=flat-square" alt="MIT License"/></a>
   <a href="https://207studio-founder.github.io/aether/"><img src="https://img.shields.io/badge/Live%20Dashboard-GitHub%20Pages-22d3ee?style=flat-square" alt="Interactive Dashboard"/></a>
 </p>
 
 > **Aether (`aether`) is a tiny, hardened, Rust-native OAuth, BYOK & CLI-wrapper coding agent harness.**  
-> In direct `"Reply with exactly OK."` probes with personal MCPs and user settings stripped, **Codex CLI (`19,509` tok)** and **Claude Code (`18,986` tok)** burn ~19,000 input tokens on Turn-0 (`21,743`–`33,406` tok with default config). Aether compiles to a **4.8 MB static Rust binary**, boots in **2.10 ms**, uses a **538-token estimated Turn-0 footprint** (`v0.1.0` 3-tool build; current 1-tool `exec` build: `225` est.) (**`476` API-billed tokens** on OpenAI `"OK"`), and across **108 controlled runs on a 12-task Aider Polyglot subset** matches **36/36** Codex parity (`34/36` initial + `2` untouched Sol Rust re-grades) using **11.23x fewer input tokens**, **6.89x lower RAM**, and **1.62x faster** wall time—while `aether wrap-claude` cuts Claude Code input tokens by **5.34x** (**2.08x** lower normalized API-equivalent cost estimate).
+> In direct `"Reply with exactly OK."` probes with personal MCPs and user settings stripped, **Codex CLI (`19,509` tok)** and **Claude Code (`18,986` tok)** burn ~19,000 input tokens on Turn-0 (`21,743`–`33,406` tok with default config). Aether compiles to a **5.85 MiB (< 6 MiB) Rust binary** (macOS arm64), boots in **~2 ms**, uses a **225-token estimated Turn-0 footprint** (current 1-tool `exec` build; the `v0.1.0` 3-tool build measured `538` est. / **`476` API-billed tokens** on OpenAI `"OK"`), and across **108 controlled runs on a 12-task Aider Polyglot subset** matches **36/36** Codex parity (`34/36` initial + `2` untouched Sol Rust re-grades) using **11.23x fewer input tokens**, **6.89x lower RAM**, and **1.62x faster** wall time—while `aether wrap-claude` cuts Claude Code input tokens by **5.34x** (**2.08x** lower normalized API-equivalent cost estimate).
 
 **[Interactive Benchmark Explorer + Launch Film ->](https://207studio-founder.github.io/aether/)** · **[Raw Benchmark Records (`bench/results/`) ->](./bench/results/README.md)** · **[Full Methodology ->](./docs/BENCHMARKS.md)** · **[Architecture ->](./ARCHITECTURE.md)** · **[Security Model ->](./SECURITY.md)**
 
@@ -96,11 +97,12 @@ Or build from source:
 ```sh
 cargo install --git https://github.com/207studio-founder/aether --bin aether --locked
 ```
+Windows (x86_64): download `aether-x86_64-pc-windows-msvc.zip` from the [latest release](https://github.com/207studio-founder/aether/releases/latest), extract `aether.exe` onto your `PATH`, and install [Git for Windows](https://git-scm.com/download/win) so a POSIX `sh.exe` is available to the shell tool (`aether doctor` checks this).
 
 ### 2. Guided Setup, Wrap & Run
 ```sh
 aether setup     # Official PKCE OAuth (Sign in with ChatGPT / OpenRouter) or --key-stdin
-aether doctor    # Verify AES-256-GCM 0600 vault, OS Seatbelt sandbox, and toolchains
+aether doctor    # Verify vault protection, sandbox / process isolation for this OS, and toolchains
 
 # Direct OpenAI OAuth / Anthropic BYOK
 aether run "Fix failing tests and verify" --provider openai --reasoning-effort medium --json
@@ -126,13 +128,29 @@ aether mcp-tools --workspace /path/to/repo
 
 | Host Microbenchmark (`./target/release/aether bench`) | Measured Result |
 | --- | --- |
-| Stripped release binary (`target/release/aether`) | **4.8 MB** (`thin LTO`, `codegen-units = 1`) |
-| Cold startup / idle RSS (`getrusage`) | **2.10 ms p50** · **3.41 MB RSS** |
-| Turn-0 fixed overhead (prompt + tools) | **538 tokens** (`v0.1.0` 3 tools: `227` + `311`); current 1-tool `exec` build: **225 est.** (`145` + `80`), 0 added by multimodal support |
+| Stripped release binary (`target/release/aether`, macOS arm64) | **5.85 MiB** / `6,136,656 B` (`thin LTO`, `codegen-units = 1`) |
+| Cold startup / process peak RSS | **1.96 ms p50** · **3.75 MB RSS** |
+| Turn-0 fixed overhead (prompt + tools) | **225 tokens** est. (`145` prompt + `80` for the 1-tool `exec` build; `v0.1.0` 3-tool build: `538`), 0 added by multimodal support |
 | Skydive-style video `--attach` (`mpdecimate` delta grid) | **Whole MP4 -> 1 adaptive delta-grid JPEG** (`~585` tokens on 2-state test, raw `video/mp4` on Google) |
-| `Read(66%) + Cargo + Diff` compaction | **48,367 B -> 7,495 B (-84.5%)**, `error_preserved = true` |
+| `Read(66%) + Cargo + Diff` compaction | **48,367 B -> 7,609 B (-84.3%)**, `error_preserved = true` |
+| 20-turn branch + spill session (lossless fold) | **~473,160 tok raw vs 11,543 tok (41.0x lower)** |
 | Sticky KV cache read rate (10K replay on `gpt-6.1-terra`) | **98.8%** (`10,368 / 10,494`) + rolling Anthropic `ephemeral` breakpoints |
-| Parallel tool batch (8x 50 ms tasks) | **494.1 ms -> 66.9 ms (7.38x speedup)** |
+| Parallel tool batch (8x 50 ms tasks) | **868.8 ms -> 93.3 ms (9.31x speedup)** |
+
+### Platform Capability Matrix (honest)
+
+| Capability | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| Prebuilt release | `aarch64` + `x86_64` `.tar.gz` | `x86_64` + `aarch64` `.tar.gz` | `x86_64-pc-windows-msvc` `.zip` |
+| CI matrix (build, test, clippy `-D warnings`, bench, doctor) | `macos-latest` | `ubuntu-latest` | `windows-latest` |
+| OS sandbox | **Seatbelt** (SBPL, `--sandbox strict` fails closed) | **None** (PolicyGate static filter only) | **None** (PolicyGate static filter only) |
+| Process isolation | Supervisor kills the child's process group | Supervisor kills the child's process group | Job Object lifetime isolation (kill-on-close; **not** a sandbox) |
+| Vault (AES-256-GCM) | file mode `0600` | file mode `0600` | user-profile ACL (`%LOCALAPPDATA%\aether\vault`), no POSIX mode bits |
+| Shell tool | `/bin/sh` | `/bin/sh` | POSIX `sh.exe` required (Git for Windows); `aether doctor` warns if missing |
+| Browser OAuth launch | `open` | `xdg-open` | `rundll32 url.dll,FileProtocolHandler` |
+| Local test evidence | **269+ tests passing** (macOS arm64) | CI | CI |
+
+PolicyGate is a best-effort command filter, not an isolation boundary: on Linux and Windows there is no OS-level sandbox, so use `--sandbox-policy read-only` as a guard rail rather than a security guarantee.
 
 Prior to release, two independent read-only security & edge-case audits covered all 5 crates: [`audits/astra-audit.md`](./audits/astra-audit.md) and [`audits/claude-audit.md`](./audits/claude-audit.md). See [`SECURITY.md`](./SECURITY.md) and [`ARCHITECTURE.md`](./ARCHITECTURE.md) for details.
 

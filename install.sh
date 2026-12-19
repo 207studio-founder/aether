@@ -20,6 +20,7 @@ ARCH="$(uname -m)"
 case "$OS" in
   Darwin) TARGET_OS="apple-darwin" ;;
   Linux)  TARGET_OS="unknown-linux-gnu" ;;
+  MINGW*|MSYS*|CYGWIN*|Windows_NT) err "Windows detected: download aether-x86_64-pc-windows-msvc.zip from https://github.com/$REPO/releases/latest, extract aether.exe onto your PATH, and install Git for Windows for sh.exe" ;;
   *) err "unsupported OS: $OS (build from source with: cargo install --git https://github.com/$REPO --bin $BIN_NAME --locked)" ;;
 esac
 

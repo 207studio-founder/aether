@@ -12,11 +12,9 @@ members = [
 edition = "2021"
 version = "0.1.0"
 license = "MIT"
-authors = ["207studio"]
 description = "A tiny, hardened, Rust-native OAuth & BYOK universal agent harness"
 repository = "https://github.com/207studio-founder/aether"
 homepage = "https://207studio-founder.github.io/aether/"
-readme = "README.md"
 keywords = ["ai", "agent", "oauth", "cli", "llm"]
 categories = ["command-line-utilities", "development-tools"]
 

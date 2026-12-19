@@ -39,7 +39,7 @@ pub async fn run_bench_suite() -> Result<(), String> {
     );
 
     let rss_mb = current_rss_bytes() as f64 / (1024.0 * 1024.0);
-    println!("[2] Live Process Max RSS (getrusage): {rss_mb:.2} MB (idle CLI processes: 0)");
+    println!("[2] Live Process Max RSS (process peak RSS): {rss_mb:.2} MB (idle CLI processes: 0)");
 
     let (pt, tt, total0) = turn_zero_overhead_tokens();
     let native_extra = verify_native_zero_tax("refactor module", InjectionMode::Native)

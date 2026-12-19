@@ -8,22 +8,15 @@ use std::time::{Duration, Instant};
 use tempfile::tempdir;
 use tokio::sync::watch;
 
+#[cfg(unix)]
 fn pid_alive(pid: i32) -> bool {
-    #[cfg(unix)]
-    {
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 #[tokio::test]
@@ -92,17 +85,20 @@ async fn aether_self_subcommand_supervise_exec_runs_and_reaps_grandchild_on_canc
         "expected clean cancellation, got: {err:?}"
     );
 
-    let gpid: i32 = std::fs::read_to_string(&pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let reap_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < reap_deadline && pid_alive(gpid) {
-        std::thread::sleep(Duration::from_millis(25));
+    #[cfg(unix)]
+    {
+        let gpid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let reap_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < reap_deadline && pid_alive(gpid) {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !pid_alive(gpid),
+            "grandchild pid {gpid} survived __supervise-exec cancellation"
+        );
     }
-    assert!(
-        !pid_alive(gpid),
-        "grandchild pid {gpid} survived __supervise-exec cancellation"
-    );
 }
