@@ -15,6 +15,8 @@ const HOST: &str = if cfg!(target_os = "macos") {
     "macOS (BSD)"
 } else if cfg!(target_os = "linux") {
     "Linux (GNU)"
+} else if cfg!(windows) {
+    "Windows (sh)"
 } else {
     "Unix"
 };

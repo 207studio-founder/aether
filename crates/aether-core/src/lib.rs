@@ -45,6 +45,8 @@ mod tests {
             "macOS (BSD)"
         } else if cfg!(target_os = "linux") {
             "Linux (GNU)"
+        } else if cfg!(windows) {
+            "Windows (sh)"
         } else {
             "Unix"
         };
@@ -52,6 +54,26 @@ mod tests {
         assert!(desc.contains(host), "{desc}");
         let tools_json = serde_json::to_string(&tools).unwrap();
         assert!(estimate_tokens(&tools_json) <= 81, "{}", estimate_tokens(&tools_json));
+    }
+
+    #[test]
+    fn windows_sh_host_hint_keeps_tool_and_turn_zero_tokens_within_budget() {
+        let mut tools = builtin_tools();
+        let host = if cfg!(target_os = "macos") {
+            "macOS (BSD)"
+        } else if cfg!(target_os = "linux") {
+            "Linux (GNU)"
+        } else if cfg!(windows) {
+            "Windows (sh)"
+        } else {
+            "Unix"
+        };
+        tools[0].description = tools[0].description.replace(host, "Windows (sh)");
+        assert!(tools[0].description.contains("Execute Windows (sh) shell command"));
+        let tool_tokens = estimate_tokens(&serde_json::to_string(&tools).unwrap());
+        assert!(tool_tokens <= 81, "{tool_tokens}");
+        assert_eq!(tool_tokens, 80);
+        assert_eq!(estimate_tokens(SYSTEM_PROMPT) + tool_tokens, 225);
     }
 
     #[test]
