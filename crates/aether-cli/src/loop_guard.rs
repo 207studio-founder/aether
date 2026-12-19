@@ -214,6 +214,55 @@ fn canonical_json(v: &Value) -> String {
     }
 }
 
+const STALE_REPEAT_THRESHOLD: usize = 3;
+
+#[derive(Debug, Default)]
+pub struct StaleRepeat {
+    last: Option<(String, String)>,
+    streak: usize,
+}
+
+impl StaleRepeat {
+    pub fn observe(&mut self, call_sig: &str, output: &str) -> bool {
+        let normalized = strip_exit_timing(output);
+        let same = matches!(
+            &self.last,
+            Some((sig, out)) if sig == call_sig && *out == normalized
+        );
+        if same {
+            self.streak += 1;
+        } else {
+            self.last = Some((call_sig.to_string(), normalized));
+            self.streak = 1;
+        }
+        self.streak >= STALE_REPEAT_THRESHOLD
+    }
+}
+
+pub fn call_signature(name: &str, arguments: &Value) -> String {
+    format!("{name}:{}", canonical_json(arguments))
+}
+
+fn strip_exit_timing(output: &str) -> String {
+    let Some(rest) = output.strip_prefix("[exit=") else {
+        return output.to_string();
+    };
+    let Some(close) = rest.find(']') else {
+        return output.to_string();
+    };
+    let (header, tail) = rest.split_at(close);
+    let trimmed = match header.rfind(", ") {
+        Some(pos) if is_millis(&header[pos + 2..]) => &header[..pos],
+        _ => header,
+    };
+    format!("[exit={trimmed}{tail}")
+}
+
+fn is_millis(text: &str) -> bool {
+    text.strip_suffix("ms")
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn normalize_error(raw: &str) -> String {
     let mut out = String::new();
     let mut prev_ws = false;
@@ -254,6 +303,54 @@ mod tests {
             output: output.into(),
             is_error,
         }
+    }
+
+    #[test]
+    fn stale_repeat_fires_from_third_identical_observation() {
+        let mut stale = StaleRepeat::default();
+        let sig = call_signature("exec", &json!({"cmd": "make", "cwd": "."}));
+        assert!(!stale.observe(&sig, "[exit=1, 5ms]\nboom"));
+        assert!(!stale.observe(&sig, "[exit=1, 5ms]\nboom"));
+        assert!(stale.observe(&sig, "[exit=1, 5ms]\nboom"));
+        assert!(stale.observe(&sig, "[exit=1, 5ms]\nboom"));
+    }
+
+    #[test]
+    fn stale_repeat_resets_on_changed_output_or_call() {
+        let mut stale = StaleRepeat::default();
+        let sig = call_signature("exec", &json!({"cmd": "tail log"}));
+        assert!(!stale.observe(&sig, "a"));
+        assert!(!stale.observe(&sig, "a"));
+        assert!(!stale.observe(&sig, "b"));
+        assert!(!stale.observe(&sig, "b"));
+        assert!(stale.observe(&sig, "b"));
+        let other = call_signature("exec", &json!({"cmd": "ls"}));
+        assert!(!stale.observe(&other, "b"));
+        assert!(!stale.observe(&sig, "b"));
+    }
+
+    #[test]
+    fn stale_repeat_ignores_exit_header_millis_only() {
+        let mut stale = StaleRepeat::default();
+        let sig = "exec:{}";
+        assert!(!stale.observe(sig, "[exit=0, 123ms]"));
+        assert!(!stale.observe(sig, "[exit=0, 456ms]"));
+        assert!(stale.observe(sig, "[exit=0, 9ms]"));
+        let mut other = StaleRepeat::default();
+        assert!(!other.observe(sig, "[exit=0, 1ms]\nok"));
+        assert!(!other.observe(sig, "[exit=2, 1ms]\nok"));
+        assert!(!other.observe(sig, "[exit=2, 1ms]\nok"));
+        assert!(other.observe(sig, "[exit=2, 7ms]\nok"));
+        assert_eq!(strip_exit_timing("plain 12ms"), "plain 12ms");
+        assert_eq!(strip_exit_timing("[exit=0, 12ms]\nx"), "[exit=0]\nx");
+        assert_eq!(strip_exit_timing("[exit=0"), "[exit=0");
+    }
+
+    #[test]
+    fn stale_repeat_signature_is_key_order_independent() {
+        let a = call_signature("exec", &json!({"cmd": "x", "cwd": "/w"}));
+        let b = call_signature("exec", &json!({"cwd": "/w", "cmd": "x"}));
+        assert_eq!(a, b);
     }
 
     #[test]

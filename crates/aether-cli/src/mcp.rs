@@ -1,3 +1,4 @@
+use crate::loop_guard::{call_signature, StaleRepeat};
 use aether_core::{builtin_tools, ToolCall};
 use aether_exec::{is_mutating_shell_cmd, ExecContext, SandboxPolicy, ToolExecutor};
 use serde::{Deserialize, Serialize};
@@ -7,7 +8,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
@@ -25,6 +26,12 @@ Rules:
 - Verify deliverables, required outputs, and tests before finishing.
 - Do not delete build caches such as `.bench-target` after passing tests.
 - Keep final responses concise.";
+
+pub const STALE_HINT: &str = "[aether] identical command and output seen 3+ times in a row; the state is not changing, so try a different approach instead of re-running it.";
+
+const EXEC_HEARTBEAT: Duration = Duration::from_secs(30);
+const CMD_DISPLAY_MAX: usize = 80;
+const FAILURE_REASON_MAX: usize = 300;
 
 const FOLD_MAX_LINES_DEFAULT: &str = "1000";
 const FOLD_MAX_CHARS_DEFAULT: &str = "49152";
@@ -98,6 +105,7 @@ where
     let executor = Arc::new(ToolExecutor::new(exec_ctx));
     let exec_lock = Arc::new(RwLock::new(()));
     let inflight: Arc<Mutex<InflightMap>> = Arc::new(Mutex::new(HashMap::new()));
+    let stale: Arc<StdMutex<StaleRepeat>> = Arc::new(StdMutex::new(StaleRepeat::default()));
     let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<McpResponse>();
 
     let writer_fut = async move {
@@ -190,6 +198,7 @@ where
                 executor.clone(),
                 exec_lock.clone(),
                 inflight.clone(),
+                stale.clone(),
                 resp_tx.clone(),
             ));
             let _ = queued_rx.await;
@@ -262,11 +271,17 @@ async fn finish_tool_call(
     let _ = resp_tx.send(McpResponse::ok(id, payload));
 }
 
+fn observe_stale(stale: &StdMutex<StaleRepeat>, call_sig: &str, output: &str) -> bool {
+    let mut guard = stale.lock().unwrap_or_else(|e| e.into_inner());
+    guard.observe(call_sig, output)
+}
+
 async fn run_tool_call_job(
     job: ToolCallJob,
     executor: Arc<ToolExecutor>,
     exec_lock: Arc<RwLock<()>>,
     inflight: Arc<Mutex<InflightMap>>,
+    stale: Arc<StdMutex<StaleRepeat>>,
     resp_tx: mpsc::UnboundedSender<McpResponse>,
 ) {
     let ToolCallJob {
@@ -296,11 +311,19 @@ async fn run_tool_call_job(
     }
     match held {
         Some(_guard) => {
+            let call_sig = call_signature(&call.name, &call.arguments);
+            let cancel_probe = cancel_rx.clone();
             let res = executor
                 .execute_one_with_cancel(call, Some(cancel_rx))
                 .await;
+            let mut output = res.output;
+            let cancelled = *cancel_probe.borrow();
+            if !cancelled && observe_stale(&stale, &call_sig, &output) {
+                output.push('\n');
+                output.push_str(STALE_HINT);
+            }
             let payload = json!({
-                "content": [{ "type": "text", "text": res.output }],
+                "content": [{ "type": "text", "text": output }],
                 "isError": res.is_error
             });
             finish_tool_call(id, payload, &inflight, &resp_tx).await;
@@ -431,6 +454,7 @@ pub fn build_wrap_claude_args(
         "--output-format".to_string(),
         "stream-json".to_string(),
         "--verbose".to_string(),
+        "--include-partial-messages".to_string(),
     ]);
     args.extend(filter_claude_passthrough(passthrough));
     args
@@ -516,17 +540,74 @@ impl UsageTally {
     fn total_in(&self) -> u64 {
         self.input + self.cache_create + self.cache_read
     }
+
+    fn shown(&self) -> (u64, u64, u64) {
+        (self.total_in(), self.cache_read, self.output)
+    }
 }
 
 #[derive(Debug, Default)]
 struct StreamProgress {
-    turns: u64,
+    user_events: u64,
     per_message: HashMap<String, UsageTally>,
     anonymous: UsageTally,
+    active_message: Option<String>,
+    saw_stream_event: bool,
+    running: HashMap<String, (String, Instant)>,
     final_result: Option<Value>,
 }
 
+fn is_top_level(event: &Value) -> bool {
+    event
+        .get("parent_tool_use_id")
+        .is_none_or(|v| v.is_null())
+}
+
+fn content_blocks(event: &Value) -> &[Value] {
+    event
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+fn tool_result_text(block: &Value) -> String {
+    match block.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(max.saturating_sub(3)).collect();
+    format!("{kept}...")
+}
+
+fn one_line_command(cmd: &str) -> String {
+    truncate_chars(
+        &collapse_whitespace(&redact_secrets(cmd)),
+        CMD_DISPLAY_MAX,
+    )
+}
+
 impl StreamProgress {
+    fn turns(&self) -> u64 {
+        1 + self.user_events
+    }
+
     fn totals(&self) -> UsageTally {
         let mut sum = self.anonymous;
         for tally in self.per_message.values() {
@@ -535,57 +616,198 @@ impl StreamProgress {
         sum
     }
 
-    fn observe(&mut self, line: &str, wall_s: f64) -> Result<Option<String>, String> {
+    fn merge_message(&mut self, id: &str, tally: UsageTally) -> bool {
+        match self.per_message.entry(id.to_string()) {
+            Entry::Vacant(slot) => {
+                slot.insert(tally);
+                true
+            }
+            Entry::Occupied(mut slot) => {
+                slot.get_mut().merge_max(&tally);
+                false
+            }
+        }
+    }
+
+    fn running_lines(&self, older_than: Duration) -> Vec<String> {
+        let mut active: Vec<&(String, Instant)> = self
+            .running
+            .values()
+            .filter(|(_, started)| started.elapsed() >= older_than)
+            .collect();
+        active.sort_by_key(|(_, started)| *started);
+        active
+            .into_iter()
+            .map(|(cmd, started)| {
+                format!(
+                    "[aether wrap-claude] exec running {}s: {cmd}",
+                    started.elapsed().as_secs()
+                )
+            })
+            .collect()
+    }
+
+    fn observe(&mut self, line: &str, wall_s: f64) -> Result<Vec<String>, String> {
         let Ok(event) = serde_json::from_str::<Value>(line) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
-        let kind = event
-            .get("type")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        match kind.as_deref() {
+        match event.get("type").and_then(|v| v.as_str()) {
             Some("system") => {
                 if event.get("subtype").and_then(|v| v.as_str()) == Some("init") {
                     check_mcp_init(&event)?;
                 }
-                Ok(None)
+                Ok(Vec::new())
             }
-            Some("assistant") => {
-                let message = event.get("message");
+            Some("stream_event") => Ok(self.observe_stream_event(&event, wall_s)),
+            Some("assistant") => Ok(self.observe_assistant(&event, wall_s)),
+            Some("user") => Ok(self.observe_user(&event)),
+            Some("result") => {
+                let warnings = self.drift_warning(&event);
+                self.final_result = Some(event);
+                Ok(warnings)
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn observe_stream_event(&mut self, event: &Value, wall_s: f64) -> Vec<String> {
+        self.saw_stream_event = true;
+        if !is_top_level(event) {
+            return Vec::new();
+        }
+        let Some(inner) = event.get("event") else {
+            return Vec::new();
+        };
+        match inner.get("type").and_then(|v| v.as_str()) {
+            Some("message_start") => {
+                let message = inner.get("message");
                 let tally = message
                     .and_then(|m| m.get("usage"))
                     .map(UsageTally::from_usage)
                     .unwrap_or_default();
-                let message_id = message.and_then(|m| m.get("id")).and_then(|v| v.as_str());
-                let is_new_turn = match message_id {
-                    Some(mid) => match self.per_message.entry(mid.to_string()) {
-                        Entry::Vacant(slot) => {
-                            slot.insert(tally);
-                            true
-                        }
-                        Entry::Occupied(mut slot) => {
-                            slot.get_mut().merge_max(&tally);
-                            false
-                        }
-                    },
-                    None => {
-                        self.anonymous.add(&tally);
-                        true
-                    }
+                let id = message
+                    .and_then(|m| m.get("id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("stream-anon-{}", self.per_message.len()));
+                self.merge_message(&id, tally);
+                self.active_message = Some(id);
+                Vec::new()
+            }
+            Some("message_delta") => {
+                let Some(id) = self.active_message.clone() else {
+                    return Vec::new();
                 };
-                if !is_new_turn {
-                    return Ok(None);
-                }
-                self.turns += 1;
-                Ok(Some(wrap_progress_line(self.turns, &self.totals(), wall_s)))
+                let tally = inner
+                    .get("usage")
+                    .map(UsageTally::from_usage)
+                    .unwrap_or_default();
+                self.merge_message(&id, tally);
+                vec![wrap_progress_line(
+                    self.turns(),
+                    &self.totals(),
+                    wall_s,
+                    true,
+                )]
             }
-            Some("result") => {
-                self.final_result = Some(event);
-                Ok(None)
-            }
-            _ => Ok(None),
+            _ => Vec::new(),
         }
     }
+
+    fn observe_assistant(&mut self, event: &Value, wall_s: f64) -> Vec<String> {
+        let message = event.get("message");
+        let tally = message
+            .and_then(|m| m.get("usage"))
+            .map(UsageTally::from_usage)
+            .unwrap_or_default();
+        let message_id = message.and_then(|m| m.get("id")).and_then(|v| v.as_str());
+        for block in content_blocks(event) {
+            self.track_tool_use(block);
+        }
+        let is_new_message = match message_id {
+            Some(mid) => self.merge_message(mid, tally),
+            None => {
+                self.anonymous.add(&tally);
+                true
+            }
+        };
+        if !is_new_message || self.saw_stream_event {
+            return Vec::new();
+        }
+        vec![wrap_progress_line(
+            self.turns(),
+            &self.totals(),
+            wall_s,
+            false,
+        )]
+    }
+
+    fn track_tool_use(&mut self, block: &Value) {
+        if block.get("type").and_then(|v| v.as_str()) != Some("tool_use") {
+            return;
+        }
+        let Some(id) = block.get("id").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let label = block
+            .get("input")
+            .and_then(|i| i.get("cmd"))
+            .and_then(|c| c.as_str())
+            .or_else(|| block.get("name").and_then(|n| n.as_str()))
+            .unwrap_or("exec");
+        self.running
+            .entry(id.to_string())
+            .or_insert_with(|| (one_line_command(label), Instant::now()));
+    }
+
+    fn observe_user(&mut self, event: &Value) -> Vec<String> {
+        if !is_top_level(event) {
+            return Vec::new();
+        }
+        self.user_events += 1;
+        let mut warnings = Vec::new();
+        for block in content_blocks(event) {
+            if block.get("type").and_then(|v| v.as_str()) != Some("tool_result") {
+                continue;
+            }
+            let cmd = block
+                .get("tool_use_id")
+                .and_then(|v| v.as_str())
+                .and_then(|id| self.running.remove(id))
+                .map(|(cmd, _)| cmd);
+            if tool_result_text(block).trim_end().ends_with(STALE_HINT) {
+                warnings.push(stale_warning_line(cmd.as_deref()));
+            }
+        }
+        warnings
+    }
+
+    fn drift_warning(&self, result: &Value) -> Vec<String> {
+        let Some(usage) = result.get("usage") else {
+            return Vec::new();
+        };
+        let reported = UsageTally::from_usage(usage);
+        let live = self.totals();
+        if live.shown() == reported.shown() {
+            return Vec::new();
+        }
+        vec![format!(
+            "[aether wrap-claude] warning: live counters drifted from result.usage (live in={} cache_read={} out={}; result in={} cache_read={} out={})",
+            live.total_in(),
+            live.cache_read,
+            live.output,
+            reported.total_in(),
+            reported.cache_read,
+            reported.output
+        )]
+    }
+}
+
+fn stale_warning_line(cmd: Option<&str>) -> String {
+    format!(
+        "[aether wrap-claude] warning: identical output 3+ times in a row for `{}`; it may be stuck or looping",
+        cmd.unwrap_or("an exec call")
+    )
 }
 
 fn check_mcp_init(event: &Value) -> Result<(), String> {
@@ -609,9 +831,10 @@ fn check_mcp_init(event: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn wrap_progress_line(turn: u64, tally: &UsageTally, wall_s: f64) -> String {
+fn wrap_progress_line(turn: u64, tally: &UsageTally, wall_s: f64, exact: bool) -> String {
+    let out_op = if exact { "=" } else { ">=" };
     format!(
-        "[aether wrap-claude] turn={turn} in={} (cache_read={}) out={} wall={wall_s:.1}s",
+        "[aether wrap-claude] turn={turn} in={} (cache_read={}) out{out_op}{} wall={wall_s:.1}s",
         tally.total_in(),
         tally.cache_read,
         tally.output
@@ -702,6 +925,22 @@ async fn open_events_file(path: &Path) -> Result<tokio::fs::File, String> {
         .map_err(|e| format!("open events file {}: {e}", path.display()))
 }
 
+fn should_tee_event(line: &str) -> bool {
+    if !line.contains("content_block_delta") {
+        return true;
+    }
+    let Ok(event) = serde_json::from_str::<Value>(line) else {
+        return true;
+    };
+    let noisy = event.get("type").and_then(|v| v.as_str()) == Some("stream_event")
+        && event
+            .get("event")
+            .and_then(|e| e.get("type"))
+            .and_then(|t| t.as_str())
+            == Some("content_block_delta");
+    !noisy
+}
+
 async fn tee_event(events: &mut Option<tokio::fs::File>, line: &str) {
     let Some(file) = events.as_mut() else {
         return;
@@ -726,7 +965,7 @@ async fn interrupt_child(
         "{}",
         wrap_incomplete_line(
             signal,
-            progress.turns,
+            progress.turns(),
             &progress.totals(),
             t0.elapsed().as_secs_f64()
         )
@@ -735,13 +974,27 @@ async fn interrupt_child(
     format!("interrupted by {signal} before claude finished")
 }
 
+struct ClaudeCall<'a> {
+    bin: &'a str,
+    args: &'a [String],
+    prompt: &'a str,
+    cwd: &'a Path,
+    events_path: Option<&'a Path>,
+    heartbeat: Duration,
+}
+
 async fn stream_claude(
-    bin: &str,
-    args: &[String],
-    prompt: &str,
-    cwd: &Path,
-    events_path: Option<&Path>,
+    call: ClaudeCall<'_>,
+    emit: &mut (dyn FnMut(&str) + Send),
 ) -> Result<ClaudeRun, String> {
+    let ClaudeCall {
+        bin,
+        args,
+        prompt,
+        cwd,
+        events_path,
+        heartbeat,
+    } = call;
     let mut events = match events_path {
         Some(path) => Some(open_events_file(path).await?),
         None => None,
@@ -805,6 +1058,9 @@ async fn stream_claude(
     });
 
     let mut progress = StreamProgress::default();
+    let period = heartbeat.max(Duration::from_millis(1));
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             next = line_rx.recv() => {
@@ -814,16 +1070,26 @@ async fn stream_claude(
                 if line.trim().is_empty() {
                     continue;
                 }
-                tee_event(&mut events, &line).await;
+                if should_tee_event(&line) {
+                    tee_event(&mut events, &line).await;
+                }
                 match progress.observe(&line, t0.elapsed().as_secs_f64()) {
-                    Ok(Some(msg)) => eprintln!("{msg}"),
-                    Ok(None) => {}
+                    Ok(messages) => {
+                        for message in messages {
+                            emit(&message);
+                        }
+                    }
                     Err(e) => {
                         let _ = child.kill().await;
                         stdin_task.abort();
                         reader_task.abort();
                         return Err(e);
                     }
+                }
+            }
+            _ = ticker.tick() => {
+                for message in progress.running_lines(period) {
+                    emit(&message);
                 }
             }
             sig = signals.recv() => {
@@ -857,44 +1123,401 @@ async fn stream_claude(
     })
 }
 
-fn report_wrap_result(run: &ClaudeRun, model: &str, json_output: bool) -> Result<(), String> {
+const REDACTED: &str = "[REDACTED]";
+const KNOWN_SECRET_PREFIXES: [&str; 8] = [
+    "sk-",
+    "ghp_",
+    "github_pat_",
+    "xox",
+    "AKIA",
+    "AIza",
+    "eyJ",
+    "ya29.",
+];
+const SENSITIVE_KEY_PARTS: [&str; 6] = [
+    "token",
+    "secret",
+    "password",
+    "api_key",
+    "authorization",
+    "cookie",
+];
+const AUTH_SCHEMES: [&str; 2] = ["bearer", "basic"];
+const MIN_PREFIXED_TAIL: usize = 4;
+const MIN_OPAQUE_RUN: usize = 32;
+
+fn is_secret_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+}
+
+fn is_key_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+}
+
+fn is_credential_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~' | '+' | '/' | '=')
+}
+
+fn is_pathish_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~')
+}
+
+fn starts_with_chars(haystack: &[char], needle: &str) -> bool {
+    let mut it = haystack.iter();
+    needle.chars().all(|n| it.next() == Some(&n))
+}
+
+fn starts_with_ignore_case(haystack: &[char], needle: &str) -> bool {
+    let mut it = haystack.iter();
+    needle
+        .chars()
+        .all(|n| it.next().is_some_and(|h| h.eq_ignore_ascii_case(&n)))
+}
+
+fn is_sensitive_key(word: &str) -> bool {
+    let normalized = word.to_ascii_lowercase().replace('-', "_");
+    if normalized.ends_with("tokens") {
+        return false;
+    }
+    SENSITIVE_KEY_PARTS
+        .iter()
+        .any(|part| normalized.contains(part))
+}
+
+fn key_value_span(
+    chars: &[char],
+    word_start: usize,
+    word_end: usize,
+    word: &str,
+) -> Option<(usize, usize)> {
+    let len = chars.len();
+    let opener = word_start
+        .checked_sub(1)
+        .map(|prev| chars[prev])
+        .filter(|c| matches!(c, '"' | '\''));
+    let mut p = word_end;
+    if p < len && matches!(chars[p], '"' | '\'') {
+        p += 1;
+    }
+    while p < len && matches!(chars[p], ' ' | '\t') {
+        p += 1;
+    }
+    if p < len && matches!(chars[p], '=' | ':') {
+        p += 1;
+    } else if !word.starts_with("--") {
+        return None;
+    }
+    while p < len && matches!(chars[p], ' ' | '\t') {
+        p += 1;
+    }
+    if p >= len || starts_with_chars(&chars[p..], REDACTED) {
+        return None;
+    }
+    let quote = chars[p];
+    if quote == '"' || quote == '\'' {
+        let start = p + 1;
+        let end = chars[start..]
+            .iter()
+            .position(|c| *c == quote)
+            .map_or(len, |n| start + n);
+        return (end > start).then_some((start, end));
+    }
+    let lower = word.to_ascii_lowercase();
+    let to_line_end = lower.contains("authorization") || lower.contains("cookie");
+    let end = p + chars[p..]
+        .iter()
+        .take_while(|c| {
+            if to_line_end {
+                **c != '\n' && **c != '\r' && Some(**c) != opener
+            } else {
+                !c.is_whitespace() && !matches!(**c, '&' | ',' | ';' | '"' | '\'' | '}' | ']' | ')')
+            }
+        })
+        .count();
+    (end > p).then_some((p, end))
+}
+
+fn redact_key_values(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if is_key_char(chars[i]) && (i == 0 || !is_key_char(chars[i - 1])) {
+            let word_end = i + chars[i..].iter().take_while(|c| is_key_char(**c)).count();
+            let word: String = chars[i..word_end].iter().collect();
+            if is_sensitive_key(&word) {
+                if let Some((start, end)) = key_value_span(&chars, i, word_end, &word) {
+                    out.extend(&chars[i..start]);
+                    out.push_str(REDACTED);
+                    i = end;
+                    continue;
+                }
+            }
+            out.push_str(&word);
+            i = word_end;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn auth_scheme_span(rest: &[char]) -> Option<(usize, usize)> {
+    let scheme = AUTH_SCHEMES
+        .iter()
+        .find(|s| starts_with_ignore_case(rest, s))?;
+    let mut p = scheme.len();
+    let spaces = rest[p..]
+        .iter()
+        .take_while(|c| matches!(**c, ' ' | '\t'))
+        .count();
+    if spaces == 0 {
+        return None;
+    }
+    p += spaces;
+    let tail = rest[p..]
+        .iter()
+        .take_while(|c| is_credential_char(**c))
+        .count();
+    (tail > 0).then_some((p, p + tail))
+}
+
+fn redact_auth_schemes(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let at_boundary = i == 0 || !chars[i - 1].is_ascii_alphanumeric();
+        if at_boundary {
+            if let Some((start, end)) = auth_scheme_span(&chars[i..]) {
+                out.extend(&chars[i..i + start]);
+                out.push_str(REDACTED);
+                i += end;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn known_prefix_token_len(rest: &[char]) -> Option<usize> {
+    let prefix = KNOWN_SECRET_PREFIXES
+        .iter()
+        .find(|p| starts_with_chars(rest, p))?;
+    let prefix_len = prefix.chars().count();
+    let tail = rest[prefix_len..]
+        .iter()
+        .take_while(|c| is_secret_char(**c))
+        .count();
+    (tail >= MIN_PREFIXED_TAIL).then_some(prefix_len + tail)
+}
+
+fn redact_known_prefixes(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let at_boundary = i == 0 || !chars[i - 1].is_ascii_alphanumeric();
+        if at_boundary {
+            if let Some(len) = known_prefix_token_len(&chars[i..]) {
+                out.push_str(REDACTED);
+                i += len;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn redact_opaque_runs(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_ascii_alphanumeric() {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let end = i + chars[i..]
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .count();
+        let run = &chars[i..end];
+        let mixed = run.iter().any(|c| c.is_ascii_alphabetic())
+            && run.iter().any(|c| c.is_ascii_digit());
+        let mut left = i;
+        while left > 0 && is_pathish_char(chars[left - 1]) {
+            left -= 1;
+        }
+        let mut right = end;
+        while right < chars.len() && is_pathish_char(chars[right]) {
+            right += 1;
+        }
+        let pathlike = chars[left..right].contains(&'/');
+        if run.len() >= MIN_OPAQUE_RUN && mixed && !pathlike {
+            out.push_str(REDACTED);
+        } else {
+            out.extend(run);
+        }
+        i = end;
+    }
+    out
+}
+
+pub fn redact_secrets(input: &str) -> String {
+    let pass = redact_key_values(input);
+    let pass = redact_auth_schemes(&pass);
+    let pass = redact_known_prefixes(&pass);
+    redact_opaque_runs(&pass)
+}
+
+fn failure_text(result: Option<&Value>, stderr: &str) -> String {
+    if let Some(r) = result {
+        let text = r
+            .get("result")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        if let Some(text) = text {
+            return text.to_string();
+        }
+        let errors: Vec<String> = r
+            .get("errors")
+            .and_then(|v| v.as_array())
+            .map(|items| items.iter().filter_map(error_item_text).collect())
+            .unwrap_or_default();
+        if !errors.is_empty() {
+            return errors.join("; ");
+        }
+    }
+    let last_line = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty());
+    match (last_line, result) {
+        (Some(line), _) => line.to_string(),
+        (None, Some(_)) => "result event carried no error text and stderr was empty".to_string(),
+        (None, None) => "no result event and empty stderr".to_string(),
+    }
+}
+
+fn error_item_text(item: &Value) -> Option<String> {
+    let text = match item {
+        Value::String(text) => Some(text.as_str()),
+        Value::Object(map) => map
+            .get("message")
+            .or_else(|| map.get("error"))
+            .and_then(|v| v.as_str()),
+        _ => None,
+    };
+    text.map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
+fn failure_reason(result: Option<&Value>, stderr: &str) -> String {
+    let mut meta: Vec<String> = Vec::new();
+    if let Some(r) = result {
+        if let Some(subtype) = r
+            .get("subtype")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            meta.push(format!("subtype={subtype}"));
+        }
+        if let Some(status) = r.get("api_error_status").filter(|v| !v.is_null()) {
+            let shown = match status {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            meta.push(format!("api_status={shown}"));
+        }
+    }
+    let text = failure_text(result, stderr);
+    let joined = if meta.is_empty() {
+        text
+    } else {
+        format!("{}: {text}", meta.join(" "))
+    };
+    truncate_chars(
+        &collapse_whitespace(&redact_secrets(&joined)),
+        FAILURE_REASON_MAX,
+    )
+}
+
+struct WrapReport {
+    stdout: Vec<String>,
+    stderr: Vec<String>,
+    outcome: Result<(), String>,
+}
+
+fn status_label(status: &ExitStatus) -> String {
+    status
+        .code()
+        .map_or_else(|| status.to_string(), |code| code.to_string())
+}
+
+fn render_wrap_result(run: &ClaudeRun, model: &str, json_output: bool) -> WrapReport {
     let result = run.progress.final_result.as_ref();
+    let mut report = WrapReport {
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        outcome: Ok(()),
+    };
     if json_output {
         if let Some(r) = result {
-            println!("{}", serde_json::to_string(r).map_err(|e| e.to_string())?);
+            report.stdout.push(r.to_string());
         }
-        if !run.status.success() {
-            if !run.stderr.is_empty() {
-                eprint!("{}", run.stderr);
-            }
-            return Err(format!("claude exited with status {}", run.status));
-        }
-        if result.is_none() {
-            return Err("claude exited without emitting a result event".to_string());
-        }
-        return Ok(());
     }
-
-    let result_text = result
-        .and_then(|r| r.get("result"))
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    if !run.status.success() {
-        return Err(format!(
-            "claude exited with status {}: {} {}",
-            run.status,
-            run.stderr.trim(),
-            result_text.trim()
+    let reported_error = result
+        .and_then(|r| r.get("is_error"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !run.status.success() || reported_error {
+        let forwarded = redact_secrets(run.stderr.trim_end());
+        if !forwarded.is_empty() {
+            report.stderr.push(forwarded);
+        }
+        report.outcome = Err(format!(
+            "claude exited with status {}: {}",
+            status_label(&run.status),
+            failure_reason(result, &run.stderr)
         ));
+        return report;
     }
     let Some(result) = result else {
-        return Err("claude exited without emitting a result event".to_string());
+        report.outcome = Err("claude exited without emitting a result event".to_string());
+        return report;
     };
-    println!("{result_text}");
-    if let Some(summary) = format_wrap_summary(model, result, run.wall_s) {
-        eprintln!("{summary}");
+    if !json_output {
+        let result_text = result
+            .get("result")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        report.stdout.push(result_text.to_string());
+        if let Some(summary) = format_wrap_summary(model, result, run.wall_s) {
+            report.stderr.push(summary);
+        }
     }
-    Ok(())
+    report
+}
+
+fn report_wrap_result(run: &ClaudeRun, model: &str, json_output: bool) -> Result<(), String> {
+    let report = render_wrap_result(run, model, json_output);
+    for line in &report.stdout {
+        println!("{line}");
+    }
+    for line in &report.stderr {
+        eprintln!("{line}");
+    }
+    report.outcome
 }
 
 pub struct WrapClaudeOptions<'a> {
@@ -947,7 +1570,19 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
         &passthrough,
     );
 
-    let run = stream_claude("claude", &args, opts.prompt, &ws_abs, opts.events_path).await?;
+    let mut emit = |message: &str| eprintln!("{message}");
+    let run = stream_claude(
+        ClaudeCall {
+            bin: "claude",
+            args: &args,
+            prompt: opts.prompt,
+            cwd: &ws_abs,
+            events_path: opts.events_path,
+            heartbeat: EXEC_HEARTBEAT,
+        },
+        &mut emit,
+    )
+    .await?;
     report_wrap_result(&run, opts.model, opts.json_output)
 }
 
@@ -1226,6 +1861,7 @@ mod tests {
         let args = build_wrap_claude_args("sonnet", "medium", "{}", None, &[]);
         assert_eq!(arg_value(&args, "--output-format"), Some("stream-json"));
         assert!(args.contains(&"--verbose".to_string()));
+        assert!(args.contains(&"--include-partial-messages".to_string()));
         assert!(!args.contains(&"json".to_string()));
     }
 
@@ -1333,48 +1969,386 @@ mod tests {
         assert_eq!(resolve_fold_env(Some("250".to_string()), "1000"), "250");
     }
 
-    #[test]
-    fn stream_progress_tracks_turns_and_dedupes_message_ids() {
-        let mut progress = StreamProgress::default();
-        let init = r#"{"type":"system","subtype":"init","mcp_servers":[{"name":"aether","status":"connected"}]}"#;
-        assert_eq!(progress.observe(init, 0.0).unwrap(), None);
-        let first = r#"{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":0,"output_tokens":5}}}"#;
-        let msg = progress.observe(first, 1.26).unwrap().unwrap();
-        assert_eq!(
-            msg,
-            "[aether wrap-claude] turn=1 in=110 (cache_read=0) out=5 wall=1.3s"
-        );
-        let same_message = r#"{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":0,"output_tokens":9}}}"#;
-        assert_eq!(progress.observe(same_message, 1.5).unwrap(), None);
-        let second = r#"{"type":"assistant","message":{"id":"m2","usage":{"input_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":110,"output_tokens":4}}}"#;
-        let msg = progress.observe(second, 2.0).unwrap().unwrap();
-        assert_eq!(
-            msg,
-            "[aether wrap-claude] turn=2 in=222 (cache_read=110) out=13 wall=2.0s"
-        );
-        assert_eq!(progress.turns, 2);
-        let totals = progress.totals();
-        assert_eq!(totals.input, 12);
-        assert_eq!(totals.cache_create, 100);
-        assert_eq!(totals.cache_read, 110);
-        assert_eq!(totals.output, 13);
-        assert!(progress.final_result.is_none());
-        let result = r#"{"type":"result","subtype":"success","result":"ok"}"#;
-        assert_eq!(progress.observe(result, 3.0).unwrap(), None);
-        assert_eq!(progress.final_result.as_ref().unwrap()["result"], "ok");
-        assert_eq!(progress.observe("not json at all", 3.0).unwrap(), None);
+    fn ev_init() -> String {
+        json!({"type":"system","subtype":"init","mcp_servers":[{"name":"aether","status":"connected"}]}).to_string()
+    }
+
+    fn usage_json(input: u64, cache_create: u64, cache_read: u64, output: u64) -> Value {
+        json!({
+            "input_tokens": input,
+            "cache_creation_input_tokens": cache_create,
+            "cache_read_input_tokens": cache_read,
+            "output_tokens": output
+        })
+    }
+
+    fn ev_message_start(id: &str, usage: Value) -> String {
+        json!({
+            "type": "stream_event",
+            "event": { "type": "message_start", "message": { "id": id, "usage": usage } },
+            "parent_tool_use_id": null
+        })
+        .to_string()
+    }
+
+    fn ev_message_delta(output: u64) -> String {
+        json!({
+            "type": "stream_event",
+            "event": {
+                "type": "message_delta",
+                "delta": { "stop_reason": "end_turn" },
+                "usage": { "output_tokens": output }
+            },
+            "parent_tool_use_id": null
+        })
+        .to_string()
+    }
+
+    fn ev_block_delta() -> String {
+        json!({
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "text_delta", "text": "hi" }
+            },
+            "parent_tool_use_id": null
+        })
+        .to_string()
+    }
+
+    fn ev_assistant(id: &str, blocks: Value, usage: Value) -> String {
+        json!({
+            "type": "assistant",
+            "message": { "id": id, "content": blocks, "usage": usage },
+            "parent_tool_use_id": null
+        })
+        .to_string()
+    }
+
+    fn tool_use(id: &str, cmd: &str) -> Value {
+        json!({ "type": "tool_use", "id": id, "name": "mcp__aether__exec", "input": { "cmd": cmd } })
+    }
+
+    fn ev_user(results: &[(&str, &str)], parent: Option<&str>) -> String {
+        let blocks: Vec<Value> = results
+            .iter()
+            .map(|(id, text)| json!({ "type": "tool_result", "tool_use_id": id, "content": text }))
+            .collect();
+        json!({
+            "type": "user",
+            "message": { "role": "user", "content": blocks },
+            "parent_tool_use_id": parent
+        })
+        .to_string()
+    }
+
+    fn ev_result(num_turns: u64, usage: Value) -> String {
+        json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "done",
+            "num_turns": num_turns,
+            "total_cost_usd": 0.01,
+            "usage": usage
+        })
+        .to_string()
+    }
+
+    fn feed(progress: &mut StreamProgress, events: &[String]) -> Vec<String> {
+        let mut printed = Vec::new();
+        for (n, line) in events.iter().enumerate() {
+            printed.extend(progress.observe(line, n as f64).unwrap());
+        }
+        printed
+    }
+
+    fn field(line: &str, key: &str) -> u64 {
+        let prefix = format!("{key}=");
+        line.split_whitespace()
+            .map(|t| t.trim_matches(['(', ')']))
+            .find_map(|t| t.strip_prefix(prefix.as_str()))
+            .unwrap_or_else(|| panic!("missing {key} in {line}"))
+            .parse()
+            .unwrap()
     }
 
     #[test]
-    fn stream_progress_counts_messages_without_ids_as_separate_turns() {
+    fn live_progress_final_line_matches_final_summary() {
+        let mut progress = StreamProgress::default();
+        let result = ev_result(2, usage_json(5, 100, 103, 35));
+        let events = vec![
+            ev_init(),
+            ev_message_start("m1", usage_json(3, 100, 0, 1)),
+            ev_block_delta(),
+            ev_assistant(
+                "m1",
+                json!([tool_use("t1", "ls")]),
+                usage_json(3, 100, 0, 2),
+            ),
+            ev_message_delta(20),
+            ev_user(&[("t1", "a.txt")], None),
+            ev_message_start("m2", usage_json(2, 0, 103, 1)),
+            ev_block_delta(),
+            ev_message_delta(15),
+            ev_assistant(
+                "m2",
+                json!([{ "type": "text", "text": "done" }]),
+                usage_json(2, 0, 103, 3),
+            ),
+            result.clone(),
+        ];
+        let printed = feed(&mut progress, &events);
+        assert_eq!(printed.len(), 2);
+        assert_eq!(
+            printed[0],
+            "[aether wrap-claude] turn=1 in=103 (cache_read=0) out=20 wall=4.0s"
+        );
+        let last = printed.last().unwrap();
+        let summary = format_wrap_summary(
+            "sonnet",
+            &serde_json::from_str::<Value>(&result).unwrap(),
+            9.0,
+        )
+        .unwrap();
+        assert_eq!(field(last, "turn"), field(&summary, "turns"));
+        assert_eq!(field(last, "in"), field(&summary, "in"));
+        assert_eq!(field(last, "cache_read"), field(&summary, "cache_read"));
+        assert_eq!(field(last, "out"), field(&summary, "out"));
+        assert_eq!(field(last, "turn"), 2);
+        assert_eq!(field(last, "in"), 208);
+        assert_eq!(field(last, "out"), 35);
+        assert!(!last.contains("out>="));
+        assert!(progress.final_result.is_some());
+    }
+
+    #[test]
+    fn parallel_tool_results_advance_turn_cleanly() {
+        let mut progress = StreamProgress::default();
+        let events = vec![
+            ev_init(),
+            ev_message_start("m1", usage_json(1, 0, 0, 1)),
+            ev_message_delta(8),
+            ev_assistant(
+                "m1",
+                json!([tool_use("t1", "sleep 1"), tool_use("t2", "sleep 2")]),
+                usage_json(1, 0, 0, 8),
+            ),
+        ];
+        let first = feed(&mut progress, &events);
+        assert_eq!(first.len(), 1);
+        assert_eq!(field(&first[0], "turn"), 1);
+        assert_eq!(progress.running.len(), 2);
+        let ignored = ev_user(&[("sub", "x")], Some("toolu_parent"));
+        assert!(progress.observe(&ignored, 1.0).unwrap().is_empty());
+        assert_eq!(progress.turns(), 1);
+        assert!(progress
+            .observe(&ev_user(&[("t1", "one")], None), 2.0)
+            .unwrap()
+            .is_empty());
+        assert!(progress
+            .observe(&ev_user(&[("t2", "two")], None), 2.1)
+            .unwrap()
+            .is_empty());
+        assert_eq!(progress.turns(), 3);
+        assert!(progress.running.is_empty());
+        let rest = feed(
+            &mut progress,
+            &[
+                ev_message_start("m2", usage_json(1, 0, 8, 1)),
+                ev_message_delta(5),
+                ev_result(3, usage_json(2, 0, 8, 13)),
+            ],
+        );
+        assert_eq!(rest.len(), 1);
+        assert_eq!(field(&rest[0], "turn"), 3);
+        assert_eq!(field(&rest[0], "out"), 13);
+    }
+
+    #[test]
+    fn fallback_without_stream_events_prints_lower_bound_output() {
+        let mut progress = StreamProgress::default();
+        let events = vec![
+            ev_init(),
+            ev_assistant("m1", json!([tool_use("t1", "ls")]), usage_json(10, 100, 0, 5)),
+            ev_assistant("m1", json!([{"type":"text","text":"x"}]), usage_json(10, 100, 0, 9)),
+            ev_user(&[("t1", "ok")], None),
+            ev_assistant("m2", json!([{"type":"text","text":"y"}]), usage_json(2, 0, 110, 4)),
+            ev_result(2, usage_json(12, 100, 110, 13)),
+        ];
+        let printed = feed(&mut progress, &events);
+        assert_eq!(printed.len(), 2);
+        assert_eq!(
+            printed[0],
+            "[aether wrap-claude] turn=1 in=110 (cache_read=0) out>=5 wall=1.0s"
+        );
+        assert_eq!(
+            printed[1],
+            "[aether wrap-claude] turn=2 in=222 (cache_read=110) out>=13 wall=4.0s"
+        );
+        assert!(printed.iter().all(|l| !l.contains(" out=")));
+    }
+
+    #[test]
+    fn drift_warning_fires_when_live_totals_differ_from_result_usage() {
+        let mut progress = StreamProgress::default();
+        let events = vec![
+            ev_init(),
+            ev_message_start("m1", usage_json(3, 100, 0, 1)),
+            ev_message_delta(10),
+        ];
+        feed(&mut progress, &events);
+        let out = progress
+            .observe(&ev_result(1, usage_json(3, 100, 0, 99)), 5.0)
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert!(out[0].starts_with("[aether wrap-claude] warning: live counters drifted"));
+        assert!(out[0].contains("live in=103 cache_read=0 out=10"));
+        assert!(out[0].contains("result in=103 cache_read=0 out=99"));
+        assert!(!out[0].contains('\n'));
+        let mut matching = StreamProgress::default();
+        feed(&mut matching, &events);
+        assert!(matching
+            .observe(&ev_result(1, usage_json(3, 100, 0, 10)), 5.0)
+            .unwrap()
+            .is_empty());
+        let mut no_usage = StreamProgress::default();
+        feed(&mut no_usage, &events);
+        assert!(no_usage
+            .observe(r#"{"type":"result","subtype":"success","result":"ok"}"#, 5.0)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn stream_progress_merges_usage_by_message_id_and_ignores_garbage() {
+        let mut progress = StreamProgress::default();
+        let printed = feed(
+            &mut progress,
+            &[
+                ev_message_start("m1", usage_json(10, 100, 0, 5)),
+                ev_assistant("m1", json!([]), usage_json(10, 100, 0, 9)),
+                ev_message_delta(7),
+            ],
+        );
+        assert_eq!(printed.len(), 1);
+        assert_eq!(progress.totals().output, 9);
+        assert_eq!(progress.totals().input, 10);
+        assert!(progress.observe("not json at all", 1.0).unwrap().is_empty());
+        let orphan_delta = progress
+            .observe(&ev_message_delta(3), 1.0)
+            .unwrap();
+        assert_eq!(orphan_delta.len(), 1);
+        let mut fresh = StreamProgress::default();
+        assert!(fresh.observe(&ev_message_delta(3), 1.0).unwrap().is_empty());
+        assert_eq!(fresh.totals(), UsageTally::default());
+    }
+
+    #[test]
+    fn stream_progress_counts_messages_without_ids_as_separate_messages() {
         let mut progress = StreamProgress::default();
         let line =
             r#"{"type":"assistant","message":{"usage":{"input_tokens":1,"output_tokens":2}}}"#;
-        assert!(progress.observe(line, 0.1).unwrap().is_some());
-        assert!(progress.observe(line, 0.2).unwrap().is_some());
-        assert_eq!(progress.turns, 2);
+        assert_eq!(progress.observe(line, 0.1).unwrap().len(), 1);
+        assert_eq!(progress.observe(line, 0.2).unwrap().len(), 1);
         assert_eq!(progress.totals().input, 2);
         assert_eq!(progress.totals().output, 4);
+    }
+
+    #[test]
+    fn events_tee_skips_only_content_block_deltas() {
+        assert!(!should_tee_event(&ev_block_delta()));
+        assert!(should_tee_event(&ev_message_start("m1", usage_json(1, 0, 0, 1))));
+        assert!(should_tee_event(&ev_message_delta(3)));
+        assert!(should_tee_event(&ev_init()));
+        assert!(should_tee_event(&ev_assistant("m1", json!([]), usage_json(1, 0, 0, 1))));
+        assert!(should_tee_event(&ev_user(&[("t1", "x")], None)));
+        assert!(should_tee_event(&ev_result(1, usage_json(1, 0, 0, 1))));
+        assert!(should_tee_event(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"content_block_delta"}]}}"#
+        ));
+        assert!(should_tee_event("content_block_delta but not json"));
+    }
+
+    #[test]
+    fn running_commands_are_tracked_redacted_and_bounded() {
+        let mut progress = StreamProgress::default();
+        let long = format!("echo {}", "x".repeat(200));
+        let secret_cmd = "curl -H 'Authorization: Bearer abc123def456' \n   https://h/ --data sk-ant-api03-SECRETSECRET1234";
+        let event = ev_assistant(
+            "m1",
+            json!([tool_use("t1", secret_cmd), tool_use("t2", &long)]),
+            usage_json(1, 0, 0, 1),
+        );
+        progress.observe(&event, 0.0).unwrap();
+        progress.observe(&event, 0.1).unwrap();
+        assert_eq!(progress.running.len(), 2);
+        let (shown, _) = progress.running.get("t1").unwrap();
+        assert!(!shown.contains('\n'));
+        assert!(!shown.contains("abc123def456"));
+        assert!(!shown.contains("SECRETSECRET"));
+        assert!(shown.starts_with("curl -H 'Authorization:"));
+        assert!(shown.chars().count() <= CMD_DISPLAY_MAX);
+        let (clipped, _) = progress.running.get("t2").unwrap();
+        assert_eq!(clipped.chars().count(), CMD_DISPLAY_MAX);
+        assert!(clipped.ends_with("..."));
+        progress
+            .observe(&ev_user(&[("t1", "done")], None), 1.0)
+            .unwrap();
+        assert!(!progress.running.contains_key("t1"));
+        assert!(progress.running.contains_key("t2"));
+    }
+
+    #[test]
+    fn running_lines_only_list_calls_older_than_one_period() {
+        let mut progress = StreamProgress::default();
+        progress
+            .observe(
+                &ev_assistant("m1", json!([tool_use("t1", "make all")]), usage_json(1, 0, 0, 1)),
+                0.0,
+            )
+            .unwrap();
+        assert!(progress.running_lines(Duration::from_secs(60)).is_empty());
+        let lines = progress.running_lines(Duration::ZERO);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("[aether wrap-claude] exec running 0s: make all"));
+    }
+
+    #[test]
+    fn stale_hint_in_tool_result_warns_naming_the_command() {
+        let mut progress = StreamProgress::default();
+        progress
+            .observe(
+                &ev_assistant("m1", json!([tool_use("t1", "cargo test")]), usage_json(1, 0, 0, 1)),
+                0.0,
+            )
+            .unwrap();
+        let stale_text = format!("[exit=1, 5ms]\nfail\n{STALE_HINT}");
+        let warnings = progress
+            .observe(&ev_user(&[("t1", &stale_text)], None), 1.0)
+            .unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].starts_with("[aether wrap-claude] warning:"));
+        assert!(warnings[0].contains("`cargo test`"));
+        assert!(!warnings[0].contains('\n'));
+        let plain = progress
+            .observe(&ev_user(&[("t9", "fine output")], None), 2.0)
+            .unwrap();
+        assert!(plain.is_empty());
+        let array_form = json!({
+            "type": "user",
+            "message": { "content": [{
+                "type": "tool_result",
+                "tool_use_id": "t7",
+                "content": [{ "type": "text", "text": format!("out\n{STALE_HINT}") }]
+            }]},
+            "parent_tool_use_id": null
+        })
+        .to_string();
+        let warnings = progress.observe(&array_form, 3.0).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("an exec call"));
     }
 
     #[test]
@@ -1425,54 +2399,136 @@ mod tests {
         vec!["-c".to_string(), script.to_string()]
     }
 
+    fn printf_script(prefix: &str, lines: &[String], suffix: &str) -> String {
+        let mut script = String::from(prefix);
+        for line in lines {
+            script.push_str(&format!(
+                "printf '%s\\n' '{}'\n",
+                line.replace('\'', "'\\''")
+            ));
+        }
+        script.push_str(suffix);
+        script
+    }
+
+    async fn run_fake(
+        script: &str,
+        prompt: &str,
+        dir: &Path,
+        events: Option<&Path>,
+        heartbeat: Duration,
+    ) -> (Result<ClaudeRun, String>, Vec<String>) {
+        let args = sh_args(script);
+        let mut emitted: Vec<String> = Vec::new();
+        let mut emit = |message: &str| emitted.push(message.to_string());
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(30),
+            stream_claude(
+                ClaudeCall {
+                    bin: "sh",
+                    args: &args,
+                    prompt,
+                    cwd: dir,
+                    events_path: events,
+                    heartbeat,
+                },
+                &mut emit,
+            ),
+        )
+        .await
+        .expect("stream_claude timed out");
+        (outcome, emitted)
+    }
+
+    const QUIET: Duration = Duration::from_secs(3600);
+
     #[tokio::test]
     async fn stream_claude_pipes_prompt_via_stdin_and_tees_events() {
         let dir = tempfile::tempdir().unwrap();
         let events = dir.path().join("events.jsonl");
-        let script = r#"cat > prompt_in.txt
-printf '%s\n' '{"type":"system","subtype":"init","mcp_servers":[{"name":"aether","status":"connected"}]}'
-printf '%s\n' '{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":0,"output_tokens":5}}}'
-printf '%s\n' '{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":0,"output_tokens":9}}}'
-printf '%s\n' '{"type":"assistant","message":{"id":"m2","usage":{"input_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":110,"output_tokens":4}}}'
-printf '%s\n' '{"type":"result","subtype":"success","result":"ALL_DONE","num_turns":2,"total_cost_usd":0.5,"usage":{"input_tokens":12,"cache_creation_input_tokens":100,"cache_read_input_tokens":110,"output_tokens":13}}'
-"#;
+        let stream = vec![
+            ev_init(),
+            ev_message_start("m1", usage_json(10, 100, 0, 1)),
+            ev_block_delta(),
+            ev_assistant("m1", json!([tool_use("t1", "ls")]), usage_json(10, 100, 0, 5)),
+            ev_message_delta(9),
+            ev_user(&[("t1", "a.txt")], None),
+            ev_message_start("m2", usage_json(2, 0, 110, 1)),
+            ev_block_delta(),
+            ev_message_delta(4),
+            ev_assistant("m2", json!([{"type":"text","text":"ALL_DONE"}]), usage_json(2, 0, 110, 4)),
+            ev_result(2, usage_json(12, 100, 110, 13)),
+        ];
+        let script = printf_script("cat > prompt_in.txt\n", &stream, "");
         let prompt = "--not-a-flag\nsecond line with 'quotes' and \"doubles\" and $HOME";
-        let run = tokio::time::timeout(
-            Duration::from_secs(30),
-            stream_claude(
-                "sh",
-                &sh_args(script),
-                prompt,
-                dir.path(),
-                Some(events.as_path()),
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let (run, emitted) = run_fake(&script, prompt, dir.path(), Some(events.as_path()), QUIET).await;
+        let run = run.unwrap();
         assert!(run.status.success());
-        assert_eq!(run.progress.turns, 2);
+        assert_eq!(run.progress.turns(), 2);
         let totals = run.progress.totals();
         assert_eq!(totals.total_in(), 222);
         assert_eq!(totals.output, 13);
-        assert_eq!(
-            run.progress.final_result.as_ref().unwrap()["result"],
-            "ALL_DONE"
-        );
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(field(&emitted[1], "turn"), 2);
+        assert_eq!(field(&emitted[1], "out"), 13);
+        assert!(emitted.iter().all(|l| !l.contains("drifted")));
         assert_eq!(
             std::fs::read_to_string(dir.path().join("prompt_in.txt")).unwrap(),
             prompt
         );
         let tee = std::fs::read_to_string(&events).unwrap();
         let tee_lines: Vec<&str> = tee.lines().collect();
-        assert_eq!(tee_lines.len(), 5);
+        assert_eq!(tee_lines.len(), 9);
         for line in &tee_lines {
             serde_json::from_str::<Value>(line).unwrap();
+            assert!(!line.contains("content_block_delta"));
         }
         assert!(tee_lines[0].contains("\"subtype\":\"init\""));
-        assert!(tee_lines[4].contains("\"type\":\"result\""));
+        assert!(tee_lines.iter().any(|l| l.contains("message_start")));
+        assert!(tee_lines.iter().any(|l| l.contains("message_delta")));
+        assert!(tee_lines[8].contains("\"type\":\"result\""));
         assert!(report_wrap_result(&run, "sonnet", true).is_ok());
         assert!(report_wrap_result(&run, "sonnet", false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn stream_claude_emits_exec_running_heartbeat_for_slow_tool_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = vec![
+            ev_init(),
+            ev_assistant(
+                "m1",
+                json!([tool_use("t1", "sleep 30 && echo sk-ant-api03-ABCDEFGHIJKLMNOP")]),
+                usage_json(1, 0, 0, 1),
+            ),
+        ];
+        let second = vec![
+            ev_user(&[("t1", "finished")], None),
+            ev_result(2, usage_json(1, 0, 0, 1)),
+        ];
+        let mut script = printf_script("cat > /dev/null\n", &first, "sleep 1\n");
+        script.push_str(&printf_script("", &second, ""));
+        let (run, emitted) = run_fake(&script, "go", dir.path(), None, Duration::from_millis(250)).await;
+        assert!(run.unwrap().status.success());
+        let running: Vec<&String> = emitted
+            .iter()
+            .filter(|l| l.starts_with("[aether wrap-claude] exec running "))
+            .collect();
+        assert!(!running.is_empty(), "no heartbeat in {emitted:?}");
+        for line in &running {
+            assert!(line.contains("sleep 30 && echo"));
+            assert!(!line.contains("ABCDEFGHIJKLMNOP"));
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_claude_stays_quiet_without_long_running_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let stream = vec![ev_init(), ev_result(1, usage_json(0, 0, 0, 0))];
+        let script = printf_script("cat > /dev/null\n", &stream, "sleep 1\n");
+        let (run, emitted) = run_fake(&script, "go", dir.path(), None, Duration::from_millis(100)).await;
+        assert!(run.unwrap().status.success());
+        assert!(emitted.iter().all(|l| !l.contains("exec running")));
     }
 
     #[tokio::test]
@@ -1483,13 +2539,8 @@ printf '%s\n' '{"type":"system","subtype":"init","mcp_servers":[{"name":"aether"
 exec sleep 120
 "#;
         let started = Instant::now();
-        let err = match tokio::time::timeout(
-            Duration::from_secs(30),
-            stream_claude("sh", &sh_args(script), "hi", dir.path(), None),
-        )
-        .await
-        .unwrap()
-        {
+        let (outcome, _) = run_fake(script, "hi", dir.path(), None, QUIET).await;
+        let err = match outcome {
             Ok(_) => panic!("expected failure"),
             Err(e) => e,
         };
@@ -1505,42 +2556,41 @@ echo BOOM_STDERR >&2
 printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"failed run"}'
 exit 3
 "#;
-        let run = stream_claude("sh", &sh_args(script), "hi", dir.path(), None)
-            .await
-            .unwrap();
+        let (run, _) = run_fake(script, "hi", dir.path(), None, QUIET).await;
+        let run = run.unwrap();
         assert!(!run.status.success());
         assert!(run.stderr.contains("BOOM_STDERR"));
-        let err = report_wrap_result(&run, "sonnet", false).unwrap_err();
-        assert!(err.contains("BOOM_STDERR"));
-        assert!(err.contains("failed run"));
+        let report = render_wrap_result(&run, "sonnet", false);
+        let err = report.outcome.unwrap_err();
+        assert!(err.starts_with("claude exited with status 3: "));
+        assert!(err.contains("subtype=error_during_execution"));
+        assert!(err.ends_with("failed run"));
+        assert!(report.stderr.join("\n").contains("BOOM_STDERR"));
         assert!(report_wrap_result(&run, "sonnet", true).is_err());
     }
 
     #[tokio::test]
     async fn stream_claude_errors_when_no_result_event_is_emitted() {
         let dir = tempfile::tempdir().unwrap();
-        let run = stream_claude(
-            "sh",
-            &sh_args("cat > /dev/null; exit 0"),
-            "hi",
-            dir.path(),
-            None,
-        )
-        .await
-        .unwrap();
-        let err = report_wrap_result(&run, "sonnet", false).unwrap_err();
+        let (run, _) = run_fake("cat > /dev/null; exit 0", "hi", dir.path(), None, QUIET).await;
+        let err = report_wrap_result(&run.unwrap(), "sonnet", false).unwrap_err();
         assert!(err.contains("without emitting a result event"));
     }
 
     #[tokio::test]
     async fn stream_claude_reports_spawn_failure() {
         let dir = tempfile::tempdir().unwrap();
+        let mut emit = |_: &str| {};
         let err = match stream_claude(
-            "aether-definitely-missing-binary",
-            &[],
-            "hi",
-            dir.path(),
-            None,
+            ClaudeCall {
+                bin: "aether-definitely-missing-binary",
+                args: &[],
+                prompt: "hi",
+                cwd: dir.path(),
+                events_path: None,
+                heartbeat: QUIET,
+            },
+            &mut emit,
         )
         .await
         {
@@ -1548,5 +2598,337 @@ exit 3
             Err(e) => e,
         };
         assert!(err.contains("failed to spawn"));
+    }
+
+    const PLANTED: &str = "sk-ant-api03-PLANTEDSECRETVALUE0123456789";
+
+    #[tokio::test]
+    async fn json_mode_error_result_keeps_stdout_json_and_puts_reason_on_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "api_error_status": 500,
+            "result": format!("upstream failed\n  for key {PLANTED}"),
+            "usage": usage_json(1, 0, 0, 1)
+        })
+        .to_string();
+        let script = printf_script(
+            &format!("cat > /dev/null\necho 'warn Authorization: Bearer {PLANTED}' >&2\n"),
+            &[ev_init(), result],
+            "exit 1\n",
+        );
+        let (run, _) = run_fake(&script, "hi", dir.path(), None, QUIET).await;
+        let run = run.unwrap();
+        let report = render_wrap_result(&run, "sonnet", true);
+        assert_eq!(report.stdout.len(), 1);
+        let parsed: Value = serde_json::from_str(&report.stdout[0]).unwrap();
+        assert_eq!(parsed["is_error"], true);
+        let err = report.outcome.clone().unwrap_err();
+        assert!(err.starts_with("claude exited with status 1: "));
+        assert!(err.contains("subtype=error_during_execution api_status=500: upstream failed for key"));
+        assert!(!err.contains('\n'));
+        let combined = format!("{err}\n{}", report.stderr.join("\n"));
+        assert!(!combined.contains(PLANTED));
+        assert!(!combined.contains("PLANTEDSECRET"));
+        assert!(report.stderr.join("\n").contains("warn Authorization: [REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn nonzero_exit_with_only_stderr_reports_last_stderr_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!(
+            "cat > /dev/null\necho 'first line' >&2\necho '' >&2\necho 'fatal: cannot reach {PLANTED}' >&2\nexit 1\n"
+        );
+        let (run, _) = run_fake(&script, "hi", dir.path(), None, QUIET).await;
+        let report = render_wrap_result(&run.unwrap(), "sonnet", false);
+        let err = report.outcome.unwrap_err();
+        assert!(err.contains("fatal: cannot reach [REDACTED]"));
+        assert!(!err.contains("first line"));
+        assert!(!err.contains(PLANTED));
+        assert!(report.stdout.is_empty());
+        assert!(!report.stderr.join("\n").contains(PLANTED));
+    }
+
+    #[tokio::test]
+    async fn nonzero_exit_with_nothing_reports_explicit_empty_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let (run, _) = run_fake("cat > /dev/null; exit 1", "hi", dir.path(), None, QUIET).await;
+        let report = render_wrap_result(&run.unwrap(), "sonnet", false);
+        let err = report.outcome.unwrap_err();
+        assert!(err.starts_with("claude exited with status "));
+        assert!(err.ends_with(": no result event and empty stderr"));
+        assert!(report.stderr.is_empty());
+    }
+
+    #[tokio::test]
+    async fn is_error_result_with_zero_exit_is_still_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": true,
+            "api_error_status": 403,
+            "result": "Claude Code cannot use this account",
+            "usage": usage_json(0, 0, 0, 0)
+        })
+        .to_string();
+        let script = printf_script("cat > /dev/null\n", &[ev_init(), result], "exit 0\n");
+        let (run, _) = run_fake(&script, "hi", dir.path(), None, QUIET).await;
+        let run = run.unwrap();
+        assert!(run.status.success());
+        for json_mode in [false, true] {
+            let report = render_wrap_result(&run, "sonnet", json_mode);
+            let err = report.outcome.unwrap_err();
+            assert!(err.starts_with("claude exited with status 0: "));
+            assert!(err.contains("subtype=success api_status=403: Claude Code cannot use this account"));
+            assert_eq!(report.stdout.len(), usize::from(json_mode));
+        }
+        assert!(report_wrap_result(&run, "sonnet", false).is_err());
+    }
+
+    #[tokio::test]
+    async fn successful_run_renders_result_text_and_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = printf_script(
+            "cat > /dev/null\n",
+            &[ev_init(), ev_result(1, usage_json(2, 0, 0, 3))],
+            "",
+        );
+        let (run, _) = run_fake(&script, "hi", dir.path(), None, QUIET).await;
+        let run = run.unwrap();
+        let text = render_wrap_result(&run, "sonnet", false);
+        assert!(text.outcome.is_ok());
+        assert_eq!(text.stdout, vec!["done".to_string()]);
+        assert_eq!(text.stderr.len(), 1);
+        assert!(text.stderr[0].starts_with("[aether wrap-claude] model=sonnet turns=1"));
+        let json_report = render_wrap_result(&run, "sonnet", true);
+        assert!(json_report.outcome.is_ok());
+        assert!(json_report.stderr.is_empty());
+        assert_eq!(
+            serde_json::from_str::<Value>(&json_report.stdout[0]).unwrap()["result"],
+            "done"
+        );
+    }
+
+    #[test]
+    fn redact_secrets_masks_known_prefixes() {
+        for secret in [
+            "sk-ant-api03-abcdef123456",
+            "ghp_abcdefghijklmnop1234",
+            "github_pat_11ABCDEFG0abcdef",
+            "xoxb-1234-5678-abcdef",
+            "AKIAIOSFODNN7EXAMPLE",
+            "AIzaSyA-abcdefghijklmnop",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig-nature",
+            "ya29.a0AfH6SMBxyz",
+        ] {
+            let text = format!("failed with {secret} at step");
+            assert_eq!(redact_secrets(&text), "failed with [REDACTED] at step", "{secret}");
+            let quoted = format!("{{\"k\":\"{secret}\"}}");
+            assert_eq!(redact_secrets(&quoted), "{\"k\":\"[REDACTED]\"}", "{secret}");
+        }
+    }
+
+    #[test]
+    fn redact_secrets_masks_auth_schemes_and_keyed_values() {
+        assert_eq!(
+            redact_secrets("Authorization: Bearer abc.def-123"),
+            "Authorization: [REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets("curl -H \"Authorization: Basic dXNlcjpwYXNz\" url"),
+            "curl -H \"Authorization: [REDACTED]\" url"
+        );
+        assert_eq!(redact_secrets("got bearer zzz999 here"), "got bearer [REDACTED] here");
+        assert_eq!(redact_secrets("password=hunter2 next"), "password=[REDACTED] next");
+        assert_eq!(redact_secrets("API_KEY: abc123"), "API_KEY: [REDACTED]");
+        assert_eq!(redact_secrets("--api-key abc123 run"), "--api-key [REDACTED] run");
+        assert_eq!(redact_secrets("--password hunter2"), "--password [REDACTED]");
+        assert_eq!(
+            redact_secrets("{\"access_token\": \"abc\", \"n\": 1}"),
+            "{\"access_token\": \"[REDACTED]\", \"n\": 1}"
+        );
+        assert_eq!(
+            redact_secrets("url?client_secret=s3cr3t&x=1"),
+            "url?client_secret=[REDACTED]&x=1"
+        );
+        assert_eq!(
+            redact_secrets("Cookie: a=1; session=xyz\nnext line"),
+            "Cookie: [REDACTED]\nnext line"
+        );
+        assert_eq!(redact_secrets("'refresh_token':'r-1'"), "'refresh_token':'[REDACTED]'");
+        assert_eq!(redact_secrets("password="), "password=");
+        assert_eq!(redact_secrets("token: [REDACTED]"), "token: [REDACTED]");
+    }
+
+    #[test]
+    fn redact_secrets_masks_long_opaque_runs_but_keeps_paths_and_prose() {
+        let run = "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5";
+        assert_eq!(redact_secrets(&format!("id {run} end")), "id [REDACTED] end");
+        let path = format!("/tmp/aether-out/{run}.log");
+        assert_eq!(redact_secrets(&path), path);
+        let pure_letters = "a".repeat(40);
+        assert_eq!(redact_secrets(&pure_letters), pure_letters);
+        let pure_digits = "7".repeat(40);
+        assert_eq!(redact_secrets(&pure_digits), pure_digits);
+        let short = "abc123def456ghi789";
+        assert_eq!(redact_secrets(short), short);
+        for plain in [
+            "cargo test --workspace failed: 3 tests",
+            "risk-free disk-usage task-force ask-me",
+            "max_tokens=4096 input_tokens: 12",
+            "the token is missing",
+            "xoxo and AKIA alone",
+            "line one\nline two\ttabbed",
+            "",
+        ] {
+            assert_eq!(redact_secrets(plain), plain);
+        }
+    }
+
+    #[test]
+    fn redact_secrets_is_idempotent_and_keeps_newlines() {
+        let text = "a Bearer tok123\nb password=pw1\nc sk-ant-xxxxxxxx";
+        let once = redact_secrets(text);
+        assert_eq!(once.lines().count(), 3);
+        assert_eq!(redact_secrets(&once), once);
+        assert!(!once.contains("tok123"));
+        assert!(!once.contains("pw1"));
+        assert!(!once.contains("xxxxxxxx"));
+    }
+
+    #[test]
+    fn failure_reason_prefers_result_text_then_errors_then_stderr() {
+        let with_result = json!({
+            "subtype": "error_max_turns",
+            "api_error_status": 429,
+            "result": "  too   many\n requests ",
+            "errors": ["ignored"]
+        });
+        assert_eq!(
+            failure_reason(Some(&with_result), "stderr line"),
+            "subtype=error_max_turns api_status=429: too many requests"
+        );
+        let with_errors = json!({
+            "subtype": "error_during_execution",
+            "result": "",
+            "errors": ["first problem", { "message": "second problem" }, 7, ""]
+        });
+        assert_eq!(
+            failure_reason(Some(&with_errors), "stderr line"),
+            "subtype=error_during_execution: first problem; second problem"
+        );
+        let bare = json!({ "is_error": true });
+        assert_eq!(
+            failure_reason(Some(&bare), "old\n\nnewest line  \n\n"),
+            "newest line"
+        );
+        assert_eq!(
+            failure_reason(Some(&bare), ""),
+            "result event carried no error text and stderr was empty"
+        );
+        assert_eq!(failure_reason(None, "  \n"), "no result event and empty stderr");
+        assert_eq!(failure_reason(None, "only\nstderr"), "stderr");
+        let null_status = json!({ "api_error_status": null, "result": "x" });
+        assert_eq!(failure_reason(Some(&null_status), ""), "x");
+    }
+
+    #[test]
+    fn failure_reason_is_single_line_bounded_and_redacted() {
+        let huge = json!({
+            "subtype": "error_during_execution",
+            "result": format!("{}\n{PLANTED}\n{}", "word ".repeat(200), "tail ".repeat(200))
+        });
+        let reason = failure_reason(Some(&huge), "");
+        assert!(reason.chars().count() <= FAILURE_REASON_MAX);
+        assert!(!reason.contains('\n'));
+        assert!(reason.ends_with("..."));
+        let secret_early = json!({ "result": format!("{PLANTED} then more") });
+        let reason = failure_reason(Some(&secret_early), "");
+        assert_eq!(reason, "[REDACTED] then more");
+        let multibyte = json!({ "result": "é".repeat(400) });
+        assert_eq!(failure_reason(Some(&multibyte), "").chars().count(), FAILURE_REASON_MAX);
+    }
+
+    #[test]
+    fn wrap_claude_args_enable_partial_messages_and_never_carry_the_prompt() {
+        let args = build_wrap_claude_args("sonnet", "low", "{}", None, &[]);
+        assert!(args.contains(&"--include-partial-messages".to_string()));
+        let prompt = "UNIQUE-PROMPT-SENTINEL do the secret thing";
+        let passthrough = vec!["--max-budget-usd".to_string(), "5".to_string()];
+        let args = build_wrap_claude_args("sonnet", "low", "{}", Some("sess"), &passthrough);
+        assert!(args.iter().all(|a| !a.contains("UNIQUE-PROMPT-SENTINEL")));
+        assert!(!args.iter().any(|a| a == prompt));
+        assert_eq!(args.iter().filter(|a| a.as_str() == "-p").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_hint_marks_third_identical_call_without_touching_is_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _ws) = build_ctx(dir.path(), SandboxPolicy::WorkspaceWrite);
+        let mut reqs = String::new();
+        for id in 1..=4u64 {
+            reqs.push_str(&call_line(id, "exec", "touch stale_marker; echo same_output"));
+        }
+        let lines = serve_input(ctx, reqs).await;
+        assert_eq!(response_ids(&lines), vec![1, 2, 3, 4]);
+        for line in &lines[..2] {
+            assert!(!output_text(line).contains("identical command and output"));
+        }
+        for line in &lines[2..] {
+            assert!(output_text(line).ends_with(STALE_HINT));
+            assert!(output_text(line).contains("same_output"));
+        }
+        for line in &lines {
+            assert_eq!(line["result"]["isError"], false);
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_hint_ignores_exit_header_timing_differences() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _ws) = build_ctx(dir.path(), SandboxPolicy::WorkspaceWrite);
+        let mut reqs = String::new();
+        for id in 1..=3u64 {
+            reqs.push_str(&call_line(id, "exec", "touch quiet_marker"));
+        }
+        let lines = serve_input(ctx, reqs).await;
+        assert!(output_text(&lines[0]).starts_with("[exit=0, "));
+        assert!(!output_text(&lines[1]).contains("identical command and output"));
+        assert!(output_text(&lines[2]).ends_with(STALE_HINT));
+    }
+
+    #[tokio::test]
+    async fn stale_hint_never_fires_when_output_keeps_changing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _ws) = build_ctx(dir.path(), SandboxPolicy::WorkspaceWrite);
+        let mut reqs = String::new();
+        for id in 1..=5u64 {
+            reqs.push_str(&call_line(id, "exec", "echo tick >> counter.log; wc -l < counter.log"));
+        }
+        let lines = serve_input(ctx, reqs).await;
+        assert_eq!(lines.len(), 5);
+        for line in &lines {
+            assert!(!output_text(line).contains("identical command and output"));
+            assert_eq!(line["result"]["isError"], false);
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_hint_is_scoped_per_server_and_resets_on_different_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _ws) = build_ctx(dir.path(), SandboxPolicy::WorkspaceWrite);
+        let mut reqs = String::new();
+        reqs.push_str(&call_line(1, "exec", "touch a; echo same"));
+        reqs.push_str(&call_line(2, "exec", "touch a; echo same"));
+        reqs.push_str(&call_line(3, "exec", "touch b; echo other"));
+        reqs.push_str(&call_line(4, "exec", "touch a; echo same"));
+        reqs.push_str(&call_line(5, "exec", "touch a; echo same"));
+        let lines = serve_input(ctx, reqs).await;
+        for line in &lines {
+            assert!(!output_text(line).contains("identical command and output"));
+        }
     }
 }

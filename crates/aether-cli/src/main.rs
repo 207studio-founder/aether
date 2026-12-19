@@ -29,7 +29,7 @@ use aether_wire::{WireClient, WireTimeouts};
 use base64::Engine as _;
 use clap::{Parser, Subcommand, ValueEnum};
 use config::AppPaths;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -137,7 +137,8 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     Run {
-        prompt: String,
+        #[arg(help = "Task prompt; omit or pass `-` to read it from stdin")]
+        prompt: Option<String>,
         #[arg(long, default_value = "openai")]
         provider: String,
         #[arg(long)]
@@ -236,7 +237,10 @@ enum Commands {
         sh_timeout: limits::LimitU64,
     },
     WrapClaude {
-        prompt: String,
+        #[arg(
+            help = "Task prompt; omit or pass `-` to read it from stdin (an argv prompt is visible in process lists)"
+        )]
+        prompt: Option<String>,
         #[arg(long, default_value = "sonnet")]
         model: String,
         #[arg(long, default_value = "medium")]
@@ -257,7 +261,7 @@ enum Commands {
         sh_timeout: u64,
         #[arg(
             long,
-            help = "Append every raw stream-json line from claude to this JSONL file"
+            help = "Append raw stream-json lines from claude to this JSONL file (high-volume content_block_delta partial-message lines are skipped)"
         )]
         events: Option<PathBuf>,
         #[arg(
@@ -374,6 +378,42 @@ pub(crate) fn default_cli_supervisor() -> SupervisorLauncher {
     {
         SupervisorLauncher::resolve_for_cli_binary()
     }
+}
+
+const POSITIONAL_PROMPT_WARNING: &str = "[aether wrap-claude] warning: a positional prompt is visible to other users in process lists; pipe it via stdin instead (echo \"...\" | aether wrap-claude)";
+
+fn is_positional_prompt(arg: &Option<String>) -> bool {
+    arg.as_deref().is_some_and(|p| p != "-")
+}
+
+fn resolve_prompt(
+    arg: Option<String>,
+    mut reader: impl Read,
+    is_tty: bool,
+) -> Result<String, String> {
+    if let Some(prompt) = arg.filter(|p| p != "-") {
+        return Ok(prompt);
+    }
+    if is_tty {
+        return Err(
+            "no prompt given: pass it as an argument or pipe it via stdin (stdin is a terminal)"
+                .to_string(),
+        );
+    }
+    let mut text = String::new();
+    reader
+        .read_to_string(&mut text)
+        .map_err(|e| format!("read prompt from stdin: {e}"))?;
+    if text.trim().is_empty() {
+        return Err("prompt from stdin is empty".to_string());
+    }
+    Ok(text)
+}
+
+fn resolve_stdin_prompt(arg: Option<String>) -> Result<String, String> {
+    let stdin = std::io::stdin();
+    let is_tty = stdin.is_terminal();
+    resolve_prompt(arg, stdin.lock(), is_tty)
 }
 
 fn run_apply_patch_cli_from_env() -> i32 {
@@ -541,6 +581,10 @@ async fn real_main() -> Result<(), String> {
         } => {
             let sandbox_name = sandbox.cli_name();
             let sandbox_policy_name = sandbox_policy.cli_name();
+            if is_positional_prompt(&prompt) {
+                eprintln!("{POSITIONAL_PROMPT_WARNING}");
+            }
+            let prompt = resolve_stdin_prompt(prompt)?;
             return mcp::run_wrap_claude(mcp::WrapClaudeOptions {
                 prompt: &prompt,
                 model: &model,
@@ -870,6 +914,7 @@ async fn real_main() -> Result<(), String> {
                 }
                 None => None,
             };
+            let prompt = resolve_stdin_prompt(prompt)?;
             let attachments = load_media_attachments(&attach, &provider)?;
             let effective_prompt = if attachments.notes.is_empty() {
                 prompt.clone()
@@ -3199,7 +3244,7 @@ mod tests {
                 json,
                 ..
             } => {
-                assert_eq!(prompt, "do the thing");
+                assert_eq!(prompt.as_deref(), Some("do the thing"));
                 assert_eq!(sh_timeout, 120);
                 assert_eq!(events, Some(PathBuf::from("/tmp/aether-events.jsonl")));
                 assert_eq!(resume.as_deref(), Some("abc-123"));
@@ -3216,6 +3261,112 @@ mod tests {
             _ => panic!("expected WrapClaude"),
         }
         assert!(Cli::try_parse_from(["aether", "wrap-claude", "hello", "--sh-timeout", "-5"]).is_err());
+    }
+
+    fn wrap_prompt_of(argv: &[&str]) -> (Option<String>, Vec<String>) {
+        let mut full = vec!["aether", "wrap-claude"];
+        full.extend_from_slice(argv);
+        match Cli::try_parse_from(full).unwrap().cmd {
+            Commands::WrapClaude {
+                prompt,
+                claude_args,
+                ..
+            } => (prompt, claude_args),
+            _ => panic!("expected WrapClaude"),
+        }
+    }
+
+    fn run_prompt_of(argv: &[&str]) -> Option<String> {
+        let mut full = vec!["aether", "run"];
+        full.extend_from_slice(argv);
+        match Cli::try_parse_from(full).unwrap().cmd {
+            Commands::Run { prompt, .. } => prompt,
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn wrap_claude_prompt_is_optional_dash_or_positional() {
+        assert_eq!(wrap_prompt_of(&[]), (None, vec![]));
+        assert_eq!(wrap_prompt_of(&["-"]).0.as_deref(), Some("-"));
+        assert_eq!(wrap_prompt_of(&["do it"]).0.as_deref(), Some("do it"));
+        let (prompt, passthrough) = wrap_prompt_of(&["--json", "--", "--max-budget-usd", "5"]);
+        assert_eq!(prompt, None);
+        assert_eq!(passthrough, vec!["--max-budget-usd".to_string(), "5".to_string()]);
+        let (prompt, passthrough) = wrap_prompt_of(&["-", "--events", "/tmp/e.jsonl", "--", "--verbose"]);
+        assert_eq!(prompt.as_deref(), Some("-"));
+        assert_eq!(passthrough, vec!["--verbose".to_string()]);
+    }
+
+    #[test]
+    fn run_prompt_is_optional_dash_or_positional() {
+        assert_eq!(run_prompt_of(&[]), None);
+        assert_eq!(run_prompt_of(&["-"]).as_deref(), Some("-"));
+        assert_eq!(run_prompt_of(&["fix the bug"]).as_deref(), Some("fix the bug"));
+        assert_eq!(
+            run_prompt_of(&["--provider", "openai", "-"]).as_deref(),
+            Some("-")
+        );
+        assert_eq!(run_prompt_of(&["--provider", "openai"]), None);
+    }
+
+    #[test]
+    fn positional_prompt_is_flagged_but_stdin_forms_are_not() {
+        assert!(is_positional_prompt(&Some("hello".to_string())));
+        assert!(is_positional_prompt(&Some(String::new())));
+        assert!(!is_positional_prompt(&Some("-".to_string())));
+        assert!(!is_positional_prompt(&None));
+        assert!(POSITIONAL_PROMPT_WARNING.contains("process lists"));
+        assert!(POSITIONAL_PROMPT_WARNING.contains("stdin"));
+        assert!(!POSITIONAL_PROMPT_WARNING.contains('\n'));
+    }
+
+    #[test]
+    fn resolve_prompt_reads_stdin_for_none_and_dash() {
+        for arg in [None, Some("-".to_string())] {
+            let got = resolve_prompt(arg, std::io::Cursor::new("line one\nline two\n"), false);
+            assert_eq!(got.unwrap(), "line one\nline two\n");
+        }
+    }
+
+    #[test]
+    fn resolve_prompt_keeps_positional_without_touching_stdin() {
+        struct Exploding;
+        impl Read for Exploding {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                panic!("stdin must not be read for a positional prompt");
+            }
+        }
+        assert_eq!(
+            resolve_prompt(Some("inline".to_string()), Exploding, true).unwrap(),
+            "inline"
+        );
+    }
+
+    #[test]
+    fn resolve_prompt_rejects_empty_and_tty_and_invalid_stdin() {
+        let empty = resolve_prompt(None, std::io::Cursor::new(""), false).unwrap_err();
+        assert_eq!(empty, "prompt from stdin is empty");
+        let blank = resolve_prompt(Some("-".to_string()), std::io::Cursor::new(" \n\t\n"), false);
+        assert_eq!(blank.unwrap_err(), "prompt from stdin is empty");
+        let tty = resolve_prompt(None, std::io::Cursor::new("ignored"), true).unwrap_err();
+        assert!(tty.contains("stdin is a terminal"));
+        let tty_dash = resolve_prompt(Some("-".to_string()), std::io::Cursor::new("x"), true);
+        assert!(tty_dash.is_err());
+        let invalid = resolve_prompt(None, std::io::Cursor::new(vec![0xff, 0xfe, 0xfd]), false)
+            .unwrap_err();
+        assert!(invalid.starts_with("read prompt from stdin: "));
+    }
+
+    #[test]
+    fn wrap_claude_events_help_documents_delta_filtering() {
+        use clap::CommandFactory;
+        let cmd = Cli::command();
+        let wrap = cmd.find_subcommand("wrap-claude").unwrap();
+        let events = wrap.get_arguments().find(|a| a.get_id() == "events").unwrap();
+        let help = events.get_help().unwrap().to_string();
+        assert!(help.contains("content_block_delta"));
+        assert!(help.contains("skipped"));
     }
 
     #[test]
