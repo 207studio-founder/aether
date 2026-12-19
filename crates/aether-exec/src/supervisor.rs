@@ -210,6 +210,8 @@ pub enum SupervisorEvent {
     Reaped {
         exit_code: i32,
         pgid_signaled: bool,
+        #[serde(default)]
+        lingering: u32,
     },
     Cancelled {
         direct_child_reaped: bool,
@@ -839,6 +841,94 @@ fn decode_wait_status(raw_status: libc::c_int) -> i32 {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn count_group_stragglers(pgid: i32, leader_pid: i32) -> u32 {
+    const MAX_PIDS: usize = 4096;
+    let mut pids = vec![0 as libc::pid_t; MAX_PIDS];
+    let filled = unsafe {
+        libc::proc_listpgrppids(
+            pgid,
+            pids.as_mut_ptr().cast(),
+            (MAX_PIDS * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+        )
+    };
+    if filled <= 0 {
+        return 0;
+    }
+    let listed = (filled as usize).min(MAX_PIDS);
+    let info_size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    pids[..listed]
+        .iter()
+        .filter(|&&pid| pid > 0 && pid != leader_pid)
+        .filter(|&&pid| {
+            let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            let got = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    (&mut info as *mut libc::proc_bsdinfo).cast(),
+                    info_size,
+                )
+            };
+            got == info_size && info.pbi_status != libc::SZOMB
+        })
+        .count() as u32
+}
+
+#[cfg(target_os = "linux")]
+fn count_group_stragglers(pgid: i32, leader_pid: i32) -> u32 {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return 0;
+    };
+    let mut count = 0u32;
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        if pid == leader_pid {
+            continue;
+        }
+        let Ok(stat) = std::fs::read(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(close) = stat.iter().rposition(|&b| b == b')') else {
+            continue;
+        };
+        let Ok(tail) = std::str::from_utf8(&stat[close + 1..]) else {
+            continue;
+        };
+        let mut fields = tail.split_ascii_whitespace();
+        let state = fields.next();
+        let pgrp = fields.nth(1).and_then(|f| f.parse::<i32>().ok());
+        if state.is_some_and(|s| s != "Z") && pgrp == Some(pgid) {
+            count += 1;
+        }
+    }
+    count
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn count_group_stragglers(_pgid: i32, _leader_pid: i32) -> u32 {
+    0
+}
+
+#[cfg(unix)]
+fn note_stragglers_once(
+    lingering: &mut u32,
+    child_exited: bool,
+    pgid_signaled: bool,
+    child_pid: libc::pid_t,
+) {
+    if child_exited && !pgid_signaled {
+        *lingering = count_group_stragglers(child_pid, child_pid);
+    }
+}
+
 #[cfg(unix)]
 fn signal_group_once(
     pgid_signaled: &mut bool,
@@ -1078,6 +1168,7 @@ pub fn run_supervisor_main() -> i32 {
         let mut pre_exit_code: Option<i32> = None;
         let mut child_exited = false;
         let mut drain_deadline: Option<Instant> = None;
+        let mut lingering: u32 = 0;
 
         loop {
             let (lines, closed) = match read_ctrl_available(&mut framer) {
@@ -1110,6 +1201,7 @@ pub fn run_supervisor_main() -> i32 {
                         return 0;
                     }
                     Ok(ControlCmd::KillGroup) => {
+                        note_stragglers_once(&mut lingering, child_exited, pgid_signaled, child_pid);
                         if let Err(reason) =
                             signal_group_once(&mut pgid_signaled, &mut reaped, &mut pre_exit_code, child_pid)
                         {
@@ -1124,6 +1216,7 @@ pub fn run_supervisor_main() -> i32 {
                         }
                     }
                     Ok(ControlCmd::CleanupAndReap) => {
+                        note_stragglers_once(&mut lingering, child_exited, pgid_signaled, child_pid);
                         let sig_res =
                             signal_group_once(&mut pgid_signaled, &mut reaped, &mut pre_exit_code, child_pid);
                         let reap_res =
@@ -1136,6 +1229,7 @@ pub fn run_supervisor_main() -> i32 {
                             Ok(exit_code) => emit_status_event(&SupervisorEvent::Reaped {
                                 exit_code,
                                 pgid_signaled,
+                                lingering,
                             }),
                             Err(reason) => {
                                 emit_status_event(&SupervisorEvent::Unconfirmed { reason })
@@ -1148,6 +1242,7 @@ pub fn run_supervisor_main() -> i32 {
                             Ok(exit_code) => emit_status_event(&SupervisorEvent::Reaped {
                                 exit_code,
                                 pgid_signaled,
+                                lingering,
                             }),
                             Err(reason) => {
                                 emit_status_event(&SupervisorEvent::Unconfirmed { reason })
@@ -1237,6 +1332,7 @@ pub fn run_supervisor_main() -> i32 {
                     }
                 }
             } else if drain_deadline.is_some_and(|d| Instant::now() >= d) {
+                note_stragglers_once(&mut lingering, child_exited, pgid_signaled, child_pid);
                 let sig_res =
                     signal_group_once(&mut pgid_signaled, &mut reaped, &mut pre_exit_code, child_pid);
                 let reap_res =
@@ -1249,6 +1345,7 @@ pub fn run_supervisor_main() -> i32 {
                     Ok(exit_code) => emit_status_event(&SupervisorEvent::Reaped {
                         exit_code,
                         pgid_signaled,
+                        lingering,
                     }),
                     Err(reason) => emit_status_event(&SupervisorEvent::Unconfirmed { reason }),
                 }
@@ -1262,5 +1359,78 @@ pub fn run_supervisor_main() -> i32 {
             };
             let _ = unsafe { libc::poll(&mut pfd, 1, 10) };
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod straggler_tests {
+    use super::count_group_stragglers;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command};
+    use std::time::{Duration, Instant};
+
+    fn spawn_group_leader(script: &str) -> Child {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        cmd.spawn().unwrap()
+    }
+
+    fn wait_for_count(pid: i32, want: u32) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let got = count_group_stragglers(pid, pid);
+            if got == want || Instant::now() >= deadline {
+                return got;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn counts_running_group_members_but_not_leader() {
+        let mut leader = spawn_group_leader("sleep 30 & sleep 30 & wait");
+        let pid = leader.id() as i32;
+        let counted = wait_for_count(pid, 2);
+        unsafe {
+            libc::killpg(pid, libc::SIGKILL);
+        }
+        let _ = leader.wait();
+        assert_eq!(counted, 2, "two running members, leader excluded");
+        assert_eq!(wait_for_count(pid, 0), 0, "group must be empty after kill and reap");
+    }
+
+    #[test]
+    fn exited_leader_alone_and_unreaped_zombies_are_not_counted() {
+        let mut quick = spawn_group_leader("exit 0");
+        let quick_pid = quick.id() as i32;
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(count_group_stragglers(quick_pid, quick_pid), 0);
+        let _ = quick.wait();
+
+        let mut zombie_parent = spawn_group_leader("sh -c 'exit 0' & exec sleep 30");
+        let zp = zombie_parent.id() as i32;
+        std::thread::sleep(Duration::from_millis(500));
+        let counted = count_group_stragglers(zp, zp);
+        unsafe {
+            libc::killpg(zp, libc::SIGKILL);
+        }
+        let _ = zombie_parent.wait();
+        assert_eq!(counted, 0, "unreaped zombie child must not count as a running straggler");
+    }
+
+    #[test]
+    fn unknown_or_empty_group_counts_zero() {
+        assert_eq!(count_group_stragglers(i32::MAX - 7, i32::MAX - 7), 0);
     }
 }

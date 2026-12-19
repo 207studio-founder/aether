@@ -2020,4 +2020,148 @@ sys.exit(0)
         assert!(escaped.is_error);
         assert!(escaped.output.contains("escapes workspace"));
     }
+
+    #[test]
+    fn reaped_event_decodes_legacy_json_without_lingering_as_zero() {
+        let legacy: SupervisorEvent =
+            serde_json::from_str(r#"{"kind":"reaped","exit_code":7,"pgid_signaled":true}"#).unwrap();
+        assert_eq!(
+            legacy,
+            SupervisorEvent::Reaped {
+                exit_code: 7,
+                pgid_signaled: true,
+                lingering: 0,
+            }
+        );
+        let modern = SupervisorEvent::Reaped {
+            exit_code: 0,
+            pgid_signaled: true,
+            lingering: 3,
+        };
+        let wire = serde_json::to_string(&modern).unwrap();
+        assert!(wire.contains("\"lingering\":3"), "{wire}");
+        assert_eq!(serde_json::from_str::<SupervisorEvent>(&wire).unwrap(), modern);
+    }
+
+    #[test]
+    fn readonly_profile_without_scratch_is_byte_identical() {
+        let ws = std::path::Path::new("/nonexistent-aether-ws/project");
+        let strict = "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write* (literal \"/dev/null\"))\n";
+        assert_eq!(build_macos_sbpl(ws, SandboxPolicy::ReadOnly).unwrap(), strict);
+        assert_eq!(
+            sandbox::build_macos_sbpl_scoped(ws, SandboxPolicy::ReadOnly, None, None).unwrap(),
+            strict
+        );
+        let vault = std::path::Path::new("/nonexistent-aether-vault");
+        assert_eq!(
+            build_macos_sbpl_with_vault(ws, SandboxPolicy::ReadOnly, Some(vault)).unwrap(),
+            sandbox::build_macos_sbpl_scoped(ws, SandboxPolicy::ReadOnly, Some(vault), None).unwrap()
+        );
+    }
+
+    #[test]
+    fn workspace_write_and_full_access_profiles_ignore_scratch() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let vault = dir.path().join("vault");
+        let scratch = dir.path().join("scratch");
+        for d in [&ws, &vault, &scratch] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for policy in [SandboxPolicy::WorkspaceWrite, SandboxPolicy::FullAccess] {
+            let with_scratch =
+                sandbox::build_macos_sbpl_scoped(&ws, policy, Some(&vault), Some(&scratch)).unwrap();
+            let without = build_macos_sbpl_with_vault(&ws, policy, Some(&vault)).unwrap();
+            assert_eq!(with_scratch, without, "{policy:?}");
+            assert!(!with_scratch.contains(scratch.to_str().unwrap()), "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn readonly_profile_allows_only_dev_null_and_isolated_scratch() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let vault = dir.path().join("vault");
+        let scratch = dir.path().join("scratch");
+        for d in [&ws, &vault, &scratch] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let canon = scratch.canonicalize().unwrap();
+        let sbpl =
+            sandbox::build_macos_sbpl_scoped(&ws, SandboxPolicy::ReadOnly, Some(&vault), Some(&canon))
+                .unwrap();
+        let allow = format!(
+            "(deny file-write*)\n(allow file-write* (literal \"/dev/null\") (subpath \"{}\"))\n",
+            canon.display()
+        );
+        assert!(sbpl.ends_with(&allow), "{sbpl}");
+        assert_eq!(sbpl.matches("(allow file-write*").count(), 1, "{sbpl}");
+        assert!(sbpl.contains("(deny file-read* (subpath"), "{sbpl}");
+        assert!(!sbpl.contains("no-sandbox"));
+    }
+
+    #[test]
+    fn readonly_scratch_overlapping_workspace_vault_or_unsafe_fails_closed() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let vault = dir.path().join("vault");
+        let ws_inner = ws.join("inner");
+        let vault_inner = vault.join("inner");
+        let outside = dir.path().join("outside");
+        for d in [&ws_inner, &vault_inner, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let strict =
+            sandbox::build_macos_sbpl_scoped(&ws, SandboxPolicy::ReadOnly, Some(&vault), None).unwrap();
+        let build = |scratch: &std::path::Path| {
+            sandbox::build_macos_sbpl_scoped(&ws, SandboxPolicy::ReadOnly, Some(&vault), Some(scratch))
+                .unwrap()
+        };
+        assert_eq!(build(&ws), strict);
+        assert_eq!(build(&ws_inner), strict);
+        assert_eq!(build(dir.path()), strict);
+        assert_eq!(build(&vault), strict);
+        assert_eq!(build(&vault_inner), strict);
+        assert_eq!(build(std::path::Path::new("relative/scratch")), strict);
+        assert_eq!(build(&dir.path().join("bad\"quote")), strict);
+        assert_eq!(build(&dir.path().join("bad(paren")), strict);
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link-into-ws");
+            std::os::unix::fs::symlink(&ws_inner, &link).unwrap();
+            assert_eq!(build(&link), strict);
+            assert!(sandbox::readonly_scratch_is_isolated(
+                &ws,
+                Some(&vault),
+                &outside.canonicalize().unwrap()
+            ));
+        }
+        assert_ne!(build(&outside), strict);
+    }
+
+    #[test]
+    fn only_full_access_profile_exempts_bin_ps_from_sandbox() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let vault = dir.path().join("vault");
+        let scratch = dir.path().join("scratch");
+        for d in [&ws, &vault, &scratch] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let rule = "(allow process-exec (with no-sandbox) (literal \"/bin/ps\"))\n";
+        let full = build_macos_sbpl_with_vault(&ws, SandboxPolicy::FullAccess, Some(&vault)).unwrap();
+        assert!(full.ends_with(rule), "{full}");
+        assert_eq!(full.matches("no-sandbox").count(), 1);
+        let vault_deny = full.find("(deny file-read* (subpath").unwrap();
+        assert!(vault_deny < full.find(rule).unwrap(), "{full}");
+        assert!(full.contains("(deny file-write* (subpath"), "{full}");
+
+        for policy in [SandboxPolicy::ReadOnly, SandboxPolicy::WorkspaceWrite] {
+            let plain = build_macos_sbpl_with_vault(&ws, policy, Some(&vault)).unwrap();
+            assert!(!plain.contains("no-sandbox"), "{policy:?}: {plain}");
+            let scoped =
+                sandbox::build_macos_sbpl_scoped(&ws, policy, Some(&vault), Some(&scratch)).unwrap();
+            assert!(!scoped.contains("no-sandbox"), "{policy:?}: {scoped}");
+        }
+    }
 }

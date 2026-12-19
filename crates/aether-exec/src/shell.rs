@@ -1,6 +1,9 @@
 use crate::compact::compact_shell_output;
 use crate::policy::{PolicyError, PolicyGate, SandboxPolicy};
-use crate::sandbox::{build_macos_sbpl_with_vault, macos_seatbelt_available, SandboxConfig, SandboxError};
+use crate::sandbox::{
+    build_macos_sbpl_scoped, macos_seatbelt_available, readonly_scratch_is_isolated, SandboxConfig,
+    SandboxError,
+};
 use crate::supervisor::{
     CancelScope, ControlCmd, SpawnSpec, SupervisedProcess, SupervisorEvent, SupervisorLauncher,
 };
@@ -20,6 +23,49 @@ const STDIO_EOF_VERIFY_WAIT: Duration = Duration::from_millis(400);
 const TIMEOUT_EXIT_CODE: i32 = 124;
 const ENV_PASSTHROUGH_VAR: &str = "AETHER_ENV_PASSTHROUGH";
 const SHIM_DIR_PREFIX: &str = "aether-red-bin-";
+#[cfg(unix)]
+const SESSION_TMP_PREFIX: &str = "aether-tmp-";
+#[cfg(unix)]
+const RO_MKTEMP_SHIM: &str = r#"#!/bin/sh
+real=/usr/bin/mktemp
+[ -n "$TMPDIR" ] || exec "$real" "$@"
+bare=1
+skip=0
+ended=0
+for a in "$@"; do
+  if [ "$skip" -eq 1 ]; then
+    skip=0
+    continue
+  fi
+  if [ "$ended" -eq 1 ]; then
+    bare=0
+    continue
+  fi
+  case "$a" in
+    --) ended=1 ;;
+    --tmpdir|--tmpdir=*) exec "$real" "$@" ;;
+    --*) ;;
+    -*)
+      opts=${a#-}
+      while :; do
+        case "$opts" in
+          [dqu]*) opts=${opts#?} ;;
+          *) break ;;
+        esac
+      done
+      case "$opts" in
+        p*) exec "$real" "$@" ;;
+        t) skip=1 ;;
+      esac
+      ;;
+    *) bare=0 ;;
+  esac
+done
+if [ "$bare" -eq 1 ]; then
+  exec "$real" -p "$TMPDIR" "$@"
+fi
+exec "$real" "$@"
+"#;
 
 type CaptureSink = Arc<Mutex<Vec<u8>>>;
 type CaptureResult = Result<(Vec<u8>, bool), String>;
@@ -50,6 +96,7 @@ pub struct ShellOutcome {
     pub output: String,
     pub elapsed_ms: u64,
     pub truncated_ram_cap: bool,
+    pub reaped_background: u32,
 }
 
 pub(crate) trait DrainStatus {
@@ -304,8 +351,21 @@ pub async fn run_shell_supervised_in_cwd(
     };
     gate.check_shell_with_seatbelt(cmd, use_seatbelt && cfg!(target_os = "macos"))?;
 
-    let (program, args) = if use_seatbelt && cfg!(target_os = "macos") {
-        let profile = build_macos_sbpl_with_vault(gate.workspace(), gate.policy(), vault_dir)?;
+    let seatbelt_on = use_seatbelt && cfg!(target_os = "macos");
+    let ro_scratch = (seatbelt_on && gate.policy() == SandboxPolicy::ReadOnly)
+        .then(ensure_session_tmp)
+        .flatten()
+        .filter(|dir| {
+            dir.to_str().is_some() && readonly_scratch_is_isolated(gate.workspace(), vault_dir, dir)
+        });
+
+    let (program, args) = if seatbelt_on {
+        let profile = build_macos_sbpl_scoped(
+            gate.workspace(),
+            gate.policy(),
+            vault_dir,
+            ro_scratch.as_deref(),
+        )?;
         (
             "/usr/bin/sandbox-exec".to_string(),
             vec![
@@ -356,18 +416,27 @@ pub async fn run_shell_supervised_in_cwd(
             }
         }
     }
-    if use_seatbelt && cfg!(target_os = "macos") {
+    if seatbelt_on {
         env.retain(|(k, _)| !matches!(k.as_str(), "TMPDIR" | "GOCACHE" | "GOPATH"));
-        env.push(("TMPDIR".into(), "/tmp".into()));
-        env.push(("GOCACHE".into(), "/tmp/aether-gocache".into()));
-        env.push(("GOPATH".into(), "/tmp/aether-gopath".into()));
+        if let Some(scratch) = &ro_scratch {
+            let dir = scratch.display();
+            env.retain(|(k, _)| k != "TMPPREFIX");
+            env.push(("TMPDIR".into(), dir.to_string()));
+            env.push(("TMPPREFIX".into(), format!("{dir}/zsh")));
+            env.push(("GOCACHE".into(), format!("{dir}/gocache")));
+            env.push(("GOPATH".into(), format!("{dir}/gopath")));
+        } else {
+            env.push(("TMPDIR".into(), "/tmp".into()));
+            env.push(("GOCACHE".into(), "/tmp/aether-gocache".into()));
+            env.push(("GOPATH".into(), "/tmp/aether-gopath".into()));
+        }
     }
     if let Some(shim_dir) = ensure_apply_patch_shim() {
-        let shim_str = shim_dir.display().to_string();
-        if let Some((_, path_val)) = env.iter_mut().find(|(k, _)| k == "PATH") {
-            *path_val = format!("{shim_str}:{path_val}");
-        } else {
-            env.push(("PATH".into(), shim_str));
+        prepend_path_entry(&mut env, &shim_dir);
+    }
+    if ro_scratch.is_some() {
+        if let Some(ro_dir) = ensure_ro_shim_dir() {
+            prepend_path_entry(&mut env, &ro_dir);
         }
     }
     let effective_cwd = cwd_override.unwrap_or_else(|| gate.workspace());
@@ -447,14 +516,14 @@ pub async fn run_shell_supervised_in_cwd(
                     Err(false) => None,
                 };
                 let mut pipes_closed_cleanly = !io_failed;
-                let mut pre_reaped: Option<(i32, bool)> = None;
+                let mut pre_reaped: Option<(i32, bool, u32)> = None;
                 if out_done.is_none() || err_done.is_none() {
                     if let Err(send_err) = sup.send_cmd(&ControlCmd::KillGroup).await {
                         match await_reaped(&mut sup).await {
-                            Ok((code, true)) => {
-                                pre_reaped = Some((code, true));
+                            Ok((code, true, lingering)) => {
+                                pre_reaped = Some((code, true, lingering));
                             }
-                            Ok((_, false)) => {
+                            Ok((_, false, _)) => {
                                 out_task.abort();
                                 err_task.abort();
                                 sup.wait_helper_exit(HELPER_EXIT_WAIT).await;
@@ -518,7 +587,7 @@ pub async fn run_shell_supervised_in_cwd(
                 }
 
                 if is_cancelled(&cancel_rx) {
-                    if let Some((_, signaled)) = pre_reaped {
+                    if let Some((_, signaled, _)) = pre_reaped {
                         sup.wait_helper_exit(HELPER_EXIT_WAIT).await;
                         if signaled && pipes_closed_cleanly {
                             return Err(ShellError::Cancelled(
@@ -532,21 +601,21 @@ pub async fn run_shell_supervised_in_cwd(
                     }
                     return Err(finish_cancel_wait(&mut sup, &mut out_task, &mut err_task).await);
                 }
-                let exit_code = if let Some((code, signaled)) = pre_reaped {
+                let (exit_code, reaped_background) = if let Some((code, signaled, lingering)) = pre_reaped {
                     sup.wait_helper_exit(HELPER_EXIT_WAIT).await;
                     if !signaled {
                         return Err(ShellError::CancelUnconfirmed(
                             "child reaped without pinned process-group cleanup signal".into(),
                         ));
                     }
-                    code
+                    (code, lingering)
                 } else {
                     let send_res = sup.send_cmd(&ControlCmd::CleanupAndReap).await;
                     let reaped_res = await_reaped(&mut sup).await;
                     sup.wait_helper_exit(HELPER_EXIT_WAIT).await;
                     match reaped_res {
-                        Ok((code, true)) => code,
-                        Ok((_, false)) => {
+                        Ok((code, true, lingering)) => (code, lingering),
+                        Ok((_, false, _)) => {
                             return Err(ShellError::CancelUnconfirmed(
                                 "child reaped without pinned process-group cleanup signal".into(),
                             ));
@@ -581,6 +650,7 @@ pub async fn run_shell_supervised_in_cwd(
                     err_bytes,
                     err_capped,
                     exit_code,
+                    reaped_background,
                     blobs,
                     started,
                 ));
@@ -588,6 +658,7 @@ pub async fn run_shell_supervised_in_cwd(
             WaitStep::Event(Ok(Some(SupervisorEvent::Reaped {
                 exit_code,
                 pgid_signaled,
+                lingering,
             }))) => {
                 let (out_res, err_res) = tokio::join!(
                     out_task.join_with_timeout(STDIO_EOF_VERIFY_WAIT),
@@ -633,6 +704,7 @@ pub async fn run_shell_supervised_in_cwd(
                     err_bytes,
                     err_capped,
                     exit_code,
+                    lingering,
                     blobs,
                     started,
                 ));
@@ -704,7 +776,7 @@ pub async fn run_shell_supervised_in_cwd(
     }
 }
 
-async fn await_reaped(sup: &mut SupervisedProcess) -> Result<(i32, bool), String> {
+async fn await_reaped(sup: &mut SupervisedProcess) -> Result<(i32, bool, u32), String> {
     let deadline = tokio::time::Instant::now() + CANCEL_EVENT_WAIT;
     loop {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -715,7 +787,8 @@ async fn await_reaped(sup: &mut SupervisedProcess) -> Result<(i32, bool), String
             Ok(Ok(Some(SupervisorEvent::Reaped {
                 exit_code,
                 pgid_signaled,
-            }))) => return Ok((exit_code, pgid_signaled)),
+                lingering,
+            }))) => return Ok((exit_code, pgid_signaled, lingering)),
             Ok(Ok(Some(SupervisorEvent::ChildExited | SupervisorEvent::Spawned))) => continue,
             Ok(Ok(Some(SupervisorEvent::Unconfirmed { reason }))) => return Err(reason),
             Ok(Ok(Some(other))) => return Err(format!("unexpected supervisor event: {other:?}")),
@@ -734,13 +807,14 @@ fn format_shell_outcome(
     err_bytes: Vec<u8>,
     err_capped: bool,
     exit_code: i32,
+    reaped_background: u32,
     blobs: &BlobStore,
     started: Instant,
 ) -> ShellOutcome {
     let combined = combine_streams(out_bytes, err_bytes);
     let compacted = compact_shell_output(cmd, &combined, exit_code, blobs);
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    let body = if exit_code == 0 {
+    let mut body = if exit_code == 0 {
         if compacted.is_empty() {
             format!("[exit=0, {elapsed_ms}ms]")
         } else {
@@ -749,11 +823,20 @@ fn format_shell_outcome(
     } else {
         format!("[exit={exit_code}, {elapsed_ms}ms]\n{compacted}")
     };
+    if reaped_background > 0 {
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str(&format!(
+            "[reaped: killed {reaped_background} background process(es) still running at command exit; exec is foreground-only]"
+        ));
+    }
     ShellOutcome {
         exit_code,
         output: body,
         elapsed_ms,
         truncated_ram_cap: out_capped || err_capped,
+        reaped_background,
     }
 }
 
@@ -1032,6 +1115,168 @@ fn shim_dir_for_exe(base: &Path, exe: &Path) -> Option<PathBuf> {
     Some(dir)
 }
 
+fn prepend_path_entry(env: &mut Vec<(String, String)>, dir: &Path) {
+    let entry = dir.display().to_string();
+    if let Some((_, path_val)) = env.iter_mut().find(|(k, _)| k == "PATH") {
+        *path_val = format!("{entry}:{path_val}");
+    } else {
+        env.push(("PATH".into(), entry));
+    }
+}
+
+#[cfg(unix)]
+fn session_tmp_pid_is_dead(pid: libc::pid_t) -> bool {
+    pid > 0
+        && unsafe { libc::kill(pid, 0) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(unix)]
+fn parse_session_tmp_pid(name: &str) -> Option<libc::pid_t> {
+    let rest = name.strip_prefix(SESSION_TMP_PREFIX)?;
+    let (pid, token) = rest.split_once('-')?;
+    if token.len() != 8 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    pid.parse::<libc::pid_t>().ok().filter(|p| *p > 0)
+}
+
+#[cfg(unix)]
+fn sweep_stale_session_tmps(base: &Path, own_pid: libc::pid_t) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    let euid = unsafe { libc::geteuid() };
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(parse_session_tmp_pid) else {
+            continue;
+        };
+        if pid == own_pid || !session_tmp_pid_is_dead(pid) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_dir() && meta.uid() == euid {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn create_session_tmp(base: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let pid = std::process::id();
+    sweep_stale_session_tmps(base, pid as libc::pid_t);
+    let euid = unsafe { libc::geteuid() };
+    for _ in 0..4 {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let dir = base.join(format!("{SESSION_TMP_PREFIX}{pid}-{}", &token[..8]));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                let vetted = std::fs::symlink_metadata(&dir)
+                    .ok()
+                    .filter(|m| m.file_type().is_dir() && m.uid() == euid)
+                    .and_then(|_| {
+                        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()
+                    })
+                    .and_then(|()| dir.canonicalize().ok());
+                if vetted.is_none() {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+                return vetted;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+static SESSION_TMP_CLEANUP: OnceLock<PathBuf> = OnceLock::new();
+
+#[cfg(unix)]
+extern "C" fn remove_session_tmp_at_exit() {
+    if let Some(dir) = SESSION_TMP_CLEANUP.get() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(unix)]
+fn ensure_session_tmp() -> Option<PathBuf> {
+    static SESSION_TMP: OnceLock<Option<PathBuf>> = OnceLock::new();
+    SESSION_TMP
+        .get_or_init(|| {
+            let dir = create_session_tmp(&std::env::temp_dir())?;
+            if SESSION_TMP_CLEANUP.set(dir.clone()).is_ok() {
+                let _ = unsafe { libc::atexit(remove_session_tmp_at_exit) };
+            }
+            Some(dir)
+        })
+        .clone()
+}
+
+#[cfg(not(unix))]
+fn ensure_session_tmp() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(unix)]
+fn write_ro_mktemp_shim(shim_dir: &Path) -> Option<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    let dir = shim_dir.join("ro");
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
+    }
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    if !meta.file_type().is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+        return None;
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+    let target = dir.join("mktemp");
+    let current = std::fs::symlink_metadata(&target).ok();
+    let up_to_date = current
+        .as_ref()
+        .is_some_and(|m| m.file_type().is_file() && m.permissions().mode() & 0o777 == 0o755)
+        && std::fs::read(&target).is_ok_and(|bytes| bytes == RO_MKTEMP_SHIM.as_bytes());
+    if up_to_date {
+        return Some(dir);
+    }
+    let staging = dir.join(format!(".mktemp-{}", uuid::Uuid::new_v4()));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(&staging)
+        .and_then(|mut f| f.write_all(RO_MKTEMP_SHIM.as_bytes()).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)))
+        .and_then(|()| std::fs::rename(&staging, &target));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&staging);
+        return None;
+    }
+    Some(dir)
+}
+
+#[cfg(unix)]
+fn ensure_ro_shim_dir() -> Option<PathBuf> {
+    static RO_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    RO_DIR
+        .get_or_init(|| write_ro_mktemp_shim(&ensure_apply_patch_shim()?))
+        .clone()
+}
+
+#[cfg(not(unix))]
+fn ensure_ro_shim_dir() -> Option<PathBuf> {
+    None
+}
+
 fn ensure_apply_patch_shim() -> Option<PathBuf> {
     static SHIM_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     SHIM_DIR
@@ -1208,5 +1453,183 @@ mod tests {
             );
             assert!(!out.output.contains("hidden-leak"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_tmp_is_private_owned_canonical_and_sweeps_only_dead_siblings() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        std::fs::write(outside.path().join("keep.txt"), "keep").unwrap();
+
+        let dead_pid = 2_000_000_000u32;
+        let stale = base.path().join(format!("aether-tmp-{dead_pid}-deadbeef"));
+        std::fs::create_dir_all(stale.join("nested")).unwrap();
+        std::fs::write(stale.join("nested/f"), "x").unwrap();
+        let live_parent = base
+            .path()
+            .join(format!("aether-tmp-{}-cafef00d", unsafe { libc::getppid() }));
+        std::fs::create_dir_all(&live_parent).unwrap();
+        let malformed = base.path().join("aether-tmp-notapid-deadbeef");
+        std::fs::create_dir_all(&malformed).unwrap();
+        let short_token = base.path().join(format!("aether-tmp-{dead_pid}-beef"));
+        std::fs::create_dir_all(&short_token).unwrap();
+        let unrelated = base.path().join("other-dir");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        let symlinked = base.path().join(format!("aether-tmp-{dead_pid}-0badc0de"));
+        std::os::unix::fs::symlink(outside.path(), &symlinked).unwrap();
+
+        let dir = create_session_tmp(base.path()).unwrap();
+        assert!(dir.is_absolute());
+        assert_eq!(dir, dir.canonicalize().unwrap());
+        assert_eq!(dir.parent().unwrap(), base.path().canonicalize().unwrap());
+        let name = dir.file_name().unwrap().to_str().unwrap().to_string();
+        let rest = name.strip_prefix("aether-tmp-").unwrap();
+        let (pid, token) = rest.split_once('-').unwrap();
+        assert_eq!(pid, std::process::id().to_string());
+        assert_eq!(token.len(), 8);
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+        let meta = std::fs::metadata(&dir).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+
+        assert!(!stale.exists(), "dead-pid sibling must be swept");
+        assert!(live_parent.exists(), "live-pid sibling must survive");
+        assert!(malformed.exists());
+        assert!(short_token.exists());
+        assert!(unrelated.exists());
+        assert!(symlinked.symlink_metadata().is_ok(), "symlink named like a stale dir is not followed");
+        assert!(outside.path().join("keep.txt").exists());
+
+        let second = create_session_tmp(base.path()).unwrap();
+        assert_ne!(second, dir);
+        assert!(dir.exists() && second.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_tmp_refuses_missing_base_and_live_singleton_is_stable() {
+        let base = tempdir().unwrap();
+        assert!(create_session_tmp(&base.path().join("absent/deeper")).is_none());
+        let first = ensure_session_tmp();
+        let second = ensure_session_tmp();
+        assert_eq!(first, second);
+        let dir = first.expect("session tmp must be creatable in the system temp dir");
+        assert!(dir.is_dir());
+        assert!(SESSION_TMP_CLEANUP.get().is_some_and(|p| *p == dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_tmp_pid_parser_requires_exact_shape() {
+        assert_eq!(parse_session_tmp_pid("aether-tmp-123-deadbeef"), Some(123));
+        assert_eq!(parse_session_tmp_pid("aether-tmp-0-deadbeef"), None);
+        assert_eq!(parse_session_tmp_pid("aether-tmp--5-deadbeef"), None);
+        assert_eq!(parse_session_tmp_pid("aether-tmp-12-deadbee"), None);
+        assert_eq!(parse_session_tmp_pid("aether-tmp-12-deadbeeg"), None);
+        assert_eq!(parse_session_tmp_pid("aether-tmp-12-deadbeef9"), None);
+        assert_eq!(parse_session_tmp_pid("aether-red-bin-12-deadbeef"), None);
+        assert_eq!(parse_session_tmp_pid("aether-tmp-x-deadbeef"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ro_mktemp_shim_is_executable_idempotent_and_self_healing() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempdir().unwrap();
+        let ro = write_ro_mktemp_shim(base.path()).unwrap();
+        assert_eq!(ro, base.path().join("ro"));
+        assert_eq!(
+            std::fs::metadata(&ro).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let shim = ro.join("mktemp");
+        let meta = std::fs::symlink_metadata(&shim).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::read_to_string(&shim).unwrap(), RO_MKTEMP_SHIM);
+
+        assert_eq!(write_ro_mktemp_shim(base.path()).unwrap(), ro);
+        let entries = || std::fs::read_dir(&ro).unwrap().count();
+        assert_eq!(entries(), 1);
+
+        std::fs::write(&shim, "#!/bin/sh\necho tampered\n").unwrap();
+        assert_eq!(write_ro_mktemp_shim(base.path()).unwrap(), ro);
+        assert_eq!(std::fs::read_to_string(&shim).unwrap(), RO_MKTEMP_SHIM);
+        assert_eq!(entries(), 1);
+    }
+
+    #[cfg(unix)]
+    fn run_ro_shim(shim: &Path, tmpdir: &str, cwd: &Path, args: &[&str]) -> (bool, String) {
+        let out = std::process::Command::new("/bin/sh")
+            .arg(shim)
+            .args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("TMPDIR", tmpdir)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ro_mktemp_shim_redirects_bare_calls_and_delegates_explicit_ones() {
+        let base = tempdir().unwrap();
+        let scratch = tempdir().unwrap();
+        let other = tempdir().unwrap();
+        let cwd = tempdir().unwrap();
+        let ro = write_ro_mktemp_shim(base.path()).unwrap();
+        let shim = ro.join("mktemp");
+        let scratch_str = scratch.path().to_str().unwrap();
+        let in_scratch = |p: &str| Path::new(p).starts_with(scratch.path());
+
+        for args in [&[][..], &["-d"], &["-u"], &["-q"], &["-d", "-q"], &["-dq"]] {
+            let (ok, path) = run_ro_shim(&shim, scratch_str, cwd.path(), args);
+            assert!(ok, "{args:?}");
+            assert!(in_scratch(&path), "{args:?} -> {path}");
+        }
+        let (_, dir_path) = run_ro_shim(&shim, scratch_str, cwd.path(), &["-d"]);
+        assert!(Path::new(&dir_path).is_dir());
+
+        let explicit = format!("{}/explicit.XXXXXX", other.path().display());
+        let (ok, path) = run_ro_shim(&shim, scratch_str, cwd.path(), &[&explicit]);
+        assert!(ok);
+        assert!(Path::new(&path).starts_with(other.path()), "{path}");
+
+        let (ok, path) = run_ro_shim(&shim, scratch_str, cwd.path(), &["rel.XXXXXX"]);
+        assert!(ok);
+        assert!(!in_scratch(&path), "relative template must stay verbatim: {path}");
+        assert!(cwd.path().read_dir().unwrap().count() == 1);
+
+        let (ok, path) = run_ro_shim(&shim, scratch_str, cwd.path(), &["--", "dashed.XXXXXX"]);
+        assert!(ok);
+        assert!(!in_scratch(&path), "{path}");
+
+        let other_str = other.path().to_str().unwrap();
+        for args in [
+            vec!["-p", other_str],
+            vec!["-d", "-p", other_str],
+            vec!["-dp", other_str],
+            vec!["--tmpdir"],
+        ] {
+            let (ok, path) = run_ro_shim(&shim, scratch_str, cwd.path(), &args);
+            assert!(ok, "{args:?}");
+            let expect = if args == ["--tmpdir"] { scratch.path() } else { other.path() };
+            assert!(Path::new(&path).starts_with(expect), "{args:?} -> {path}");
+        }
+        let tmpdir_eq = format!("--tmpdir={other_str}");
+        let (ok, path) = run_ro_shim(&shim, scratch_str, cwd.path(), &[&tmpdir_eq]);
+        assert!(ok);
+        assert!(Path::new(&path).starts_with(other.path()), "{path}");
+
+        let (ok, path) = run_ro_shim(&shim, "", cwd.path(), &["-u"]);
+        assert!(ok);
+        assert!(!in_scratch(&path), "{path}");
     }
 }

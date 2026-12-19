@@ -1,6 +1,6 @@
 use crate::policy::SandboxPolicy;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
 use thiserror::Error;
@@ -37,6 +37,45 @@ pub fn build_macos_sbpl_with_vault(
     policy: SandboxPolicy,
     vault_dir: Option<&Path>,
 ) -> Result<String, SandboxError> {
+    build_macos_sbpl_scoped(workspace, policy, vault_dir, None)
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn canonical_or_self(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub(crate) fn readonly_scratch_is_isolated(
+    workspace: &Path,
+    vault_dir: Option<&Path>,
+    scratch: &Path,
+) -> bool {
+    if !scratch.is_absolute() || sanitize_sbpl_path(scratch).is_err() {
+        return false;
+    }
+    let scratch_canon = canonical_or_self(scratch);
+    if sanitize_sbpl_path(&scratch_canon).is_err() {
+        return false;
+    }
+    let mut protected: Vec<PathBuf> = vec![workspace.to_path_buf(), canonical_or_self(workspace)];
+    if let Some(vault) = vault_dir {
+        protected.push(vault.to_path_buf());
+        protected.push(canonical_or_self(vault));
+    }
+    protected.iter().all(|guarded| {
+        !paths_overlap(scratch, guarded) && !paths_overlap(&scratch_canon, guarded)
+    })
+}
+
+pub(crate) fn build_macos_sbpl_scoped(
+    workspace: &Path,
+    policy: SandboxPolicy,
+    vault_dir: Option<&Path>,
+    scratch: Option<&Path>,
+) -> Result<String, SandboxError> {
     let ws = sanitize_sbpl_path(workspace)?;
     let ws_canon_path = workspace
         .canonicalize()
@@ -59,9 +98,21 @@ pub fn build_macos_sbpl_with_vault(
     }
 
     match policy {
-        SandboxPolicy::FullAccess => Ok(profile),
+        SandboxPolicy::FullAccess => {
+            profile.push_str("(allow process-exec (with no-sandbox) (literal \"/bin/ps\"))\n");
+            Ok(profile)
+        }
         SandboxPolicy::ReadOnly => {
-            profile.push_str("(deny file-write*)\n(allow file-write* (literal \"/dev/null\"))\n");
+            let mut allow = String::from("(literal \"/dev/null\")");
+            if let Some(dir) = scratch.filter(|s| readonly_scratch_is_isolated(workspace, vault_dir, s)) {
+                let raw = sanitize_sbpl_path(dir)?;
+                let canon = sanitize_sbpl_path(&canonical_or_self(dir))?;
+                allow.push_str(&format!(" (subpath \"{raw}\")"));
+                if canon != raw {
+                    allow.push_str(&format!(" (subpath \"{canon}\")"));
+                }
+            }
+            profile.push_str(&format!("(deny file-write*)\n(allow file-write* {allow})\n"));
             Ok(profile)
         }
         SandboxPolicy::WorkspaceWrite => {

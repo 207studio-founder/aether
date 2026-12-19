@@ -370,6 +370,7 @@ impl HookRunner {
                     HookStep::Event(Ok(Some(SupervisorEvent::Reaped {
                         exit_code,
                         pgid_signaled,
+                        ..
                     }))) => {
                         stdin_task.abort();
                         let (out_res, err_res) = tokio::join!(
@@ -493,6 +494,7 @@ async fn await_hook_reaped(sup: &mut SupervisedProcess) -> Result<(i32, bool), S
             Ok(Ok(Some(SupervisorEvent::Reaped {
                 exit_code,
                 pgid_signaled,
+                ..
             }))) => return Ok((exit_code, pgid_signaled)),
             Ok(Ok(Some(SupervisorEvent::ChildExited | SupervisorEvent::Spawned))) => continue,
             Ok(Ok(Some(SupervisorEvent::Unconfirmed { reason }))) => return Err(reason),
