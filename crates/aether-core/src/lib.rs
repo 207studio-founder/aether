@@ -38,6 +38,23 @@ mod tests {
     }
 
     #[test]
+    fn exec_tool_declares_host_and_foreground_only_within_budget() {
+        let tools = builtin_tools();
+        let desc = &tools[0].description;
+        let host = if cfg!(target_os = "macos") {
+            "macOS (BSD)"
+        } else if cfg!(target_os = "linux") {
+            "Linux (GNU)"
+        } else {
+            "Unix"
+        };
+        assert!(desc.contains("foreground-only"), "{desc}");
+        assert!(desc.contains(host), "{desc}");
+        let tools_json = serde_json::to_string(&tools).unwrap();
+        assert!(estimate_tokens(&tools_json) <= 81, "{}", estimate_tokens(&tools_json));
+    }
+
+    #[test]
     fn blob_store_dedups_spills_and_reads_slices() {
         let dir = tempdir().unwrap();
         let store = BlobStore::new(dir.path().join("blobs")).unwrap();

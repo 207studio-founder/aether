@@ -13,7 +13,7 @@
 </p>
 
 > **Aether (`aether`) is a tiny, hardened, Rust-native OAuth, BYOK & CLI-wrapper coding agent harness.**  
-> In direct `"Reply with exactly OK."` probes with personal MCPs and user settings stripped, **Codex CLI (`19,509` tok)** and **Claude Code (`18,986` tok)** burn ~19,000 input tokens on Turn-0 (`21,743`–`33,406` tok with default config). Aether compiles to a **4.8 MB static Rust binary**, boots in **2.10 ms**, uses a **538-token estimated Turn-0 footprint** (**`476` API-billed tokens** on OpenAI `"OK"`), and across **108 controlled runs on a 12-task Aider Polyglot subset** matches **36/36** Codex parity (`34/36` initial + `2` untouched Sol Rust re-grades) using **11.23x fewer input tokens**, **6.89x lower RAM**, and **1.62x faster** wall time—while `aether wrap-claude` cuts Claude Code input tokens by **5.34x** (**2.08x** lower normalized API-equivalent cost estimate).
+> In direct `"Reply with exactly OK."` probes with personal MCPs and user settings stripped, **Codex CLI (`19,509` tok)** and **Claude Code (`18,986` tok)** burn ~19,000 input tokens on Turn-0 (`21,743`–`33,406` tok with default config). Aether compiles to a **4.8 MB static Rust binary**, boots in **2.10 ms**, uses a **538-token estimated Turn-0 footprint** (`v0.1.0` 3-tool build; current 1-tool `exec` build: `225` est.) (**`476` API-billed tokens** on OpenAI `"OK"`), and across **108 controlled runs on a 12-task Aider Polyglot subset** matches **36/36** Codex parity (`34/36` initial + `2` untouched Sol Rust re-grades) using **11.23x fewer input tokens**, **6.89x lower RAM**, and **1.62x faster** wall time—while `aether wrap-claude` cuts Claude Code input tokens by **5.34x** (**2.08x** lower normalized API-equivalent cost estimate).
 
 **[Interactive Benchmark Explorer + Launch Film ->](https://207studio-founder.github.io/aether/)** · **[Raw Benchmark Records (`bench/results/`) ->](./bench/results/README.md)** · **[Full Methodology ->](./docs/BENCHMARKS.md)** · **[Architecture ->](./ARCHITECTURE.md)** · **[Security Model ->](./SECURITY.md)**
 
@@ -37,7 +37,7 @@ Measured directly with the exact same prompt across stripped (benchmark-parity) 
 | :--- | :--- | ---: | ---: |
 | **Codex CLI (`0.177.4`)** | `gpt-6.1-terra` | **19,509 tok** | 21,743 tok |
 | **Claude Code (`2.1.346`)** | `sonnet` | **18,986 tok** | 33,406 tok |
-| **Aether (`0.1.0`, OpenAI OAuth)** | `gpt-6.1-terra` | **476 tok** (`538` est.) | **476 tok** |
+| **Aether (`0.1.0`, OpenAI OAuth)** | `gpt-6.1-terra` | **476 tok** (`538` est., `v0.1.0`) | **476 tok** |
 | **Aether (`0.1.0`, Anthropic BYOK)** | `claude-sonnet-5-5` | **1,271 tok** (`86` + `1,185` cache write) | **1,271 tok** |
 
 ---
@@ -128,7 +128,7 @@ aether mcp-tools --workspace /path/to/repo
 | --- | --- |
 | Stripped release binary (`target/release/aether`) | **4.8 MB** (`thin LTO`, `codegen-units = 1`) |
 | Cold startup / idle RSS (`getrusage`) | **2.10 ms p50** · **3.41 MB RSS** |
-| Turn-0 fixed overhead (prompt + 3 tools) | **538 tokens** (`227` + `311`, 0 added by multimodal support) |
+| Turn-0 fixed overhead (prompt + tools) | **538 tokens** (`v0.1.0` 3 tools: `227` + `311`); current 1-tool `exec` build: **225 est.** (`145` + `80`), 0 added by multimodal support |
 | Skydive-style video `--attach` (`mpdecimate` delta grid) | **Whole MP4 -> 1 adaptive delta-grid JPEG** (`~585` tokens on 2-state test, raw `video/mp4` on Google) |
 | `Read(66%) + Cargo + Diff` compaction | **48,367 B -> 7,495 B (-84.5%)**, `error_preserved = true` |
 | Sticky KV cache read rate (10K replay on `gpt-6.1-terra`) | **98.8%** (`10,368 / 10,494`) + rolling Anthropic `ephemeral` breakpoints |

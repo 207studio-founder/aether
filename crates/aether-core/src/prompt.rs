@@ -11,11 +11,20 @@ Rules:
 - Batch independent read-only `exec` calls in parallel when helpful.
 - Verify deliverables, required outputs, and tests before finishing.";
 
+const HOST: &str = if cfg!(target_os = "macos") {
+    "macOS (BSD)"
+} else if cfg!(target_os = "linux") {
+    "Linux (GNU)"
+} else {
+    "Unix"
+};
+
 pub fn builtin_tools() -> Vec<ToolSpec> {
     vec![ToolSpec {
         name: "exec".to_string(),
-        description: "Execute shell command or pipeline in workspace (`apply_patch` is on PATH)."
-            .to_string(),
+        description: format!(
+            "Execute {HOST} shell command or pipeline in workspace (`apply_patch` is on PATH); foreground-only, `&` jobs die on return."
+        ),
         parameters: json!({
             "type": "object",
             "properties": {

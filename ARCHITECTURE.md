@@ -16,7 +16,7 @@
 
 ```text
 crates/
-├── aether-core/   # Minimal prompt (227 tok) + 3 tools (311 tok), BlobStore (integrity verified),
+├── aether-core/   # Minimal prompt (145 tok) + 1 `exec` tool (80 tok), BlobStore (integrity verified),
 │                  # SessionTree DAG (validated IDs, persisted epoch), ContextAssembler, Meter,
 │                  # TaskState, ToolReceiptLedger, DeterministicGate
 ├── aether-auth/   # RFC 7636 PKCE + Loopback (timeout, CSRF, OpenRouter JSON), RFC 8628 Device Flow,
@@ -42,6 +42,14 @@ crates/
 
 `crates/aether-exec/src/driver.rs` unifies `DirectHttp`, `JsonRpc`, `StreamJson`, `Acp`, and `Pty` transports with declarative TOML manifests and three injection modes (`Native` with `0` extra bytes / `τ = 1.000`, `Assisted` with ~13 tokens, and `Managed`).
 
+## 4a. `exec` Runtime Contract
+
+- **Foreground-only**: the `exec` tool description declares the host (`macOS (BSD)` / `Linux (GNU)` / `Unix`, chosen by `cfg!(target_os)`) and that `&` jobs die on return; background jobs are reaped on return and the result says so.
+- **Scratch isolation**: commands receive a private `0700` scratch dir exposed through `TMPDIR`, `TMPPREFIX`, and a `mktemp` shim, so read-only policies still support temp files.
+- **Feedback**: commands running past 30 s emit live progress, repeated identical calls get an advisory `StaleRepeat` hint, and failures carry a redacted one-line stderr reason.
+- **Sandbox**: `/bin/ps` is allowed by Seatbelt only under `FullAccess`.
+- **Prompt input**: prompts may arrive on stdin to stay off `argv`.
+
 ## 5. Measured Benchmark Results (Post-Audit Hardened Release Build)
 
 All measurements below were observed directly after the dual Astra + Claude security audit fixes (`cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release --target-dir target`, and `./target/release/aether bench`):
@@ -53,7 +61,7 @@ All measurements below were observed directly after the dual Astra + Claude secu
 | Release Binary Size (`target/release/aether`) | **4.6 MB** (`lto = "thin"`, `strip = "symbols"`) |
 | Cold Startup Latency (20x `aether --version`) | **min = 1.90 ms**, **p50 = 2.10 ms**, **p95 = 2.69 ms** |
 | Live Process Max RSS (`getrusage`) | **3.41 MB** (idle CLI processes: **0**) |
-| Turn-0 Fixed Token Overhead | **538 tokens** (system prompt: 227, 3 tools: 311) |
+| Turn-0 Fixed Token Overhead | **538 tokens** (`v0.1.0` 3-tool build: system prompt 227, tools 311); current 1-tool `exec` build: **225 est.** (`145` + `80`, `aether bench`) |
 | Native Wrapper Tax (`InjectionMode::Native`) | **0 extra bytes** (`τ = 1.000`) |
 | `Read(66%)+Cargo+Diff` Compaction | **48,367 B -> 7,495 B (84.5% byte cut)**, **12,093 -> 1,875 tokens (84.5% cut)**, `error_preserved = true` |
 | 20-Turn Branch + Spill Session | **473,160 -> 14,911 tokens (31.7x lower)**, **72.6% avg prefix stability** |

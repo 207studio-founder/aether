@@ -19,6 +19,10 @@ AETHER **never** embeds proprietary first-party CLI `client_id`s, **never** extr
 - **OS Sandbox**: macOS Seatbelt SBPL generation (`--sandbox strict` fails closed if Seatbelt is unavailable on host; `--sandbox auto` uses Seatbelt when supported; `--sandbox none` disables OS sandboxing explicitly). Workspace paths containing quotes, backslashes, parentheses, semicolons, or control characters are rejected before SBPL generation.
 - **Child environment sanitization**: `sh` clears inherited parent environment variables (preventing `*_API_KEY` leakage) and forwards only a safe allowlist (`PATH`, `HOME`, `TERM`, `LANG`, `LC_ALL`, `TMPDIR`, `USER`, `CARGO_*`, `RUSTUP_*`).
 - **Process group lifecycle**: `sh` spawns in a dedicated `setpgid` process group and reaps the group on timeout or lingering background pipe holders.
+- **Isolated scratch dir**: commands get a private `0700` scratch directory exposed as `TMPDIR` and `TMPPREFIX`; the `mktemp` shim resolves inside it, so read-only policies do not need a shared writable temp location.
+- **`/bin/ps` exception**: the Seatbelt profile permits `/bin/ps` only under `FullAccess`; other policies are unchanged.
+- **Stderr redaction**: failure reasons are reduced to one line of stderr with secrets redacted.
+- **Stdin prompt hygiene**: prompts supplied on stdin stay out of `argv` and therefore out of process listings.
 - **Untrusted workspace hooks**: `.aether/hooks.toml` is **disabled by default** and ignored unless `--trust-hooks` is explicitly passed.
 
 ## Network, Streaming & RPC Hardening
