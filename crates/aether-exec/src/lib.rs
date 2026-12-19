@@ -3,6 +3,8 @@ pub mod compact;
 pub mod driver;
 pub mod executor;
 pub mod hooks;
+#[cfg(windows)]
+mod job;
 pub mod patch;
 pub mod policy;
 pub mod sandbox;
@@ -24,6 +26,8 @@ pub use executor::{
     ApprovalDecision, ApprovalFn, ApprovalFuture, BatchOutcome, ExecContext, ToolExecutor,
 };
 pub use hooks::{HookError, HookRunner, HooksConfig};
+#[cfg(windows)]
+pub use job::{wrap_child_in_kill_on_close_job, WindowsJobGuard};
 pub use patch::{apply_patch, line_hash2, read_hashlines, PatchError, PatchOp, PatchOutcome};
 pub use policy::{is_mutating_shell_cmd, PolicyError, PolicyGate, SandboxPolicy};
 pub use sandbox::{
@@ -31,9 +35,9 @@ pub use sandbox::{
     SandboxConfig, SandboxError,
 };
 pub use shell::{
-    run_shell, run_shell_cancellable, run_shell_supervised, run_shell_supervised_in_cwd,
-    run_shell_supervised_options, run_shell_with_options, run_shell_with_vault, ShellError,
-    ShellOutcome,
+    probe_host_shell, run_shell, run_shell_cancellable, run_shell_supervised, run_shell_supervised_in_cwd,
+    run_shell_supervised_options, run_shell_with_options, run_shell_with_vault, HostShellProbe,
+    ShellError, ShellOutcome,
 };
 pub use snapshot::WorkspaceSnapshotter;
 pub use supervisor::{
@@ -203,16 +207,12 @@ mod tests {
     }
 
     #[test]
-    fn policy_gate_and_sbpl_enforce_boundaries() {
+    fn policy_gate_enforces_boundaries() {
         let dir = tempdir().unwrap();
         let ro = PolicyGate::new(dir.path(), SandboxPolicy::ReadOnly);
         assert!(matches!(ro.resolve_path("a.txt", true), Err(PolicyError::ReadOnlyViolation(_))));
         assert!(matches!(ro.resolve_path("../../etc/passwd", false), Err(PolicyError::PathEscape(_))));
         assert!(matches!(ro.check_shell("rm -rf /"), Err(PolicyError::BlockedCommand(_))));
-
-        let sbpl = build_macos_sbpl(dir.path(), SandboxPolicy::WorkspaceWrite).unwrap();
-        assert!(sbpl.contains("(deny file-write*)"));
-        assert!(sbpl.contains("(allow file-write*"));
         assert!(matches!(
             ro.resolve_path(".aether/hooks.toml", true),
             Err(PolicyError::ReadOnlyViolation(_))
@@ -226,6 +226,15 @@ mod tests {
             ww.resolve_path(".git/hooks/pre-commit", true),
             Err(PolicyError::ProtectedPath(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sbpl_workspace_write_profile_enforces_boundaries() {
+        let dir = tempdir().unwrap();
+        let sbpl = build_macos_sbpl(dir.path(), SandboxPolicy::WorkspaceWrite).unwrap();
+        assert!(sbpl.contains("(deny file-write*)"));
+        assert!(sbpl.contains("(allow file-write*"));
         assert!(build_macos_sbpl(std::path::Path::new("/tmp/bad\"path"), SandboxPolicy::WorkspaceWrite).is_err());
         assert!(build_macos_sbpl(std::path::Path::new("/tmp/bad\\path"), SandboxPolicy::WorkspaceWrite).is_err());
     }
@@ -240,7 +249,7 @@ mod tests {
         assert!(matches!(err, Err(ShellError::TimedOut(1))));
 
         let ok = run_shell(
-            "python3 -c 'print(\"line_payload_\" * 1500)'",
+            "i=0; while [ $i -lt 1500 ]; do printf line_payload_; i=$((i+1)); done; echo",
             &gate,
             5,
             SandboxConfig::None,
@@ -388,8 +397,9 @@ zero_idle_reap = true
         assert!(rt.block_on(trusted.run_pre(&json!({}))).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn sbpl_with_vault_and_readonly_policy_enforce_strict_boundaries() {
+    fn sbpl_with_vault_enforces_strict_boundaries() {
         let dir = tempdir().unwrap();
         let vault_dir = dir.path().join("vault");
         let sbpl =
@@ -398,7 +408,11 @@ zero_idle_reap = true
         assert!(sbpl.contains("(deny file-read*"));
         assert!(sbpl.contains("(deny file-write*"));
         assert!(sbpl.contains(".git/config"));
+    }
 
+    #[test]
+    fn readonly_policy_blocks_redirects_and_interpreters() {
+        let dir = tempdir().unwrap();
         let ro = PolicyGate::new(dir.path(), SandboxPolicy::ReadOnly);
         assert!(matches!(
             ro.check_shell("printf x >out.txt"),
@@ -2059,6 +2073,7 @@ sys.exit(0)
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn workspace_write_and_full_access_profiles_ignore_scratch() {
         let dir = tempdir().unwrap();
@@ -2077,6 +2092,7 @@ sys.exit(0)
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn readonly_profile_allows_only_dev_null_and_isolated_scratch() {
         let dir = tempdir().unwrap();
@@ -2105,6 +2121,7 @@ sys.exit(0)
         assert!(!sbpl.contains("no-sandbox"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn readonly_scratch_overlapping_workspace_vault_or_unsafe_fails_closed() {
         let dir = tempdir().unwrap();
@@ -2130,17 +2147,14 @@ sys.exit(0)
         assert_eq!(build(std::path::Path::new("relative/scratch")), strict);
         assert_eq!(build(&dir.path().join("bad\"quote")), strict);
         assert_eq!(build(&dir.path().join("bad(paren")), strict);
-        #[cfg(unix)]
-        {
-            let link = dir.path().join("link-into-ws");
-            std::os::unix::fs::symlink(&ws_inner, &link).unwrap();
-            assert_eq!(build(&link), strict);
-            assert!(sandbox::readonly_scratch_is_isolated(
-                &ws,
-                Some(&vault),
-                &outside.canonicalize().unwrap()
-            ));
-        }
+        let link = dir.path().join("link-into-ws");
+        std::os::unix::fs::symlink(&ws_inner, &link).unwrap();
+        assert_eq!(build(&link), strict);
+        assert!(sandbox::readonly_scratch_is_isolated(
+            &ws,
+            Some(&vault),
+            &outside.canonicalize().unwrap()
+        ));
         assert_ne!(build(&outside.canonicalize().unwrap()), strict);
     }
 
@@ -2186,6 +2200,7 @@ sys.exit(0)
         assert!(pinned.find("(allow file-write*").unwrap() < pinned.find("(deny file-write* (literal").unwrap());
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_full_access_profile_exempts_bin_ps_from_sandbox() {
         let dir = tempdir().unwrap();

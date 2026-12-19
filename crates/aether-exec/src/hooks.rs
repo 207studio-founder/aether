@@ -1,4 +1,7 @@
-use crate::shell::{is_cancelled, read_capped, verify_stdio_eof_and_abort, wait_cancelled, AbortOnDrop};
+use crate::shell::{
+    is_cancelled, native_path_string, read_capped, shell_invocation, verify_stdio_eof_and_abort,
+    wait_cancelled, AbortOnDrop,
+};
 use crate::supervisor::{
     CancelScope, ControlCmd, SpawnSpec, SupervisedProcess, SupervisorEvent, SupervisorLauncher,
 };
@@ -143,22 +146,22 @@ impl HookRunner {
             return Ok(());
         }
         let json_bytes = serde_json::to_vec(payload).unwrap_or_default();
-        let cwd = workspace
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| {
-                std::env::current_dir()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|_| ".".into())
-            });
+        let cwd = workspace.map(native_path_string).unwrap_or_else(|| {
+            std::env::current_dir()
+                .map(|p| native_path_string(&p))
+                .unwrap_or_else(|_| ".".into())
+        });
         let env: Vec<(String, String)> = std::env::vars().collect();
 
         for cmd in cmds {
             if is_cancelled(&cancel_rx) {
                 return Err(HookError::Cancelled(CancelScope::NoSubprocess));
             }
+            let invocation = shell_invocation(cmd, None)
+                .map_err(|e| HookError::Blocked(format!("hook shell unavailable: {e}")))?;
             let spec = SpawnSpec {
-                program: "/bin/sh".into(),
-                args: vec!["-c".into(), cmd.clone()],
+                program: invocation.program,
+                args: invocation.args,
                 cwd: cwd.clone(),
                 env: env.clone(),
                 timeout_ms: HOOK_TIMEOUT_SECS * 1000,
@@ -313,9 +316,7 @@ impl HookRunner {
                             if let Some((_, signaled)) = pre_reaped {
                                 sup.wait_helper_exit(HOOK_HELPER_WAIT).await;
                                 if signaled && pipes_closed_cleanly {
-                                    return Err(HookError::Cancelled(
-                                        CancelScope::DirectChildAndPinnedPgid,
-                                    ));
+                                    return Err(HookError::Cancelled(CancelScope::after_reap()));
                                 }
                                 return Err(HookError::CancelUnconfirmed(
                                     "hook child reaped during cancellation with incomplete process-group cleanup".into(),
@@ -400,9 +401,7 @@ impl HookRunner {
                             ));
                         };
                         if is_cancelled(&cancel_rx) {
-                            return Err(HookError::Cancelled(
-                                CancelScope::DirectChildAndPinnedPgid,
-                            ));
+                            return Err(HookError::Cancelled(CancelScope::after_reap()));
                         }
                         break (exit_code, err_bytes);
                     }
@@ -556,7 +555,7 @@ async fn finish_hook_cancel(
                 let eof_ok = verify_stdio_eof_and_abort(out_task, err_task).await;
                 sup.wait_helper_exit(HOOK_HELPER_WAIT).await;
                 if eof_ok {
-                    return HookError::Cancelled(CancelScope::DirectChildAndPinnedPgid);
+                    return HookError::Cancelled(CancelScope::after_reap());
                 }
                 return HookError::CancelUnconfirmed(
                     "hook stdio pipe remained open after child reap; escaped descendant suspected"

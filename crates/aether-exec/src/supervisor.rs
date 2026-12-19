@@ -1,11 +1,15 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::time::Instant;
+use std::time::Duration;
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 
 pub const SUPERVISOR_SUBCOMMAND: &str = "__supervise-exec";
+#[cfg(unix)]
 const MAX_SUPERVISOR_IPC_LINE: usize = 1024 * 1024;
 #[cfg(unix)]
 const CTRL_FD: libc::c_int = 3;
@@ -34,6 +38,14 @@ impl CancelScope {
 
     pub fn full_tree_verified(self) -> bool {
         matches!(self, Self::NoSubprocess | Self::ProcessTree)
+    }
+
+    pub(crate) fn after_reap() -> Self {
+        if cfg!(windows) {
+            Self::ProcessTree
+        } else {
+            Self::DirectChildAndPinnedPgid
+        }
     }
 }
 
@@ -267,13 +279,18 @@ impl LineFramer {
 }
 
 pub struct SupervisedProcess {
+    #[cfg(unix)]
     helper: Child,
     #[cfg(unix)]
     ctrl_w: Option<tokio::fs::File>,
     #[cfg(unix)]
     status_r: Option<tokio::fs::File>,
+    #[cfg(unix)]
     framer: LineFramer,
+    #[cfg(unix)]
     queued_lines: VecDeque<String>,
+    #[cfg(windows)]
+    win: WinState,
     cancel_sent: bool,
     stdin: Option<ChildStdin>,
     stdout: Option<ChildStdout>,
@@ -286,10 +303,9 @@ impl SupervisedProcess {
         spec: SpawnSpec,
         pipe_stdin: bool,
     ) -> Result<Self, String> {
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            let _ = (launcher, spec, pipe_stdin);
-            Err("supervisor isolation requires unix host".into())
+            Self::spawn_in_job_object(launcher, spec, pipe_stdin).await
         }
         #[cfg(unix)]
         {
@@ -385,6 +401,73 @@ impl SupervisedProcess {
         }
     }
 
+    #[cfg(windows)]
+    async fn spawn_in_job_object(
+        launcher: &SupervisorLauncher,
+        spec: SpawnSpec,
+        pipe_stdin: bool,
+    ) -> Result<Self, String> {
+        if matches!(launcher, SupervisorLauncher::Unavailable) {
+            return Err("supervisor helper binary is unavailable".into());
+        }
+        let SpawnSpec {
+            program,
+            args,
+            cwd,
+            env,
+            timeout_ms,
+            cancel_grace_ms,
+            drain_grace_ms,
+        } = spec;
+        let mut cmd = tokio::process::Command::new(&program);
+        match crate::shell::windows_raw_args(&program, &args) {
+            Some(raw) => {
+                for fragment in raw {
+                    cmd.raw_arg(fragment);
+                }
+            }
+            None => {
+                cmd.args(&args);
+            }
+        }
+        cmd.current_dir(&cwd)
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .stdin(if pipe_stdin {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
+            })
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(false);
+        let (mut child, job) = crate::job::wrap_child_in_kill_on_close_job(&mut cmd)
+            .map_err(|e| format!("spawn supervised child: {e}"))?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let deadline = (timeout_ms > 0)
+            .then(|| tokio::time::Instant::now() + Duration::from_millis(timeout_ms));
+        Ok(Self {
+            win: WinState {
+                job,
+                child,
+                deadline,
+                cancel_grace: Duration::from_millis(cancel_grace_ms.max(100)),
+                drain_grace: Duration::from_millis(drain_grace_ms.max(50)),
+                phase: WinPhase::Running,
+                exit_code: None,
+                signaled: false,
+                lingering: 0,
+                events: VecDeque::new(),
+            },
+            cancel_sent: false,
+            stdin,
+            stdout,
+            stderr,
+        })
+    }
+
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
         self.stdin.take()
     }
@@ -402,13 +485,16 @@ impl SupervisedProcess {
         {
             self.ctrl_w = None;
         }
+        #[cfg(windows)]
+        {
+            self.win.terminate_now();
+        }
     }
 
     pub async fn send_cmd(&mut self, cmd: &ControlCmd) -> Result<(), String> {
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            let _ = cmd;
-            Err("supervisor unsupported on non-unix host".into())
+            self.win.apply_cmd(cmd).await
         }
         #[cfg(unix)]
         {
@@ -432,9 +518,9 @@ impl SupervisedProcess {
     }
 
     pub async fn next_event(&mut self) -> Result<Option<SupervisorEvent>, String> {
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            Ok(None)
+            self.win.next_event().await
         }
         #[cfg(unix)]
         {
@@ -465,11 +551,21 @@ impl SupervisedProcess {
         }
     }
 
+    #[cfg(unix)]
     pub async fn wait_helper_exit(&mut self, grace: Duration) {
         self.close_ctrl();
         if tokio::time::timeout(grace, self.helper.wait()).await.is_err() {
             let _ = self.helper.start_kill();
             let _ = tokio::time::timeout(Duration::from_millis(250), self.helper.wait()).await;
+        }
+    }
+
+    #[cfg(windows)]
+    pub async fn wait_helper_exit(&mut self, grace: Duration) {
+        self.close_ctrl();
+        if tokio::time::timeout(grace, self.win.child.wait()).await.is_err() {
+            let _ = self.win.child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(250), self.win.child.wait()).await;
         }
     }
 }
@@ -1063,11 +1159,11 @@ fn terminate_child(
 }
 
 pub fn run_supervisor_main() -> i32 {
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = serde_json::to_string(&SupervisorEvent::Unconfirmed {
-            reason: "supervisor helper unsupported on non-unix host".into(),
-        });
+        eprintln!(
+            "aether-supervisor: not used on Windows; process supervision runs in-process through a Job Object"
+        );
         1
     }
     #[cfg(unix)]
@@ -1358,6 +1454,255 @@ pub fn run_supervisor_main() -> i32 {
                 revents: 0,
             };
             let _ = unsafe { libc::poll(&mut pfd, 1, 10) };
+        }
+    }
+}
+
+#[cfg(windows)]
+const JOB_TERMINATE_EXIT_CODE: u32 = 1;
+#[cfg(windows)]
+const LINGERING_STABILIZE_MAX: Duration = Duration::from_millis(100);
+#[cfg(windows)]
+const LINGERING_STABILIZE_STEP: Duration = Duration::from_millis(10);
+#[cfg(windows)]
+const JOB_POLL_STEP: Duration = Duration::from_millis(5);
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum WinPhase {
+    Running,
+    Exited { drain_deadline: tokio::time::Instant },
+    Finished,
+}
+
+#[cfg(windows)]
+enum WinStep {
+    Exited(std::io::Result<std::process::ExitStatus>),
+    TimedOut,
+}
+
+#[cfg(windows)]
+struct WinState {
+    job: crate::job::WindowsJobGuard,
+    child: Child,
+    deadline: Option<tokio::time::Instant>,
+    cancel_grace: Duration,
+    drain_grace: Duration,
+    phase: WinPhase,
+    exit_code: Option<i32>,
+    signaled: bool,
+    lingering: u32,
+    events: VecDeque<SupervisorEvent>,
+}
+
+#[cfg(windows)]
+impl WinState {
+    fn terminate_now(&mut self) {
+        if !self.signaled && self.job.terminate(JOB_TERMINATE_EXIT_CODE).is_ok() {
+            self.signaled = true;
+        }
+    }
+
+    fn signal_job_once(&mut self) -> Result<(), String> {
+        if self.signaled {
+            return Ok(());
+        }
+        if let Err(e) = self.job.terminate(JOB_TERMINATE_EXIT_CODE) {
+            let active = self
+                .job
+                .active_processes()
+                .map_err(|q| format!("TerminateJobObject failed: {e}; job query failed: {q}"))?;
+            if active != 0 {
+                return Err(format!("TerminateJobObject failed: {e}"));
+            }
+        }
+        self.signaled = true;
+        Ok(())
+    }
+
+    async fn stable_active_count(&self) -> u32 {
+        let Ok(mut last) = self.job.active_processes() else {
+            return 0;
+        };
+        if last == 0 {
+            return 0;
+        }
+        let deadline = tokio::time::Instant::now() + LINGERING_STABILIZE_MAX;
+        loop {
+            tokio::time::sleep(LINGERING_STABILIZE_STEP).await;
+            let Ok(now) = self.job.active_processes() else {
+                return last;
+            };
+            if now == last || tokio::time::Instant::now() >= deadline {
+                return now;
+            }
+            last = now;
+        }
+    }
+
+    async fn note_stragglers_once(&mut self) {
+        if matches!(self.phase, WinPhase::Exited { .. }) && !self.signaled {
+            self.lingering = self.stable_active_count().await;
+        }
+    }
+
+    async fn terminate_verified(&mut self) -> Result<(), String> {
+        self.signal_job_once()?;
+        let deadline = tokio::time::Instant::now() + self.cancel_grace;
+        loop {
+            let active = self
+                .job
+                .active_processes()
+                .map_err(|e| format!("QueryInformationJobObject failed: {e}"))?;
+            if active == 0 {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "{active} process(es) still active in job object {}ms after termination",
+                    self.cancel_grace.as_millis()
+                ));
+            }
+            tokio::time::sleep(JOB_POLL_STEP).await;
+        }
+    }
+
+    async fn reap_direct_child(&mut self) -> Result<i32, String> {
+        if let Some(code) = self.exit_code {
+            return Ok(code);
+        }
+        match tokio::time::timeout(self.cancel_grace, self.child.wait()).await {
+            Ok(Ok(status)) => {
+                let code = status.code().unwrap_or(-1);
+                self.exit_code = Some(code);
+                Ok(code)
+            }
+            Ok(Err(e)) => Err(format!("waiting for direct child failed: {e}")),
+            Err(_) => Err(format!(
+                "direct child did not exit within {}ms grace",
+                self.cancel_grace.as_millis()
+            )),
+        }
+    }
+
+    fn finish_with(&mut self, ev: SupervisorEvent) {
+        self.events.push_back(ev);
+        self.phase = WinPhase::Finished;
+    }
+
+    async fn terminate_and_report(&mut self, is_timeout: bool) {
+        let outcome = match self.terminate_verified().await {
+            Ok(()) => self.reap_direct_child().await.map(|_| ()),
+            Err(reason) => Err(reason),
+        };
+        let ev = match outcome {
+            Err(reason) => SupervisorEvent::Unconfirmed { reason },
+            Ok(()) if is_timeout => SupervisorEvent::TimedOut {
+                direct_child_reaped: true,
+                pgid_signaled: true,
+                full_tree_verified: true,
+                scope: CancelScope::ProcessTree,
+            },
+            Ok(()) => SupervisorEvent::Cancelled {
+                direct_child_reaped: true,
+                pgid_signaled: true,
+                full_tree_verified: true,
+                scope: CancelScope::ProcessTree,
+            },
+        };
+        self.finish_with(ev);
+    }
+
+    async fn cleanup_and_reap(&mut self) {
+        self.note_stragglers_once().await;
+        let outcome = match self.terminate_verified().await {
+            Ok(()) => self.reap_direct_child().await,
+            Err(reason) => Err(reason),
+        };
+        let ev = match outcome {
+            Ok(exit_code) => SupervisorEvent::Reaped {
+                exit_code,
+                pgid_signaled: self.signaled,
+                lingering: self.lingering,
+            },
+            Err(reason) => SupervisorEvent::Unconfirmed { reason },
+        };
+        self.finish_with(ev);
+    }
+
+    async fn reap_without_kill(&mut self) {
+        let ev = match self.reap_direct_child().await {
+            Ok(exit_code) => SupervisorEvent::Reaped {
+                exit_code,
+                pgid_signaled: self.signaled,
+                lingering: self.lingering,
+            },
+            Err(reason) => SupervisorEvent::Unconfirmed { reason },
+        };
+        self.finish_with(ev);
+    }
+
+    async fn apply_cmd(&mut self, cmd: &ControlCmd) -> Result<(), String> {
+        if matches!(self.phase, WinPhase::Finished) {
+            return Err("supervisor control pipe already closed".into());
+        }
+        match cmd {
+            ControlCmd::Cancel => self.terminate_and_report(false).await,
+            ControlCmd::KillGroup => {
+                self.note_stragglers_once().await;
+                if let Err(reason) = self.terminate_verified().await {
+                    self.finish_with(SupervisorEvent::Unconfirmed { reason });
+                }
+            }
+            ControlCmd::CleanupAndReap => self.cleanup_and_reap().await,
+            ControlCmd::Reap => self.reap_without_kill().await,
+            ControlCmd::Spawn { .. } => {
+                self.terminate_now();
+                self.finish_with(SupervisorEvent::Unconfirmed {
+                    reason: "unexpected duplicate Spawn command".into(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn next_event(&mut self) -> Result<Option<SupervisorEvent>, String> {
+        loop {
+            if let Some(ev) = self.events.pop_front() {
+                return Ok(Some(ev));
+            }
+            match self.phase {
+                WinPhase::Finished => return Ok(None),
+                WinPhase::Running => {
+                    let step = match self.deadline {
+                        Some(deadline) => tokio::select! {
+                            status = self.child.wait() => WinStep::Exited(status),
+                            _ = tokio::time::sleep_until(deadline) => WinStep::TimedOut,
+                        },
+                        None => WinStep::Exited(self.child.wait().await),
+                    };
+                    match step {
+                        WinStep::Exited(Ok(status)) => {
+                            self.exit_code = Some(status.code().unwrap_or(-1));
+                            self.phase = WinPhase::Exited {
+                                drain_deadline: tokio::time::Instant::now() + self.drain_grace,
+                            };
+                            return Ok(Some(SupervisorEvent::ChildExited));
+                        }
+                        WinStep::Exited(Err(e)) => {
+                            self.terminate_now();
+                            self.finish_with(SupervisorEvent::Unconfirmed {
+                                reason: format!("waiting for supervised child failed: {e}"),
+                            });
+                        }
+                        WinStep::TimedOut => self.terminate_and_report(true).await,
+                    }
+                }
+                WinPhase::Exited { drain_deadline } => {
+                    tokio::time::sleep_until(drain_deadline).await;
+                    self.cleanup_and_reap().await;
+                }
+            }
         }
     }
 }

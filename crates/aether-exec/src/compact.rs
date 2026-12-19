@@ -2,7 +2,7 @@ use aether_core::{BlobStore, DEFAULT_SPILL_THRESHOLD};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 const DEFAULT_FOLD_CHAR_LIMIT: usize = 12_000;
@@ -33,9 +33,18 @@ pub fn fold_line_limit() -> usize {
     )
 }
 
+fn shell_safe_path_text(path: &Path, windows: bool) -> String {
+    let text = path.display().to_string();
+    if windows {
+        text.replace('\\', "/")
+    } else {
+        text
+    }
+}
+
 fn overflow_handle(raw: &[u8]) -> String {
     write_overflow_log(raw)
-        .map(|p| p.display().to_string())
+        .map(|p| shell_safe_path_text(&p, cfg!(windows)))
         .unwrap_or_else(|| "unavailable".to_string())
 }
 
@@ -191,7 +200,7 @@ fn fold_output_with_mode(raw: &[u8], preserve_similar_lines: bool) -> String {
         preview = truncate_chars_safe(&preview, char_limit);
     }
     let path_note = overflow_path
-        .map(|p| p.display().to_string())
+        .map(|p| shell_safe_path_text(&p, cfg!(windows)))
         .unwrap_or_else(|| "unavailable".to_string());
     format!(
         "[folded: raw {}B/{} lines -> full output at {path_note}]\n{preview}",
@@ -687,5 +696,18 @@ mod tests {
         assert!(folded.contains("full output at "), "{folded}");
         let path = header_path(&folded.replace("full output at ", ""));
         assert_eq!(fs::read(&path).unwrap(), noisy.as_bytes());
+    }
+
+    #[test]
+    fn fold_header_paths_use_forward_slashes_only_on_windows() {
+        let win = Path::new(r"C:\Users\dev\AppData\Local\Temp\aether-out\abc123.log");
+        assert_eq!(
+            shell_safe_path_text(win, true),
+            "C:/Users/dev/AppData/Local/Temp/aether-out/abc123.log"
+        );
+        assert_eq!(shell_safe_path_text(win, false), win.display().to_string());
+        let unix = Path::new("/tmp/aether-out/abc123.log");
+        assert_eq!(shell_safe_path_text(unix, true), "/tmp/aether-out/abc123.log");
+        assert_eq!(shell_safe_path_text(unix, false), "/tmp/aether-out/abc123.log");
     }
 }

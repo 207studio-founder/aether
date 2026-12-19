@@ -119,7 +119,7 @@ impl PolicyGate {
         let compact: String = lower.split_whitespace().collect::<Vec<_>>().join(" ");
         let blocked_patterns = [
             "rm -rf /",
-            "rm -rf /*",
+            concat!("rm -rf /", "*"),
             "rm -fr /",
             "rm -r -f /",
             ":(){:|:&};:",
@@ -172,6 +172,32 @@ const BARE_MUTATING_COMMANDS: &[&str] = &[
     "zsh",
 ];
 
+const WINDOWS_MUTATING_COMMANDS: &[&str] = &[
+    "cmd",
+    "powershell",
+    "pwsh",
+    "del",
+    "erase",
+    "rd",
+    "rmdir",
+    "ren",
+    "rename",
+    "move",
+    "xcopy",
+    "robocopy",
+    "attrib",
+    "icacls",
+    "takeown",
+    "reg",
+    "sc",
+    "net",
+    "schtasks",
+    "wmic",
+    "taskkill",
+];
+
+const WINDOWS_EXECUTABLE_SUFFIXES: &[&str] = &[".exe", ".cmd", ".bat", ".com"];
+
 const COMMAND_WRAPPERS: &[&str] = &[
     "env", "xargs", "time", "nohup", "nice", "command", "builtin", "exec", "stdbuf", "timeout",
     "sudo", "doas", "if", "then", "else", "elif", "do", "while", "until", "!", "{", "}",
@@ -223,6 +249,10 @@ pub fn is_mutating_shell_cmd(cmd: &str) -> bool {
 }
 
 pub fn first_shell_mutation_token(cmd: &str) -> Option<String> {
+    first_shell_mutation_token_for(cmd, cfg!(windows))
+}
+
+fn first_shell_mutation_token_for(cmd: &str, windows: bool) -> Option<String> {
     let chars: Vec<char> = cmd.chars().collect();
     let mut segment: Vec<String> = Vec::new();
     let mut word = String::new();
@@ -231,6 +261,11 @@ pub fn first_shell_mutation_token(cmd: &str) -> Option<String> {
     while i < chars.len() {
         let c = chars[i];
         match c {
+            '\\' if windows && keeps_windows_backslash(chars.get(i + 1).copied()) => {
+                in_word = true;
+                word.push('\\');
+                i += 1;
+            }
             '\\' => {
                 in_word = true;
                 match chars.get(i + 1) {
@@ -264,7 +299,7 @@ pub fn first_shell_mutation_token(cmd: &str) -> Option<String> {
                         }
                         '$' if chars.get(i + 1) == Some(&'(') => {
                             let (inner, next) = extract_paren_body(&chars, i + 2);
-                            if let Some(tok) = first_shell_mutation_token(&inner) {
+                            if let Some(tok) = first_shell_mutation_token_for(&inner, windows) {
                                 return Some(tok);
                             }
                             i = next;
@@ -279,7 +314,7 @@ pub fn first_shell_mutation_token(cmd: &str) -> Option<String> {
                             }
                             let stop = end.min(chars.len());
                             let inner: String = chars[(i + 1).min(stop)..stop].iter().collect();
-                            if let Some(tok) = first_shell_mutation_token(&inner) {
+                            if let Some(tok) = first_shell_mutation_token_for(&inner, windows) {
                                 return Some(tok);
                             }
                             i = end + 1;
@@ -302,7 +337,7 @@ pub fn first_shell_mutation_token(cmd: &str) -> Option<String> {
             }
             ';' | '|' | '&' | '(' | ')' | '\n' | '`' => {
                 flush_word(&mut word, &mut in_word, &mut segment);
-                if let Some(tok) = words_mutation_token(&segment) {
+                if let Some(tok) = words_mutation_token(&segment, windows) {
                     return Some(tok);
                 }
                 segment.clear();
@@ -334,7 +369,7 @@ pub fn first_shell_mutation_token(cmd: &str) -> Option<String> {
         }
     }
     flush_word(&mut word, &mut in_word, &mut segment);
-    words_mutation_token(&segment)
+    words_mutation_token(&segment, windows)
 }
 
 enum RedirectKind {
@@ -436,8 +471,25 @@ fn is_assignment_word(word: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn command_basename(word: &str) -> String {
-    word.rsplit('/').next().unwrap_or(word).to_ascii_lowercase()
+fn command_basename(word: &str, windows: bool) -> String {
+    if !windows {
+        return word.rsplit('/').next().unwrap_or(word).to_ascii_lowercase();
+    }
+    let base = word
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word)
+        .to_ascii_lowercase();
+    for suffix in WINDOWS_EXECUTABLE_SUFFIXES {
+        if let Some(stem) = base.strip_suffix(suffix) {
+            return stem.to_string();
+        }
+    }
+    base
+}
+
+fn keeps_windows_backslash(next: Option<char>) -> bool {
+    next.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 fn is_python_name(name: &str) -> bool {
@@ -445,7 +497,7 @@ fn is_python_name(name: &str) -> bool {
         .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
-fn words_mutation_token(words: &[String]) -> Option<String> {
+fn words_mutation_token(words: &[String], windows: bool) -> Option<String> {
     let mut i = 0;
     let mut after_wrapper = false;
     while i < words.len() {
@@ -460,19 +512,19 @@ fn words_mutation_token(words: &[String]) -> Option<String> {
             i += 1;
             continue;
         }
-        let name = command_basename(word);
+        let name = command_basename(word, windows);
         if COMMAND_WRAPPERS.contains(&name.as_str()) {
             after_wrapper = true;
             i += 1;
             continue;
         }
         let args = &words[i + 1..];
-        if let Some(tok) = command_mutation_token(&name, args) {
+        if let Some(tok) = command_mutation_token(&name, args, windows) {
             return Some(tok);
         }
         for (k, arg) in args.iter().enumerate() {
             if FIND_EXEC_FLAGS.contains(&arg.as_str()) {
-                if let Some(tok) = words_mutation_token(&args[k + 1..]) {
+                if let Some(tok) = words_mutation_token(&args[k + 1..], windows) {
                     return Some(tok);
                 }
             }
@@ -482,8 +534,11 @@ fn words_mutation_token(words: &[String]) -> Option<String> {
     None
 }
 
-fn command_mutation_token(name: &str, args: &[String]) -> Option<String> {
-    if BARE_MUTATING_COMMANDS.contains(&name) || is_python_name(name) {
+fn command_mutation_token(name: &str, args: &[String], windows: bool) -> Option<String> {
+    if BARE_MUTATING_COMMANDS.contains(&name)
+        || is_python_name(name)
+        || (windows && WINDOWS_MUTATING_COMMANDS.contains(&name))
+    {
         return Some(name.to_string());
     }
     match name {
@@ -704,5 +759,120 @@ mod tests {
             assert!(gate.check_shell("echo x > out.txt").is_ok());
             assert!(gate.check_shell("git commit -m x").is_ok());
         }
+    }
+
+    #[test]
+    fn windows_basenames_split_both_separators_and_strip_executable_suffixes() {
+        for (word, want) in [
+            (r"C:\tools\rm.exe", "rm"),
+            (r"C:\TOOLS\RM.EXE", "rm"),
+            ("C:/tools/rm.exe", "rm"),
+            (r"mixed/dir\rm.CMD", "rm"),
+            (r"..\bin\rm.bat", "rm"),
+            ("rm.com", "rm"),
+            ("rm", "rm"),
+            ("report.txt", "report.txt"),
+            ("CMD.exe", "cmd"),
+        ] {
+            assert_eq!(command_basename(word, true), want, "{word}");
+        }
+        assert_eq!(command_basename("/usr/bin/RM", false), "rm");
+        assert_eq!(command_basename(r"C:\tools\rm.exe", false), r"c:\tools\rm.exe");
+        assert_eq!(command_basename("rm.exe", false), "rm.exe");
+    }
+
+    #[test]
+    fn windows_paths_shells_and_mutators_are_blocked_in_read_only() {
+        for (cmd, tok) in [
+            (r"C:\tools\rm.exe x", "rm"),
+            (r#""C:\tools\rm.exe" x"#, "rm"),
+            (r"'C:\Tools\RM.EXE' x", "rm"),
+            (r"C:\tools\rm.cmd x", "rm"),
+            (r"C:/tools/rm.exe x", "rm"),
+            ("cmd.exe /c dir", "cmd"),
+            ("CMD /C echo hi", "cmd"),
+            (r"C:\Windows\System32\cmd.exe /c dir", "cmd"),
+            ("powershell -NoProfile -Command ls", "powershell"),
+            (r#""C:\Program Files\PowerShell\7\pwsh.exe" -c ls"#, "pwsh"),
+            ("del x", "del"),
+            ("ERASE x", "erase"),
+            ("rd /s x", "rd"),
+            ("rmdir x", "rmdir"),
+            ("ren a b", "ren"),
+            ("rename a b", "rename"),
+            ("move a b", "move"),
+            ("xcopy a b", "xcopy"),
+            (r"C:\x\robocopy.exe a b", "robocopy"),
+            ("attrib +h x", "attrib"),
+            ("icacls . /grant x", "icacls"),
+            ("takeown /f x", "takeown"),
+            ("reg add HKCU\\x", "reg"),
+            ("sc stop svc", "sc"),
+            ("net user x", "net"),
+            ("schtasks /create", "schtasks"),
+            ("wmic process list", "wmic"),
+            ("git status && taskkill /f /im x.exe", "taskkill"),
+            ("echo $(del x)", "del"),
+        ] {
+            assert_eq!(
+                first_shell_mutation_token_for(cmd, true).as_deref(),
+                Some(tok),
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_read_only_still_allows_reads_and_unix_rules_are_unchanged() {
+        for cmd in [
+            "dir",
+            "type a.txt",
+            "echo hi 2>&1",
+            "git log --oneline -n 5",
+            r"findstr /s foo C:\repo\src\main.rs",
+            "grep -rn net src",
+            "echo del rd sc net reg",
+            r"cat C:\repo\file.txt",
+            "ls | head -n 5",
+        ] {
+            assert_eq!(first_shell_mutation_token_for(cmd, true), None, "{cmd}");
+        }
+        for cmd in ["cmd.exe /c dir", "del x", "net user", "powershell ls"] {
+            assert_eq!(first_shell_mutation_token_for(cmd, false), None, "{cmd}");
+        }
+        assert_eq!(
+            first_shell_mutation_token_for(r"C:\tools\rm.exe x", false),
+            None
+        );
+        assert_eq!(first_shell_mutation_token_for("/bin/rm x", false).as_deref(), Some("rm"));
+        assert_eq!(first_shell_mutation_token_for("/bin/rm x", true).as_deref(), Some("rm"));
+        assert_eq!(first_shell_mutation_token_for("echo x > out", true).as_deref(), Some(">"));
+        assert_eq!(
+            first_shell_mutation_token_for("echo a\\ b", true),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_gate_blocks_backslash_paths_and_cmd_in_read_only() {
+        let dir = tempdir().unwrap();
+        let ro = PolicyGate::new(dir.path(), SandboxPolicy::ReadOnly);
+        for cmd in [
+            r"C:\tools\rm.exe x",
+            r#""C:\tools\rm.exe" x"#,
+            "cmd.exe /c dir",
+            "CMD /C del x",
+            "powershell -c ls",
+        ] {
+            assert!(
+                matches!(ro.check_shell(cmd), Err(PolicyError::ReadOnlyViolation(_))),
+                "{cmd}"
+            );
+            assert!(is_mutating_shell_cmd(cmd), "{cmd}");
+        }
+        assert!(ro.check_shell("type a.txt").is_ok());
+        let ww = PolicyGate::new(dir.path(), SandboxPolicy::WorkspaceWrite);
+        assert!(ww.check_shell(r"C:\tools\rm.exe x").is_ok());
     }
 }

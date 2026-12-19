@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use aether_core::BlobStore;
 use aether_exec::{
     run_shell_supervised, AuthBoundary, CancelScope, ControlCmd, DriverError, DriverEvent,

@@ -23,11 +23,56 @@ const STDIO_EOF_VERIFY_WAIT: Duration = Duration::from_millis(400);
 const TIMEOUT_EXIT_CODE: i32 = 124;
 const ENV_PASSTHROUGH_VAR: &str = "AETHER_ENV_PASSTHROUGH";
 const SHIM_DIR_PREFIX: &str = "aether-red-bin-";
+const SHELL_OVERRIDE_VAR: &str = "AETHER_SHELL";
+const POSIX_SHELL_PATH: &str = "/bin/sh";
+const PATH_LIST_SEPARATOR: char = if cfg!(windows) { ';' } else { ':' };
+const WINDOWS_COMMAND_LINE_MAX: usize = 32_767;
+const CMD_EXE_COMMAND_MAX: usize = 8_191;
+const CMD_FALLBACK_NOTE: &str = "[note: POSIX sh not found, command ran via cmd.exe; install Git for Windows or set AETHER_SHELL to an absolute sh.exe path for POSIX syntax]";
+const CMD_READONLY_REFUSAL: &str = "ReadOnly cannot be enforced through cmd.exe because the static filter only validates POSIX syntax; install Git for Windows or set AETHER_SHELL to an absolute sh.exe or bash.exe path";
+const BASE_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "USER",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "CARGO_TARGET_DIR",
+    "GOCACHE",
+    "GOPATH",
+    "GOMODCACHE",
+    "PYTHONDONTWRITEBYTECODE",
+];
+const WINDOWS_ENV_ALLOWLIST: &[&str] = &[
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "ComSpec",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "USERNAME",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+];
 #[cfg(unix)]
 const SESSION_TMP_PREFIX: &str = "aether-tmp-";
 #[cfg(unix)]
 const RO_MKTEMP_SHIM: &str = r#"#!/bin/sh
 real=/usr/bin/mktemp
+[ -x "$real" ] || real=/bin/mktemp
 [ -n "$TMPDIR" ] || exec "$real" "$@"
 bare=1
 skip=0
@@ -360,6 +405,7 @@ pub async fn run_shell_supervised_in_cwd(
             dir.to_str().is_some() && readonly_scratch_is_isolated(gate.workspace(), vault_dir, dir)
         });
 
+    let mut shell_note: Option<&'static str> = None;
     let (program, args) = if seatbelt_on {
         let profile = build_macos_sbpl_scoped(
             gate.workspace(),
@@ -378,29 +424,16 @@ pub async fn run_shell_supervised_in_cwd(
             ],
         )
     } else {
-        (
-            "/bin/sh".to_string(),
-            vec!["-c".to_string(), cmd.to_string()],
-        )
+        let invocation = shell_invocation(cmd, Some(gate.policy()))?;
+        shell_note = invocation.note;
+        (invocation.program, invocation.args)
     };
 
     let mut env: Vec<(String, String)> = Vec::new();
-    for var in [
-        "PATH",
-        "HOME",
-        "TERM",
-        "LANG",
-        "LC_ALL",
-        "TMPDIR",
-        "USER",
-        "CARGO_HOME",
-        "RUSTUP_HOME",
-        "CARGO_TARGET_DIR",
-        "GOCACHE",
-        "GOPATH",
-        "GOMODCACHE",
-        "PYTHONDONTWRITEBYTECODE",
-    ] {
+    for var in BASE_ENV_ALLOWLIST
+        .iter()
+        .chain(windows_env_allowlist().iter())
+    {
         if let Ok(val) = std::env::var(var) {
             env.push((var.to_string(), val));
         }
@@ -441,7 +474,7 @@ pub async fn run_shell_supervised_in_cwd(
         }
     }
     let effective_cwd = cwd_override.unwrap_or_else(|| gate.workspace());
-    env.push(("AETHER_WORKSPACE".into(), gate.workspace().display().to_string()));
+    env.push(("AETHER_WORKSPACE".into(), native_path_string(gate.workspace())));
     let policy_str = match gate.policy() {
         SandboxPolicy::ReadOnly => "read_only",
         SandboxPolicy::WorkspaceWrite => "workspace_write",
@@ -452,7 +485,7 @@ pub async fn run_shell_supervised_in_cwd(
     let spec = SpawnSpec {
         program,
         args,
-        cwd: effective_cwd.display().to_string(),
+        cwd: native_path_string(effective_cwd),
         env,
         timeout_ms: effective_timeout_s.map_or(0, |s| s.saturating_mul(1000)),
         cancel_grace_ms: 1500,
@@ -591,9 +624,7 @@ pub async fn run_shell_supervised_in_cwd(
                     if let Some((_, signaled, _)) = pre_reaped {
                         sup.wait_helper_exit(HELPER_EXIT_WAIT).await;
                         if signaled && pipes_closed_cleanly {
-                            return Err(ShellError::Cancelled(
-                                CancelScope::DirectChildAndPinnedPgid,
-                            ));
+                            return Err(ShellError::Cancelled(CancelScope::after_reap()));
                         }
                         return Err(ShellError::CancelUnconfirmed(
                             "child reaped during cancellation with incomplete process-group cleanup"
@@ -644,17 +675,20 @@ pub async fn run_shell_supervised_in_cwd(
 
                 let (out_bytes, out_capped) = out_done.unwrap_or_default();
                 let (err_bytes, err_capped) = err_done.unwrap_or_default();
-                return Ok(format_shell_outcome(
-                    cmd,
-                    out_bytes,
-                    out_capped,
-                    err_bytes,
-                    err_capped,
-                    exit_code,
-                    reaped_background,
-                    ro_seatbelt,
-                    blobs,
-                    started,
+                return Ok(append_shell_note(
+                    format_shell_outcome(
+                        cmd,
+                        out_bytes,
+                        out_capped,
+                        err_bytes,
+                        err_capped,
+                        exit_code,
+                        reaped_background,
+                        ro_seatbelt,
+                        blobs,
+                        started,
+                    ),
+                    shell_note,
                 ));
             }
             WaitStep::Event(Ok(Some(SupervisorEvent::Reaped {
@@ -695,21 +729,22 @@ pub async fn run_shell_supervised_in_cwd(
                     ));
                 };
                 if is_cancelled(&cancel_rx) {
-                    return Err(ShellError::Cancelled(
-                        CancelScope::DirectChildAndPinnedPgid,
-                    ));
+                    return Err(ShellError::Cancelled(CancelScope::after_reap()));
                 }
-                return Ok(format_shell_outcome(
-                    cmd,
-                    out_bytes,
-                    out_capped,
-                    err_bytes,
-                    err_capped,
-                    exit_code,
-                    lingering,
-                    ro_seatbelt,
-                    blobs,
-                    started,
+                return Ok(append_shell_note(
+                    format_shell_outcome(
+                        cmd,
+                        out_bytes,
+                        out_capped,
+                        err_bytes,
+                        err_capped,
+                        exit_code,
+                        lingering,
+                        ro_seatbelt,
+                        blobs,
+                        started,
+                    ),
+                    shell_note,
                 ));
             }
             WaitStep::Event(Ok(Some(SupervisorEvent::TimedOut {
@@ -777,6 +812,16 @@ pub async fn run_shell_supervised_in_cwd(
             }
         }
     }
+}
+
+fn append_shell_note(mut outcome: ShellOutcome, note: Option<&'static str>) -> ShellOutcome {
+    if let Some(note) = note {
+        if !outcome.output.ends_with('\n') {
+            outcome.output.push('\n');
+        }
+        outcome.output.push_str(note);
+    }
+    outcome
 }
 
 async fn await_reaped(sup: &mut SupervisedProcess) -> Result<(i32, bool, u32), String> {
@@ -982,7 +1027,7 @@ async fn finish_cancel_wait(
                 let eof_ok = verify_stdio_eof_and_abort(out_task, err_task).await;
                 sup.wait_helper_exit(HELPER_EXIT_WAIT).await;
                 if eof_ok {
-                    return ShellError::Cancelled(CancelScope::DirectChildAndPinnedPgid);
+                    return ShellError::Cancelled(CancelScope::after_reap());
                 }
                 return ShellError::CancelUnconfirmed(
                     "stdio pipe remained open after child reap; escaped descendant suspected".into(),
@@ -1109,7 +1154,11 @@ fn shim_dir_for_exe(base: &Path, exe: &Path) -> Option<PathBuf> {
         }
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
-    let link = dir.join("apply_patch");
+    let link = dir.join(if cfg!(windows) {
+        "apply_patch.exe"
+    } else {
+        "apply_patch"
+    });
     #[cfg(unix)]
     {
         if std::fs::read_link(&link).is_ok_and(|target| target == exe) {
@@ -1122,20 +1171,436 @@ fn shim_dir_for_exe(base: &Path, exe: &Path) -> Option<PathBuf> {
             return None;
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = &link;
+        if shim_link_is_current(&link, exe) {
+            return Some(dir);
+        }
+        let staging = dir.join(format!(".apply_patch-{}.exe", uuid::Uuid::new_v4()));
+        if std::fs::hard_link(exe, &staging).is_err() && std::fs::copy(exe, &staging).is_err() {
+            let _ = std::fs::remove_file(&staging);
+            return None;
+        }
+        if std::fs::rename(&staging, &link).is_err() {
+            let _ = std::fs::remove_file(&staging);
+            return None;
+        }
     }
     Some(dir)
 }
 
-fn prepend_path_entry(env: &mut Vec<(String, String)>, dir: &Path) {
-    let entry = dir.display().to_string();
-    if let Some((_, path_val)) = env.iter_mut().find(|(k, _)| k == "PATH") {
-        *path_val = format!("{entry}:{path_val}");
-    } else {
-        env.push(("PATH".into(), entry));
+#[cfg(windows)]
+fn shim_link_is_current(link: &Path, exe: &Path) -> bool {
+    match (std::fs::metadata(link), std::fs::metadata(exe)) {
+        (Ok(l), Ok(e)) => l.is_file() && l.len() == e.len(),
+        _ => false,
     }
+}
+
+fn prepend_path_entry(env: &mut Vec<(String, String)>, dir: &Path) {
+    prepend_path_entry_with(env, &native_path_string(dir), PATH_LIST_SEPARATOR);
+}
+
+fn prepend_path_entry_with(env: &mut Vec<(String, String)>, entry: &str, separator: char) {
+    if let Some((_, path_val)) = env.iter_mut().find(|(k, _)| k == "PATH") {
+        *path_val = format!("{entry}{separator}{path_val}");
+    } else {
+        env.push(("PATH".into(), entry.to_string()));
+    }
+}
+
+fn windows_env_allowlist() -> &'static [&'static str] {
+    if cfg!(windows) {
+        WINDOWS_ENV_ALLOWLIST
+    } else {
+        &[]
+    }
+}
+
+pub(crate) fn strip_verbatim_prefix(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest.to_string();
+        }
+    }
+    raw.to_string()
+}
+
+pub(crate) fn native_path_string(path: &Path) -> String {
+    let text = path.display().to_string();
+    if cfg!(windows) {
+        strip_verbatim_prefix(&text)
+    } else {
+        text
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShellKind {
+    PosixSh,
+    CmdExe,
+}
+
+impl ShellKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::PosixSh => "posix_sh",
+            Self::CmdExe => "cmd",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedShell {
+    pub(crate) kind: ShellKind,
+    pub(crate) path: String,
+    pub(crate) explicit: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WindowsShellEnv {
+    pub(crate) aether_shell: Option<String>,
+    pub(crate) path: Option<String>,
+    pub(crate) system_root: Option<String>,
+    pub(crate) program_files: Vec<String>,
+    pub(crate) local_app_data: Option<String>,
+    pub(crate) comspec: Option<String>,
+}
+
+impl WindowsShellEnv {
+    fn from_process_env() -> Self {
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let mut program_files: Vec<String> = Vec::new();
+        for name in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+            if let Some(value) = var(name) {
+                if !program_files.contains(&value) {
+                    program_files.push(value);
+                }
+            }
+        }
+        Self {
+            aether_shell: var(SHELL_OVERRIDE_VAR),
+            path: var("PATH"),
+            system_root: var("SystemRoot"),
+            program_files,
+            local_app_data: var("LOCALAPPDATA"),
+            comspec: var("ComSpec"),
+        }
+    }
+}
+
+fn win_is_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
+        return true;
+    }
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn win_basename(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+fn win_join(dir: &str, name: &str) -> String {
+    format!("{}\\{name}", dir.trim_end_matches(['\\', '/']))
+}
+
+fn win_norm(path: &str) -> String {
+    path.replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn win_file_stem(path: &str) -> String {
+    let base = win_basename(path).to_ascii_lowercase();
+    match base.strip_suffix(".exe") {
+        Some(stem) => stem.to_string(),
+        None => base,
+    }
+}
+
+fn explicit_windows_shell(
+    raw: &str,
+    exists: &dyn Fn(&str) -> bool,
+) -> Result<ResolvedShell, String> {
+    if !win_is_absolute(raw) {
+        return Err(format!(
+            "{SHELL_OVERRIDE_VAR} must be an absolute path to sh.exe, bash.exe or cmd.exe: {raw}"
+        ));
+    }
+    let kind = match win_file_stem(raw).as_str() {
+        "sh" | "bash" => ShellKind::PosixSh,
+        "cmd" => ShellKind::CmdExe,
+        other => {
+            return Err(format!(
+                "{SHELL_OVERRIDE_VAR} names unsupported shell `{other}`; use sh.exe, bash.exe or cmd.exe (PowerShell is not supported)"
+            ));
+        }
+    };
+    if !exists(raw) {
+        return Err(format!("{SHELL_OVERRIDE_VAR} points to a missing file: {raw}"));
+    }
+    Ok(ResolvedShell {
+        kind,
+        path: raw.to_string(),
+        explicit: true,
+    })
+}
+
+pub(crate) fn resolve_windows_shell(
+    env: &WindowsShellEnv,
+    exists: &dyn Fn(&str) -> bool,
+) -> Result<ResolvedShell, String> {
+    if let Some(raw) = env.aether_shell.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return explicit_windows_shell(raw.trim_matches('"'), exists);
+    }
+    let system32 = env
+        .system_root
+        .as_deref()
+        .map(|root| win_norm(&win_join(root, "System32")));
+    if let Some(path_var) = env.path.as_deref() {
+        for dir in path_var.split(';') {
+            let dir = dir.trim().trim_matches('"');
+            if dir.is_empty() || !win_is_absolute(dir) {
+                continue;
+            }
+            let norm = win_norm(dir);
+            if system32.as_deref() == Some(norm.as_str())
+                || norm.ends_with("\\windows\\system32")
+            {
+                continue;
+            }
+            let candidate = win_join(dir, "sh.exe");
+            if exists(&candidate) {
+                return Ok(ResolvedShell {
+                    kind: ShellKind::PosixSh,
+                    path: candidate,
+                    explicit: false,
+                });
+            }
+        }
+    }
+    let mut git_roots: Vec<String> = env
+        .program_files
+        .iter()
+        .map(|pf| win_join(pf, "Git"))
+        .collect();
+    if let Some(local) = env.local_app_data.as_deref() {
+        git_roots.push(win_join(&win_join(local, "Programs"), "Git"));
+    }
+    for root in &git_roots {
+        for rel in ["bin\\sh.exe", "usr\\bin\\sh.exe"] {
+            let candidate = win_join(root, rel);
+            if exists(&candidate) {
+                return Ok(ResolvedShell {
+                    kind: ShellKind::PosixSh,
+                    path: candidate,
+                    explicit: false,
+                });
+            }
+        }
+    }
+    let cmd_path = env
+        .comspec
+        .as_deref()
+        .filter(|c| win_is_absolute(c) && exists(c))
+        .unwrap_or("cmd.exe")
+        .to_string();
+    Ok(ResolvedShell {
+        kind: ShellKind::CmdExe,
+        path: cmd_path,
+        explicit: false,
+    })
+}
+
+pub(crate) fn resolve_host_shell() -> Result<ResolvedShell, String> {
+    if cfg!(windows) {
+        resolve_windows_shell(&WindowsShellEnv::from_process_env(), &|p| {
+            Path::new(p).is_file()
+        })
+    } else {
+        Ok(ResolvedShell {
+            kind: ShellKind::PosixSh,
+            path: POSIX_SHELL_PATH.to_string(),
+            explicit: false,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostShellProbe {
+    pub kind: &'static str,
+    pub path: Option<String>,
+    pub readonly_supported: bool,
+}
+
+fn probe_from(resolved: Result<ResolvedShell, String>, host_has_shell: bool) -> HostShellProbe {
+    match resolved {
+        Ok(shell) if host_has_shell => HostShellProbe {
+            kind: shell.kind.label(),
+            readonly_supported: shell.kind == ShellKind::PosixSh,
+            path: Some(shell.path),
+        },
+        _ => HostShellProbe {
+            kind: "unavailable",
+            path: None,
+            readonly_supported: false,
+        },
+    }
+}
+
+pub fn probe_host_shell() -> HostShellProbe {
+    let resolved = resolve_host_shell();
+    let host_has_shell = cfg!(windows) || Path::new(POSIX_SHELL_PATH).exists();
+    probe_from(resolved, host_has_shell)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArgStyle {
+    Plain,
+    PosixSh,
+    CmdExe,
+}
+
+pub(crate) fn arg_style_for_program(program: &str) -> ArgStyle {
+    match win_file_stem(program).as_str() {
+        "sh" | "bash" => ArgStyle::PosixSh,
+        "cmd" => ArgStyle::CmdExe,
+        _ => ArgStyle::Plain,
+    }
+}
+
+pub(crate) fn quote_msvcrt_always(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            other => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                out.push(other);
+                backslashes = 0;
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
+pub(crate) fn windows_raw_args(program: &str, args: &[String]) -> Option<Vec<String>> {
+    match arg_style_for_program(program) {
+        ArgStyle::Plain => None,
+        ArgStyle::PosixSh => Some(args.iter().map(|a| quote_msvcrt_always(a)).collect()),
+        ArgStyle::CmdExe => Some(args.to_vec()),
+    }
+}
+
+fn windows_command_line_units(program: &str, args: &[String]) -> usize {
+    let rendered: Vec<String> = match windows_raw_args(program, args) {
+        Some(raw) => raw,
+        None => args.iter().map(|a| quote_msvcrt_always(a)).collect(),
+    };
+    let program_units = program.encode_utf16().count() + 2;
+    rendered
+        .iter()
+        .map(|a| a.encode_utf16().count() + 1)
+        .sum::<usize>()
+        + program_units
+}
+
+pub(crate) fn validate_windows_command(
+    program: &str,
+    args: &[String],
+    cmd: &str,
+) -> Result<(), String> {
+    if cmd.contains('\0') {
+        return Err("command contains a NUL byte, which Windows cannot pass to a process; hint: remove it or move the data into a file".into());
+    }
+    if arg_style_for_program(program) == ArgStyle::CmdExe
+        && cmd.encode_utf16().count() > CMD_EXE_COMMAND_MAX
+    {
+        return Err(format!(
+            "command is {} characters, over the cmd.exe limit of {CMD_EXE_COMMAND_MAX}; hint: write it to a script file in the workspace and run that file",
+            cmd.encode_utf16().count()
+        ));
+    }
+    let units = windows_command_line_units(program, args);
+    if units >= WINDOWS_COMMAND_LINE_MAX {
+        return Err(format!(
+            "command line is {units} characters, over the Windows limit of {WINDOWS_COMMAND_LINE_MAX}; hint: write the script to a file in the workspace and run that file, or split the command"
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShellInvocation {
+    pub(crate) program: String,
+    pub(crate) args: Vec<String>,
+    pub(crate) note: Option<&'static str>,
+}
+
+pub(crate) fn invocation_for(
+    shell: &ResolvedShell,
+    cmd: &str,
+    policy: Option<SandboxPolicy>,
+    windows_limits: bool,
+) -> Result<ShellInvocation, ShellError> {
+    if shell.kind == ShellKind::CmdExe && policy == Some(SandboxPolicy::ReadOnly) {
+        return Err(ShellError::Policy(PolicyError::ReadOnlyViolation(
+            CMD_READONLY_REFUSAL.to_string(),
+        )));
+    }
+    let args = match shell.kind {
+        ShellKind::PosixSh => vec!["-c".to_string(), cmd.to_string()],
+        ShellKind::CmdExe => vec![
+            "/D".to_string(),
+            "/S".to_string(),
+            "/C".to_string(),
+            format!("\"{cmd}\""),
+        ],
+    };
+    if windows_limits {
+        validate_windows_command(&shell.path, &args, cmd).map_err(|reason| {
+            ShellError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                reason,
+            ))
+        })?;
+    }
+    let note = (shell.kind == ShellKind::CmdExe && !shell.explicit).then_some(CMD_FALLBACK_NOTE);
+    Ok(ShellInvocation {
+        program: shell.path.clone(),
+        args,
+        note,
+    })
+}
+
+pub(crate) fn shell_invocation(
+    cmd: &str,
+    policy: Option<SandboxPolicy>,
+) -> Result<ShellInvocation, ShellError> {
+    let shell = resolve_host_shell().map_err(|reason| {
+        ShellError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            reason,
+        ))
+    })?;
+    invocation_for(&shell, cmd, policy, cfg!(windows))
 }
 
 #[cfg(unix)]
@@ -1402,6 +1867,16 @@ mod tests {
         assert!(key.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
         #[cfg(unix)]
         assert_eq!(std::fs::read_link(first.join("apply_patch")).unwrap(), exe);
+        #[cfg(windows)]
+        {
+            let shim = first.join("apply_patch.exe");
+            assert!(shim.is_file());
+            assert_eq!(
+                std::fs::metadata(&shim).unwrap().len(),
+                std::fs::metadata(&exe).unwrap().len()
+            );
+            assert_eq!(shim_dir_for_exe(base.path(), &exe).unwrap(), first);
+        }
 
         let shim_dirs = || {
             std::fs::read_dir(base.path())
@@ -1697,5 +2172,435 @@ mod tests {
         let (ok, path) = run_ro_shim(&shim, "", cwd.path(), &["-u"]);
         assert!(ok);
         assert!(!in_scratch(&path), "{path}");
+    }
+
+    fn win_files(files: &[&str]) -> impl Fn(&str) -> bool {
+        let owned: Vec<String> = files.iter().map(|f| f.to_ascii_lowercase()).collect();
+        move |p: &str| owned.contains(&p.to_ascii_lowercase())
+    }
+
+    fn win_env() -> WindowsShellEnv {
+        WindowsShellEnv {
+            aether_shell: None,
+            path: Some(r"C:\Windows\System32;C:\Windows;C:\Tools\bin".into()),
+            system_root: Some(r"C:\Windows".into()),
+            program_files: vec![r"C:\Program Files".into(), r"C:\Program Files (x86)".into()],
+            local_app_data: Some(r"C:\Users\dev\AppData\Local".into()),
+            comspec: Some(r"C:\Windows\System32\cmd.exe".into()),
+        }
+    }
+
+    #[test]
+    fn windows_shell_override_maps_kinds_and_rejects_everything_else() {
+        let exists = win_files(&[
+            r"C:\Git\usr\bin\bash.exe",
+            r"C:\Git\bin\sh.exe",
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\ps\pwsh.exe",
+            r"C:\ps\powershell.exe",
+            r"C:\Tools\bin\sh.exe",
+        ]);
+        let with = |raw: &str| {
+            let mut env = win_env();
+            env.aether_shell = Some(raw.to_string());
+            resolve_windows_shell(&env, &exists)
+        };
+        let bash = with(r"C:\Git\usr\bin\bash.exe").unwrap();
+        assert_eq!((bash.kind, bash.explicit), (ShellKind::PosixSh, true));
+        assert_eq!(bash.path, r"C:\Git\usr\bin\bash.exe");
+        assert_eq!(with(r"C:\Git\bin\SH.EXE").unwrap().kind, ShellKind::PosixSh);
+        let cmd = with(r"C:\Windows\System32\cmd.exe").unwrap();
+        assert_eq!((cmd.kind, cmd.explicit), (ShellKind::CmdExe, true));
+        assert_eq!(with(r#""C:\Git\bin\sh.exe""#).unwrap().path, r"C:\Git\bin\sh.exe");
+
+        for ps in [r"C:\ps\pwsh.exe", r"C:\ps\powershell.exe"] {
+            let err = with(ps).unwrap_err();
+            assert!(err.contains("unsupported shell") && err.contains("PowerShell"), "{err}");
+        }
+        let relative = with("sh.exe").unwrap_err();
+        assert!(relative.contains("absolute"), "{relative}");
+        let missing = with(r"C:\Nowhere\sh.exe").unwrap_err();
+        assert!(missing.contains("missing file"), "{missing}");
+    }
+
+    #[test]
+    fn windows_shell_path_search_skips_system32_relative_and_quoted_junk() {
+        let mut env = win_env();
+        env.path = Some(
+            r#"C:\Windows\System32;.;relative\bin;;"C:\Tools\bin";C:\Later"#.to_string(),
+        );
+        let exists = win_files(&[
+            r"C:\Windows\System32\sh.exe",
+            r"relative\bin\sh.exe",
+            r".\sh.exe",
+            r"C:\Tools\bin\sh.exe",
+            r"C:\Later\sh.exe",
+        ]);
+        let got = resolve_windows_shell(&env, &exists).unwrap();
+        assert_eq!(got.path, r"C:\Tools\bin\sh.exe");
+        assert_eq!((got.kind, got.explicit), (ShellKind::PosixSh, false));
+
+        let only_stub = win_files(&[r"C:\Windows\System32\sh.exe", r"c:\windows\system32\sh.exe"]);
+        let got = resolve_windows_shell(&env, &only_stub).unwrap();
+        assert_eq!(got.kind, ShellKind::CmdExe);
+
+        env.system_root = None;
+        env.path = Some(r"C:\WINDOWS\system32;C:\WINDOWS\System32\".to_string());
+        let got = resolve_windows_shell(&env, &only_stub).unwrap();
+        assert_eq!(got.kind, ShellKind::CmdExe);
+    }
+
+    #[test]
+    fn windows_shell_falls_back_to_git_defaults_then_cmd() {
+        let mut env = win_env();
+        env.path = Some(r"C:\Windows\System32".into());
+
+        let both = win_files(&[
+            r"C:\Program Files\Git\bin\sh.exe",
+            r"C:\Program Files\Git\usr\bin\sh.exe",
+        ]);
+        assert_eq!(
+            resolve_windows_shell(&env, &both).unwrap().path,
+            r"C:\Program Files\Git\bin\sh.exe"
+        );
+        let usr_only = win_files(&[r"C:\Program Files\Git\usr\bin\sh.exe"]);
+        assert_eq!(
+            resolve_windows_shell(&env, &usr_only).unwrap().path,
+            r"C:\Program Files\Git\usr\bin\sh.exe"
+        );
+        let x86 = win_files(&[r"C:\Program Files (x86)\Git\bin\sh.exe"]);
+        assert_eq!(
+            resolve_windows_shell(&env, &x86).unwrap().path,
+            r"C:\Program Files (x86)\Git\bin\sh.exe"
+        );
+        let local = win_files(&[r"C:\Users\dev\AppData\Local\Programs\Git\bin\sh.exe"]);
+        assert_eq!(
+            resolve_windows_shell(&env, &local).unwrap().path,
+            r"C:\Users\dev\AppData\Local\Programs\Git\bin\sh.exe"
+        );
+
+        let none = win_files(&[r"C:\Windows\System32\cmd.exe"]);
+        let cmd = resolve_windows_shell(&env, &none).unwrap();
+        assert_eq!(
+            cmd,
+            ResolvedShell {
+                kind: ShellKind::CmdExe,
+                path: r"C:\Windows\System32\cmd.exe".into(),
+                explicit: false,
+            }
+        );
+        env.comspec = None;
+        assert_eq!(resolve_windows_shell(&env, &none).unwrap().path, "cmd.exe");
+        env.comspec = Some("cmd.exe".into());
+        assert_eq!(resolve_windows_shell(&env, &none).unwrap().path, "cmd.exe");
+    }
+
+    fn posix(path: &str) -> ResolvedShell {
+        ResolvedShell {
+            kind: ShellKind::PosixSh,
+            path: path.into(),
+            explicit: false,
+        }
+    }
+
+    fn cmd_shell(explicit: bool) -> ResolvedShell {
+        ResolvedShell {
+            kind: ShellKind::CmdExe,
+            path: r"C:\Windows\System32\cmd.exe".into(),
+            explicit,
+        }
+    }
+
+    #[test]
+    fn invocation_posix_is_dash_c_and_cmd_uses_d_s_c_quoted_entry() {
+        let sh = invocation_for(&posix("/bin/sh"), "echo hi", Some(SandboxPolicy::ReadOnly), false)
+            .unwrap();
+        assert_eq!(sh.program, "/bin/sh");
+        assert_eq!(sh.args, ["-c", "echo hi"]);
+        assert_eq!(sh.note, None);
+
+        let cmd = invocation_for(
+            &cmd_shell(false),
+            r#"echo "a b" & dir"#,
+            Some(SandboxPolicy::WorkspaceWrite),
+            true,
+        )
+        .unwrap();
+        assert_eq!(cmd.program, r"C:\Windows\System32\cmd.exe");
+        assert_eq!(cmd.args, ["/D", "/S", "/C", r#""echo "a b" & dir""#]);
+        assert_eq!(cmd.note, Some(CMD_FALLBACK_NOTE));
+        assert!(CMD_FALLBACK_NOTE.contains("POSIX sh not found"));
+        assert!(!CMD_FALLBACK_NOTE.contains('\n'));
+
+        let full = invocation_for(&cmd_shell(false), "dir", Some(SandboxPolicy::FullAccess), true)
+            .unwrap();
+        assert_eq!(full.note, Some(CMD_FALLBACK_NOTE));
+        let hook = invocation_for(&cmd_shell(false), "dir", None, true).unwrap();
+        assert_eq!(hook.args[3], "\"dir\"");
+        let chosen = invocation_for(&cmd_shell(true), "dir", Some(SandboxPolicy::FullAccess), true)
+            .unwrap();
+        assert_eq!(chosen.note, None);
+    }
+
+    #[test]
+    fn invocation_refuses_read_only_on_cmd_and_never_fakes_it() {
+        for explicit in [false, true] {
+            let err = invocation_for(&cmd_shell(explicit), "dir", Some(SandboxPolicy::ReadOnly), true)
+                .unwrap_err();
+            assert!(
+                matches!(&err, ShellError::Policy(PolicyError::ReadOnlyViolation(m)) if m.contains("cmd.exe") && m.contains("AETHER_SHELL")),
+                "{err:?}"
+            );
+        }
+        assert!(invocation_for(&posix(r"C:\Git\bin\sh.exe"), "dir", Some(SandboxPolicy::ReadOnly), true).is_ok());
+    }
+
+    #[test]
+    fn invocation_rejects_nul_and_oversized_commands_only_under_windows_limits() {
+        let sh = posix(r"C:\Git\bin\sh.exe");
+        let nul = invocation_for(&sh, "echo a\0b", None, true).unwrap_err();
+        assert!(matches!(&nul, ShellError::Io(e) if e.to_string().contains("NUL byte") && e.to_string().contains("hint")), "{nul:?}");
+
+        let huge = "x".repeat(40_000);
+        let err = invocation_for(&sh, &huge, None, true).unwrap_err();
+        assert!(matches!(&err, ShellError::Io(e) if e.to_string().contains("32767") && e.to_string().contains("hint")), "{err:?}");
+
+        let near = "x".repeat(32_700);
+        assert!(invocation_for(&sh, &near, None, true).is_ok());
+        let over_by_quoting = "\"".repeat(20_000);
+        assert!(invocation_for(&sh, &over_by_quoting, None, true).is_err());
+
+        let cmd_long = "y".repeat(9_000);
+        let err = invocation_for(&cmd_shell(true), &cmd_long, None, true).unwrap_err();
+        assert!(matches!(&err, ShellError::Io(e) if e.to_string().contains("8191")), "{err:?}");
+        assert!(invocation_for(&sh, &cmd_long, None, true).is_ok());
+
+        assert!(invocation_for(&sh, &huge, None, false).is_ok());
+        assert!(invocation_for(&sh, "echo a\0b", None, false).is_ok());
+
+        let units = "한".repeat(10_000);
+        assert!(invocation_for(&sh, &units, None, true).is_ok());
+        let astral = "😀".repeat(16_400);
+        assert!(invocation_for(&sh, &astral, None, true).is_err());
+    }
+
+    fn parse_msvcrt_arg(quoted: &str) -> String {
+        let chars: Vec<char> = quoted.chars().collect();
+        assert_eq!(chars.first(), Some(&'"'), "{quoted}");
+        let mut out = String::new();
+        let mut i = 1;
+        loop {
+            let mut backslashes = 0;
+            while chars.get(i) == Some(&'\\') {
+                backslashes += 1;
+                i += 1;
+            }
+            match chars.get(i) {
+                Some('"') if backslashes % 2 == 1 => {
+                    out.extend(std::iter::repeat_n('\\', backslashes / 2));
+                    out.push('"');
+                    i += 1;
+                }
+                Some('"') => {
+                    out.extend(std::iter::repeat_n('\\', backslashes / 2));
+                    assert_eq!(i + 1, chars.len(), "stray text after closing quote: {quoted}");
+                    return out;
+                }
+                Some(&c) => {
+                    out.extend(std::iter::repeat_n('\\', backslashes));
+                    out.push(c);
+                    i += 1;
+                }
+                None => panic!("unterminated quoted arg: {quoted}"),
+            }
+        }
+    }
+
+    #[test]
+    fn msvcrt_always_quote_escaper_round_trips_hostile_arguments() {
+        assert_eq!(quote_msvcrt_always("abc"), "\"abc\"");
+        assert_eq!(quote_msvcrt_always(""), "\"\"");
+        assert_eq!(quote_msvcrt_always("a b"), "\"a b\"");
+        assert_eq!(quote_msvcrt_always("a\"b"), "\"a\\\"b\"");
+        assert_eq!(quote_msvcrt_always("a\\b"), "\"a\\b\"");
+        assert_eq!(quote_msvcrt_always("a\\\"b"), "\"a\\\\\\\"b\"");
+        assert_eq!(quote_msvcrt_always("C:\\dir\\"), "\"C:\\dir\\\\\"");
+        assert_eq!(quote_msvcrt_always("*@%"), "\"*@%\"");
+        for raw in [
+            "echo \"quoted\" and \\back\\slash",
+            "trailing backslashes\\\\",
+            "\\\\\"",
+            "glob * ? [a-z] @file %PATH% ^ & | < >",
+            "line1\nline2\r\nline3",
+            "한국어 \"인용\" 테스트\\",
+            "",
+            " ",
+            "\"",
+            "\\",
+            "\\\\server\\share\\x y",
+        ] {
+            let quoted = quote_msvcrt_always(raw);
+            assert_eq!(parse_msvcrt_arg(&quoted), raw, "{quoted}");
+        }
+    }
+
+    #[test]
+    fn windows_arg_style_follows_program_stem_and_raw_args_match() {
+        assert_eq!(arg_style_for_program(r"C:\Git\bin\SH.EXE"), ArgStyle::PosixSh);
+        assert_eq!(arg_style_for_program("/bin/sh"), ArgStyle::PosixSh);
+        assert_eq!(arg_style_for_program(r"C:\Git\usr\bin\bash.exe"), ArgStyle::PosixSh);
+        assert_eq!(arg_style_for_program(r"C:\WINDOWS\system32\CMD.EXE"), ArgStyle::CmdExe);
+        assert_eq!(arg_style_for_program("cmd"), ArgStyle::CmdExe);
+        assert_eq!(arg_style_for_program(r"C:\bin\claude.exe"), ArgStyle::Plain);
+        assert_eq!(arg_style_for_program("shell.exe"), ArgStyle::Plain);
+
+        let args = vec!["-c".to_string(), "echo \"x\" *".to_string()];
+        assert_eq!(
+            windows_raw_args(r"C:\Git\bin\sh.exe", &args).unwrap(),
+            ["\"-c\"", "\"echo \\\"x\\\" *\""]
+        );
+        let cmd_args = vec!["/D".into(), "/S".into(), "/C".into(), "\"dir\"".into()];
+        assert_eq!(windows_raw_args("cmd.exe", &cmd_args).unwrap(), cmd_args);
+        assert_eq!(windows_raw_args("tool.exe", &args), None);
+    }
+
+    #[test]
+    fn verbatim_prefix_is_stripped_only_for_drive_and_unc_forms() {
+        assert_eq!(strip_verbatim_prefix(r"\\?\C:\Users\dev\ws"), r"C:\Users\dev\ws");
+        assert_eq!(strip_verbatim_prefix(r"\\?\UNC\srv\share\ws"), r"\\srv\share\ws");
+        assert_eq!(strip_verbatim_prefix(r"C:\Users\dev\ws"), r"C:\Users\dev\ws");
+        assert_eq!(strip_verbatim_prefix(r"\\?\Volume{1234}\ws"), r"\\?\Volume{1234}\ws");
+        assert_eq!(strip_verbatim_prefix(r"\\srv\share"), r"\\srv\share");
+        assert_eq!(strip_verbatim_prefix("/tmp/ws"), "/tmp/ws");
+        assert_eq!(native_path_string(Path::new("/tmp/ws")), "/tmp/ws");
+    }
+
+    #[test]
+    fn path_entries_are_prepended_with_the_platform_separator() {
+        let mut env = vec![("PATH".to_string(), "/usr/bin".to_string())];
+        prepend_path_entry_with(&mut env, "/shim", ':');
+        assert_eq!(env[0].1, "/shim:/usr/bin");
+        let mut win = vec![("PATH".to_string(), r"C:\Windows".to_string())];
+        prepend_path_entry_with(&mut win, r"C:\shim", ';');
+        assert_eq!(win[0].1, r"C:\shim;C:\Windows");
+        let mut empty: Vec<(String, String)> = Vec::new();
+        prepend_path_entry_with(&mut empty, r"C:\shim", ';');
+        assert_eq!(empty, [("PATH".to_string(), r"C:\shim".to_string())]);
+        assert_eq!(PATH_LIST_SEPARATOR, if cfg!(windows) { ';' } else { ':' });
+        let mut live = vec![("PATH".to_string(), "base".to_string())];
+        prepend_path_entry(&mut live, Path::new("shim"));
+        assert_eq!(live[0].1, format!("shim{PATH_LIST_SEPARATOR}base"));
+    }
+
+    #[test]
+    fn windows_env_allowlist_is_exact_and_inert_off_windows() {
+        let want = [
+            "SystemRoot",
+            "SystemDrive",
+            "windir",
+            "ComSpec",
+            "PATHEXT",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "ProgramData",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
+            "USERNAME",
+            "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE",
+        ];
+        assert_eq!(WINDOWS_ENV_ALLOWLIST, want);
+        assert_eq!(windows_env_allowlist().is_empty(), !cfg!(windows));
+        assert!(BASE_ENV_ALLOWLIST.contains(&"PATH"));
+    }
+
+    #[test]
+    fn host_shell_probe_reports_kind_path_and_readonly_support() {
+        let ok = probe_from(Ok(posix("/bin/sh")), true);
+        assert_eq!(
+            ok,
+            HostShellProbe {
+                kind: "posix_sh",
+                path: Some("/bin/sh".into()),
+                readonly_supported: true,
+            }
+        );
+        let cmd = probe_from(Ok(cmd_shell(false)), true);
+        assert_eq!((cmd.kind, cmd.readonly_supported), ("cmd", false));
+        assert_eq!(cmd.path.as_deref(), Some(r"C:\Windows\System32\cmd.exe"));
+        for bad in [probe_from(Err("nope".into()), true), probe_from(Ok(posix("/bin/sh")), false)] {
+            assert_eq!(
+                bad,
+                HostShellProbe {
+                    kind: "unavailable",
+                    path: None,
+                    readonly_supported: false,
+                }
+            );
+        }
+        let live = probe_host_shell();
+        #[cfg(unix)]
+        assert_eq!(
+            live,
+            HostShellProbe {
+                kind: "posix_sh",
+                path: Some("/bin/sh".into()),
+                readonly_supported: true,
+            }
+        );
+        #[cfg(windows)]
+        assert_ne!(live.kind, "");
+    }
+
+    #[test]
+    fn shell_note_is_appended_on_its_own_line_only_when_present() {
+        let make = |output: &str| ShellOutcome {
+            exit_code: 0,
+            output: output.into(),
+            elapsed_ms: 1,
+            truncated_ram_cap: false,
+            reaped_background: 0,
+        };
+        assert_eq!(append_shell_note(make("out"), None).output, "out");
+        assert_eq!(append_shell_note(make("out"), Some("[n]")).output, "out\n[n]");
+        assert_eq!(append_shell_note(make("out\n"), Some("[n]")).output, "out\n[n]");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn strict_seatbelt_fails_closed_off_macos() {
+        let dir = tempdir().unwrap();
+        let blobs = BlobStore::new(dir.path().join("blobs")).unwrap();
+        let gate = PolicyGate::new(dir.path(), SandboxPolicy::WorkspaceWrite);
+        let res = run_shell_with_options(
+            "echo hi",
+            &gate,
+            Some(5),
+            SandboxConfig::MacOsSeatbelt,
+            &blobs,
+            None,
+        )
+        .await;
+        assert!(matches!(res, Err(ShellError::SandboxUnavailable)), "{res:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ro_mktemp_shim_falls_back_to_bin_mktemp_for_busybox_layouts() {
+        let lines: Vec<&str> = RO_MKTEMP_SHIM.lines().take(3).collect();
+        assert_eq!(
+            lines,
+            [
+                "#!/bin/sh",
+                "real=/usr/bin/mktemp",
+                "[ -x \"$real\" ] || real=/bin/mktemp",
+            ]
+        );
     }
 }

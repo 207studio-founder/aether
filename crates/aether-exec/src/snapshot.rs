@@ -50,7 +50,7 @@ impl WorkspaceSnapshotter {
         if dest.exists() {
             let _ = fs::remove_dir_all(&dest);
         }
-        copy_tree(workspace, &dest).map_err(|e| e.to_string())?;
+        copy_tree(workspace, &dest, cfg!(windows)).map_err(|e| e.to_string())?;
         if !self.snapshots.iter().any(|s| s == label) {
             self.snapshots.push(label.to_string());
         }
@@ -62,7 +62,7 @@ impl WorkspaceSnapshotter {
         if !src.is_dir() {
             return Err(format!("missing snapshot: {label}"));
         }
-        sync_restore(&src, workspace).map_err(|e| e.to_string())
+        sync_restore(&src, workspace, cfg!(windows)).map_err(|e| e.to_string())
     }
 }
 
@@ -78,6 +78,24 @@ fn is_excluded(name: &str) -> bool {
     EXCLUDED_DIRS.contains(&name)
 }
 
+#[cfg(windows)]
+fn is_reparse_dir(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let attrs = meta.file_attributes();
+    attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 && attrs & FILE_ATTRIBUTE_DIRECTORY != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_dir(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+fn is_link_like(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || is_reparse_dir(meta)
+}
+
 fn measure_tree(dir: &Path, total: &mut u64, limit: u64) -> std::io::Result<bool> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -86,7 +104,7 @@ fn measure_tree(dir: &Path, total: &mut u64, limit: u64) -> std::io::Result<bool
             continue;
         }
         let meta = fs::symlink_metadata(entry.path())?;
-        if meta.file_type().is_symlink() {
+        if is_link_like(&meta) {
             continue;
         }
         if meta.is_dir() {
@@ -103,7 +121,7 @@ fn measure_tree(dir: &Path, total: &mut u64, limit: u64) -> std::io::Result<bool
     Ok(true)
 }
 
-fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn copy_tree(src: &Path, dst: &Path, skip_links: bool) -> std::io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
@@ -114,10 +132,12 @@ fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
         let src_path = entry.path();
         let dst_path = dst.join(&name);
         let meta = fs::symlink_metadata(entry.path())?;
-        if meta.file_type().is_symlink() {
-            copy_symlink(&src_path, &dst_path)?;
+        if is_link_like(&meta) {
+            if !skip_links {
+                copy_symlink(&src_path, &dst_path)?;
+            }
         } else if meta.is_dir() {
-            copy_tree(&src_path, &dst_path)?;
+            copy_tree(&src_path, &dst_path, skip_links)?;
         } else {
             fs::copy(&src_path, &dst_path)?;
             let _ = fs::set_permissions(&dst_path, meta.permissions());
@@ -126,7 +146,7 @@ fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn sync_restore(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn sync_restore(src: &Path, dst: &Path, preserve_links: bool) -> std::io::Result<()> {
     fs::create_dir_all(dst)?;
     let mut keep_names = HashSet::new();
     for entry in fs::read_dir(src)? {
@@ -139,8 +159,14 @@ fn sync_restore(src: &Path, dst: &Path) -> std::io::Result<()> {
         keep_names.insert(name.clone());
         let src_path = entry.path();
         let dst_path = dst.join(&name);
+        if preserve_links && dst_path.symlink_metadata().is_ok_and(|m| is_link_like(&m)) {
+            continue;
+        }
         let meta = fs::symlink_metadata(entry.path())?;
-        if meta.file_type().is_symlink() {
+        if is_link_like(&meta) {
+            if preserve_links {
+                continue;
+            }
             if dst_path.symlink_metadata().is_ok() {
                 let _ = fs::remove_file(&dst_path);
                 let _ = fs::remove_dir_all(&dst_path);
@@ -150,7 +176,7 @@ fn sync_restore(src: &Path, dst: &Path) -> std::io::Result<()> {
             if dst_path.symlink_metadata().is_ok() && !dst_path.is_dir() {
                 fs::remove_file(&dst_path)?;
             }
-            sync_restore(&src_path, &dst_path)?;
+            sync_restore(&src_path, &dst_path, preserve_links)?;
         } else {
             if dst_path.is_dir() {
                 fs::remove_dir_all(&dst_path)?;
@@ -167,6 +193,9 @@ fn sync_restore(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
         let path = entry.path();
         let meta = fs::symlink_metadata(entry.path())?;
+        if preserve_links && is_link_like(&meta) {
+            continue;
+        }
         if meta.is_dir() && !meta.file_type().is_symlink() {
             fs::remove_dir_all(&path)?;
         } else {
@@ -185,4 +214,94 @@ fn copy_symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn copy_symlink(_src: &Path, _dst: &Path) -> std::io::Result<()> {
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod link_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn read(path: &Path) -> String {
+        fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn preserve_links_never_deletes_overwrites_or_descends_into_existing_links() {
+        let root = tempdir().unwrap();
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("precious.txt"), "precious").unwrap();
+        fs::write(root.path().join("target.txt"), "target-original").unwrap();
+
+        let ws = root.path().join("ws");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::write(ws.join("sub/in.txt"), "v1").unwrap();
+        fs::write(ws.join("file.txt"), "file-v1").unwrap();
+        fs::write(ws.join("dirname"), "dir-shadow").unwrap();
+        let snap = root.path().join("snap");
+        copy_tree(&ws, &snap, true).unwrap();
+        assert!(snap.join("sub/in.txt").is_file());
+
+        fs::remove_file(ws.join("file.txt")).unwrap();
+        fs::remove_file(ws.join("dirname")).unwrap();
+        fs::remove_dir_all(ws.join("sub")).unwrap();
+        std::os::unix::fs::symlink(root.path().join("target.txt"), ws.join("file.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("dirname")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("extra-link")).unwrap();
+
+        sync_restore(&snap, &ws, true).unwrap();
+
+        for name in ["file.txt", "dirname", "sub", "extra-link"] {
+            let meta = fs::symlink_metadata(ws.join(name)).unwrap();
+            assert!(meta.file_type().is_symlink(), "{name} must stay a symlink");
+        }
+        assert_eq!(read(&root.path().join("target.txt")), "target-original");
+        assert_eq!(read(&outside.join("precious.txt")), "precious");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn skip_links_leaves_links_out_of_the_snapshot_while_default_mode_keeps_them() {
+        let root = tempdir().unwrap();
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("o.txt"), "o").unwrap();
+        let ws = root.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("real.txt"), "real").unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("dirlink")).unwrap();
+        std::os::unix::fs::symlink(outside.join("o.txt"), ws.join("filelink")).unwrap();
+
+        let skipped = root.path().join("skipped");
+        copy_tree(&ws, &skipped, true).unwrap();
+        assert!(skipped.join("real.txt").is_file());
+        assert!(fs::symlink_metadata(skipped.join("dirlink")).is_err());
+        assert!(fs::symlink_metadata(skipped.join("filelink")).is_err());
+
+        let kept = root.path().join("kept");
+        copy_tree(&ws, &kept, false).unwrap();
+        assert!(fs::symlink_metadata(kept.join("dirlink")).unwrap().file_type().is_symlink());
+        assert!(fs::symlink_metadata(kept.join("filelink")).unwrap().file_type().is_symlink());
+
+        let mut total = 0u64;
+        assert!(measure_tree(&ws, &mut total, 1024).unwrap());
+        assert_eq!(total, 4);
+    }
+
+    #[test]
+    fn default_restore_still_recreates_snapshot_symlinks_on_unix() {
+        let root = tempdir().unwrap();
+        let ws = root.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let target = root.path().join("t1");
+        fs::write(&target, "t").unwrap();
+        std::os::unix::fs::symlink(&target, ws.join("l")).unwrap();
+        let snap = root.path().join("snap");
+        copy_tree(&ws, &snap, false).unwrap();
+        fs::remove_file(ws.join("l")).unwrap();
+        fs::write(ws.join("l"), "regular now").unwrap();
+        sync_restore(&snap, &ws, false).unwrap();
+        assert_eq!(fs::read_link(ws.join("l")).unwrap(), target);
+    }
 }
