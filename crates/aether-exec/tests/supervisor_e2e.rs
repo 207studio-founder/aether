@@ -1347,3 +1347,460 @@ time.sleep(20)
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(!marker.exists(), "descendant survived cancelled driver close");
 }
+
+const REAP_NOTICE_PREFIX: &str = "[reaped: killed ";
+const REAP_NOTICE_SUFFIX: &str =
+    " background process(es) still running at command exit; exec is foreground-only]";
+
+#[cfg(unix)]
+async fn run_plain_ws(cmd: &str) -> aether_exec::ShellOutcome {
+    let dir = tempdir().unwrap();
+    let blobs = BlobStore::new(dir.path().join("blobs")).unwrap();
+    let gate = PolicyGate::new(dir.path(), SandboxPolicy::WorkspaceWrite);
+    run_shell_supervised(
+        cmd,
+        &gate,
+        10,
+        SandboxConfig::None,
+        &blobs,
+        None,
+        &helper_launcher(),
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reap_notice_reports_silent_background_process_on_cleanup_path() {
+    let t0 = Instant::now();
+    let out = run_plain_ws("sleep 30 </dev/null >/dev/null 2>&1 & echo started").await;
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    assert_eq!(out.exit_code, 0, "{out:?}");
+    assert!(out.output.contains("started"), "{}", out.output);
+    assert!(out.reaped_background >= 1, "{out:?}");
+    assert!(
+        out.output.contains(REAP_NOTICE_PREFIX) && out.output.ends_with(REAP_NOTICE_SUFFIX),
+        "{}",
+        out.output
+    );
+    assert!(
+        out.output.contains(&format!(
+            "{REAP_NOTICE_PREFIX}{}{REAP_NOTICE_SUFFIX}",
+            out.reaped_background
+        )),
+        "{}",
+        out.output
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reap_notice_reports_pipe_holding_background_process_on_kill_group_path() {
+    let t0 = Instant::now();
+    let out = run_plain_ws("sleep 30 & echo started").await;
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    assert_eq!(out.exit_code, 0, "{out:?}");
+    assert!(out.output.contains("started"), "{}", out.output);
+    assert!(out.reaped_background >= 1, "{out:?}");
+    assert!(out.output.ends_with(REAP_NOTICE_SUFFIX), "{}", out.output);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reap_notice_keeps_exit_code_and_survives_output_folding() {
+    let out = run_plain_ws(
+        "sleep 30 </dev/null >/dev/null 2>&1 & seq 1 4000 | sed 's/^/line /'; exit 3",
+    )
+    .await;
+    assert_eq!(out.exit_code, 3, "{out:?}");
+    assert!(out.output.starts_with("[exit=3,"), "{}", out.output);
+    assert!(out.reaped_background >= 1, "{out:?}");
+    assert!(out.output.trim_end().ends_with(REAP_NOTICE_SUFFIX), "{}", out.output);
+    assert_eq!(out.output.matches(REAP_NOTICE_PREFIX).count(), 1, "{}", out.output);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reap_notice_absent_for_clean_foreground_commands() {
+    for cmd in [
+        "echo hi",
+        "printf 'a\\nb\\n' | head -1",
+        "(sleep 0.05 &); sleep 0.3",
+        "true",
+    ] {
+        let out = run_plain_ws(cmd).await;
+        assert_eq!(out.exit_code, 0, "{cmd}: {out:?}");
+        assert_eq!(out.reaped_background, 0, "{cmd}: {out:?}");
+        assert!(!out.output.contains("[reaped:"), "{cmd}: {}", out.output);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reap_event_round_trips_lingering_through_real_helper() {
+    let dir = tempdir().unwrap();
+    let spec = SpawnSpec {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            "sleep 30 </dev/null >/dev/null 2>&1 & sleep 30 </dev/null >/dev/null 2>&1 & exit 5".into(),
+        ],
+        cwd: dir.path().display().to_string(),
+        env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        timeout_ms: 10_000,
+        cancel_grace_ms: 1500,
+        drain_grace_ms: 300,
+    };
+    let mut sup = SupervisedProcess::spawn(&helper_launcher(), spec, false)
+        .await
+        .unwrap();
+    let mut reaped = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(5), sup.next_event()).await {
+            Ok(Ok(Some(SupervisorEvent::ChildExited))) => {
+                sup.send_cmd(&ControlCmd::CleanupAndReap).await.unwrap();
+            }
+            Ok(Ok(Some(SupervisorEvent::Reaped {
+                exit_code,
+                pgid_signaled,
+                lingering,
+            }))) => {
+                reaped = Some((exit_code, pgid_signaled, lingering));
+                break;
+            }
+            Ok(Ok(Some(_))) => continue,
+            other => panic!("unexpected supervisor stream state: {other:?}"),
+        }
+    }
+    sup.wait_helper_exit(Duration::from_secs(2)).await;
+    assert_eq!(reaped, Some((5, true, 2)));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn readonly_without_seatbelt_allows_heredoc_and_policy_gate_still_blocks_touch() {
+    let dir = tempdir().unwrap();
+    let blobs = BlobStore::new(dir.path().join("blobs")).unwrap();
+    let gate = PolicyGate::new(dir.path(), SandboxPolicy::ReadOnly);
+    let ok = run_shell_supervised(
+        "cat <<'EOF'\nplain-heredoc-ok\nEOF",
+        &gate,
+        5,
+        SandboxConfig::None,
+        &blobs,
+        None,
+        &helper_launcher(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok.exit_code, 0, "{ok:?}");
+    assert!(ok.output.contains("plain-heredoc-ok"), "{}", ok.output);
+    assert_eq!(ok.reaped_background, 0);
+
+    let blocked = run_shell_supervised(
+        "touch blocked.txt",
+        &gate,
+        5,
+        SandboxConfig::None,
+        &blobs,
+        None,
+        &helper_launcher(),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(
+            blocked,
+            Err(ShellError::Policy(aether_exec::PolicyError::ReadOnlyViolation(_)))
+        ),
+        "{blocked:?}"
+    );
+    assert!(!dir.path().join("blocked.txt").exists());
+}
+
+#[cfg(target_os = "macos")]
+async fn run_ro_seatbelt(
+    gate: &PolicyGate,
+    blobs: &BlobStore,
+    vault: Option<&std::path::Path>,
+    cmd: &str,
+) -> aether_exec::ShellOutcome {
+    run_shell_supervised(
+        cmd,
+        gate,
+        10,
+        SandboxConfig::MacOsSeatbelt,
+        blobs,
+        vault,
+        &helper_launcher(),
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+#[cfg(target_os = "macos")]
+fn unique_name(tag: &str) -> String {
+    format!(
+        "aether-e2e-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_readonly_seatbelt_private_scratch_supports_heredoc_and_mktemp() {
+    let dir = tempdir().unwrap();
+    let blobs = BlobStore::new(dir.path().join("blobs")).unwrap();
+    let gate = PolicyGate::new(dir.path(), SandboxPolicy::ReadOnly);
+
+    let mk = run_ro_seatbelt(
+        &gate,
+        &blobs,
+        None,
+        "f=$(mktemp) && echo mktemp-payload >\"$f\" && cat \"$f\" && [ \"$(dirname \"$f\")\" = \"$TMPDIR\" ] && echo in-scratch",
+    )
+    .await;
+    assert_eq!(mk.exit_code, 0, "{mk:?}");
+    assert!(mk.output.contains("mktemp-payload"), "{}", mk.output);
+    assert!(mk.output.contains("in-scratch"), "{}", mk.output);
+
+    let mkdir = run_ro_seatbelt(
+        &gate,
+        &blobs,
+        None,
+        "d=$(mktemp -d) && touch \"$d/inside\" && test -f \"$d/inside\" && [ \"$(dirname \"$d\")\" = \"$TMPDIR\" ] && echo dir-in-scratch",
+    )
+    .await;
+    assert_eq!(mkdir.exit_code, 0, "{mkdir:?}");
+    assert!(mkdir.output.contains("dir-in-scratch"), "{}", mkdir.output);
+
+    let prefixed = run_ro_seatbelt(
+        &gate,
+        &blobs,
+        None,
+        "f=$(mktemp -t aethere2e) && test -f \"$f\" && [ \"$(dirname \"$f\")\" = \"$TMPDIR\" ] && echo prefix-in-scratch",
+    )
+    .await;
+    assert_eq!(prefixed.exit_code, 0, "{prefixed:?}");
+    assert!(prefixed.output.contains("prefix-in-scratch"), "{}", prefixed.output);
+
+    let explicit_p = run_ro_seatbelt(
+        &gate,
+        &blobs,
+        None,
+        "f=$(mktemp -p \"$TMPDIR\" explicit.XXXXXX) && test -f \"$f\" && echo explicit-ok",
+    )
+    .await;
+    assert_eq!(explicit_p.exit_code, 0, "{explicit_p:?}");
+    assert!(explicit_p.output.contains("explicit-ok"), "{}", explicit_p.output);
+
+    let zsh = run_ro_seatbelt(&gate, &blobs, None, "/bin/zsh -fc 'cat <<EOF\nzsh-heredoc-ok\nEOF'").await;
+    assert_eq!(zsh.exit_code, 0, "{zsh:?}");
+    assert!(zsh.output.contains("zsh-heredoc-ok"), "{}", zsh.output);
+
+    let go_env = run_ro_seatbelt(
+        &gate,
+        &blobs,
+        None,
+        "echo \"$TMPPREFIX|$GOCACHE|$GOPATH\"",
+    )
+    .await;
+    let scratch_probe = run_ro_seatbelt(&gate, &blobs, None, "printf %s \"$TMPDIR\"").await;
+    let scratch = scratch_probe.output.trim().to_string();
+    assert!(
+        std::path::Path::new(&scratch)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("aether-tmp-")),
+        "{scratch}"
+    );
+    assert_eq!(
+        go_env.output.trim(),
+        format!("{scratch}/zsh|{scratch}/gocache|{scratch}/gopath")
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_readonly_seatbelt_sh_heredoc_only_fails_on_hosts_whose_bash_ignores_tmpdir() {
+    let dir = tempdir().unwrap();
+    let blobs = BlobStore::new(dir.path().join("blobs")).unwrap();
+    let gate = PolicyGate::new(dir.path(), SandboxPolicy::ReadOnly);
+    let heredoc = run_ro_seatbelt(&gate, &blobs, None, "cat <<'EOF'\nsh-heredoc-ok\nEOF").await;
+    if heredoc.exit_code == 0 {
+        assert!(heredoc.output.contains("sh-heredoc-ok"), "{}", heredoc.output);
+    } else {
+        assert!(
+            heredoc.output.contains("cannot create temp file for here document"),
+            "{heredoc:?}"
+        );
+    }
+    let probe = run_ro_seatbelt(&gate, &blobs, None, "touch blocked.txt").await;
+    assert_ne!(probe.exit_code, 0, "{probe:?}");
+    assert!(!dir.path().join("blocked.txt").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_readonly_seatbelt_scratch_persists_across_execs_and_is_mode_0700() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let blobs = BlobStore::new(dir.path().join("blobs")).unwrap();
+    let gate = PolicyGate::new(dir.path(), SandboxPolicy::ReadOnly);
+    let file = unique_name("persist");
+
+    let first = run_ro_seatbelt(
+        &gate,
+        &blobs,
+        None,
+        &format!("echo persisted-across-execs > \"$TMPDIR/{file}\""),
+    )
+    .await;
+    assert_eq!(first.exit_code, 0, "{first:?}");
+    let second = run_ro_seatbelt(&gate, &blobs, None, &format!("cat \"$TMPDIR/{file}\"")).await;
+    assert_eq!(second.exit_code, 0, "{second:?}");
+    assert!(second.output.contains("persisted-across-execs"), "{}", second.output);
+
+    let mode = run_ro_seatbelt(&gate, &blobs, None, "stat -f %Lp \"$TMPDIR\"").await;
+    assert_eq!(mode.output.trim(), "700", "{}", mode.output);
+    let path = run_ro_seatbelt(&gate, &blobs, None, "printf %s \"$TMPDIR\"").await;
+    let host_mode = std::fs::metadata(path.output.trim()).unwrap().permissions().mode();
+    assert_eq!(host_mode & 0o777, 0o700);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_readonly_seatbelt_scratch_does_not_widen_write_access() {
+    let dir = tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let vault = dir.path().join("vault");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&vault).unwrap();
+    std::fs::write(vault.join("secret.txt"), "top-secret-scratch\n").unwrap();
+    let blobs = BlobStore::new(dir.path().join("blobs")).unwrap();
+    let gate = PolicyGate::new(&ws, SandboxPolicy::ReadOnly);
+
+    let ws_touch = run_ro_seatbelt(&gate, &blobs, Some(&vault), "touch blocked.txt").await;
+    assert_ne!(ws_touch.exit_code, 0, "{ws_touch:?}");
+    assert!(ws_touch.output.contains("Operation not permitted"), "{}", ws_touch.output);
+    assert!(!ws.join("blocked.txt").exists());
+
+    let tmp_name = unique_name("tmpdeny");
+    let tmp_target = std::path::PathBuf::from("/tmp").join(&tmp_name);
+    let tmp_write = run_ro_seatbelt(
+        &gate,
+        &blobs,
+        Some(&vault),
+        &format!("echo x > /tmp/{tmp_name}"),
+    )
+    .await;
+    assert_ne!(tmp_write.exit_code, 0, "{tmp_write:?}");
+    assert!(!tmp_target.exists(), "write to /tmp escaped the read-only profile");
+    let _ = std::fs::remove_file(&tmp_target);
+
+    let home_name = unique_name("homedeny");
+    let home_target = std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(&home_name))
+        .unwrap();
+    let home_write = run_ro_seatbelt(
+        &gate,
+        &blobs,
+        Some(&vault),
+        &format!("echo x > \"$HOME/{home_name}\""),
+    )
+    .await;
+    assert_ne!(home_write.exit_code, 0, "{home_write:?}");
+    assert!(!home_target.exists(), "write to $HOME escaped the read-only profile");
+    let _ = std::fs::remove_file(&home_target);
+
+    let parent_name = unique_name("parentdeny");
+    let parent_probe = run_ro_seatbelt(&gate, &blobs, Some(&vault), "printf %s \"$TMPDIR\"").await;
+    let parent_target = std::path::Path::new(parent_probe.output.trim())
+        .parent()
+        .unwrap()
+        .join(&parent_name);
+    let parent_write = run_ro_seatbelt(
+        &gate,
+        &blobs,
+        Some(&vault),
+        &format!("echo x > \"$TMPDIR/../{parent_name}\""),
+    )
+    .await;
+    assert_ne!(parent_write.exit_code, 0, "{parent_write:?}");
+    assert!(!parent_target.exists(), "write via $TMPDIR/.. escaped scratch");
+    let _ = std::fs::remove_file(&parent_target);
+
+    let link_name = unique_name("lnk");
+    let link_cmd = format!(
+        "ln -s '{}' \"$TMPDIR/{link_name}\" && echo x > \"$TMPDIR/{link_name}/escaped.txt\"",
+        ws.display()
+    );
+    let link_write = run_ro_seatbelt(&gate, &blobs, Some(&vault), &link_cmd).await;
+    assert_ne!(link_write.exit_code, 0, "{link_write:?}");
+    assert!(
+        !ws.join("escaped.txt").exists(),
+        "symlink from scratch let a write into the workspace through"
+    );
+
+    let vault_cmd = format!("cat '{}'", vault.join("secret.txt").display());
+    let vault_read = run_ro_seatbelt(&gate, &blobs, Some(&vault), &vault_cmd).await;
+    assert_ne!(vault_read.exit_code, 0, "{vault_read:?}");
+    assert!(!vault_read.output.contains("top-secret-scratch"), "{}", vault_read.output);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_readonly_seatbelt_scratch_shim_cannot_be_tampered_from_sandbox() {
+    let dir = tempdir().unwrap();
+    let blobs = BlobStore::new(dir.path().join("blobs")).unwrap();
+    let gate = PolicyGate::new(dir.path(), SandboxPolicy::ReadOnly);
+    let probe = run_ro_seatbelt(&gate, &blobs, None, "command -v mktemp").await;
+    let shim = probe.output.trim().to_string();
+    assert!(shim.ends_with("/ro/mktemp"), "{shim}");
+    let before = std::fs::read(&shim).unwrap();
+    let tamper = run_ro_seatbelt(
+        &gate,
+        &blobs,
+        None,
+        &format!("echo 'exit 0' >> '{shim}'; rm -f '{shim}'; mv '{shim}' '{shim}.x'"),
+    )
+    .await;
+    assert_ne!(tamper.exit_code, 0, "{tamper:?}");
+    assert_eq!(std::fs::read(&shim).unwrap(), before);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_full_access_seatbelt_runs_ps_and_keeps_vault_denied() {
+    let dir = tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    std::fs::write(vault.join("secret.txt"), "top-secret-full\n").unwrap();
+    let blobs = BlobStore::new(dir.path().join("blobs")).unwrap();
+    let gate = PolicyGate::new(dir.path(), SandboxPolicy::FullAccess);
+
+    let ps = run_ro_seatbelt(&gate, &blobs, Some(&vault), "ps -o pid= -p $$").await;
+    assert_eq!(ps.exit_code, 0, "{ps:?}");
+    assert!(ps.output.trim().parse::<u32>().is_ok(), "{}", ps.output);
+
+    let vault_cmd = format!("cat '{}'", vault.join("secret.txt").display());
+    let vault_read = run_ro_seatbelt(&gate, &blobs, Some(&vault), &vault_cmd).await;
+    assert_ne!(vault_read.exit_code, 0, "{vault_read:?}");
+    assert!(!vault_read.output.contains("top-secret-full"), "{}", vault_read.output);
+
+    let ro_gate = PolicyGate::new(dir.path(), SandboxPolicy::ReadOnly);
+    let ro_ps = run_ro_seatbelt(&ro_gate, &blobs, Some(&vault), "/bin/ps -o pid= -p $$").await;
+    assert_ne!(ro_ps.exit_code, 0, "ps must stay sandboxed outside full-access: {ro_ps:?}");
+    let ww_gate = PolicyGate::new(dir.path(), SandboxPolicy::WorkspaceWrite);
+    let ww_ps = run_ro_seatbelt(&ww_gate, &blobs, Some(&vault), "/bin/ps -o pid= -p $$").await;
+    assert_ne!(ww_ps.exit_code, 0, "ps must stay sandboxed outside full-access: {ww_ps:?}");
+}
