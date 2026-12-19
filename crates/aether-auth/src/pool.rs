@@ -14,6 +14,29 @@ const MAX_COOLDOWN_SECS: u64 = 86_400;
 const EXTERNAL_CMD_TIMEOUT_SECS: u64 = 30;
 const MAX_EXTERNAL_CMD_BYTES: usize = 64 * 1024;
 
+#[cfg(unix)]
+fn external_shell_command(cmd: &str) -> Result<Command, AuthError> {
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg(cmd);
+    Ok(command)
+}
+
+#[cfg(windows)]
+fn external_shell_command(cmd: &str) -> Result<Command, AuthError> {
+    use std::os::windows::process::CommandExt;
+    let shell = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
+    let mut command = Command::new(shell);
+    command.as_std_mut().raw_arg(format!("/D /S /C \"{cmd}\""));
+    Ok(command)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn external_shell_command(_cmd: &str) -> Result<Command, AuthError> {
+    Err(AuthError::ExternalCmd(
+        "external_cmd is not supported on this platform".into(),
+    ))
+}
+
 #[derive(Clone)]
 pub struct AcquiredAuth {
     pub account_id: String,
@@ -393,9 +416,7 @@ impl AccountPool {
             .external_cmd
             .as_deref()
             .ok_or_else(|| AuthError::ExternalCmd("missing external_cmd".into()))?;
-        let child = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(cmd_str)
+        let child = external_shell_command(cmd_str)?
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)

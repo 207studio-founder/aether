@@ -246,29 +246,18 @@ impl CredentialVault {
     fn acquire_flock(&self) -> Result<FlockGuard, AuthError> {
         fs::create_dir_all(&self.dir)?;
         let file = open_restricted_append(&self.lock_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-            if rc != 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-        }
-        Ok(FlockGuard { _file: file })
+        file.lock()?;
+        Ok(FlockGuard { file })
     }
 }
 
 struct FlockGuard {
-    _file: fs::File,
+    file: fs::File,
 }
 
 impl Drop for FlockGuard {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        unsafe {
-            use std::os::unix::io::AsRawFd;
-            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
-        }
+        let _ = self.file.unlock();
     }
 }
 
@@ -306,11 +295,29 @@ fn atomic_write_restricted(path: &Path, bytes: &[u8]) -> Result<(), AuthError> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = fs::rename(&tmp, path) {
+    if let Err(e) = rename_replacing(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    for delay_ms in [15u64, 30, 60] {
+        match fs::rename(from, to) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            other => return other,
+        }
+    }
+    fs::rename(from, to)
+}
+
+#[cfg(not(windows))]
+fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(from, to)
 }
 
 #[cfg(unix)]
@@ -329,4 +336,80 @@ fn verify_owner_only_mode(path: &Path) -> Result<(), AuthError> {
 #[cfg(not(unix))]
 fn verify_owner_only_mode(_path: &Path) -> Result<(), AuthError> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AuthMethod;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+    use tempfile::tempdir;
+
+    const ROUNDS: usize = 40;
+
+    fn record(id: &str) -> AccountRecord {
+        AccountRecord {
+            id: id.into(),
+            provider: "openai".into(),
+            label: id.into(),
+            method: AuthMethod::ApiKey,
+            token: Some(TokenSet {
+                access_token: format!("tok-{id}"),
+                refresh_token: None,
+                expires_at_epoch_s: None,
+                token_type: None,
+                scope: None,
+            }),
+            external_cmd: None,
+            model_override: None,
+            oauth_client_id: None,
+        }
+    }
+
+    #[test]
+    fn file_lock_excludes_concurrent_holders_and_preserves_vault_integrity() {
+        let dir = tempdir().unwrap();
+        let inside = Arc::new(AtomicUsize::new(0));
+        let overlaps = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for worker in 0..2usize {
+            let path = dir.path().to_path_buf();
+            let inside = inside.clone();
+            let overlaps = overlaps.clone();
+            handles.push(thread::spawn(move || {
+                let vault = CredentialVault::new(&path);
+                for round in 0..ROUNDS {
+                    let guard = vault.acquire_flock().unwrap();
+                    if inside.fetch_add(1, Ordering::SeqCst) != 0 {
+                        overlaps.fetch_add(1, Ordering::SeqCst);
+                    }
+                    thread::sleep(Duration::from_micros(200));
+                    if inside.fetch_sub(1, Ordering::SeqCst) != 1 {
+                        overlaps.fetch_add(1, Ordering::SeqCst);
+                    }
+                    drop(guard);
+                    vault
+                        .upsert_account(record(&format!("w{worker}-r{round}")))
+                        .unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(overlaps.load(Ordering::SeqCst), 0);
+
+        let loaded = CredentialVault::new(dir.path()).load_accounts().unwrap();
+        assert_eq!(loaded.len(), 2 * ROUNDS);
+        for worker in 0..2usize {
+            for round in 0..ROUNDS {
+                let id = format!("w{worker}-r{round}");
+                let found = loaded.iter().find(|r| r.id == id).unwrap();
+                assert_eq!(found.token.as_ref().unwrap().access_token, format!("tok-{id}"));
+            }
+        }
+    }
 }

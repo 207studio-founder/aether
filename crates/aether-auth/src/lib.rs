@@ -602,4 +602,28 @@ mod tests {
             .unwrap();
         assert_eq!(still_metered.account_id, "openai-key-1");
     }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn external_cmd_runs_through_cmd_exe_on_windows() {
+        let dir = tempdir().unwrap();
+        let vault = CredentialVault::new(dir.path());
+        vault
+            .upsert_account(AccountRecord {
+                id: "ext-1".into(),
+                provider: "openai".into(),
+                label: "ext".into(),
+                method: AuthMethod::ExternalCmd,
+                token: None,
+                external_cmd: Some("echo win-ext-token".into()),
+                model_override: None,
+                oauth_client_id: None,
+            })
+            .unwrap();
+        let specs = ProviderAuthSpec::builtin_registry();
+        let pool = AccountPool::load(vault, specs, reqwest::Client::new()).unwrap();
+        let acquired = pool.acquire("openai").await.unwrap();
+        assert_eq!(acquired.account_id, "ext-1");
+        assert_eq!(acquired.token, "win-ext-token");
+    }
 }
