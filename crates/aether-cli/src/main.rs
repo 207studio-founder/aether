@@ -6,6 +6,7 @@ mod gearshift;
 mod limits;
 mod loop_guard;
 mod mcp;
+mod mcp_bridge;
 mod rpc;
 mod ui;
 
@@ -224,6 +225,19 @@ enum Commands {
     InspectPrompt,
     Doctor,
     Setup,
+    #[command(
+        disable_help_flag = true,
+        about = "Call tools on an external HTTP MCP server on demand (list|help|call)"
+    )]
+    Mcp {
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            num_args = 0..,
+            value_name = "ARGS"
+        )]
+        args: Vec<std::ffi::OsString>,
+    },
     McpTools {
         #[arg(long, default_value = ".")]
         workspace: PathBuf,
@@ -464,6 +478,10 @@ fn main() {
     {
         std::process::exit(run_apply_patch_cli_from_env());
     }
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if argv.first().is_some_and(|a| mcp_bridge::is_shim_name(a)) {
+        std::process::exit(mcp_bridge::run_blocking(argv));
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -496,6 +514,11 @@ async fn real_main() -> Result<(), String> {
             let out = aether_exec::run_apply_patch_stdin(&workspace, sandbox_policy.into(), &input)?;
             println!("{out}");
             return Ok(());
+        }
+        Commands::Mcp { args } => {
+            let mut argv = vec![std::ffi::OsString::from("aether mcp")];
+            argv.extend(args);
+            std::process::exit(mcp_bridge::run_cli(argv).await);
         }
         Commands::Bench => {
             return bench::run_bench_suite().await;
@@ -1063,6 +1086,7 @@ async fn real_main() -> Result<(), String> {
         | Commands::Bench
         | Commands::Driver { .. }
         | Commands::McpTools { .. }
+        | Commands::Mcp { .. }
         | Commands::WrapClaude { .. }
         | Commands::ApplyPatch { .. } => {}
     }
