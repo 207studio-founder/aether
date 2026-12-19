@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub const DEFAULT_CAPSULE_TOKENS: usize = 2_000;
 const MAX_IN_MEMORY_RECEIPTS: usize = 256;
 const MAX_REQUIREMENTS: usize = 32;
 const MAX_CONFLICTS: usize = 16;
@@ -321,6 +322,10 @@ impl TaskState {
             self.revision += 1;
         }
         drifts
+    }
+
+    pub fn render_default_capsule(&self) -> String {
+        self.render_handoff_capsule(DEFAULT_CAPSULE_TOKENS)
     }
 
     pub fn render_handoff_capsule(&self, max_tokens: usize) -> String {
@@ -719,7 +724,7 @@ fn canonical_json(v: &Value) -> String {
     }
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -735,4 +740,49 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
         return Err(e);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod capsule_budget_tests {
+    use super::*;
+
+    fn minimal_state() -> TaskState {
+        let mut state = TaskState::new("t-1", "Ship role profiles and session fork");
+        state.constraints.push("Zero new dependencies".into());
+        state.next_action = "Run cargo test".into();
+        state
+    }
+
+    #[test]
+    fn minimal_capsule_renders_in_at_most_63_tokens() {
+        let capsule = minimal_state().render_default_capsule();
+        assert!(capsule.contains("goal: Ship role profiles and session fork"));
+        assert!(capsule.contains("next_action: Run cargo test"));
+        assert!(estimate_tokens(&capsule) <= 63, "{}", estimate_tokens(&capsule));
+        let bare = TaskState::new("t-1", "fix bug").render_default_capsule();
+        assert!(estimate_tokens(&bare) <= 63, "{}", estimate_tokens(&bare));
+    }
+
+    #[test]
+    fn default_capsule_budget_is_2000_tokens_and_matches_explicit_budget() {
+        let state = minimal_state();
+        assert_eq!(DEFAULT_CAPSULE_TOKENS, 2_000);
+        assert_eq!(
+            state.render_default_capsule(),
+            state.render_handoff_capsule(2_000)
+        );
+    }
+
+    #[test]
+    fn capsule_budget_truncates_oversized_state() {
+        let mut state = minimal_state();
+        for i in 0..30 {
+            state.record_decision(format!("decision number {i} with a fairly long explanation attached"));
+        }
+        let full = state.render_handoff_capsule(2_000);
+        let tight = state.render_handoff_capsule(63);
+        assert!(!full.contains("[truncated to capsule budget]"));
+        assert!(tight.contains("[truncated to capsule budget]"));
+        assert!(tight.len() < full.len());
+    }
 }

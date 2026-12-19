@@ -1,6 +1,8 @@
 pub mod blob;
 pub mod context;
+pub mod fork;
 pub mod meter;
+pub mod profile;
 pub mod prompt;
 pub mod session;
 pub mod task_state;
@@ -11,16 +13,21 @@ pub use context::{
     auto_compact_conversation, AssembledContext, CompactionPolicy, CompactionResult,
     ContextAssembler,
 };
+pub use fork::{
+    fork_session, sweep_expired_ephemeral_forks, ForkContextMode, ForkRequest, ForkResult,
+    SessionWriteLock, DEFAULT_EPHEMERAL_MAX_AGE_SECS, DEFAULT_FORK_MAX_TOKENS,
+};
 pub use meter::{current_rss_bytes, Meter, ModelPricing};
+pub use profile::{system_prompt_with_external_hint, RoleProfile, EXTERNAL_MCP_HINT};
 pub use prompt::{builtin_tools, estimate_tokens, turn_zero_overhead_tokens, SYSTEM_PROMPT};
 pub use session::{
     build_prepared_compaction, build_prepared_compaction_with_handoff, validate_session_id,
     BranchSummary, CompactionReport, CompactionSnapshot, NodeId, NodeKind, PreparedCompaction,
-    SessionError, SessionNode, SessionTree,
+    SessionError, SessionLockBusy, SessionNode, SessionTree,
 };
 pub use task_state::{
     AttemptIdentity, DeterministicGate, PersistenceDrift, RequirementConflict, RequirementEntry,
-    RequirementPolarity, TaskState, TaskStateError, ToolReceipt, ToolReceiptLedger,
+    RequirementPolarity, TaskState, TaskStateError, ToolReceipt, ToolReceiptLedger, DEFAULT_CAPSULE_TOKENS,
 };
 pub use types::{ContentBlock, Message, ReasoningBlock, Role, ToolCall, ToolResult, ToolSpec, Usage};
 

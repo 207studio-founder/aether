@@ -1,15 +1,22 @@
+use crate::fork::SessionWriteLock;
 use crate::task_state::TaskState;
 use crate::types::{ContentBlock, Message, Role, ToolCall, ToolResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use uuid::Uuid;
 
 pub type NodeId = String;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("session {session_id} is locked by another writer")]
+pub struct SessionLockBusy {
+    pub session_id: String,
+}
 
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -21,6 +28,8 @@ pub enum SessionError {
     TargetNotFound(String),
     #[error("invalid session id: {0}")]
     InvalidSessionId(String),
+    #[error("{0}")]
+    LockBusy(#[from] SessionLockBusy),
 }
 
 pub fn validate_session_id(session_id: &str) -> Result<(), SessionError> {
@@ -177,6 +186,62 @@ impl SessionTree {
             head: None,
             compact_epoch: 0,
         }
+    }
+
+    pub fn open_or_create_locked(
+        sessions_dir: impl AsRef<Path>,
+        session_id: &str,
+    ) -> Result<(Self, SessionWriteLock), SessionError> {
+        let dir = sessions_dir.as_ref();
+        let lock = SessionWriteLock::acquire(dir, session_id)?;
+        let tree = Self::open_or_create(dir, session_id)?;
+        Ok((tree, lock))
+    }
+
+    pub fn open_read_only(
+        sessions_dir: impl AsRef<Path>,
+        session_id: &str,
+    ) -> Result<Self, SessionError> {
+        validate_session_id(session_id)?;
+        let path = sessions_dir.as_ref().join(format!("{session_id}.jsonl"));
+        let mut bytes = Vec::new();
+        File::open(&path)?.read_to_end(&mut bytes)?;
+        let complete: &[u8] = match bytes.iter().rposition(|b| *b == b'\n') {
+            Some(end) => &bytes[..=end],
+            None => &[],
+        };
+        let lines: Vec<&[u8]> = complete
+            .split(|b| *b == b'\n')
+            .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
+            .collect();
+        let mut tree = Self::in_memory(session_id, PathBuf::new());
+        let last = lines.len().saturating_sub(1);
+        for (idx, line) in lines.iter().enumerate() {
+            match serde_json::from_slice::<JournalEntry>(line) {
+                Ok(entry) => tree.apply_entry(entry),
+                Err(_) if idx == last => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(tree)
+    }
+
+    pub(crate) fn export_active_chain(&self) -> Result<Vec<u8>, SessionError> {
+        let mut out = Vec::new();
+        for node in self.active_chain() {
+            serde_json::to_writer(&mut out, &JournalEntry::Node(node.clone()))?;
+            out.push(b'\n');
+        }
+        if self.compact_epoch > 0 {
+            serde_json::to_writer(
+                &mut out,
+                &JournalEntry::CompactEpoch {
+                    epoch: self.compact_epoch,
+                },
+            )?;
+            out.push(b'\n');
+        }
+        Ok(out)
     }
 
     pub fn id(&self) -> &str {
@@ -1173,7 +1238,7 @@ fn compute_prefix_hash(parent_hash: [u8; 32], payload: &NodeKind) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
