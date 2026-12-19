@@ -1053,13 +1053,19 @@ async fn stream_claude(
     }
     let mut signals = TermSignals::new()?;
     let t0 = Instant::now();
-    let mut child = Command::new(bin)
+    let mut command = Command::new(bin);
+    command
         .current_dir(cwd)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    let (mut child, _job) = aether_exec::wrap_child_in_kill_on_close_job(&mut command, 0)
+        .map_err(|e| format!("failed to spawn `{bin}`: {e}"))?;
+    #[cfg(not(windows))]
+    let mut child = command
         .spawn()
         .map_err(|e| format!("failed to spawn `{bin}`: {e}"))?;
     let stdin = child

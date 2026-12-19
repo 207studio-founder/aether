@@ -1206,17 +1206,19 @@ fn find_in_path(bin: &str) -> bool {
     cfg!(windows) && bin == "python3" && resolve_in_path("python").is_some()
 }
 
-#[cfg(windows)]
-fn find_posix_sh() -> Option<std::path::PathBuf> {
-    let paths = std::env::var_os("PATH")?;
-    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&paths)
-        .filter(|dir| {
-            !dir.to_string_lossy()
-                .to_ascii_lowercase()
-                .contains("system32")
-        })
-        .collect();
-    resolve_in_dirs("sh", &dirs, &executable_suffixes())
+fn host_shell_doctor_line(ui: &Ui, probe: &aether_exec::HostShellProbe) -> String {
+    let path = probe.path.as_deref().unwrap_or("");
+    match probe.kind {
+        "posix_sh" => format!("{} POSIX sh found: {path}", ui.ok_badge()),
+        "cmd" => format!(
+            "{} POSIX `sh.exe` not found; shell tool falls back to cmd.exe ({path}) and ReadOnly is refused (install Git for Windows or set AETHER_SHELL to an absolute sh.exe path)",
+            ui.warn_badge()
+        ),
+        _ => format!(
+            "{} No usable host shell found (install Git for Windows or set AETHER_SHELL to an absolute sh.exe path)",
+            ui.fail_badge()
+        ),
+    }
 }
 
 fn run_doctor(paths: &AppPaths, pool: &AccountPool) {
@@ -1282,13 +1284,6 @@ fn run_doctor(paths: &AppPaths, pool: &AccountPool) {
             "{} Process isolation: Job Object lifetime isolation (kill-on-close; not a sandbox)",
             ui.ok_badge()
         );
-        match find_posix_sh() {
-            Some(sh) => println!("{} POSIX sh found: {}", ui.ok_badge(), sh.display()),
-            None => println!(
-                "{} POSIX `sh.exe` not found in PATH outside System32 (install Git for Windows and add its usr\\bin to PATH; the shell tool needs it)",
-                ui.fail_badge()
-            ),
-        }
     }
 
     #[cfg(not(windows))]
@@ -1299,6 +1294,8 @@ fn run_doctor(paths: &AppPaths, pool: &AccountPool) {
             println!("{} Sandbox: PolicyGate active (OS Seatbelt unavailable)", ui.warn_badge());
         }
     }
+
+    println!("{}", host_shell_doctor_line(&ui, &aether_exec::probe_host_shell()));
 
     for tool in ["git", "cargo", "go", "python3", "node"] {
         if find_in_path(tool) {
@@ -1718,6 +1715,25 @@ mod tests {
     use tempfile::tempdir;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn doctor_reports_probed_host_shell_instead_of_path_only_lookup() {
+        let ui = Ui { color: false };
+        let probe = |kind: &'static str, path: Option<&str>| aether_exec::HostShellProbe {
+            kind,
+            path: path.map(str::to_string),
+            readonly_supported: kind == "posix_sh",
+        };
+        let git = r"C:\Program Files\Git\bin\sh.exe";
+        assert_eq!(
+            host_shell_doctor_line(&ui, &probe("posix_sh", Some(git))),
+            format!("[OK] POSIX sh found: {git}")
+        );
+        let cmd = host_shell_doctor_line(&ui, &probe("cmd", Some(r"C:\Windows\System32\cmd.exe")));
+        assert!(cmd.starts_with("[WARN]") && cmd.contains("cmd.exe") && cmd.contains("AETHER_SHELL"), "{cmd}");
+        let none = host_shell_doctor_line(&ui, &probe("unavailable", None));
+        assert!(none.starts_with("[FAIL]") && none.contains("Git for Windows"), "{none}");
+    }
 
     #[test]
     fn resolve_in_dirs_honours_pathext_style_suffixes_and_skips_extensionless_shims() {

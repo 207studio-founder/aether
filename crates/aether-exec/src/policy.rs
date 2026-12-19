@@ -253,6 +253,14 @@ pub fn first_shell_mutation_token(cmd: &str) -> Option<String> {
 }
 
 fn first_shell_mutation_token_for(cmd: &str, windows: bool) -> Option<String> {
+    let native = scan_mutation_token(cmd, windows, windows);
+    if windows && native.is_none() {
+        return scan_mutation_token(cmd, true, false);
+    }
+    native
+}
+
+fn scan_mutation_token(cmd: &str, windows: bool, keep_backslash: bool) -> Option<String> {
     let chars: Vec<char> = cmd.chars().collect();
     let mut segment: Vec<String> = Vec::new();
     let mut word = String::new();
@@ -261,7 +269,7 @@ fn first_shell_mutation_token_for(cmd: &str, windows: bool) -> Option<String> {
     while i < chars.len() {
         let c = chars[i];
         match c {
-            '\\' if windows && keeps_windows_backslash(chars.get(i + 1).copied()) => {
+            '\\' if keep_backslash && keeps_windows_backslash(chars.get(i + 1).copied()) => {
                 in_word = true;
                 word.push('\\');
                 i += 1;
@@ -299,7 +307,7 @@ fn first_shell_mutation_token_for(cmd: &str, windows: bool) -> Option<String> {
                         }
                         '$' if chars.get(i + 1) == Some(&'(') => {
                             let (inner, next) = extract_paren_body(&chars, i + 2);
-                            if let Some(tok) = first_shell_mutation_token_for(&inner, windows) {
+                            if let Some(tok) = scan_mutation_token(&inner, windows, keep_backslash) {
                                 return Some(tok);
                             }
                             i = next;
@@ -314,7 +322,7 @@ fn first_shell_mutation_token_for(cmd: &str, windows: bool) -> Option<String> {
                             }
                             let stop = end.min(chars.len());
                             let inner: String = chars[(i + 1).min(stop)..stop].iter().collect();
-                            if let Some(tok) = first_shell_mutation_token_for(&inner, windows) {
+                            if let Some(tok) = scan_mutation_token(&inner, windows, keep_backslash) {
                                 return Some(tok);
                             }
                             i = end + 1;
@@ -627,17 +635,28 @@ fn curl_output_token(args: &[String]) -> Option<String> {
 }
 
 fn is_protected_rel_path(rel: &Path) -> bool {
+    is_protected_rel_path_for(rel, cfg!(windows))
+}
+
+fn is_protected_rel_path_for(rel: &Path, windows: bool) -> bool {
     let comps: Vec<String> = rel
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
-    if comps.first().map(String::as_str) == Some(".aether") {
+    let is = |comp: Option<&String>, want: &str| {
+        comp.is_some_and(|c| {
+            if windows {
+                c.eq_ignore_ascii_case(want)
+            } else {
+                c == want
+            }
+        })
+    };
+    if is(comps.first(), ".aether") {
         return true;
     }
-    if comps.first().map(String::as_str) == Some(".git") {
-        if let Some(second) = comps.get(1).map(String::as_str) {
-            return second == "hooks" || second == "config";
-        }
+    if is(comps.first(), ".git") {
+        return is(comps.get(1), "hooks") || is(comps.get(1), "config");
     }
     false
 }
@@ -819,6 +838,54 @@ mod tests {
                 Some(tok),
                 "{cmd}"
             );
+        }
+    }
+
+    #[test]
+    fn windows_read_only_blocks_posix_backslash_escaped_command_names() {
+        for (cmd, tok) in [
+            (r"r\m -rf x", "rm"),
+            (r"g\it commit", "git commit"),
+            (r"p\ython -c 1", "python"),
+            (r"c\p a b", "cp"),
+            (r"C:\tools\rm.exe x", "rm"),
+            (r"echo ok && r\m x", "rm"),
+            (r"echo $(r\m x)", "rm"),
+            (r"sudo r\m x", "rm"),
+            (r"m\v a b", "mv"),
+        ] {
+            assert_eq!(
+                first_shell_mutation_token_for(cmd, true).as_deref(),
+                Some(tok),
+                "{cmd}"
+            );
+        }
+        for cmd in [r"r\m -rf x", r"g\it commit", r"p\ython -c 1", r"c\p a b"] {
+            assert!(first_shell_mutation_token_for(cmd, false).is_some(), "{cmd}");
+        }
+        assert_eq!(first_shell_mutation_token_for(r"C:\tools\rm.exe x", false), None);
+        assert_eq!(first_shell_mutation_token_for(r"cat C:\repo\rm.txt", true), None);
+    }
+
+    #[test]
+    fn protected_components_compare_case_insensitively_only_on_windows() {
+        for rel in [
+            ".AETHER/x",
+            ".Aether",
+            ".GIT/HOOKS/pre-commit",
+            ".Git/Config",
+            ".git/CONFIG",
+            ".GIT/hooks",
+        ] {
+            assert!(is_protected_rel_path_for(Path::new(rel), true), "{rel}");
+            assert!(!is_protected_rel_path_for(Path::new(rel), false), "{rel}");
+        }
+        for rel in [".aether/x", ".git/hooks/pre-commit", ".git/config"] {
+            assert!(is_protected_rel_path_for(Path::new(rel), true), "{rel}");
+            assert!(is_protected_rel_path_for(Path::new(rel), false), "{rel}");
+        }
+        for rel in [".git/objects/x", ".github/x", "src/.git/hooks", "aether/x", ".git"] {
+            assert!(!is_protected_rel_path_for(Path::new(rel), true), "{rel}");
         }
     }
 

@@ -159,11 +159,14 @@ impl HookRunner {
             }
             let invocation = shell_invocation(cmd, None)
                 .map_err(|e| HookError::Blocked(format!("hook shell unavailable: {e}")))?;
+            let mut spec_env = env.clone();
+            spec_env.retain(|(k, _)| !invocation.env.iter().any(|(n, _)| k.eq_ignore_ascii_case(n)));
+            spec_env.extend(invocation.env);
             let spec = SpawnSpec {
                 program: invocation.program,
                 args: invocation.args,
                 cwd: cwd.clone(),
-                env: env.clone(),
+                env: spec_env,
                 timeout_ms: HOOK_TIMEOUT_SECS * 1000,
                 cancel_grace_ms: 1500,
                 drain_grace_ms: 500,

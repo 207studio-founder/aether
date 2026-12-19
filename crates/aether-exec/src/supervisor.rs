@@ -441,7 +441,7 @@ impl SupervisedProcess {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(false);
-        let (mut child, job) = crate::job::wrap_child_in_kill_on_close_job(&mut cmd)
+        let (mut child, job) = crate::job::wrap_child_in_kill_on_close_job(&mut cmd, 0)
             .map_err(|e| format!("spawn supervised child: {e}"))?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();

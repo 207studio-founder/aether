@@ -302,11 +302,22 @@ fn atomic_write_restricted(path: &Path, bytes: &[u8]) -> Result<(), AuthError> {
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+const RENAME_RETRY_DELAYS_MS: [u64; 4] = [20, 50, 100, 200];
+#[cfg(any(windows, test))]
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+#[cfg(any(windows, test))]
+fn is_transient_rename_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || err.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+}
+
 #[cfg(windows)]
 fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
-    for delay_ms in [15u64, 30, 60] {
+    for delay_ms in RENAME_RETRY_DELAYS_MS {
         match fs::rename(from, to) {
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(e) if is_transient_rename_error(&e) => {
                 std::thread::sleep(std::time::Duration::from_millis(delay_ms));
             }
             other => return other,
@@ -349,6 +360,17 @@ mod tests {
     use tempfile::tempdir;
 
     const ROUNDS: usize = 40;
+
+    #[test]
+    fn rename_retry_classifier_covers_permission_denied_and_sharing_violation() {
+        use std::io::{Error, ErrorKind};
+        assert!(is_transient_rename_error(&Error::from(ErrorKind::PermissionDenied)));
+        assert!(is_transient_rename_error(&Error::from_raw_os_error(ERROR_SHARING_VIOLATION)));
+        assert!(!is_transient_rename_error(&Error::from(ErrorKind::NotFound)));
+        assert!(!is_transient_rename_error(&Error::from_raw_os_error(2)));
+        assert_eq!(RENAME_RETRY_DELAYS_MS, [20, 50, 100, 200]);
+        assert!(RENAME_RETRY_DELAYS_MS.windows(2).all(|w| w[0] < w[1]));
+    }
 
     fn record(id: &str) -> AccountRecord {
         AccountRecord {

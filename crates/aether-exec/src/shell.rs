@@ -9,6 +9,7 @@ use crate::supervisor::{
 };
 use aether_core::BlobStore;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -28,6 +29,9 @@ const POSIX_SHELL_PATH: &str = "/bin/sh";
 const PATH_LIST_SEPARATOR: char = if cfg!(windows) { ';' } else { ':' };
 const WINDOWS_COMMAND_LINE_MAX: usize = 32_767;
 const CMD_EXE_COMMAND_MAX: usize = 8_191;
+const SH_COMMAND_ENV_VAR: &str = "AETHER_SH_CMD";
+const SH_COMMAND_EVAL_SCRIPT: &str =
+    r#"_aether_cmd=$AETHER_SH_CMD; unset AETHER_SH_CMD; eval "$_aether_cmd""#;
 const CMD_FALLBACK_NOTE: &str = "[note: POSIX sh not found, command ran via cmd.exe; install Git for Windows or set AETHER_SHELL to an absolute sh.exe path for POSIX syntax]";
 const CMD_READONLY_REFUSAL: &str = "ReadOnly cannot be enforced through cmd.exe because the static filter only validates POSIX syntax; install Git for Windows or set AETHER_SHELL to an absolute sh.exe or bash.exe path";
 const BASE_ENV_ALLOWLIST: &[&str] = &[
@@ -111,6 +115,8 @@ if [ "$bare" -eq 1 ]; then
 fi
 exec "$real" "$@"
 "#;
+
+static CMD_NOTE_SHOWN: AtomicBool = AtomicBool::new(false);
 
 type CaptureSink = Arc<Mutex<Vec<u8>>>;
 type CaptureResult = Result<(Vec<u8>, bool), String>;
@@ -406,6 +412,7 @@ pub async fn run_shell_supervised_in_cwd(
         });
 
     let mut shell_note: Option<&'static str> = None;
+    let mut shell_env: Vec<(String, String)> = Vec::new();
     let (program, args) = if seatbelt_on {
         let profile = build_macos_sbpl_scoped(
             gate.workspace(),
@@ -426,6 +433,7 @@ pub async fn run_shell_supervised_in_cwd(
     } else {
         let invocation = shell_invocation(cmd, Some(gate.policy()))?;
         shell_note = invocation.note;
+        shell_env = invocation.env;
         (invocation.program, invocation.args)
     };
 
@@ -472,6 +480,10 @@ pub async fn run_shell_supervised_in_cwd(
         if let Some(ro_dir) = ensure_ro_shim_dir() {
             prepend_path_entry(&mut env, &ro_dir);
         }
+    }
+    if !shell_env.is_empty() {
+        env.retain(|(k, _)| !k.eq_ignore_ascii_case(SH_COMMAND_ENV_VAR));
+        env.extend(shell_env);
     }
     let effective_cwd = cwd_override.unwrap_or_else(|| gate.workspace());
     env.push(("AETHER_WORKSPACE".into(), native_path_string(gate.workspace())));
@@ -814,12 +826,22 @@ pub async fn run_shell_supervised_in_cwd(
     }
 }
 
-fn append_shell_note(mut outcome: ShellOutcome, note: Option<&'static str>) -> ShellOutcome {
+fn append_shell_note(outcome: ShellOutcome, note: Option<&'static str>) -> ShellOutcome {
+    append_note_once(outcome, note, &CMD_NOTE_SHOWN)
+}
+
+fn append_note_once(
+    mut outcome: ShellOutcome,
+    note: Option<&'static str>,
+    shown: &AtomicBool,
+) -> ShellOutcome {
     if let Some(note) = note {
-        if !outcome.output.ends_with('\n') {
-            outcome.output.push('\n');
+        if !shown.swap(true, Ordering::Relaxed) {
+            if !outcome.output.ends_with('\n') {
+                outcome.output.push('\n');
+            }
+            outcome.output.push_str(note);
         }
-        outcome.output.push_str(note);
     }
     outcome
 }
@@ -1530,6 +1552,14 @@ pub(crate) fn validate_windows_command(
     if cmd.contains('\0') {
         return Err("command contains a NUL byte, which Windows cannot pass to a process; hint: remove it or move the data into a file".into());
     }
+    if arg_style_for_program(program) == ArgStyle::PosixSh
+        && cmd.encode_utf16().count() >= WINDOWS_COMMAND_LINE_MAX
+    {
+        return Err(format!(
+            "command is {} characters, over the Windows environment value limit of {WINDOWS_COMMAND_LINE_MAX}; hint: write the script to a file in the workspace and run that file, or split the command",
+            cmd.encode_utf16().count()
+        ));
+    }
     if arg_style_for_program(program) == ArgStyle::CmdExe
         && cmd.encode_utf16().count() > CMD_EXE_COMMAND_MAX
     {
@@ -1551,6 +1581,7 @@ pub(crate) fn validate_windows_command(
 pub(crate) struct ShellInvocation {
     pub(crate) program: String,
     pub(crate) args: Vec<String>,
+    pub(crate) env: Vec<(String, String)>,
     pub(crate) note: Option<&'static str>,
 }
 
@@ -1565,14 +1596,21 @@ pub(crate) fn invocation_for(
             CMD_READONLY_REFUSAL.to_string(),
         )));
     }
-    let args = match shell.kind {
-        ShellKind::PosixSh => vec!["-c".to_string(), cmd.to_string()],
-        ShellKind::CmdExe => vec![
-            "/D".to_string(),
-            "/S".to_string(),
-            "/C".to_string(),
-            format!("\"{cmd}\""),
-        ],
+    let (args, env) = match shell.kind {
+        ShellKind::PosixSh if windows_limits => (
+            vec!["-c".to_string(), SH_COMMAND_EVAL_SCRIPT.to_string()],
+            vec![(SH_COMMAND_ENV_VAR.to_string(), cmd.to_string())],
+        ),
+        ShellKind::PosixSh => (vec!["-c".to_string(), cmd.to_string()], Vec::new()),
+        ShellKind::CmdExe => (
+            vec![
+                "/D".to_string(),
+                "/S".to_string(),
+                "/C".to_string(),
+                format!("\"{cmd}\""),
+            ],
+            Vec::new(),
+        ),
     };
     if windows_limits {
         validate_windows_command(&shell.path, &args, cmd).map_err(|reason| {
@@ -1586,6 +1624,7 @@ pub(crate) fn invocation_for(
     Ok(ShellInvocation {
         program: shell.path.clone(),
         args,
+        env,
         note,
     })
 }
@@ -2367,8 +2406,10 @@ mod tests {
 
         let near = "x".repeat(32_700);
         assert!(invocation_for(&sh, &near, None, true).is_ok());
-        let over_by_quoting = "\"".repeat(20_000);
-        assert!(invocation_for(&sh, &over_by_quoting, None, true).is_err());
+        let heavy_quoting = "\"".repeat(20_000);
+        assert!(invocation_for(&sh, &heavy_quoting, None, true).is_ok());
+        let at_env_limit = "x".repeat(32_767);
+        assert!(invocation_for(&sh, &at_env_limit, None, true).is_err());
 
         let cmd_long = "y".repeat(9_000);
         let err = invocation_for(&cmd_shell(true), &cmd_long, None, true).unwrap_err();
@@ -2567,9 +2608,102 @@ mod tests {
             truncated_ram_cap: false,
             reaped_background: 0,
         };
-        assert_eq!(append_shell_note(make("out"), None).output, "out");
-        assert_eq!(append_shell_note(make("out"), Some("[n]")).output, "out\n[n]");
-        assert_eq!(append_shell_note(make("out\n"), Some("[n]")).output, "out\n[n]");
+        let shown = AtomicBool::new(false);
+        assert_eq!(append_note_once(make("out"), None, &shown).output, "out");
+        assert!(!shown.load(Ordering::Relaxed));
+        assert_eq!(append_note_once(make("out"), Some("[n]"), &shown).output, "out\n[n]");
+        assert!(shown.load(Ordering::Relaxed));
+        let fresh = AtomicBool::new(false);
+        assert_eq!(append_note_once(make("out\n"), Some("[n]"), &fresh).output, "out\n[n]");
+    }
+
+    #[test]
+    fn shell_note_is_emitted_once_per_session_then_suppressed() {
+        let make = |output: &str| ShellOutcome {
+            exit_code: 0,
+            output: output.into(),
+            elapsed_ms: 1,
+            truncated_ram_cap: false,
+            reaped_background: 0,
+        };
+        let shown = AtomicBool::new(false);
+        let first = append_note_once(make("one"), Some(CMD_FALLBACK_NOTE), &shown);
+        assert!(first.output.ends_with(CMD_FALLBACK_NOTE));
+        for n in 0..3 {
+            let later = append_note_once(make("next"), Some(CMD_FALLBACK_NOTE), &shown);
+            assert_eq!(later.output, "next", "{n}");
+        }
+    }
+
+    #[test]
+    fn windows_posix_sh_gets_the_command_through_env_not_argv() {
+        let sh = posix(r"C:\Program Files\Git\bin\sh.exe");
+        for payload in [
+            r"echo a\\b",
+            r"echo \\srv\share",
+            r#"printf '%s' "a\\b" \\\\srv\share"#,
+            "echo one\n echo two",
+            r"echo 'C:\Users\x' \\",
+            "",
+        ] {
+            let inv = invocation_for(&sh, payload, Some(SandboxPolicy::WorkspaceWrite), true).unwrap();
+            assert_eq!(inv.program, r"C:\Program Files\Git\bin\sh.exe");
+            assert_eq!(inv.args, ["-c", SH_COMMAND_EVAL_SCRIPT], "{payload}");
+            assert_eq!(
+                inv.env,
+                [(SH_COMMAND_ENV_VAR.to_string(), payload.to_string())],
+                "{payload}"
+            );
+            assert_eq!(inv.note, None);
+            let raw = windows_raw_args(&inv.program, &inv.args).unwrap();
+            assert_eq!(raw[0], "\"-c\"");
+            assert_eq!(parse_msvcrt_arg(&raw[1]), SH_COMMAND_EVAL_SCRIPT);
+            assert!(!raw[1].replace("\\\"", "").contains('\\'), "{}", raw[1]);
+        }
+        let hook = invocation_for(&sh, r"echo \\srv\share", None, true).unwrap();
+        assert_eq!(hook.args, ["-c", SH_COMMAND_EVAL_SCRIPT]);
+        assert_eq!(hook.env.len(), 1);
+    }
+
+    #[test]
+    fn non_windows_posix_and_cmd_exe_keep_clean_argv_without_env() {
+        let unix = invocation_for(&posix("/bin/sh"), r"echo a\\b", None, false).unwrap();
+        assert_eq!(unix.args, ["-c", r"echo a\\b"]);
+        assert!(unix.env.is_empty());
+        let cmd = invocation_for(&cmd_shell(true), r"echo a\\b \\srv\share", None, true).unwrap();
+        assert_eq!(cmd.args, ["/D", "/S", "/C", r#""echo a\\b \\srv\share""#]);
+        assert!(cmd.env.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_eval_wrapper_runs_the_exact_command_and_hides_its_own_env_var() {
+        let payloads = [
+            (r"printf '%s' 'a\\b'", r"a\\b"),
+            (r"printf '%s' '\\srv\share'", r"\\srv\share"),
+            (r#"printf '%s' "x\\y""#, r"x\y"),
+            ("printf '%s' \"$AETHER_SH_CMD\"", ""),
+            ("printf 'a\\nb'; exit 3", "a\nb"),
+        ];
+        for (payload, want) in payloads {
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(SH_COMMAND_EVAL_SCRIPT)
+                .env(SH_COMMAND_ENV_VAR, payload)
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{payload}");
+            if payload.contains("exit 3") {
+                assert_eq!(out.status.code(), Some(3));
+            }
+        }
+        let env_dump = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(SH_COMMAND_EVAL_SCRIPT)
+            .env(SH_COMMAND_ENV_VAR, "env")
+            .output()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&env_dump.stdout).contains(SH_COMMAND_ENV_VAR));
     }
 
     #[cfg(not(target_os = "macos"))]

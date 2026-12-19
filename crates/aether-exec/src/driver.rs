@@ -297,22 +297,6 @@ pub fn parse_transport_line(transport: TransportKind, line: &str) -> Option<Driv
     }
 }
 
-fn reject_windows_batch_binary(binary: &str, windows: bool) -> Result<(), String> {
-    if !windows {
-        return Ok(());
-    }
-    let is_batch = std::path::Path::new(binary)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
-    if is_batch {
-        return Err(format!(
-            "driver binary {binary} is a .cmd/.bat script and cmd.exe cannot safely receive arbitrary arguments; point the driver at the underlying .exe"
-        ));
-    }
-    Ok(())
-}
-
 pub struct SubprocessDriver {
     manifest: DriverManifest,
     active_cancel: Option<watch::Sender<bool>>,
@@ -359,8 +343,6 @@ impl SubprocessDriver {
         }
         let prompt = compose_prompt(&spec.prompt, spec.mode);
         let _ = verify_native_zero_tax(&spec.prompt, spec.mode)?;
-        reject_windows_batch_binary(&self.manifest.binary, cfg!(windows))
-            .map_err(DriverError::Supervisor)?;
 
         let spawn_spec = SpawnSpec {
             program: self.manifest.binary.clone(),
@@ -953,29 +935,6 @@ async fn finish_driver_cancel_wait(
                     }),
                 );
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::reject_windows_batch_binary;
-
-    #[test]
-    fn windows_rejects_cmd_and_bat_driver_binaries_with_an_explicit_error() {
-        for binary in [
-            "claude.cmd",
-            "CLAUDE.CMD",
-            r"C:\npm\codex.bat",
-            r"C:\Program Files\x\agent.Bat",
-        ] {
-            let err = reject_windows_batch_binary(binary, true).unwrap_err();
-            assert!(err.contains(binary) && err.contains(".cmd/.bat"), "{err}");
-            assert!(err.contains("underlying .exe"), "{err}");
-            assert!(reject_windows_batch_binary(binary, false).is_ok(), "{binary}");
-        }
-        for binary in ["claude.exe", "claude", r"C:\bin\agent.exe", "cmd.exe", "a.cmdx", "bat"] {
-            assert!(reject_windows_batch_binary(binary, true).is_ok(), "{binary}");
         }
     }
 }

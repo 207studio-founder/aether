@@ -146,6 +146,10 @@ fn copy_tree(src: &Path, dst: &Path, skip_links: bool) -> std::io::Result<()> {
     Ok(())
 }
 
+fn unlink_link(path: &Path) -> std::io::Result<()> {
+    fs::remove_file(path).or_else(|_| fs::remove_dir(path))
+}
+
 fn sync_restore(src: &Path, dst: &Path, preserve_links: bool) -> std::io::Result<()> {
     fs::create_dir_all(dst)?;
     let mut keep_names = HashSet::new();
@@ -173,13 +177,21 @@ fn sync_restore(src: &Path, dst: &Path, preserve_links: bool) -> std::io::Result
             }
             copy_symlink(&src_path, &dst_path)?;
         } else if meta.is_dir() {
-            if dst_path.symlink_metadata().is_ok() && !dst_path.is_dir() {
-                fs::remove_file(&dst_path)?;
+            if let Ok(existing) = dst_path.symlink_metadata() {
+                if is_link_like(&existing) {
+                    unlink_link(&dst_path)?;
+                } else if !existing.is_dir() {
+                    fs::remove_file(&dst_path)?;
+                }
             }
             sync_restore(&src_path, &dst_path, preserve_links)?;
         } else {
-            if dst_path.is_dir() {
-                fs::remove_dir_all(&dst_path)?;
+            if let Ok(existing) = dst_path.symlink_metadata() {
+                if is_link_like(&existing) {
+                    unlink_link(&dst_path)?;
+                } else if existing.is_dir() {
+                    fs::remove_dir_all(&dst_path)?;
+                }
             }
             fs::copy(&src_path, &dst_path)?;
             let _ = fs::set_permissions(&dst_path, meta.permissions());
@@ -257,6 +269,96 @@ mod link_tests {
             assert!(meta.file_type().is_symlink(), "{name} must stay a symlink");
         }
         assert_eq!(read(&root.path().join("target.txt")), "target-original");
+        assert_eq!(read(&outside.join("precious.txt")), "precious");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn restore_unlinks_dir_symlink_instead_of_traversing_into_outside_tree() {
+        let root = tempdir().unwrap();
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("precious.txt"), "precious").unwrap();
+        let ws = root.path().join("ws");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::write(ws.join("sub/in.txt"), "v1").unwrap();
+        fs::write(ws.join("sub/precious.txt"), "snapshot-copy").unwrap();
+        let snap = root.path().join("snap");
+        copy_tree(&ws, &snap, false).unwrap();
+
+        fs::remove_dir_all(ws.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("sub")).unwrap();
+
+        sync_restore(&snap, &ws, false).unwrap();
+
+        let meta = fs::symlink_metadata(ws.join("sub")).unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink());
+        assert_eq!(read(&ws.join("sub/in.txt")), "v1");
+        assert_eq!(read(&ws.join("sub/precious.txt")), "snapshot-copy");
+        assert_eq!(read(&outside.join("precious.txt")), "precious");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn restore_unlinks_dir_symlink_without_deleting_outside_when_snapshot_lacks_it() {
+        let root = tempdir().unwrap();
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("precious.txt"), "precious").unwrap();
+        let ws = root.path().join("ws");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        let snap = root.path().join("snap");
+        copy_tree(&ws, &snap, false).unwrap();
+        fs::remove_dir_all(ws.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("sub")).unwrap();
+
+        sync_restore(&snap, &ws, false).unwrap();
+
+        let meta = fs::symlink_metadata(ws.join("sub")).unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink());
+        assert_eq!(fs::read_dir(ws.join("sub")).unwrap().count(), 0);
+        assert_eq!(read(&outside.join("precious.txt")), "precious");
+    }
+
+    #[test]
+    fn restore_unlinks_file_symlink_instead_of_writing_through_it() {
+        let root = tempdir().unwrap();
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("precious.txt"), "precious").unwrap();
+        let ws = root.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("file.txt"), "file-v1").unwrap();
+        let snap = root.path().join("snap");
+        copy_tree(&ws, &snap, false).unwrap();
+
+        fs::remove_file(ws.join("file.txt")).unwrap();
+        std::os::unix::fs::symlink(outside.join("precious.txt"), ws.join("file.txt")).unwrap();
+
+        sync_restore(&snap, &ws, false).unwrap();
+
+        let meta = fs::symlink_metadata(ws.join("file.txt")).unwrap();
+        assert!(meta.is_file() && !meta.file_type().is_symlink());
+        assert_eq!(read(&ws.join("file.txt")), "file-v1");
+        assert_eq!(read(&outside.join("precious.txt")), "precious");
+    }
+
+    #[test]
+    fn restore_replaces_symlink_that_shadows_a_snapshot_directory_through_the_public_api() {
+        let root = tempdir().unwrap();
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("precious.txt"), "precious").unwrap();
+        let ws = root.path().join("ws");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::write(ws.join("sub/a.txt"), "a").unwrap();
+        let mut snapper = WorkspaceSnapshotter::new("b2-regression");
+        assert!(snapper.capture(&ws, "before").unwrap());
+        fs::remove_dir_all(ws.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("sub")).unwrap();
+        snapper.restore(&ws, "before").unwrap();
+        assert_eq!(read(&ws.join("sub/a.txt")), "a");
+        assert!(!fs::symlink_metadata(ws.join("sub")).unwrap().file_type().is_symlink());
         assert_eq!(read(&outside.join("precious.txt")), "precious");
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
     }

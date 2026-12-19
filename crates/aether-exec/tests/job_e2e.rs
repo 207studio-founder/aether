@@ -318,7 +318,7 @@ async fn spawn_failure_and_unavailable_launcher_fail_closed() {
     assert!(matches!(res, Err(ShellError::CancelUnconfirmed(_))), "{res:?}");
 
     let mut cmd = tokio::process::Command::new(dir.path().join("also-missing.exe"));
-    assert!(wrap_child_in_kill_on_close_job(&mut cmd).is_err());
+    assert!(wrap_child_in_kill_on_close_job(&mut cmd, 0).is_err());
 }
 
 #[tokio::test]
@@ -328,7 +328,7 @@ async fn wrap_child_in_kill_on_close_job_kills_the_tree_on_guard_drop() {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let (mut child, guard) = wrap_child_in_kill_on_close_job(&mut cmd).unwrap();
+    let (mut child, guard) = wrap_child_in_kill_on_close_job(&mut cmd, 0).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while guard.active_processes().unwrap() < 2 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -340,6 +340,22 @@ async fn wrap_child_in_kill_on_close_job_kills_the_tree_on_guard_drop() {
         .await
         .expect("child must die when the job handle closes")
         .unwrap();
+}
+
+#[tokio::test]
+async fn extra_creation_flags_are_or_ed_with_create_suspended() {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = tokio::process::Command::new(cmd_exe());
+    cmd.args(["/D", "/C", "exit 9"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let (mut child, _guard) = wrap_child_in_kill_on_close_job(&mut cmd, CREATE_NO_WINDOW).unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("child resumed and exited")
+        .unwrap();
+    assert_eq!(status.code(), Some(9));
 }
 
 #[tokio::test]
@@ -355,6 +371,10 @@ async fn shell_quoting_round_trips_hostile_characters_through_sh() {
     for payload in [
         "quote\"inside",
         "back\\slash",
+        "a\\\\b",
+        "\\\\srv\\share",
+        "\\\\\\\\",
+        "x\\\\y \\\\\\\\srv\\share\\dir",
         "trailing\\",
         "star * glob",
         "at @sign",
@@ -369,6 +389,72 @@ async fn shell_quoting_round_trips_hostile_characters_through_sh() {
             .unwrap();
         assert_eq!(out.exit_code, 0, "{payload}: {}", out.output);
         assert_eq!(out.output.trim_end(), payload, "round trip of {payload:?}");
+    }
+}
+
+#[tokio::test]
+async fn posix_sh_double_backslash_payloads_survive_unquoted_and_double_quoted_forms() {
+    if !posix_available() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let blobs = blobs_in(dir.path());
+    let gate = PolicyGate::new(dir.path(), SandboxPolicy::WorkspaceWrite);
+    for (cmd, want) in [
+        (r"printf '%s' 'a\\b'", r"a\\b"),
+        (r"printf '%s' '\\srv\share'", r"\\srv\share"),
+        (r#"printf '%s' "a\\b""#, r"a\b"),
+        (r"printf '%s' a\\b", r"a\b"),
+        (r"printf '%s' \\\\srv", r"\\srv"),
+    ] {
+        let out = run_shell_supervised(cmd, &gate, 30, SandboxConfig::None, &blobs, None, &launcher(), None)
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0, "{cmd}: {}", out.output);
+        assert_eq!(out.output.trim_end(), want, "{cmd}");
+    }
+}
+
+#[tokio::test]
+async fn posix_sh_command_env_var_is_not_visible_to_user_commands() {
+    if !posix_available() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let blobs = blobs_in(dir.path());
+    let gate = PolicyGate::new(dir.path(), SandboxPolicy::WorkspaceWrite);
+    let out = run_shell_supervised(
+        "printf '%s' \"${AETHER_SH_CMD-unset}\"",
+        &gate,
+        30,
+        SandboxConfig::None,
+        &blobs,
+        None,
+        &launcher(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.output.trim_end(), "unset", "{}", out.output);
+    let exit = run_shell_supervised("exit 5", &gate, 30, SandboxConfig::None, &blobs, None, &launcher(), None)
+        .await
+        .unwrap();
+    assert_eq!(exit.exit_code, 5, "{}", exit.output);
+}
+
+#[tokio::test]
+async fn read_only_blocks_backslash_escaped_command_names_before_spawning() {
+    let dir = tempdir().unwrap();
+    let blobs = blobs_in(dir.path());
+    let ro = PolicyGate::new(dir.path(), SandboxPolicy::ReadOnly);
+    for cmd in [r"r\m -rf x", r"g\it commit", r"p\ython -c 1", r"c\p a b", r"C:\tools\rm.exe x"] {
+        let err = run_shell_supervised(cmd, &ro, 5, SandboxConfig::None, &blobs, None, &launcher(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, ShellError::Policy(PolicyError::ReadOnlyViolation(_))),
+            "{cmd}: {err:?}"
+        );
     }
 }
 

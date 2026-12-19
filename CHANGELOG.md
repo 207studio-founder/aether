@@ -14,6 +14,12 @@ All notable changes to **Aether** are documented in this file.
 - **Full-access `/bin/ps` Seatbelt allowance (`aether-exec`)**: the macOS Seatbelt profile runs `/bin/ps` unsandboxed (`(with no-sandbox)`) under `FullAccess` only.
 - **Stdin prompt support (`aether-cli`)**: prompts can be supplied on stdin instead of `argv`.
 
+### Fixed
+- **Windows `sh.exe` backslash mangling (`aether-exec`)**: the command now reaches Git for Windows `sh.exe` through an `AETHER_SH_CMD` environment value evaluated by a fixed `-c` wrapper that unsets it first, so Cygwin argv parsing can no longer collapse `\\` in `a\\b` or `\\srv\share`.
+- **Snapshot restore symlink traversal (`aether-exec`)**: restore unlinks a symlink (or junction) found where a snapshot file or directory belongs instead of writing or deleting through it, so targets outside the workspace stay untouched.
+- **Windows `ReadOnly` backslash bypass (`aether-exec`)**: `r\m`, `g\it`, `p\ython`, and `c\p` are blocked because the filter now scans both the Windows-path and the POSIX-unescaped reading of a command.
+- **Windows polish**: protected `.aether` / `.git/hooks` / `.git/config` components match case-insensitively; job startup resumes every thread of the suspended child and keeps caller creation flags; vault rename retries on sharing violations with 20/50/100/200 ms backoff; `.cmd` / `.bat` driver binaries are no longer rejected up front; the `cmd.exe` fallback note appears once per process; `aether doctor` uses the real shell probe; `wrap-claude` runs `claude` inside a kill-on-close Job Object so cancelling takes down its `node.exe` tree; release uploads name the exact per-target asset and fail on a missing file.
+
 ### Changed
 - Turn-0 estimate at this revision is `225` tokens (`145` prompt + `80` one-tool schema) per `aether bench`; the `538`-token figure in README and ARCHITECTURE is the `0.1.0` 3-tool build.
 

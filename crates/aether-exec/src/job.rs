@@ -212,27 +212,35 @@ fn collect_thread_ids(pid: u32) -> io::Result<Vec<u32>> {
     Ok(ids)
 }
 
-fn resume_sole_thread(pid: u32) -> io::Result<()> {
+fn resume_all_threads(pid: u32) -> io::Result<()> {
     let ids = collect_thread_ids(pid)?;
-    if ids.len() != 1 {
-        return Err(io::Error::other(format!(
-            "expected exactly one suspended thread in process {pid}, found {}",
-            ids.len()
-        )));
+    let mut resumed = 0usize;
+    let mut first_error: Option<io::Error> = None;
+    for id in ids {
+        let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, id) };
+        if thread.is_null() {
+            first_error.get_or_insert_with(io::Error::last_os_error);
+            continue;
+        }
+        let thread = OwnedHandle(thread);
+        let previous = unsafe { ResumeThread(thread.0) };
+        if previous == RESUME_THREAD_FAILED {
+            first_error.get_or_insert_with(io::Error::last_os_error);
+            continue;
+        }
+        if previous > 1 {
+            return Err(io::Error::other(format!(
+                "thread {id} of process {pid} stayed suspended (suspend count {previous})"
+            )));
+        }
+        if previous == 1 {
+            resumed += 1;
+        }
     }
-    let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, ids[0]) };
-    if thread.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let thread = OwnedHandle(thread);
-    let previous = unsafe { ResumeThread(thread.0) };
-    if previous == RESUME_THREAD_FAILED {
-        return Err(io::Error::last_os_error());
-    }
-    if previous > 1 {
-        return Err(io::Error::other(format!(
-            "main thread of process {pid} stayed suspended (suspend count {previous})"
-        )));
+    if resumed == 0 {
+        return Err(first_error.unwrap_or_else(|| {
+            io::Error::other(format!("no suspended thread found to resume in process {pid}"))
+        }));
     }
     Ok(())
 }
@@ -245,14 +253,15 @@ fn attach_and_resume(job: &WindowsJobGuard, child: &Child) -> io::Result<()> {
         .raw_handle()
         .ok_or_else(|| io::Error::other("child process handle unavailable for job assignment"))?;
     job.assign(process)?;
-    resume_sole_thread(pid)
+    resume_all_threads(pid)
 }
 
 pub fn wrap_child_in_kill_on_close_job(
     cmd: &mut Command,
+    extra_creation_flags: u32,
 ) -> io::Result<(Child, WindowsJobGuard)> {
     let job = WindowsJobGuard::create_kill_on_close()?;
-    cmd.creation_flags(CREATE_SUSPENDED);
+    cmd.creation_flags(extra_creation_flags | CREATE_SUSPENDED);
     let mut child = cmd.spawn()?;
     match attach_and_resume(&job, &child) {
         Ok(()) => Ok((child, job)),
