@@ -35,7 +35,7 @@ use aether_exec::{
 };
 use aether_wire::{WireClient, WireTimeouts};
 use base64::Engine as _;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use config::AppPaths;
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -153,118 +153,298 @@ struct Cli {
     cmd: Commands,
 }
 
+#[derive(Args)]
+struct RunArgs {
+    #[arg(help = "Task prompt; omit or pass `-` to read it from stdin")]
+    prompt: Option<String>,
+    #[arg(long, default_value = "openai")]
+    provider: String,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long, default_value = ".")]
+    workspace: PathBuf,
+    #[arg(long)]
+    session: Option<String>,
+    #[arg(long, default_value = "0")]
+    max_turns: limits::LimitU64,
+    #[arg(long, default_value_t = false, help = "Print a single final JSON summary object on stdout after the run finishes")]
+    json: bool,
+    #[arg(long, value_enum, default_value = "auto")]
+    sandbox: SandboxArg,
+    #[arg(long, value_enum, default_value = "workspace-write")]
+    sandbox_policy: SandboxPolicyArg,
+    #[arg(long, default_value_t = false)]
+    trust_hooks: bool,
+    #[arg(long, default_value = "0")]
+    max_tokens: limits::LimitU32,
+    #[arg(long, default_value = "0")]
+    sh_timeout: limits::LimitU64,
+    #[arg(long, default_value = "300")]
+    stream_idle_timeout: limits::LimitU64,
+    #[arg(long, default_value = "15")]
+    connect_timeout: limits::LimitU64,
+    #[arg(long)]
+    reasoning_effort: Option<String>,
+    #[arg(long)]
+    service_tier: Option<String>,
+    #[arg(long, value_enum, default_value = "adaptive")]
+    effort_mode: EffortModeArg,
+    #[arg(long, default_value_t = false, hide = true)]
+    no_contract_gate: bool,
+    #[arg(
+        long = "done-check",
+        value_name = "CMD",
+        help = "Opt-in supervisor exit check command (repeatable; prefix with @PATH to load a spec file). Omitting allows immediate exit"
+    )]
+    done_check: Vec<String>,
+    #[arg(
+        long = "done-check-file",
+        value_name = "PATH",
+        help = "Opt-in file (e.g. .aether/done-checks.json or line-delimited commands) defining supervisor exit checks"
+    )]
+    done_check_file: Option<PathBuf>,
+    #[arg(
+        long = "done-check-max-retries",
+        default_value_t = 6,
+        help = "Maximum retry cycles when --done-check fails (0 = unlimited)"
+    )]
+    done_check_max_retries: usize,
+    #[arg(long, default_value_t = false)]
+    no_cow_rollback: bool,
+    #[arg(long)]
+    critic: Option<String>,
+    #[arg(long = "attach")]
+    attach: Vec<PathBuf>,
+    #[arg(
+        long = "read-root",
+        value_name = "PATH",
+        help = "Authorize read-only access to an external directory (repeatable; canonicalized; Seatbelt denies writes there; credential/vault paths are refused)"
+    )]
+    read_root: Vec<PathBuf>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Opt-in writable scratch directory outside the workspace (exported as AETHER_WRITE_SCRATCH; writable under Seatbelt even with read-only policy)"
+    )]
+    write_scratch: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Persistent working ledger JSON path (defaults to workspace-scoped ledger under Aether state dir; never wiped on exit)"
+    )]
+    ledger: Option<PathBuf>,
+    #[arg(
+        long = "exec-detach-after",
+        default_value = "0",
+        help = "Detach long-running exec calls into background jobs after N seconds (0 disables auto-detach)"
+    )]
+    exec_detach_after: limits::LimitU64,
+    #[arg(
+        long = "receipt-cache",
+        default_value_t = false,
+        help = "Reuse supervisor exit-0 done-check receipts matching exact (state_hash, cmd) across workers"
+    )]
+    receipt_cache: bool,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Append unified substrate JSONL events (session/turn/tool/heartbeat/done-check) to this path"
+    )]
+    events: Option<PathBuf>,
+    #[arg(
+        long = "route-orient",
+        value_name = "PROVIDER:MODEL[:EFFORT]",
+        help = "Optional step-level route override for orient/cruise exploration steps"
+    )]
+    route_orient: Option<String>,
+    #[arg(
+        long = "route-escalate",
+        value_name = "PROVIDER:MODEL[:EFFORT]",
+        help = "Optional step-level route override for synthesis/recovery/audit escalation steps"
+    )]
+    route_escalate: Option<String>,
+}
+
+#[derive(Args)]
+struct ServeArgs {
+    #[arg(long, default_value = ".")]
+    workspace: PathBuf,
+    #[arg(long, value_enum, default_value = "auto")]
+    sandbox: SandboxArg,
+    #[arg(long, default_value_t = false)]
+    trust_hooks: bool,
+    #[arg(long, default_value = "0")]
+    max_turns: limits::LimitU64,
+    #[arg(long, default_value = "0")]
+    max_tokens: limits::LimitU32,
+    #[arg(long, default_value = "0")]
+    sh_timeout: limits::LimitU64,
+    #[arg(long, default_value = "300")]
+    stream_idle_timeout: limits::LimitU64,
+    #[arg(long, default_value = "15")]
+    connect_timeout: limits::LimitU64,
+    #[arg(long, default_value = "8388608")]
+    max_rpc_line_bytes: limits::LimitUsize,
+    #[arg(long, value_enum)]
+    effort_mode: Option<EffortModeArg>,
+}
+
+#[derive(Args)]
+struct McpToolsArgs {
+    #[arg(long, default_value = ".")]
+    workspace: PathBuf,
+    #[arg(long, value_enum, default_value = "auto")]
+    sandbox: SandboxArg,
+    #[arg(long, value_enum, default_value = "workspace-write")]
+    sandbox_policy: SandboxPolicyArg,
+    #[arg(long, default_value_t = false)]
+    trust_hooks: bool,
+    #[arg(long, default_value = "0")]
+    sh_timeout: limits::LimitU64,
+    #[arg(
+        long = "read-root",
+        value_name = "PATH",
+        help = "Authorize read-only access to an external directory (repeatable; canonicalized; Seatbelt denies writes there; credential/vault paths are refused)"
+    )]
+    read_root: Vec<PathBuf>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Opt-in writable scratch directory outside the workspace (exported as AETHER_WRITE_SCRATCH; writable under Seatbelt even with read-only policy)"
+    )]
+    write_scratch: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Persistent working ledger JSON path (defaults to AETHER_LEDGER_PATH or workspace-scoped ledger)"
+    )]
+    ledger: Option<PathBuf>,
+    #[arg(
+        long = "exec-detach-after",
+        default_value = "0",
+        help = "Detach long-running exec calls into background jobs after N seconds (0 disables auto-detach)"
+    )]
+    exec_detach_after: limits::LimitU64,
+}
+
+#[derive(Args)]
+struct WrapClaudeArgs {
+    #[arg(
+        help = "Task prompt; omit or pass `-` to read it from stdin (an argv prompt is visible in process lists)"
+    )]
+    prompt: Option<String>,
+    #[arg(long, default_value = "sonnet")]
+    model: String,
+    #[arg(long, default_value = "medium")]
+    effort: String,
+    #[arg(long, default_value = ".")]
+    workspace: PathBuf,
+    #[arg(long, value_enum, default_value = "auto")]
+    sandbox: SandboxArg,
+    #[arg(long, value_enum, default_value = "workspace-write")]
+    sandbox_policy: SandboxPolicyArg,
+    #[arg(long, default_value_t = false, help = "Print a single final JSON summary object on stdout after the run finishes")]
+    json: bool,
+    #[arg(
+        long,
+        default_value_t = 0,
+        help = "Default shell timeout in seconds forwarded to mcp-tools (0 = unlimited)"
+    )]
+    sh_timeout: u64,
+    #[arg(
+        long,
+        help = "Append raw stream-json lines from claude to this JSONL file (high-volume content_block_delta partial-message lines are skipped)"
+    )]
+    events: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Resume an existing claude session id instead of starting a non-persistent one"
+    )]
+    resume: Option<String>,
+    #[arg(
+        long = "read-root",
+        value_name = "PATH",
+        help = "Authorize read-only access to an external directory (repeatable; canonicalized; Seatbelt denies writes there; credential/vault paths are refused)"
+    )]
+    read_root: Vec<PathBuf>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Opt-in writable scratch directory outside the workspace (exported as AETHER_WRITE_SCRATCH; writable under Seatbelt even with read-only policy)"
+    )]
+    write_scratch: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "TOKENS",
+        default_value_t = 65_000,
+        help = "Hand off to a fresh claude session with a persistent-ledger baton capsule once latest-turn context reaches this many tokens at a clean checkpoint (0 disables)"
+    )]
+    baton_threshold: u64,
+    #[arg(
+        long,
+        value_name = "N",
+        default_value = "0",
+        help = "Maximum automatic baton handoffs per wrap-claude run (0 = unlimited; disable batons with --baton-threshold 0)"
+    )]
+    baton_max: limits::LimitU32,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Persistent working ledger JSON path shared across sessions and batons (defaults to workspace-scoped ledger)"
+    )]
+    ledger: Option<PathBuf>,
+    #[arg(
+        long = "done-check",
+        value_name = "CMD",
+        help = "Opt-in supervisor exit check command (repeatable; prefix with @PATH to load a spec file). Omitting allows immediate exit"
+    )]
+    done_check: Vec<String>,
+    #[arg(
+        long = "done-check-file",
+        value_name = "PATH",
+        help = "Opt-in file (e.g. .aether/done-checks.json or line-delimited commands) defining supervisor exit checks"
+    )]
+    done_check_file: Option<PathBuf>,
+    #[arg(
+        long = "done-check-max-retries",
+        default_value_t = 6,
+        help = "Maximum retry cycles when --done-check fails (0 = unlimited)"
+    )]
+    done_check_max_retries: usize,
+    #[arg(
+        long = "exec-detach-after",
+        default_value_t = 0,
+        help = "Detach long-running exec calls into background jobs after N seconds (0 disables)"
+    )]
+    exec_detach_after: u64,
+    #[arg(
+        long = "receipt-cache",
+        default_value_t = false,
+        help = "Reuse supervisor exit-0 done-check receipts matching exact (state_hash, cmd) across workers"
+    )]
+    receipt_cache: bool,
+    #[arg(
+        long = "substrate-events",
+        value_name = "PATH",
+        help = "Append unified substrate JSONL events (matching `aether run --events`) to this path"
+    )]
+    substrate_events: Option<PathBuf>,
+    #[arg(
+        long = "claude-account-dir",
+        value_name = "DIR",
+        help = "Claude config directory for multi-account pooling and 429 failover (repeatable; or AETHER_CLAUDE_ACCOUNT_DIRS)"
+    )]
+    claude_account_dir: Vec<PathBuf>,
+    #[arg(
+        last = true,
+        help = "Extra arguments passed through to claude after `--` (permission-bypass flags are always dropped)"
+    )]
+    claude_args: Vec<String>,
+}
+
 #[derive(Subcommand)]
 enum Commands {
-    Run {
-        #[arg(help = "Task prompt; omit or pass `-` to read it from stdin")]
-        prompt: Option<String>,
-        #[arg(long, default_value = "openai")]
-        provider: String,
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long, default_value = ".")]
-        workspace: PathBuf,
-        #[arg(long)]
-        session: Option<String>,
-        #[arg(long, default_value = "0")]
-        max_turns: limits::LimitU64,
-        #[arg(long, default_value_t = false, help = "Print a single final JSON summary object on stdout after the run finishes")]
-        json: bool,
-        #[arg(long, value_enum, default_value = "auto")]
-        sandbox: SandboxArg,
-        #[arg(long, value_enum, default_value = "workspace-write")]
-        sandbox_policy: SandboxPolicyArg,
-        #[arg(long, default_value_t = false)]
-        trust_hooks: bool,
-        #[arg(long, default_value = "0")]
-        max_tokens: limits::LimitU32,
-        #[arg(long, default_value = "0")]
-        sh_timeout: limits::LimitU64,
-        #[arg(long, default_value = "300")]
-        stream_idle_timeout: limits::LimitU64,
-        #[arg(long, default_value = "15")]
-        connect_timeout: limits::LimitU64,
-        #[arg(long)]
-        reasoning_effort: Option<String>,
-        #[arg(long)]
-        service_tier: Option<String>,
-        #[arg(long, value_enum, default_value = "adaptive")]
-        effort_mode: EffortModeArg,
-        #[arg(long, default_value_t = false, hide = true)]
-        no_contract_gate: bool,
-        #[arg(
-            long = "done-check",
-            value_name = "CMD",
-            help = "Opt-in supervisor exit check command (repeatable; prefix with @PATH to load a spec file). Omitting allows immediate exit"
-        )]
-        done_check: Vec<String>,
-        #[arg(
-            long = "done-check-file",
-            value_name = "PATH",
-            help = "Opt-in file (e.g. .aether/done-checks.json or line-delimited commands) defining supervisor exit checks"
-        )]
-        done_check_file: Option<PathBuf>,
-        #[arg(
-            long = "done-check-max-retries",
-            default_value_t = 6,
-            help = "Maximum retry cycles when --done-check fails (0 = unlimited)"
-        )]
-        done_check_max_retries: usize,
-        #[arg(long, default_value_t = false)]
-        no_cow_rollback: bool,
-        #[arg(long)]
-        critic: Option<String>,
-        #[arg(long = "attach")]
-        attach: Vec<PathBuf>,
-        #[arg(
-            long = "read-root",
-            value_name = "PATH",
-            help = "Authorize read-only access to an external directory (repeatable; canonicalized; Seatbelt denies writes there; credential/vault paths are refused)"
-        )]
-        read_root: Vec<PathBuf>,
-        #[arg(
-            long,
-            value_name = "PATH",
-            help = "Opt-in writable scratch directory outside the workspace (exported as AETHER_WRITE_SCRATCH; writable under Seatbelt even with read-only policy)"
-        )]
-        write_scratch: Option<PathBuf>,
-        #[arg(
-            long,
-            value_name = "PATH",
-            help = "Persistent working ledger JSON path (defaults to workspace-scoped ledger under Aether state dir; never wiped on exit)"
-        )]
-        ledger: Option<PathBuf>,
-        #[arg(
-            long = "exec-detach-after",
-            default_value = "0",
-            help = "Detach long-running exec calls into background jobs after N seconds (0 disables auto-detach)"
-        )]
-        exec_detach_after: limits::LimitU64,
-        #[arg(
-            long = "receipt-cache",
-            default_value_t = false,
-            help = "Reuse supervisor exit-0 done-check receipts matching exact (state_hash, cmd) across workers"
-        )]
-        receipt_cache: bool,
-        #[arg(
-            long,
-            value_name = "PATH",
-            help = "Append unified substrate JSONL events (session/turn/tool/heartbeat/done-check) to this path"
-        )]
-        events: Option<PathBuf>,
-        #[arg(
-            long = "route-orient",
-            value_name = "PROVIDER:MODEL[:EFFORT]",
-            help = "Optional step-level route override for orient/cruise exploration steps"
-        )]
-        route_orient: Option<String>,
-        #[arg(
-            long = "route-escalate",
-            value_name = "PROVIDER:MODEL[:EFFORT]",
-            help = "Optional step-level route override for synthesis/recovery/audit escalation steps"
-        )]
-        route_escalate: Option<String>,
-    },
+    Run(Box<RunArgs>),
     ApplyPatch {
         #[arg(long, default_value = ".")]
         workspace: PathBuf,
@@ -308,7 +488,7 @@ enum Commands {
     },
     Auth {
         #[command(subcommand)]
-        sub: AuthCmd,
+        sub: Box<AuthCmd>,
     },
     Session {
         #[command(subcommand)]
@@ -318,28 +498,7 @@ enum Commands {
         #[command(subcommand)]
         sub: DriverCmd,
     },
-    Serve {
-        #[arg(long, default_value = ".")]
-        workspace: PathBuf,
-        #[arg(long, value_enum, default_value = "auto")]
-        sandbox: SandboxArg,
-        #[arg(long, default_value_t = false)]
-        trust_hooks: bool,
-        #[arg(long, default_value = "0")]
-        max_turns: limits::LimitU64,
-        #[arg(long, default_value = "0")]
-        max_tokens: limits::LimitU32,
-        #[arg(long, default_value = "0")]
-        sh_timeout: limits::LimitU64,
-        #[arg(long, default_value = "300")]
-        stream_idle_timeout: limits::LimitU64,
-        #[arg(long, default_value = "15")]
-        connect_timeout: limits::LimitU64,
-        #[arg(long, default_value = "8388608")]
-        max_rpc_line_bytes: limits::LimitUsize,
-        #[arg(long, value_enum)]
-        effort_mode: Option<EffortModeArg>,
-    },
+    Serve(Box<ServeArgs>),
     Bench,
     InspectPrompt,
     Doctor,
@@ -357,155 +516,8 @@ enum Commands {
         )]
         args: Vec<std::ffi::OsString>,
     },
-    McpTools {
-        #[arg(long, default_value = ".")]
-        workspace: PathBuf,
-        #[arg(long, value_enum, default_value = "auto")]
-        sandbox: SandboxArg,
-        #[arg(long, value_enum, default_value = "workspace-write")]
-        sandbox_policy: SandboxPolicyArg,
-        #[arg(long, default_value_t = false)]
-        trust_hooks: bool,
-        #[arg(long, default_value = "0")]
-        sh_timeout: limits::LimitU64,
-        #[arg(
-            long = "read-root",
-            value_name = "PATH",
-            help = "Authorize read-only access to an external directory (repeatable; canonicalized; Seatbelt denies writes there; credential/vault paths are refused)"
-        )]
-        read_root: Vec<PathBuf>,
-        #[arg(
-            long,
-            value_name = "PATH",
-            help = "Opt-in writable scratch directory outside the workspace (exported as AETHER_WRITE_SCRATCH; writable under Seatbelt even with read-only policy)"
-        )]
-        write_scratch: Option<PathBuf>,
-        #[arg(
-            long,
-            value_name = "PATH",
-            help = "Persistent working ledger JSON path (defaults to AETHER_LEDGER_PATH or workspace-scoped ledger)"
-        )]
-        ledger: Option<PathBuf>,
-        #[arg(
-            long = "exec-detach-after",
-            default_value = "0",
-            help = "Detach long-running exec calls into background jobs after N seconds (0 disables auto-detach)"
-        )]
-        exec_detach_after: limits::LimitU64,
-    },
-    WrapClaude {
-        #[arg(
-            help = "Task prompt; omit or pass `-` to read it from stdin (an argv prompt is visible in process lists)"
-        )]
-        prompt: Option<String>,
-        #[arg(long, default_value = "sonnet")]
-        model: String,
-        #[arg(long, default_value = "medium")]
-        effort: String,
-        #[arg(long, default_value = ".")]
-        workspace: PathBuf,
-        #[arg(long, value_enum, default_value = "auto")]
-        sandbox: SandboxArg,
-        #[arg(long, value_enum, default_value = "workspace-write")]
-        sandbox_policy: SandboxPolicyArg,
-        #[arg(long, default_value_t = false, help = "Print a single final JSON summary object on stdout after the run finishes")]
-        json: bool,
-        #[arg(
-            long,
-            default_value_t = 0,
-            help = "Default shell timeout in seconds forwarded to mcp-tools (0 = unlimited)"
-        )]
-        sh_timeout: u64,
-        #[arg(
-            long,
-            help = "Append raw stream-json lines from claude to this JSONL file (high-volume content_block_delta partial-message lines are skipped)"
-        )]
-        events: Option<PathBuf>,
-        #[arg(
-            long,
-            help = "Resume an existing claude session id instead of starting a non-persistent one"
-        )]
-        resume: Option<String>,
-        #[arg(
-            long = "read-root",
-            value_name = "PATH",
-            help = "Authorize read-only access to an external directory (repeatable; canonicalized; Seatbelt denies writes there; credential/vault paths are refused)"
-        )]
-        read_root: Vec<PathBuf>,
-        #[arg(
-            long,
-            value_name = "PATH",
-            help = "Opt-in writable scratch directory outside the workspace (exported as AETHER_WRITE_SCRATCH; writable under Seatbelt even with read-only policy)"
-        )]
-        write_scratch: Option<PathBuf>,
-        #[arg(
-            long,
-            value_name = "TOKENS",
-            default_value_t = 65_000,
-            help = "Hand off to a fresh claude session with a persistent-ledger baton capsule once latest-turn context reaches this many tokens at a clean checkpoint (0 disables)"
-        )]
-        baton_threshold: u64,
-        #[arg(
-            long,
-            value_name = "N",
-            default_value = "0",
-            help = "Maximum automatic baton handoffs per wrap-claude run (0 = unlimited; disable batons with --baton-threshold 0)"
-        )]
-        baton_max: limits::LimitU32,
-        #[arg(
-            long,
-            value_name = "PATH",
-            help = "Persistent working ledger JSON path shared across sessions and batons (defaults to workspace-scoped ledger)"
-        )]
-        ledger: Option<PathBuf>,
-        #[arg(
-            long = "done-check",
-            value_name = "CMD",
-            help = "Opt-in supervisor exit check command (repeatable; prefix with @PATH to load a spec file). Omitting allows immediate exit"
-        )]
-        done_check: Vec<String>,
-        #[arg(
-            long = "done-check-file",
-            value_name = "PATH",
-            help = "Opt-in file (e.g. .aether/done-checks.json or line-delimited commands) defining supervisor exit checks"
-        )]
-        done_check_file: Option<PathBuf>,
-        #[arg(
-            long = "done-check-max-retries",
-            default_value_t = 6,
-            help = "Maximum retry cycles when --done-check fails (0 = unlimited)"
-        )]
-        done_check_max_retries: usize,
-        #[arg(
-            long = "exec-detach-after",
-            default_value_t = 0,
-            help = "Detach long-running exec calls into background jobs after N seconds (0 disables)"
-        )]
-        exec_detach_after: u64,
-        #[arg(
-            long = "receipt-cache",
-            default_value_t = false,
-            help = "Reuse supervisor exit-0 done-check receipts matching exact (state_hash, cmd) across workers"
-        )]
-        receipt_cache: bool,
-        #[arg(
-            long = "substrate-events",
-            value_name = "PATH",
-            help = "Append unified substrate JSONL events (matching `aether run --events`) to this path"
-        )]
-        substrate_events: Option<PathBuf>,
-        #[arg(
-            long = "claude-account-dir",
-            value_name = "DIR",
-            help = "Claude config directory for multi-account pooling and 429 failover (repeatable; or AETHER_CLAUDE_ACCOUNT_DIRS)"
-        )]
-        claude_account_dir: Vec<PathBuf>,
-        #[arg(
-            last = true,
-            help = "Extra arguments passed through to claude after `--` (permission-bypass flags are always dropped)"
-        )]
-        claude_args: Vec<String>,
-    },
+    McpTools(Box<McpToolsArgs>),
+    WrapClaude(Box<WrapClaudeArgs>),
 }
 
 #[derive(Subcommand)]
@@ -800,7 +812,7 @@ fn main() {
         .enable_all()
         .build()
         .expect("failed to build tokio runtime");
-    if let Err(e) = rt.block_on(real_main()) {
+    if let Err(e) = rt.block_on(Box::pin(real_main())) {
         eprintln!("error: {e}");
         std::process::exit(1);
     }
@@ -837,7 +849,7 @@ async fn real_main() -> Result<(), String> {
             return Ok(());
         }
         Commands::Bg { args } => {
-            let out = bg_cli::run_bg_cli(&args, None).await?;
+            let out = Box::pin(bg_cli::run_bg_cli(&args, None)).await?;
             if !out.is_empty() {
                 println!("{out}");
             }
@@ -852,11 +864,11 @@ async fn real_main() -> Result<(), String> {
             let socket = socket.unwrap_or_else(|| paths.state_dir.join("receipt-service.sock"));
             #[cfg(unix)]
             {
-                return aether_exec::serve_auto_idle_receipt_daemon(
+                return Box::pin(aether_exec::serve_auto_idle_receipt_daemon(
                     &socket,
                     &cache_dir,
                     std::time::Duration::from_secs(idle_timeout.max(1)),
-                )
+                ))
                 .await;
             }
             #[cfg(not(unix))]
@@ -868,10 +880,10 @@ async fn real_main() -> Result<(), String> {
         Commands::Mcp { args } => {
             let mut argv = vec![std::ffi::OsString::from("aether mcp")];
             argv.extend(args);
-            std::process::exit(mcp_bridge::run_cli(argv).await);
+            std::process::exit(Box::pin(mcp_bridge::run_cli(argv)).await);
         }
         Commands::Bench => {
-            return bench::run_bench_suite().await;
+            return Box::pin(bench::run_bench_suite()).await;
         }
         Commands::Driver { sub } => {
             let manifests = builtin_manifests();
@@ -896,217 +908,11 @@ async fn real_main() -> Result<(), String> {
             }
             return Ok(());
         }
-        Commands::McpTools {
-            workspace,
-            sandbox,
-            sandbox_policy,
-            trust_hooks,
-            sh_timeout,
-            read_root,
-            write_scratch,
-            ledger,
-            exec_detach_after,
-        } => {
-            let (read_roots, write_scratch) = authorize_operator_roots(
-                &workspace,
-                &paths.vault_dir,
-                &read_root,
-                write_scratch.as_deref(),
-            )?;
-            let sandbox_cfg: SandboxConfig = sandbox.into();
-            eprintln!(
-                "[aether] sandbox: {}",
-                capability_line(sandbox_policy.into(), sandbox_cfg, &read_roots, write_scratch.as_deref())
-            );
-            let sid = format!("mcp-{}", &Uuid::new_v4().simple().to_string()[..12]);
-            let blobs = BlobStore::new(&paths.blobs_dir).map_err(|e| e.to_string())?;
-            let tree = SessionTree::open_or_create(&paths.sessions_dir, &sid)
-                .map_err(|e| e.to_string())?;
-            let receipt_ledger = ToolReceiptLedger::open_or_create(
-                paths.state_dir.join(format!("{sid}.receipts.jsonl")),
-            )
-            .map_err(|e| e.to_string())?;
-            let ledger_path = ledger
-                .or_else(|| {
-                    std::env::var_os(aether_exec::AETHER_LEDGER_PATH_ENV)
-                        .filter(|v| !v.is_empty())
-                        .map(PathBuf::from)
-                })
-                .unwrap_or_else(|| workspace_ledger_path(&paths.state_dir, &workspace));
-            let job_dir = std::env::var_os(AETHER_JOB_DIR_ENV)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| paths.state_dir.join("jobs").join(&sid));
-            let state = TaskState::load_or_create(&ledger_path, &sid, "mcp-tools")
-                .map_err(|e| e.to_string())?;
-            let hooks =
-                HookRunner::load_from_workspace(&workspace, trust_hooks).map_err(|e| e.to_string())?;
-            let identity = AttemptIdentity::new(&sid, "mcp_1", "turn_1");
-            let ctx = Arc::new(
-                ExecContext::new(
-                    workspace,
-                    sandbox_policy.into(),
-                    sandbox.into(),
-                    hooks,
-                    blobs,
-                    tree,
-                    receipt_ledger,
-                    state,
-                    identity.attempt_id.clone(),
-                )
-                .with_vault_dir(paths.vault_dir.clone())
-                .with_operator_roots(read_roots, write_scratch)
-                .with_exec_status_dir(exec_status_dir_from_env())
-                .with_ledger_path(Some(ledger_path.clone()))
-                .with_job_dir(Some(job_dir))
-                .with_supervisor(default_cli_supervisor()),
-            );
-            ctx.set_default_shell_timeout(sh_timeout.0);
-            ctx.set_default_detach_after(exec_detach_after.0);
-            let served = mcp::run_mcp_tools_server(ctx.clone()).await;
-            if let Ok(st) = ctx.task_state.lock() {
-                let _ = st.save_locked_merge(&ledger_path);
-            }
-            if served.is_ok() {
-                cleanup_mcp_session_state(&paths, &sid);
-            }
-            return served;
+        Commands::McpTools(args) => {
+            return Box::pin(handle_mcp_tools(paths, *args)).await;
         }
-        Commands::WrapClaude {
-            prompt,
-            model,
-            effort,
-            workspace,
-            sandbox,
-            sandbox_policy,
-            json,
-            sh_timeout,
-            events,
-            resume,
-            read_root,
-            write_scratch,
-            baton_threshold,
-            baton_max,
-            ledger,
-            done_check,
-            done_check_file,
-            done_check_max_retries,
-            exec_detach_after,
-            receipt_cache,
-            substrate_events,
-            claude_account_dir,
-            claude_args,
-        } => {
-            let sandbox_name = sandbox.cli_name();
-            let sandbox_policy_name = sandbox_policy.cli_name();
-            let (read_roots, write_scratch) = authorize_operator_roots(
-                &workspace,
-                &paths.vault_dir,
-                &read_root,
-                write_scratch.as_deref(),
-            )?;
-            let capability = capability_line(
-                sandbox_policy.into(),
-                sandbox.into(),
-                &read_roots,
-                write_scratch.as_deref(),
-            );
-            let operator_args = operator_root_args(&read_roots, write_scratch.as_deref());
-            let ledger_path = ledger.unwrap_or_else(|| workspace_ledger_path(&paths.state_dir, &workspace));
-            let job_dir = paths
-                .state_dir
-                .join("jobs")
-                .join(format!("wc-{}", &Uuid::new_v4().simple().to_string()[..8]));
-            let receipt_client = receipt_cache.then(|| {
-                ReceiptCacheClient::new(
-                    paths.state_dir.join("receipt-cache"),
-                    Some(paths.state_dir.join("receipt-service.sock")),
-                )
-            });
-            let exit_hook = ExitHook::from_cli(
-                &workspace,
-                &done_check,
-                done_check_file.as_deref(),
-                done_check_max_retries,
-            )?
-            .with_receipt_cache(receipt_client);
-            let hook_ctx = if exit_hook.is_enabled() {
-                let sid = format!("hook-{}", &Uuid::new_v4().simple().to_string()[..8]);
-                let blobs = BlobStore::new(&paths.blobs_dir).map_err(|e| e.to_string())?;
-                let tree = SessionTree::open_or_create(&paths.sessions_dir, &sid)
-                    .map_err(|e| e.to_string())?;
-                let receipt_ledger = ToolReceiptLedger::open_or_create(
-                    paths.state_dir.join(format!("{sid}.receipts.jsonl")),
-                )
-                .map_err(|e| e.to_string())?;
-                let state = TaskState::load_or_create(&ledger_path, &sid, "wrap-claude-done-check")
-                    .map_err(|e| e.to_string())?;
-                let hooks = HookRunner::load_from_workspace(&workspace, false)
-                    .map_err(|e| e.to_string())?;
-                let identity = AttemptIdentity::new(&sid, "hook_1", "turn_1");
-                let ctx = Arc::new(
-                    ExecContext::new(
-                        &workspace,
-                        sandbox_policy.into(),
-                        sandbox.into(),
-                        hooks,
-                        blobs,
-                        tree,
-                        receipt_ledger,
-                        state,
-                        identity.attempt_id,
-                    )
-                    .with_vault_dir(paths.vault_dir.clone())
-                    .with_operator_roots(read_roots, write_scratch)
-                    .with_ledger_path(Some(ledger_path.clone()))
-                    .with_job_dir(Some(job_dir.clone()))
-                    .with_supervisor(default_cli_supervisor()),
-                );
-                if sh_timeout > 0 {
-                    ctx.set_default_shell_timeout(Some(sh_timeout));
-                }
-                Some(ctx)
-            } else {
-                None
-            };
-            let event_sink = match substrate_events.as_deref() {
-                Some(p) => Some(EventSink::open(p)?),
-                None => None,
-            };
-            let claude_pool = ClaudeAccountPool::from_cli_or_env(
-                &claude_account_dir,
-                paths.state_dir.join("pool-cooldowns.json"),
-            );
-            let claude_pool = (claude_pool.len() > 0).then_some(claude_pool);
-            if is_positional_prompt(&prompt) {
-                eprintln!("{POSITIONAL_PROMPT_WARNING}");
-            }
-            let prompt = resolve_stdin_prompt(prompt)?;
-            return mcp::run_wrap_claude(mcp::WrapClaudeOptions {
-                prompt: &prompt,
-                model: &model,
-                effort: &effort,
-                workspace: &workspace,
-                sandbox_name: &sandbox_name,
-                sandbox_policy_name: &sandbox_policy_name,
-                json_output: json,
-                sh_timeout,
-                exec_detach_after,
-                events_path: events.as_deref(),
-                resume: resume.as_deref(),
-                claude_args: &claude_args,
-                capability: &capability,
-                operator_args: &operator_args,
-                baton_threshold,
-                baton_max: baton_max.0,
-                ledger_path: Some(&ledger_path),
-                job_dir: Some(&job_dir),
-                substrate_events: event_sink,
-                claude_pool,
-                exit_hook: exit_hook.is_enabled().then_some(exit_hook),
-                hook_ctx,
-            })
-            .await;
+        Commands::WrapClaude(args) => {
+            return Box::pin(handle_wrap_claude(paths, *args)).await;
         }
         _ => {}
     }
@@ -1116,16 +922,8 @@ async fn real_main() -> Result<(), String> {
     let vault = CredentialVault::new(&paths.vault_dir);
     let auth_http = build_auth_http_client().map_err(|e| e.to_string())?;
     let (connect_timeout_s, stream_idle_timeout_s) = match &cli.cmd {
-        Commands::Run {
-            connect_timeout,
-            stream_idle_timeout,
-            ..
-        }
-        | Commands::Serve {
-            connect_timeout,
-            stream_idle_timeout,
-            ..
-        } => (connect_timeout.0, stream_idle_timeout.0),
+        Commands::Run(args) => (args.connect_timeout.0, args.stream_idle_timeout.0),
+        Commands::Serve(args) => (args.connect_timeout.0, args.stream_idle_timeout.0),
         _ => (Some(15), Some(300)),
     };
     let mut wire_http_builder = reqwest::Client::builder();
@@ -1147,181 +945,9 @@ async fn real_main() -> Result<(), String> {
     ));
 
     match cli.cmd {
-        Commands::Auth { sub } => match sub {
-            AuthCmd::Login {
-                provider,
-                label,
-                auth_url,
-                token_url,
-                client_id,
-                callback_path,
-                no_browser,
-            } => {
-                let mut spec = specs
-                    .get(&provider)
-                    .cloned()
-                    .ok_or_else(|| format!("unknown provider: {provider}"))?;
-                if let Some(u) = auth_url {
-                    spec.auth_url = Some(u);
-                }
-                if let Some(u) = token_url {
-                    spec.token_url = Some(u);
-                }
-                if let Some(c) = client_id {
-                    spec.client_id = Some(c);
-                }
-                let tok = perform_oauth_login(
-                    &spec,
-                    &paths.vault_dir,
-                    &auth_http,
-                    &callback_path,
-                    no_browser,
-                )
-                .await?;
-                let id = format!("{provider}-{}", &Uuid::new_v4().simple().to_string()[..6]);
-                pool.add_or_update(AccountRecord {
-                    id: id.clone(),
-                    provider,
-                    label,
-                    method: AuthMethod::OAuthPkce,
-                    token: Some(tok.token),
-                    external_cmd: None,
-                    model_override: None,
-                    oauth_client_id: tok.issued_client_id,
-                })
-                .map_err(|e| e.to_string())?;
-                println!("Saved PKCE OAuth account: {id}");
-            }
-            AuthCmd::Device {
-                provider,
-                label,
-                device_url,
-                token_url,
-                client_id,
-            } => {
-                let mut spec = specs
-                    .get(&provider)
-                    .cloned()
-                    .ok_or_else(|| format!("unknown provider: {provider}"))?;
-                if let Some(u) = device_url {
-                    spec.device_url = Some(u);
-                }
-                if let Some(u) = token_url {
-                    spec.token_url = Some(u);
-                }
-                if let Some(c) = client_id {
-                    spec.client_id = Some(c);
-                }
-                let dev = request_device_code(&auth_http, &spec)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                println!(
-                    "Visit {} and enter code: {}",
-                    dev.verification_uri_complete
-                        .as_deref()
-                        .unwrap_or(&dev.verification_uri),
-                    dev.user_code
-                );
-                let tok = poll_device_token(&auth_http, &spec, &dev, None)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let id = format!("{provider}-{}", &Uuid::new_v4().simple().to_string()[..6]);
-                pool.add_or_update(AccountRecord {
-                    id: id.clone(),
-                    provider,
-                    label,
-                    method: AuthMethod::OAuthDevice,
-                    token: Some(tok),
-                    external_cmd: None,
-                    model_override: None,
-                    oauth_client_id: None,
-                })
-                .map_err(|e| e.to_string())?;
-                println!("Saved Device OAuth account: {id}");
-            }
-            AuthCmd::AddKey {
-                provider,
-                key,
-                key_stdin,
-                label,
-            } => {
-                let key_val = if key_stdin {
-                    let mut buf = String::new();
-                    std::io::stdin()
-                        .read_to_string(&mut buf)
-                        .map_err(|e| e.to_string())?;
-                    let trimmed = buf.trim().to_string();
-                    if trimmed.is_empty() {
-                        return Err("empty key on stdin".into());
-                    }
-                    trimmed
-                } else if let Some(k) = key {
-                    k
-                } else {
-                    return Err("provide --key or --key-stdin".into());
-                };
-                let id = format!("{provider}-{}", &Uuid::new_v4().simple().to_string()[..6]);
-                pool.add_or_update(AccountRecord {
-                    id: id.clone(),
-                    provider,
-                    label,
-                    method: AuthMethod::ApiKey,
-                    token: Some(TokenSet {
-                        access_token: key_val,
-                        refresh_token: None,
-                        expires_at_epoch_s: None,
-                        token_type: Some("Bearer".into()),
-                        scope: None,
-                    }),
-                    external_cmd: None,
-                    model_override: None,
-                    oauth_client_id: None,
-                })
-                .map_err(|e| e.to_string())?;
-                println!("Saved API key account: {id}");
-            }
-            AuthCmd::AddCmd {
-                provider,
-                cmd,
-                label,
-            } => {
-                let id = format!("{provider}-{}", &Uuid::new_v4().simple().to_string()[..6]);
-                pool.add_or_update(AccountRecord {
-                    id: id.clone(),
-                    provider,
-                    label,
-                    method: AuthMethod::ExternalCmd,
-                    token: None,
-                    external_cmd: Some(cmd),
-                    model_override: None,
-                    oauth_client_id: None,
-                })
-                .map_err(|e| e.to_string())?;
-                println!("Saved external command bridge account: {id}");
-            }
-            AuthCmd::Status => {
-                let list = pool.list_status();
-                if list.is_empty() {
-                    println!("No accounts configured.");
-                } else {
-                    for s in list {
-                        println!(
-                            "{} | provider={} | label={} | method={:?} | cooldown={}s | expires_in={}",
-                            s.id,
-                            s.provider,
-                            s.label,
-                            s.method,
-                            s.cooldown_remaining_s,
-                            format_expiry_status(s.expires_in_s, &s.method)
-                        );
-                    }
-                }
-            }
-            AuthCmd::Logout { id } => {
-                let removed = pool.remove(&id).map_err(|e| e.to_string())?;
-                println!("removed={removed}");
-            }
-        },
+        Commands::Auth { sub } => {
+            Box::pin(handle_auth(&paths, &specs, &auth_http, &pool, *sub)).await?;
+        }
         Commands::Session { sub } => match sub {
             SessionCmd::List => {
                 if paths.sessions_dir.exists() {
@@ -1351,471 +977,891 @@ async fn real_main() -> Result<(), String> {
                 println!("rewound session {session_id} to {target}; new head={new_head}");
             }
         },
-        Commands::Serve {
-            workspace,
-            sandbox,
-            trust_hooks,
-            max_turns,
-            max_tokens,
-            sh_timeout,
-            max_rpc_line_bytes,
-            effort_mode,
-            ..
-        } => {
-            let resolved_effort_mode = match effort_mode {
-                Some(mode) => mode.into(),
-                None => match std::env::var("AETHER_EFFORT_MODE")
-                    .ok()
-                    .as_deref()
-                    .map(str::trim)
-                {
-                    Some(v) if v.eq_ignore_ascii_case("fixed") => EffortMode::Fixed,
-                    _ => EffortMode::Adaptive,
-                },
-            };
-            rpc::run_rpc_stdio(
-                paths,
-                pool,
-                wire,
-                workspace,
-                sandbox.into(),
-                trust_hooks,
-                rpc::RpcLimits {
-                    default_max_turns: max_turns.0,
-                    default_max_tokens: max_tokens.0,
-                    default_shell_timeout_s: sh_timeout.0,
-                    max_rpc_line_bytes: max_rpc_line_bytes.0,
-                    effort_mode: resolved_effort_mode,
-                },
-            )
-            .await?;
+        Commands::Serve(args) => {
+            Box::pin(handle_serve(paths, pool, wire, *args)).await?;
         }
-        Commands::Run {
-            prompt,
-            provider,
-            model,
-            workspace,
-            session,
-            max_turns,
-            json,
-            sandbox,
-            sandbox_policy,
-            trust_hooks,
-            reasoning_effort,
-            service_tier,
-            effort_mode,
-            no_contract_gate: _,
-            done_check,
-            done_check_file,
-            done_check_max_retries,
-            no_cow_rollback,
-            critic,
-            max_tokens,
-            sh_timeout,
-            stream_idle_timeout,
-            connect_timeout: _,
-            attach,
-            read_root,
-            write_scratch,
-            ledger,
-            exec_detach_after,
-            receipt_cache,
-            events,
-            route_orient,
-            route_escalate,
-        } => {
-            let parsed_route_orient = match route_orient.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(spec) => Some(ModelRoute::parse(spec)?),
-                None => None,
-            };
-            let parsed_route_escalate = match route_escalate.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(spec) => Some(ModelRoute::parse(spec)?),
-                None => None,
-            };
-            let event_sink = match events.as_deref() {
-                Some(p) => Some(EventSink::open(p)?),
-                None => None,
-            };
-            let parsed_critic = match critic.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(spec_str) => {
-                    let (p, m) = spec_str
-                        .split_once(':')
-                        .map(|(a, b)| (a.trim(), b.trim()))
-                        .filter(|(a, b)| !a.is_empty() && !b.is_empty())
-                        .ok_or_else(|| format!("invalid --critic `{spec_str}`: expected provider:model"))?;
-                    Some((p.to_string(), m.to_string()))
-                }
-                None => None,
-            };
-            let prompt = resolve_stdin_prompt(prompt)?;
-            let attachments = load_media_attachments(&attach, &provider)?;
-            let effective_prompt = if attachments.notes.is_empty() {
-                prompt.clone()
-            } else {
-                format!("{}\n\n{}", prompt, attachments.notes.join("\n"))
-            };
-            let sid = session.unwrap_or_else(|| {
-                format!("s-{}", &Uuid::new_v4().simple().to_string()[..8])
-            });
-            validate_session_id(&sid).map_err(|e| e.to_string())?;
-            let resolved_model = model
-                .or_else(|| pool.spec(&provider).map(|s| s.default_model.clone()))
-                .unwrap_or_else(|| "gpt-6.1-terra".into());
-
-            let blobs = BlobStore::new(&paths.blobs_dir).map_err(|e| e.to_string())?;
-            let tree = SessionTree::open_or_create(&paths.sessions_dir, &sid)
-                .map_err(|e| e.to_string())?;
-            let receipt_ledger = ToolReceiptLedger::open_or_create(
-                paths.state_dir.join(format!("{sid}.receipts.jsonl")),
-            )
-            .map_err(|e| e.to_string())?;
-            let task_state_path = ledger
-                .unwrap_or_else(|| workspace_ledger_path(&paths.state_dir, &workspace));
-            let state = TaskState::load_or_create(&task_state_path, &sid, &prompt)
-                .map_err(|e| e.to_string())?;
-            let (read_roots, write_scratch) = authorize_operator_roots(
-                &workspace,
-                &paths.vault_dir,
-                &read_root,
-                write_scratch.as_deref(),
-            )?;
-            let sandbox_cfg: SandboxConfig = sandbox.into();
-            eprintln!(
-                "[aether] sandbox: {}",
-                capability_line(sandbox_policy.into(), sandbox_cfg, &read_roots, write_scratch.as_deref())
-            );
-            let receipt_client = receipt_cache.then(|| {
-                ReceiptCacheClient::new(
-                    paths.state_dir.join("receipt-cache"),
-                    Some(paths.state_dir.join("receipt-service.sock")),
-                )
-            });
-            let exit_hook = ExitHook::from_cli(
-                &workspace,
-                &done_check,
-                done_check_file.as_deref(),
-                done_check_max_retries,
-            )?
-            .with_receipt_cache(receipt_client);
-            let job_dir = paths.state_dir.join("jobs").join(&sid);
-            if let Some(sink) = &event_sink {
-                sink.emit(&SubstrateEvent::SessionStart {
-                    engine: "run".into(),
-                    provider: provider.clone(),
-                    model: resolved_model.clone(),
-                    workspace: workspace.to_string_lossy().into_owned(),
-                    ledger_path: task_state_path.to_string_lossy().into_owned(),
-                    job_dir: job_dir.to_string_lossy().into_owned(),
-                    ts_ms: substrate::now_ms(),
-                });
-            }
-            let exec_status_dir = tempfile::Builder::new()
-                .prefix("aether-exec-status-")
-                .tempdir()
-                .ok();
-            let exec_status_path = exec_status_dir.as_ref().map(|d| d.path().to_path_buf());
-            let hooks =
-                HookRunner::load_from_workspace(&workspace, trust_hooks).map_err(|e| e.to_string())?;
-            let identity = AttemptIdentity::new(&sid, "run_1", "turn_1");
-            let ctx = Arc::new(
-                ExecContext::new(
-                    workspace,
-                    sandbox_policy.into(),
-                    sandbox.into(),
-                    hooks,
-                    blobs,
-                    tree,
-                    receipt_ledger,
-                    state,
-                    identity.attempt_id.clone(),
-                )
-                .with_vault_dir(paths.vault_dir.clone())
-                .with_operator_roots(read_roots, write_scratch)
-                .with_exec_status_dir(exec_status_path.clone())
-                .with_ledger_path(Some(task_state_path.clone()))
-                .with_job_dir(Some(job_dir))
-                .with_supervisor(default_cli_supervisor()),
-            );
-            ctx.set_default_shell_timeout(sh_timeout.0);
-            ctx.set_default_detach_after(exec_detach_after.0);
-            let usage_log_path = paths.state_dir.join(format!("{sid}.usage.jsonl"));
-            let mut agent = AgentLoop::new(wire, ctx, identity, Some(task_state_path))
-                .with_effort_mode(effort_mode.into())
-                .with_route_overrides(parsed_route_orient, parsed_route_escalate)
-                .with_exit_hook(exit_hook)
-                .with_cow_rollback(!no_cow_rollback)
-                .with_usage_log_path(usage_log_path)
-                .with_critic(parsed_critic);
-
-            let ui = Ui::detect();
-            if !json {
-                ui.print_banner(env!("CARGO_PKG_VERSION"), &provider, &resolved_model);
-            }
-            let (tx, mut rx) = mpsc::channel(64);
-            let status_dir_for_hb = exec_status_path.clone();
-            let sink_for_printer = event_sink.clone();
-            let hb_period = run_heartbeat_interval();
-            let run_started = std::time::Instant::now();
-            let printer_handle = tokio::spawn(async move {
-                let ui = Ui::detect();
-                let started = std::time::Instant::now();
-                let mut last_stderr = std::time::Instant::now();
-                let mut active_tools: std::collections::HashMap<String, (String, String, std::time::Instant)> =
-                    std::collections::HashMap::new();
-                let mut turns = 0u64;
-                let mut latest_ctx = 0u64;
-                let mut ticker = tokio::time::interval_at(
-                    tokio::time::Instant::now() + hb_period,
-                    hb_period,
-                );
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    tokio::select! {
-                        ev_opt = rx.recv() => {
-                            let Some(ev) = ev_opt else { break; };
-                            match ev {
-                                AgentEvent::TextDelta(d) => {
-                                    if !json {
-                                        print!("{d}");
-                                        let _ = std::io::stdout().flush();
-                                    }
-                                }
-                                AgentEvent::ToolStart { name, id, arguments } => {
-                                    let cmd_preview = arguments
-                                        .get("cmd")
-                                        .and_then(|v| v.as_str())
-                                        .map(|s| s.lines().next().unwrap_or("").chars().take(80).collect::<String>())
-                                        .unwrap_or_default();
-                                    if let Some(sink) = &sink_for_printer {
-                                        sink.emit(&SubstrateEvent::ToolStart {
-                                            engine: "run".into(),
-                                            name: name.clone(),
-                                            id: id.clone(),
-                                            cmd_preview: cmd_preview.clone(),
-                                            ts_ms: substrate::now_ms(),
-                                        });
-                                    }
-                                    active_tools.insert(id.clone(), (name.clone(), cmd_preview, std::time::Instant::now()));
-                                    if json {
-                                        eprintln!("[aether] tool start {name} ({id})");
-                                    } else {
-                                        ui.print_tool_start(&name, &id);
-                                    }
-                                    last_stderr = std::time::Instant::now();
-                                }
-                                AgentEvent::ToolEnd { name, id, is_error, .. } => {
-                                    active_tools.remove(&id);
-                                    if let Some(sink) = &sink_for_printer {
-                                        sink.emit(&SubstrateEvent::ToolEnd {
-                                            engine: "run".into(),
-                                            name: name.clone(),
-                                            id: id.clone(),
-                                            is_error,
-                                            ts_ms: substrate::now_ms(),
-                                        });
-                                    }
-                                    if json {
-                                        eprintln!("[aether] tool end {name} err={is_error}");
-                                    } else {
-                                        ui.print_tool_end(&name, is_error);
-                                    }
-                                    last_stderr = std::time::Instant::now();
-                                }
-                                AgentEvent::MeterLine(m) => {
-                                    turns += 1;
-                                    if json {
-                                        eprintln!("[aether] {m}");
-                                    } else {
-                                        ui.print_meter(&m);
-                                    }
-                                    last_stderr = std::time::Instant::now();
-                                }
-                                AgentEvent::Usage {
-                                    provider,
-                                    model,
-                                    effort,
-                                    route_reason,
-                                    input_tokens,
-                                    output_tokens,
-                                    cache_read_tokens,
-                                    cache_write_tokens,
-                                    context_tokens,
-                                    ..
-                                } => {
-                                    latest_ctx = context_tokens;
-                                    if let Some(sink) = &sink_for_printer {
-                                        sink.emit(&SubstrateEvent::TurnUsage {
-                                            engine: "run".into(),
-                                            step: turns,
-                                            provider,
-                                            model,
-                                            effort,
-                                            route_reason: Some(route_reason),
-                                            input_tokens,
-                                            output_tokens,
-                                            cache_read_tokens,
-                                            cache_write_tokens,
-                                            context_tokens,
-                                            wall_s: started.elapsed().as_secs_f64(),
-                                            ts_ms: substrate::now_ms(),
-                                        });
-                                    }
-                                }
-                                AgentEvent::TurnDone { .. }
-                                | AgentEvent::Steered { .. }
-                                | AgentEvent::ContextCompacted { .. } => {}
-                                AgentEvent::LoopFallback { kind, stage, summary } => {
-                                    eprintln!("[loop-guard stage {stage} ({kind})] {summary}");
-                                    last_stderr = std::time::Instant::now();
-                                }
-                                AgentEvent::DoneCheck { passed, attempt, summary } => {
-                                    if let Some(sink) = &sink_for_printer {
-                                        sink.emit(&SubstrateEvent::DoneCheck {
-                                            engine: "run".into(),
-                                            passed,
-                                            attempt,
-                                            summary: summary.clone(),
-                                            ts_ms: substrate::now_ms(),
-                                        });
-                                    }
-                                    eprintln!("[aether] done-check pass={passed} attempt={attempt} {summary}");
-                                    last_stderr = std::time::Instant::now();
-                                }
-                                AgentEvent::Error(e) => {
-                                    if json {
-                                        eprintln!("[aether] error: {e}");
-                                    } else {
-                                        ui.print_error(&e);
-                                    }
-                                    last_stderr = std::time::Instant::now();
-                                }
-                            }
-                        }
-                        _ = ticker.tick() => {
-                            if last_stderr.elapsed() < hb_period {
-                                continue;
-                            }
-                            let wall_s = started.elapsed().as_secs();
-                            let (phase, detail) = if !active_tools.is_empty() {
-                                let statuses = status_dir_for_hb
-                                    .as_deref()
-                                    .map(aether_exec::read_exec_statuses)
-                                    .unwrap_or_default();
-                                let now_ms = aether_exec::unix_ms_now();
-                                if let Some(rec) = statuses.first() {
-                                    let out_age = match rec.last_output_unix_ms {
-                                        Some(at) => format!("last output {}s ago", now_ms.saturating_sub(at) / 1000),
-                                        None => "no output yet".to_string(),
-                                    };
-                                    let p = format!("exec:{}", rec.phase.as_str());
-                                    let d = format!("{out_age} turns={turns}");
-                                    eprintln!("[aether] heartbeat phase={p} elapsed={wall_s}s ({out_age}) turns={turns}");
-                                    (p, d)
-                                } else if let Some((name, cmd, t0)) = active_tools.values().next() {
-                                    let p = format!("tool:{name}");
-                                    let d = format!("running={}s {cmd}", t0.elapsed().as_secs());
-                                    eprintln!("[aether] heartbeat phase={p} running={}s elapsed={wall_s}s: {cmd}", t0.elapsed().as_secs());
-                                    (p, d)
-                                } else {
-                                    ("streaming".to_string(), format!("turns={turns} ctx={latest_ctx}"))
-                                }
-                            } else {
-                                let d = format!("turns={turns} ctx={latest_ctx}");
-                                eprintln!("[aether] heartbeat phase=streaming elapsed={wall_s}s {d}");
-                                ("streaming".to_string(), d)
-                            };
-                            if let Some(sink) = &sink_for_printer {
-                                sink.emit(&SubstrateEvent::Heartbeat {
-                                    engine: "run".into(),
-                                    phase,
-                                    elapsed_s: wall_s,
-                                    detail,
-                                    ts_ms: substrate::now_ms(),
-                                });
-                            }
-                            last_stderr = std::time::Instant::now();
-                        }
-                    }
-                }
-            });
-
-            let cfg = AgentConfig {
-                provider,
-                model: resolved_model,
-                billing_policy: BillingPolicy::StrictIsolated,
-                max_turns: max_turns.0,
-                max_tokens: max_tokens.0,
-                reasoning_effort,
-                service_tier,
-                stream_idle_timeout_s: Some(stream_idle_timeout.0),
-                system_prompt: None,
-                turn_id: None,
-                compaction_threshold_tokens: Some(80_000),
-                compaction: CompactionPolicy::default(),
-            };
-            let res = agent
-                .run_turn_with_media(&cfg, &effective_prompt, attachments.blocks, Some(tx))
-                .await;
-            let _ = printer_handle.await;
-            drop(exec_status_dir);
-            let _ = std::io::stdout().flush();
-            if let Some(sink) = &event_sink {
-                sink.emit(&SubstrateEvent::SessionEnd {
-                    engine: "run".into(),
-                    ok: res.is_ok(),
-                    turns: agent.meter().turns,
-                    wall_s: run_started.elapsed().as_secs_f64(),
-                    error: res.as_ref().err().cloned(),
-                    ts_ms: substrate::now_ms(),
-                });
-            }
-            let final_text = res?;
-            if json {
-                let m = agent.meter();
-                let u = m.cumulative;
-                let summary = serde_json::json!({
-                    "session_id": sid,
-                    "final_text": final_text,
-                    "turns": m.turns,
-                    "effort_mode": effort_mode.as_str(),
-                    "gearshift_counts": agent.gearshift_counts(),
-                    "route_counts": agent.route_counts(),
-                    "branch_collapses": agent.branch_collapses(),
-                    "contract_intercepts": agent.contract_intercepts(),
-                    "done_check_receipts": agent.done_check_receipts(),
-                    "usage": {
-                        "input_tokens": u.input_tokens,
-                        "output_tokens": u.output_tokens,
-                        "cache_read_tokens": u.cache_read_tokens,
-                        "cache_write_tokens": u.cache_write_tokens
-                    },
-                    "wall_s": m.elapsed_secs(),
-                    "max_rss_bytes": current_rss_bytes(),
-                    "cost_usd": m.estimated_cost_usd()
-                });
-                println!("{summary}");
-            } else {
-                println!();
-            }
-            let _ = std::io::stdout().flush();
+        Commands::Run(args) => {
+            Box::pin(handle_run(paths, pool, wire, *args)).await?;
         }
         Commands::Doctor => {
             run_doctor(&paths, &pool);
         }
         Commands::Setup => {
-            run_setup(&paths, &specs, &auth_http, &pool).await?;
+            Box::pin(run_setup(&paths, &specs, &auth_http, &pool)).await?;
         }
         Commands::InspectPrompt
         | Commands::Bench
         | Commands::Driver { .. }
-        | Commands::McpTools { .. }
+        | Commands::McpTools(_)
         | Commands::Mcp { .. }
-        | Commands::WrapClaude { .. }
+        | Commands::WrapClaude(_)
         | Commands::ApplyPatch { .. }
         | Commands::Note { .. }
         | Commands::Bg { .. }
         | Commands::ReceiptService { .. } => {}
     }
+    Ok(())
+}
+
+async fn handle_mcp_tools(paths: AppPaths, args: McpToolsArgs) -> Result<(), String> {
+    let McpToolsArgs {
+        workspace,
+        sandbox,
+        sandbox_policy,
+        trust_hooks,
+        sh_timeout,
+        read_root,
+        write_scratch,
+        ledger,
+        exec_detach_after,
+    } = args;
+    let (read_roots, write_scratch) = authorize_operator_roots(
+        &workspace,
+        &paths.vault_dir,
+        &read_root,
+        write_scratch.as_deref(),
+    )?;
+    let sandbox_cfg: SandboxConfig = sandbox.into();
+    eprintln!(
+        "[aether] sandbox: {}",
+        capability_line(sandbox_policy.into(), sandbox_cfg, &read_roots, write_scratch.as_deref())
+    );
+    let sid = format!("mcp-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let blobs = BlobStore::new(&paths.blobs_dir).map_err(|e| e.to_string())?;
+    let tree = SessionTree::open_or_create(&paths.sessions_dir, &sid)
+        .map_err(|e| e.to_string())?;
+    let receipt_ledger = ToolReceiptLedger::open_or_create(
+        paths.state_dir.join(format!("{sid}.receipts.jsonl")),
+    )
+    .map_err(|e| e.to_string())?;
+    let ledger_path = ledger
+        .or_else(|| {
+            std::env::var_os(aether_exec::AETHER_LEDGER_PATH_ENV)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| workspace_ledger_path(&paths.state_dir, &workspace));
+    let job_dir = std::env::var_os(AETHER_JOB_DIR_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| paths.state_dir.join("jobs").join(&sid));
+    let state = TaskState::load_or_create(&ledger_path, &sid, "mcp-tools")
+        .map_err(|e| e.to_string())?;
+    let hooks =
+        HookRunner::load_from_workspace(&workspace, trust_hooks).map_err(|e| e.to_string())?;
+    let identity = AttemptIdentity::new(&sid, "mcp_1", "turn_1");
+    let ctx = Arc::new(
+        ExecContext::new(
+            workspace,
+            sandbox_policy.into(),
+            sandbox.into(),
+            hooks,
+            blobs,
+            tree,
+            receipt_ledger,
+            state,
+            identity.attempt_id.clone(),
+        )
+        .with_vault_dir(paths.vault_dir.clone())
+        .with_operator_roots(read_roots, write_scratch)
+        .with_exec_status_dir(exec_status_dir_from_env())
+        .with_ledger_path(Some(ledger_path.clone()))
+        .with_job_dir(Some(job_dir))
+        .with_supervisor(default_cli_supervisor()),
+    );
+    ctx.set_default_shell_timeout(sh_timeout.0);
+    ctx.set_default_detach_after(exec_detach_after.0);
+    let served = Box::pin(mcp::run_mcp_tools_server(ctx.clone())).await;
+    if let Ok(st) = ctx.task_state.lock() {
+        let _ = st.save_locked_merge(&ledger_path);
+    }
+    if served.is_ok() {
+        cleanup_mcp_session_state(&paths, &sid);
+    }
+    served
+}
+
+async fn handle_wrap_claude(paths: AppPaths, args: WrapClaudeArgs) -> Result<(), String> {
+    let WrapClaudeArgs {
+        prompt,
+        model,
+        effort,
+        workspace,
+        sandbox,
+        sandbox_policy,
+        json,
+        sh_timeout,
+        events,
+        resume,
+        read_root,
+        write_scratch,
+        baton_threshold,
+        baton_max,
+        ledger,
+        done_check,
+        done_check_file,
+        done_check_max_retries,
+        exec_detach_after,
+        receipt_cache,
+        substrate_events,
+        claude_account_dir,
+        claude_args,
+    } = args;
+    let sandbox_name = sandbox.cli_name();
+    let sandbox_policy_name = sandbox_policy.cli_name();
+    let (read_roots, write_scratch) = authorize_operator_roots(
+        &workspace,
+        &paths.vault_dir,
+        &read_root,
+        write_scratch.as_deref(),
+    )?;
+    let capability = capability_line(
+        sandbox_policy.into(),
+        sandbox.into(),
+        &read_roots,
+        write_scratch.as_deref(),
+    );
+    let operator_args = operator_root_args(&read_roots, write_scratch.as_deref());
+    let ledger_path = ledger.unwrap_or_else(|| workspace_ledger_path(&paths.state_dir, &workspace));
+    let job_dir = paths
+        .state_dir
+        .join("jobs")
+        .join(format!("wc-{}", &Uuid::new_v4().simple().to_string()[..8]));
+    let receipt_client = receipt_cache.then(|| {
+        ReceiptCacheClient::new(
+            paths.state_dir.join("receipt-cache"),
+            Some(paths.state_dir.join("receipt-service.sock")),
+        )
+    });
+    let exit_hook = ExitHook::from_cli(
+        &workspace,
+        &done_check,
+        done_check_file.as_deref(),
+        done_check_max_retries,
+    )?
+    .with_receipt_cache(receipt_client);
+    let hook_ctx = if exit_hook.is_enabled() {
+        let sid = format!("hook-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let blobs = BlobStore::new(&paths.blobs_dir).map_err(|e| e.to_string())?;
+        let tree = SessionTree::open_or_create(&paths.sessions_dir, &sid)
+            .map_err(|e| e.to_string())?;
+        let receipt_ledger = ToolReceiptLedger::open_or_create(
+            paths.state_dir.join(format!("{sid}.receipts.jsonl")),
+        )
+        .map_err(|e| e.to_string())?;
+        let state = TaskState::load_or_create(&ledger_path, &sid, "wrap-claude-done-check")
+            .map_err(|e| e.to_string())?;
+        let hooks = HookRunner::load_from_workspace(&workspace, false)
+            .map_err(|e| e.to_string())?;
+        let identity = AttemptIdentity::new(&sid, "hook_1", "turn_1");
+        let ctx = Arc::new(
+            ExecContext::new(
+                &workspace,
+                sandbox_policy.into(),
+                sandbox.into(),
+                hooks,
+                blobs,
+                tree,
+                receipt_ledger,
+                state,
+                identity.attempt_id,
+            )
+            .with_vault_dir(paths.vault_dir.clone())
+            .with_operator_roots(read_roots, write_scratch)
+            .with_ledger_path(Some(ledger_path.clone()))
+            .with_job_dir(Some(job_dir.clone()))
+            .with_supervisor(default_cli_supervisor()),
+        );
+        if sh_timeout > 0 {
+            ctx.set_default_shell_timeout(Some(sh_timeout));
+        }
+        Some(ctx)
+    } else {
+        None
+    };
+    let event_sink = match substrate_events.as_deref() {
+        Some(p) => Some(EventSink::open(p)?),
+        None => None,
+    };
+    let claude_pool = ClaudeAccountPool::from_cli_or_env(
+        &claude_account_dir,
+        paths.state_dir.join("pool-cooldowns.json"),
+    );
+    let claude_pool = (claude_pool.len() > 0).then_some(claude_pool);
+    if is_positional_prompt(&prompt) {
+        eprintln!("{POSITIONAL_PROMPT_WARNING}");
+    }
+    let prompt = resolve_stdin_prompt(prompt)?;
+    Box::pin(mcp::run_wrap_claude(mcp::WrapClaudeOptions {
+        prompt: &prompt,
+        model: &model,
+        effort: &effort,
+        workspace: &workspace,
+        sandbox_name: &sandbox_name,
+        sandbox_policy_name: &sandbox_policy_name,
+        json_output: json,
+        sh_timeout,
+        exec_detach_after,
+        events_path: events.as_deref(),
+        resume: resume.as_deref(),
+        claude_args: &claude_args,
+        capability: &capability,
+        operator_args: &operator_args,
+        baton_threshold,
+        baton_max: baton_max.0,
+        ledger_path: Some(&ledger_path),
+        job_dir: Some(&job_dir),
+        substrate_events: event_sink,
+        claude_pool,
+        exit_hook: exit_hook.is_enabled().then_some(exit_hook),
+        hook_ctx,
+    }))
+    .await
+}
+
+async fn handle_auth(
+    paths: &AppPaths,
+    specs: &std::collections::HashMap<String, ProviderAuthSpec>,
+    auth_http: &reqwest::Client,
+    pool: &Arc<AccountPool>,
+    sub: AuthCmd,
+) -> Result<(), String> {
+    match sub {
+        AuthCmd::Login {
+            provider,
+            label,
+            auth_url,
+            token_url,
+            client_id,
+            callback_path,
+            no_browser,
+        } => {
+            let mut spec = specs
+                .get(&provider)
+                .cloned()
+                .ok_or_else(|| format!("unknown provider: {provider}"))?;
+            if let Some(u) = auth_url {
+                spec.auth_url = Some(u);
+            }
+            if let Some(u) = token_url {
+                spec.token_url = Some(u);
+            }
+            if let Some(c) = client_id {
+                spec.client_id = Some(c);
+            }
+            let tok = Box::pin(perform_oauth_login(
+                &spec,
+                &paths.vault_dir,
+                auth_http,
+                &callback_path,
+                no_browser,
+            ))
+            .await?;
+            let id = format!("{provider}-{}", &Uuid::new_v4().simple().to_string()[..6]);
+            pool.add_or_update(AccountRecord {
+                id: id.clone(),
+                provider,
+                label,
+                method: AuthMethod::OAuthPkce,
+                token: Some(tok.token),
+                external_cmd: None,
+                model_override: None,
+                oauth_client_id: tok.issued_client_id,
+            })
+            .map_err(|e| e.to_string())?;
+            println!("Saved PKCE OAuth account: {id}");
+        }
+        AuthCmd::Device {
+            provider,
+            label,
+            device_url,
+            token_url,
+            client_id,
+        } => {
+            let mut spec = specs
+                .get(&provider)
+                .cloned()
+                .ok_or_else(|| format!("unknown provider: {provider}"))?;
+            if let Some(u) = device_url {
+                spec.device_url = Some(u);
+            }
+            if let Some(u) = token_url {
+                spec.token_url = Some(u);
+            }
+            if let Some(c) = client_id {
+                spec.client_id = Some(c);
+            }
+            let dev = Box::pin(request_device_code(auth_http, &spec))
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "Visit {} and enter code: {}",
+                dev.verification_uri_complete
+                    .as_deref()
+                    .unwrap_or(&dev.verification_uri),
+                dev.user_code
+            );
+            let tok = Box::pin(poll_device_token(auth_http, &spec, &dev, None))
+                .await
+                .map_err(|e| e.to_string())?;
+            let id = format!("{provider}-{}", &Uuid::new_v4().simple().to_string()[..6]);
+            pool.add_or_update(AccountRecord {
+                id: id.clone(),
+                provider,
+                label,
+                method: AuthMethod::OAuthDevice,
+                token: Some(tok),
+                external_cmd: None,
+                model_override: None,
+                oauth_client_id: None,
+            })
+            .map_err(|e| e.to_string())?;
+            println!("Saved Device OAuth account: {id}");
+        }
+        AuthCmd::AddKey {
+            provider,
+            key,
+            key_stdin,
+            label,
+        } => {
+            let key_val = if key_stdin {
+                let mut buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| e.to_string())?;
+                let trimmed = buf.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err("empty key on stdin".into());
+                }
+                trimmed
+            } else if let Some(k) = key {
+                k
+            } else {
+                return Err("provide --key or --key-stdin".into());
+            };
+            let id = format!("{provider}-{}", &Uuid::new_v4().simple().to_string()[..6]);
+            pool.add_or_update(AccountRecord {
+                id: id.clone(),
+                provider,
+                label,
+                method: AuthMethod::ApiKey,
+                token: Some(TokenSet {
+                    access_token: key_val,
+                    refresh_token: None,
+                    expires_at_epoch_s: None,
+                    token_type: Some("Bearer".into()),
+                    scope: None,
+                }),
+                external_cmd: None,
+                model_override: None,
+                oauth_client_id: None,
+            })
+            .map_err(|e| e.to_string())?;
+            println!("Saved API key account: {id}");
+        }
+        AuthCmd::AddCmd {
+            provider,
+            cmd,
+            label,
+        } => {
+            let id = format!("{provider}-{}", &Uuid::new_v4().simple().to_string()[..6]);
+            pool.add_or_update(AccountRecord {
+                id: id.clone(),
+                provider,
+                label,
+                method: AuthMethod::ExternalCmd,
+                token: None,
+                external_cmd: Some(cmd),
+                model_override: None,
+                oauth_client_id: None,
+            })
+            .map_err(|e| e.to_string())?;
+            println!("Saved external command bridge account: {id}");
+        }
+        AuthCmd::Status => {
+            let list = pool.list_status();
+            if list.is_empty() {
+                println!("No accounts configured.");
+            } else {
+                for s in list {
+                    println!(
+                        "{} | provider={} | label={} | method={:?} | cooldown={}s | expires_in={}",
+                        s.id,
+                        s.provider,
+                        s.label,
+                        s.method,
+                        s.cooldown_remaining_s,
+                        format_expiry_status(s.expires_in_s, &s.method)
+                    );
+                }
+            }
+        }
+        AuthCmd::Logout { id } => {
+            let removed = pool.remove(&id).map_err(|e| e.to_string())?;
+            println!("removed={removed}");
+        }
+    }
+    Ok(())
+}
+
+async fn handle_serve(
+    paths: AppPaths,
+    pool: Arc<AccountPool>,
+    wire: Arc<WireClient>,
+    args: ServeArgs,
+) -> Result<(), String> {
+    let ServeArgs {
+        workspace,
+        sandbox,
+        trust_hooks,
+        max_turns,
+        max_tokens,
+        sh_timeout,
+        max_rpc_line_bytes,
+        effort_mode,
+        ..
+    } = args;
+    let resolved_effort_mode = match effort_mode {
+        Some(mode) => mode.into(),
+        None => match std::env::var("AETHER_EFFORT_MODE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some(v) if v.eq_ignore_ascii_case("fixed") => EffortMode::Fixed,
+            _ => EffortMode::Adaptive,
+        },
+    };
+    Box::pin(rpc::run_rpc_stdio(
+        paths,
+        pool,
+        wire,
+        workspace,
+        sandbox.into(),
+        trust_hooks,
+        rpc::RpcLimits {
+            default_max_turns: max_turns.0,
+            default_max_tokens: max_tokens.0,
+            default_shell_timeout_s: sh_timeout.0,
+            max_rpc_line_bytes: max_rpc_line_bytes.0,
+            effort_mode: resolved_effort_mode,
+        },
+    ))
+    .await
+}
+
+async fn handle_run(
+    paths: AppPaths,
+    pool: Arc<AccountPool>,
+    wire: Arc<WireClient>,
+    args: RunArgs,
+) -> Result<(), String> {
+    let RunArgs {
+        prompt,
+        provider,
+        model,
+        workspace,
+        session,
+        max_turns,
+        json,
+        sandbox,
+        sandbox_policy,
+        trust_hooks,
+        reasoning_effort,
+        service_tier,
+        effort_mode,
+        no_contract_gate: _,
+        done_check,
+        done_check_file,
+        done_check_max_retries,
+        no_cow_rollback,
+        critic,
+        max_tokens,
+        sh_timeout,
+        stream_idle_timeout,
+        connect_timeout: _,
+        attach,
+        read_root,
+        write_scratch,
+        ledger,
+        exec_detach_after,
+        receipt_cache,
+        events,
+        route_orient,
+        route_escalate,
+    } = args;
+    let parsed_route_orient = match route_orient.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => Some(ModelRoute::parse(spec)?),
+        None => None,
+    };
+    let parsed_route_escalate = match route_escalate.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => Some(ModelRoute::parse(spec)?),
+        None => None,
+    };
+    let event_sink = match events.as_deref() {
+        Some(p) => Some(EventSink::open(p)?),
+        None => None,
+    };
+    let parsed_critic = match critic.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec_str) => {
+            let (p, m) = spec_str
+                .split_once(':')
+                .map(|(a, b)| (a.trim(), b.trim()))
+                .filter(|(a, b)| !a.is_empty() && !b.is_empty())
+                .ok_or_else(|| format!("invalid --critic `{spec_str}`: expected provider:model"))?;
+            Some((p.to_string(), m.to_string()))
+        }
+        None => None,
+    };
+    let prompt = resolve_stdin_prompt(prompt)?;
+    let attachments = load_media_attachments(&attach, &provider)?;
+    let effective_prompt = if attachments.notes.is_empty() {
+        prompt.clone()
+    } else {
+        format!("{}\n\n{}", prompt, attachments.notes.join("\n"))
+    };
+    let sid = session.unwrap_or_else(|| {
+        format!("s-{}", &Uuid::new_v4().simple().to_string()[..8])
+    });
+    validate_session_id(&sid).map_err(|e| e.to_string())?;
+    let resolved_model = model
+        .or_else(|| pool.spec(&provider).map(|s| s.default_model.clone()))
+        .unwrap_or_else(|| "gpt-6.1-terra".into());
+
+    let blobs = BlobStore::new(&paths.blobs_dir).map_err(|e| e.to_string())?;
+    let tree = SessionTree::open_or_create(&paths.sessions_dir, &sid)
+        .map_err(|e| e.to_string())?;
+    let receipt_ledger = ToolReceiptLedger::open_or_create(
+        paths.state_dir.join(format!("{sid}.receipts.jsonl")),
+    )
+    .map_err(|e| e.to_string())?;
+    let task_state_path = ledger
+        .unwrap_or_else(|| workspace_ledger_path(&paths.state_dir, &workspace));
+    let state = TaskState::load_or_create(&task_state_path, &sid, &prompt)
+        .map_err(|e| e.to_string())?;
+    let (read_roots, write_scratch) = authorize_operator_roots(
+        &workspace,
+        &paths.vault_dir,
+        &read_root,
+        write_scratch.as_deref(),
+    )?;
+    let sandbox_cfg: SandboxConfig = sandbox.into();
+    eprintln!(
+        "[aether] sandbox: {}",
+        capability_line(sandbox_policy.into(), sandbox_cfg, &read_roots, write_scratch.as_deref())
+    );
+    let receipt_client = receipt_cache.then(|| {
+        ReceiptCacheClient::new(
+            paths.state_dir.join("receipt-cache"),
+            Some(paths.state_dir.join("receipt-service.sock")),
+        )
+    });
+    let exit_hook = ExitHook::from_cli(
+        &workspace,
+        &done_check,
+        done_check_file.as_deref(),
+        done_check_max_retries,
+    )?
+    .with_receipt_cache(receipt_client);
+    let job_dir = paths.state_dir.join("jobs").join(&sid);
+    if let Some(sink) = &event_sink {
+        sink.emit(&SubstrateEvent::SessionStart {
+            engine: "run".into(),
+            provider: provider.clone(),
+            model: resolved_model.clone(),
+            workspace: workspace.to_string_lossy().into_owned(),
+            ledger_path: task_state_path.to_string_lossy().into_owned(),
+            job_dir: job_dir.to_string_lossy().into_owned(),
+            ts_ms: substrate::now_ms(),
+        });
+    }
+    let exec_status_dir = tempfile::Builder::new()
+        .prefix("aether-exec-status-")
+        .tempdir()
+        .ok();
+    let exec_status_path = exec_status_dir.as_ref().map(|d| d.path().to_path_buf());
+    let hooks =
+        HookRunner::load_from_workspace(&workspace, trust_hooks).map_err(|e| e.to_string())?;
+    let identity = AttemptIdentity::new(&sid, "run_1", "turn_1");
+    let ctx = Arc::new(
+        ExecContext::new(
+            workspace,
+            sandbox_policy.into(),
+            sandbox.into(),
+            hooks,
+            blobs,
+            tree,
+            receipt_ledger,
+            state,
+            identity.attempt_id.clone(),
+        )
+        .with_vault_dir(paths.vault_dir.clone())
+        .with_operator_roots(read_roots, write_scratch)
+        .with_exec_status_dir(exec_status_path.clone())
+        .with_ledger_path(Some(task_state_path.clone()))
+        .with_job_dir(Some(job_dir))
+        .with_supervisor(default_cli_supervisor()),
+    );
+    ctx.set_default_shell_timeout(sh_timeout.0);
+    ctx.set_default_detach_after(exec_detach_after.0);
+    let usage_log_path = paths.state_dir.join(format!("{sid}.usage.jsonl"));
+    let mut agent = AgentLoop::new(wire, ctx, identity, Some(task_state_path))
+        .with_effort_mode(effort_mode.into())
+        .with_route_overrides(parsed_route_orient, parsed_route_escalate)
+        .with_exit_hook(exit_hook)
+        .with_cow_rollback(!no_cow_rollback)
+        .with_usage_log_path(usage_log_path)
+        .with_critic(parsed_critic);
+
+    let ui = Ui::detect();
+    if !json {
+        ui.print_banner(env!("CARGO_PKG_VERSION"), &provider, &resolved_model);
+    }
+    let (tx, mut rx) = mpsc::channel(64);
+    let status_dir_for_hb = exec_status_path.clone();
+    let sink_for_printer = event_sink.clone();
+    let hb_period = run_heartbeat_interval();
+    let run_started = std::time::Instant::now();
+    let printer_handle = tokio::spawn(async move {
+        let ui = Ui::detect();
+        let started = std::time::Instant::now();
+        let mut last_stderr = std::time::Instant::now();
+        let mut active_tools: std::collections::HashMap<String, (String, String, std::time::Instant)> =
+            std::collections::HashMap::new();
+        let mut turns = 0u64;
+        let mut latest_ctx = 0u64;
+        let mut ticker = tokio::time::interval_at(
+            tokio::time::Instant::now() + hb_period,
+            hb_period,
+        );
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                ev_opt = rx.recv() => {
+                    let Some(ev) = ev_opt else { break; };
+                    match ev {
+                        AgentEvent::TextDelta(d) => {
+                            if !json {
+                                print!("{d}");
+                                let _ = std::io::stdout().flush();
+                            }
+                        }
+                        AgentEvent::ToolStart { name, id, arguments } => {
+                            let cmd_preview = arguments
+                                .get("cmd")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.lines().next().unwrap_or("").chars().take(80).collect::<String>())
+                                .unwrap_or_default();
+                            if let Some(sink) = &sink_for_printer {
+                                sink.emit(&SubstrateEvent::ToolStart {
+                                    engine: "run".into(),
+                                    name: name.clone(),
+                                    id: id.clone(),
+                                    cmd_preview: cmd_preview.clone(),
+                                    ts_ms: substrate::now_ms(),
+                                });
+                            }
+                            active_tools.insert(id.clone(), (name.clone(), cmd_preview, std::time::Instant::now()));
+                            if json {
+                                eprintln!("[aether] tool start {name} ({id})");
+                            } else {
+                                ui.print_tool_start(&name, &id);
+                            }
+                            last_stderr = std::time::Instant::now();
+                        }
+                        AgentEvent::ToolEnd { name, id, is_error, .. } => {
+                            active_tools.remove(&id);
+                            if let Some(sink) = &sink_for_printer {
+                                sink.emit(&SubstrateEvent::ToolEnd {
+                                    engine: "run".into(),
+                                    name: name.clone(),
+                                    id: id.clone(),
+                                    is_error,
+                                    ts_ms: substrate::now_ms(),
+                                });
+                            }
+                            if json {
+                                eprintln!("[aether] tool end {name} err={is_error}");
+                            } else {
+                                ui.print_tool_end(&name, is_error);
+                            }
+                            last_stderr = std::time::Instant::now();
+                        }
+                        AgentEvent::MeterLine(m) => {
+                            turns += 1;
+                            if json {
+                                eprintln!("[aether] {m}");
+                            } else {
+                                ui.print_meter(&m);
+                            }
+                            last_stderr = std::time::Instant::now();
+                        }
+                        AgentEvent::Usage {
+                            provider,
+                            model,
+                            effort,
+                            route_reason,
+                            input_tokens,
+                            output_tokens,
+                            cache_read_tokens,
+                            cache_write_tokens,
+                            context_tokens,
+                            ..
+                        } => {
+                            latest_ctx = context_tokens;
+                            if let Some(sink) = &sink_for_printer {
+                                sink.emit(&SubstrateEvent::TurnUsage {
+                                    engine: "run".into(),
+                                    step: turns,
+                                    provider,
+                                    model,
+                                    effort,
+                                    route_reason: Some(route_reason),
+                                    input_tokens,
+                                    output_tokens,
+                                    cache_read_tokens,
+                                    cache_write_tokens,
+                                    context_tokens,
+                                    wall_s: started.elapsed().as_secs_f64(),
+                                    ts_ms: substrate::now_ms(),
+                                });
+                            }
+                        }
+                        AgentEvent::TurnDone { .. }
+                        | AgentEvent::Steered { .. }
+                        | AgentEvent::ContextCompacted { .. } => {}
+                        AgentEvent::LoopFallback { kind, stage, summary } => {
+                            eprintln!("[loop-guard stage {stage} ({kind})] {summary}");
+                            last_stderr = std::time::Instant::now();
+                        }
+                        AgentEvent::DoneCheck { passed, attempt, summary } => {
+                            if let Some(sink) = &sink_for_printer {
+                                sink.emit(&SubstrateEvent::DoneCheck {
+                                    engine: "run".into(),
+                                    passed,
+                                    attempt,
+                                    summary: summary.clone(),
+                                    ts_ms: substrate::now_ms(),
+                                });
+                            }
+                            eprintln!("[aether] done-check pass={passed} attempt={attempt} {summary}");
+                            last_stderr = std::time::Instant::now();
+                        }
+                        AgentEvent::Error(e) => {
+                            if json {
+                                eprintln!("[aether] error: {e}");
+                            } else {
+                                ui.print_error(&e);
+                            }
+                            last_stderr = std::time::Instant::now();
+                        }
+                    }
+                }
+                _ = ticker.tick() => {
+                    if last_stderr.elapsed() < hb_period {
+                        continue;
+                    }
+                    let wall_s = started.elapsed().as_secs();
+                    let (phase, detail) = if !active_tools.is_empty() {
+                        let statuses = status_dir_for_hb
+                            .as_deref()
+                            .map(aether_exec::read_exec_statuses)
+                            .unwrap_or_default();
+                        let now_ms = aether_exec::unix_ms_now();
+                        if let Some(rec) = statuses.first() {
+                            let out_age = match rec.last_output_unix_ms {
+                                Some(at) => format!("last output {}s ago", now_ms.saturating_sub(at) / 1000),
+                                None => "no output yet".to_string(),
+                            };
+                            let p = format!("exec:{}", rec.phase.as_str());
+                            let d = format!("{out_age} turns={turns}");
+                            eprintln!("[aether] heartbeat phase={p} elapsed={wall_s}s ({out_age}) turns={turns}");
+                            (p, d)
+                        } else if let Some((name, cmd, t0)) = active_tools.values().next() {
+                            let p = format!("tool:{name}");
+                            let d = format!("running={}s {cmd}", t0.elapsed().as_secs());
+                            eprintln!("[aether] heartbeat phase={p} running={}s elapsed={wall_s}s: {cmd}", t0.elapsed().as_secs());
+                            (p, d)
+                        } else {
+                            ("streaming".to_string(), format!("turns={turns} ctx={latest_ctx}"))
+                        }
+                    } else {
+                        let d = format!("turns={turns} ctx={latest_ctx}");
+                        eprintln!("[aether] heartbeat phase=streaming elapsed={wall_s}s {d}");
+                        ("streaming".to_string(), d)
+                    };
+                    if let Some(sink) = &sink_for_printer {
+                        sink.emit(&SubstrateEvent::Heartbeat {
+                            engine: "run".into(),
+                            phase,
+                            elapsed_s: wall_s,
+                            detail,
+                            ts_ms: substrate::now_ms(),
+                        });
+                    }
+                    last_stderr = std::time::Instant::now();
+                }
+            }
+        }
+    });
+
+    let cfg = AgentConfig {
+        provider,
+        model: resolved_model,
+        billing_policy: BillingPolicy::StrictIsolated,
+        max_turns: max_turns.0,
+        max_tokens: max_tokens.0,
+        reasoning_effort,
+        service_tier,
+        stream_idle_timeout_s: Some(stream_idle_timeout.0),
+        system_prompt: None,
+        turn_id: None,
+        compaction_threshold_tokens: Some(80_000),
+        compaction: CompactionPolicy::default(),
+    };
+    let res = Box::pin(agent.run_turn_with_media(&cfg, &effective_prompt, attachments.blocks, Some(tx))).await;
+    let _ = printer_handle.await;
+    drop(exec_status_dir);
+    let _ = std::io::stdout().flush();
+    if let Some(sink) = &event_sink {
+        sink.emit(&SubstrateEvent::SessionEnd {
+            engine: "run".into(),
+            ok: res.is_ok(),
+            turns: agent.meter().turns,
+            wall_s: run_started.elapsed().as_secs_f64(),
+            error: res.as_ref().err().cloned(),
+            ts_ms: substrate::now_ms(),
+        });
+    }
+    let final_text = res?;
+    if json {
+        let m = agent.meter();
+        let u = m.cumulative;
+        let summary = serde_json::json!({
+            "session_id": sid,
+            "final_text": final_text,
+            "turns": m.turns,
+            "effort_mode": effort_mode.as_str(),
+            "gearshift_counts": agent.gearshift_counts(),
+            "route_counts": agent.route_counts(),
+            "branch_collapses": agent.branch_collapses(),
+            "contract_intercepts": agent.contract_intercepts(),
+            "done_check_receipts": agent.done_check_receipts(),
+            "usage": {
+                "input_tokens": u.input_tokens,
+                "output_tokens": u.output_tokens,
+                "cache_read_tokens": u.cache_read_tokens,
+                "cache_write_tokens": u.cache_write_tokens
+            },
+            "wall_s": m.elapsed_secs(),
+            "max_rss_bytes": current_rss_bytes(),
+            "cost_usd": m.estimated_cost_usd()
+        });
+        println!("{summary}");
+    } else {
+        println!();
+    }
+    let _ = std::io::stdout().flush();
     Ok(())
 }
 
@@ -3991,19 +4037,12 @@ mod tests {
     fn cli_parses_minimal_functional_defaults_and_unlimited_flags() {
         let run_default = Cli::try_parse_from(["aether", "run", "hello"]).unwrap();
         match run_default.cmd {
-            Commands::Run {
-                max_turns,
-                max_tokens,
-                sh_timeout,
-                stream_idle_timeout,
-                connect_timeout,
-                ..
-            } => {
-                assert_eq!(max_turns.0, None);
-                assert_eq!(max_tokens.0, None);
-                assert_eq!(sh_timeout.0, None);
-                assert_eq!(stream_idle_timeout.0, Some(300));
-                assert_eq!(connect_timeout.0, Some(15));
+            Commands::Run(args) => {
+                assert_eq!(args.max_turns.0, None);
+                assert_eq!(args.max_tokens.0, None);
+                assert_eq!(args.sh_timeout.0, None);
+                assert_eq!(args.stream_idle_timeout.0, Some(300));
+                assert_eq!(args.connect_timeout.0, Some(15));
             }
             _ => panic!("expected Run"),
         }
@@ -4025,19 +4064,12 @@ mod tests {
         ])
         .unwrap();
         match run_custom.cmd {
-            Commands::Run {
-                max_turns,
-                max_tokens,
-                sh_timeout,
-                stream_idle_timeout,
-                connect_timeout,
-                ..
-            } => {
-                assert_eq!(max_turns.0, None);
-                assert_eq!(max_tokens.0, Some(250_000));
-                assert_eq!(sh_timeout.0, Some(7200));
-                assert_eq!(stream_idle_timeout.0, None);
-                assert_eq!(connect_timeout.0, None);
+            Commands::Run(args) => {
+                assert_eq!(args.max_turns.0, None);
+                assert_eq!(args.max_tokens.0, Some(250_000));
+                assert_eq!(args.sh_timeout.0, Some(7200));
+                assert_eq!(args.stream_idle_timeout.0, None);
+                assert_eq!(args.connect_timeout.0, None);
             }
             _ => panic!("expected Run"),
         }
@@ -4046,14 +4078,14 @@ mod tests {
         assert!(Cli::try_parse_from(["aether", "serve", "--max-rpc-line-bytes", "0"]).is_ok());
 
         match Cli::try_parse_from(["aether", "mcp-tools"]).unwrap().cmd {
-            Commands::McpTools { sh_timeout, .. } => assert_eq!(sh_timeout.0, None),
+            Commands::McpTools(args) => assert_eq!(args.sh_timeout.0, None),
             _ => panic!("expected McpTools"),
         }
         match Cli::try_parse_from(["aether", "mcp-tools", "--sh-timeout", "7200"])
             .unwrap()
             .cmd
         {
-            Commands::McpTools { sh_timeout, .. } => assert_eq!(sh_timeout.0, Some(7200)),
+            Commands::McpTools(args) => assert_eq!(args.sh_timeout.0, Some(7200)),
             _ => panic!("expected McpTools"),
         }
         assert!(Cli::try_parse_from([
@@ -4110,9 +4142,9 @@ mod tests {
             ])
             .unwrap_or_else(|e| panic!("{sub}: {e}"));
             let (roots, scratch) = match cli.cmd {
-                Commands::Run { read_root, write_scratch, .. }
-                | Commands::McpTools { read_root, write_scratch, .. }
-                | Commands::WrapClaude { read_root, write_scratch, .. } => (read_root, write_scratch),
+                Commands::Run(args) => (args.read_root, args.write_scratch),
+                Commands::McpTools(args) => (args.read_root, args.write_scratch),
+                Commands::WrapClaude(args) => (args.read_root, args.write_scratch),
                 _ => panic!("{sub}: unexpected subcommand"),
             };
             assert_eq!(roots, vec![PathBuf::from("/a"), PathBuf::from("/b")], "{sub}");
@@ -4176,21 +4208,47 @@ mod tests {
     }
 
     #[test]
+    fn cli_stack_footprint_stays_well_under_windows_main_stack() {
+        assert!(
+            std::mem::size_of::<Commands>() <= 128,
+            "Commands enum too large: {}",
+            std::mem::size_of::<Commands>()
+        );
+        let fut = real_main();
+        let fut_size = std::mem::size_of_val(&fut);
+        drop(fut);
+        assert!(
+            fut_size <= 8192,
+            "real_main future too large for Windows 1 MiB stack: {fut_size}"
+        );
+        let parsed = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                Cli::try_parse_from([
+                    "aether",
+                    "auth",
+                    "add-key",
+                    "--provider",
+                    "mock",
+                    "--key-stdin",
+                ])
+                .is_ok()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(parsed);
+    }
+
+    #[test]
     fn wrap_claude_parses_new_options_and_passthrough() {
         match Cli::try_parse_from(["aether", "wrap-claude", "hello"]).unwrap().cmd {
-            Commands::WrapClaude {
-                sh_timeout,
-                events,
-                resume,
-                claude_args,
-                json,
-                ..
-            } => {
-                assert_eq!(sh_timeout, 0);
-                assert_eq!(events, None);
-                assert_eq!(resume, None);
-                assert!(claude_args.is_empty());
-                assert!(!json);
+            Commands::WrapClaude(args) => {
+                assert_eq!(args.sh_timeout, 0);
+                assert_eq!(args.events, None);
+                assert_eq!(args.resume, None);
+                assert!(args.claude_args.is_empty());
+                assert!(!args.json);
             }
             _ => panic!("expected WrapClaude"),
         }
@@ -4213,28 +4271,20 @@ mod tests {
         .unwrap()
         .cmd
         {
-            Commands::WrapClaude {
-                prompt,
-                sh_timeout,
-                events,
-                resume,
-                claude_args,
-                json,
-                ..
-            } => {
-                assert_eq!(prompt.as_deref(), Some("do the thing"));
-                assert_eq!(sh_timeout, 120);
-                assert_eq!(events, Some(PathBuf::from("/tmp/aether-events.jsonl")));
-                assert_eq!(resume.as_deref(), Some("abc-123"));
+            Commands::WrapClaude(args) => {
+                assert_eq!(args.prompt.as_deref(), Some("do the thing"));
+                assert_eq!(args.sh_timeout, 120);
+                assert_eq!(args.events, Some(PathBuf::from("/tmp/aether-events.jsonl")));
+                assert_eq!(args.resume.as_deref(), Some("abc-123"));
                 assert_eq!(
-                    claude_args,
+                    args.claude_args,
                     vec![
                         "--max-budget-usd".to_string(),
                         "5".to_string(),
                         "--dangerously-skip-permissions".to_string()
                     ]
                 );
-                assert!(json);
+                assert!(args.json);
             }
             _ => panic!("expected WrapClaude"),
         }
@@ -4245,11 +4295,7 @@ mod tests {
         let mut full = vec!["aether", "wrap-claude"];
         full.extend_from_slice(argv);
         match Cli::try_parse_from(full).unwrap().cmd {
-            Commands::WrapClaude {
-                prompt,
-                claude_args,
-                ..
-            } => (prompt, claude_args),
+            Commands::WrapClaude(args) => (args.prompt, args.claude_args),
             _ => panic!("expected WrapClaude"),
         }
     }
@@ -4258,7 +4304,7 @@ mod tests {
         let mut full = vec!["aether", "run"];
         full.extend_from_slice(argv);
         match Cli::try_parse_from(full).unwrap().cmd {
-            Commands::Run { prompt, .. } => prompt,
+            Commands::Run(args) => args.prompt,
             _ => panic!("expected Run"),
         }
     }
