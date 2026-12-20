@@ -231,6 +231,11 @@ impl WireClient {
                 return Err(WireError::RateLimited);
             }
             if is_transient_status(code) && attempt + 1 < max_attempts {
+                if acct_count > 1 && matches!(code, 503 | 529) {
+                    self.pool
+                        .report_rate_limit(&auth.account_id, Duration::from_secs(15));
+                    continue;
+                }
                 if sleep_or_cancel(backoff_delay(attempt), &mut cancel).await {
                     return Err(WireError::Cancelled);
                 }

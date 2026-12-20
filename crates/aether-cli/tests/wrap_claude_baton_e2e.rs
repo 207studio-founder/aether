@@ -342,6 +342,75 @@ if [ \"$n\" = 3 ]; then\n{}exit 0\nfi\n{}\nexec sleep 60\n",
 }
 
 #[test]
+fn wrap_claude_fails_over_account_pool_on_429_and_emits_substrate_events() {
+    let fx = fixture();
+    let acct_a = fx._root.path().join("claude-acct-a");
+    let acct_b = fx._root.path().join("claude-acct-b");
+    let sub_events = fx._root.path().join("wrap.substrate.jsonl");
+    let seen_dirs = fx._root.path().join("seen_dirs.txt");
+    let script = format!(
+        "#!/bin/sh\nprompt=$(cat)\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" >> '{}'\nn=$(wc -l < '{}' | tr -d ' ')\n\
+if [ \"$n\" = 1 ]; then\n{}\necho 'HTTP 429 rate limit exceeded' >&2\nexit 1\nfi\n{}\nexit 0\n",
+        seen_dirs.display(),
+        seen_dirs.display(),
+        emit(&[
+            init(),
+            json!({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": true,
+                "api_error_status": 429,
+                "result": "rate limit exceeded"
+            }),
+        ]),
+        emit(&[
+            init(),
+            start("ok1", 2_000),
+            assistant("ok1", json!([{ "type": "text", "text": "FAILOVER_OK" }]), 2_000),
+            stop("end_turn"),
+            result("FAILOVER_OK", 2_000),
+        ])
+    );
+    let claude = fx.bin_dir.join("claude");
+    std::fs::write(&claude, script).unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (out, _) = run_wrap(
+        &fx,
+        "failover",
+        &[
+            "--claude-account-dir",
+            acct_a.to_str().unwrap(),
+            "--claude-account-dir",
+            acct_b.to_str().unwrap(),
+            "--substrate-events",
+            sub_events.to_str().unwrap(),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "FAILOVER_OK");
+    assert!(stderr.contains("account rate-limited"), "{stderr}");
+
+    let used: Vec<String> = std::fs::read_to_string(&seen_dirs)
+        .unwrap()
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(used.len(), 2, "{used:?}");
+    assert_ne!(used[0], used[1], "failover must rotate to distinct account dir");
+
+    let ev_raw = std::fs::read_to_string(&sub_events).unwrap();
+    let events: Vec<String> = ev_raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["event"].as_str().unwrap().to_string())
+        .collect();
+    assert!(events.contains(&"session_start".to_string()), "{events:?}");
+    assert!(events.contains(&"account_failover".to_string()), "{events:?}");
+    assert!(events.contains(&"session_end".to_string()), "{events:?}");
+}
+
+#[test]
 fn wrap_claude_done_check_blocks_premature_exit_and_fails_nonzero_if_unmet() {
     let fx = fixture();
     let script = format!(

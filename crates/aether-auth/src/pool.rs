@@ -4,6 +4,9 @@ use crate::pkce::refresh_oauth_token;
 use crate::vault::{AccountRecord, CredentialVault, TokenSet};
 use std::collections::HashMap;
 use std::fmt;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -86,6 +89,7 @@ pub struct AccountPool {
     http: reqwest::Client,
     entries: RwLock<Vec<AccountEntry>>,
     rr_cursor: RwLock<HashMap<String, usize>>,
+    cooldown_store: Option<PathBuf>,
 }
 
 impl AccountPool {
@@ -111,7 +115,43 @@ impl AccountPool {
             http,
             entries: RwLock::new(entries),
             rr_cursor: RwLock::new(HashMap::new()),
+            cooldown_store: None,
         })
+    }
+
+    pub fn with_cooldown_store(mut self, path: PathBuf) -> Self {
+        self.cooldown_store = Some(path);
+        self.sync_cooldowns_from_disk();
+        self
+    }
+
+    fn sync_cooldowns_from_disk(&self) {
+        let Some(path) = &self.cooldown_store else {
+            return;
+        };
+        let disk = read_cooldown_map(path);
+        if disk.is_empty() {
+            return;
+        }
+        let now_epoch = now_epoch_s();
+        let now_inst = Instant::now();
+        let mut guard = self.entries.write().unwrap();
+        for entry in guard.iter_mut() {
+            if let Some(&until_epoch) = disk.get(&entry.record.id) {
+                if until_epoch > now_epoch {
+                    let rem = (until_epoch - now_epoch).min(MAX_COOLDOWN_SECS);
+                    if let Some(deadline) = now_inst.checked_add(Duration::from_secs(rem)) {
+                        let should_update = entry
+                            .cooldown_until
+                            .map(|cur| deadline > cur)
+                            .unwrap_or(true);
+                        if should_update {
+                            entry.cooldown_until = Some(deadline);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn spec(&self, provider: &str) -> Option<&ProviderAuthSpec> {
@@ -232,6 +272,11 @@ impl AccountPool {
         let mut guard = self.entries.write().unwrap();
         if let Some(entry) = guard.iter_mut().find(|e| e.record.id == account_id) {
             entry.cooldown_until = deadline;
+        }
+        drop(guard);
+        if let Some(path) = &self.cooldown_store {
+            let until_epoch = now_epoch_s().saturating_add(clamped.as_secs().max(1));
+            persist_cooldown_entry(path, account_id, until_epoch);
         }
     }
 
@@ -462,6 +507,7 @@ impl AccountPool {
         provider: &str,
         policy: BillingPolicy,
     ) -> Result<(String, Arc<Mutex<()>>), AuthError> {
+        self.sync_cooldowns_from_disk();
         let now = Instant::now();
         let guard = self.entries.read().unwrap();
         let provider_entries: Vec<&AccountEntry> = guard
@@ -510,10 +556,44 @@ impl AccountPool {
             }
         );
         let mut cursors = self.rr_cursor.write().unwrap();
-        let idx = cursors.entry(cursor_key).or_insert(0);
+        let seed = if self.cooldown_store.is_some() {
+            std::process::id() as usize
+        } else {
+            0
+        };
+        let idx = cursors.entry(cursor_key).or_insert(seed);
         let chosen = healthy[*idx % healthy.len()];
         *idx = idx.wrapping_add(1);
         Ok((chosen.record.id.clone(), chosen.refresh_lock.clone()))
+    }
+}
+
+fn read_cooldown_map(path: &Path) -> HashMap<String, u64> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn persist_cooldown_entry(path: &Path, account_id: &str, until_epoch_s: u64) {
+    let now = now_epoch_s();
+    let mut map = read_cooldown_map(path);
+    map.retain(|_, &mut v| v > now);
+    map.insert(account_id.to_string(), until_epoch_s);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&map) {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let tmp = parent.join(format!(".tmp-cd-{}", std::process::id()));
+        if let Ok(mut f) = fs::File::create(&tmp) {
+            if f.write_all(&bytes).is_ok() {
+                let _ = f.sync_all();
+                let _ = fs::rename(&tmp, path);
+            } else {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
     }
 }
 

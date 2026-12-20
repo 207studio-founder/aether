@@ -716,3 +716,69 @@ fn run_receipt_cache_reuses_supervisor_exit_0_receipt_on_unchanged_state() {
         "second run on identical state_hash must reuse cached exit-0 receipt"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn run_routes_steps_across_providers_and_emits_unified_substrate_events() {
+    let fast_server = MockServer::start(vec![
+        ok(tool_call_completion("printf step1")),
+        ok(tool_call_completion("printf step2")),
+    ]);
+    let strong_server = MockServer::start(vec![ok(text_completion("synthesized-strong"))]);
+    let h = Harness::new(&strong_server);
+    let cfg = h.home.path().join("config/providers.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[providers.mock]\nid = \"mock\"\nwire = \"open_ai_chat\"\nbase_url = \"{}\"\ndefault_model = \"mock-strong\"\nheader_name = \"authorization\"\nheader_prefix = \"Bearer \"\n\n[providers.fast]\nid = \"fast\"\nwire = \"open_ai_chat\"\nbase_url = \"{}\"\ndefault_model = \"fast-m\"\nheader_name = \"authorization\"\nheader_prefix = \"Bearer \"\n",
+            strong_server.base_url(),
+            fast_server.base_url()
+        ),
+    )
+    .unwrap();
+    let mut add = base_command(h.home.path())
+        .args(["auth", "add-key", "--provider", "fast", "--key-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    add.stdin
+        .take()
+        .unwrap()
+        .write_all(b"sk-fast-key\n")
+        .unwrap();
+    assert!(add.wait_with_output().unwrap().status.success());
+
+    let ev_path = h.home.path().join("run.substrate.jsonl");
+    let out = h.run_with(
+        true,
+        "orient then synthesize",
+        &[
+            "--reasoning-effort".as_ref(),
+            "high".as_ref(),
+            "--route-orient".as_ref(),
+            "fast:fast-m:low".as_ref(),
+            "--events".as_ref(),
+            ev_path.as_os_str(),
+        ],
+    );
+    assert_clean_success(&out);
+    assert_eq!(json_final_text(&out), "synthesized-strong");
+    let summary: serde_json::Value = serde_json::from_str(out.stdout.trim()).unwrap();
+    assert_eq!(summary["route_counts"]["fast:fast-m"], 2);
+    assert_eq!(summary["route_counts"]["mock:mock-strong"], 1);
+    assert_eq!(fast_server.snapshot().0.len(), 2);
+    assert_eq!(strong_server.snapshot().0.len(), 1);
+
+    let ev_raw = std::fs::read_to_string(&ev_path).unwrap();
+    let events: Vec<String> = ev_raw
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["event"].as_str().unwrap().to_string())
+        .collect();
+    assert!(events.contains(&"session_start".to_string()), "{events:?}");
+    assert!(events.contains(&"turn_usage".to_string()), "{events:?}");
+    assert!(events.contains(&"tool_start".to_string()), "{events:?}");
+    assert!(events.contains(&"tool_end".to_string()), "{events:?}");
+    assert!(events.contains(&"session_end".to_string()), "{events:?}");
+}

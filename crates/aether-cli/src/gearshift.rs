@@ -18,6 +18,53 @@ pub struct StepFeedback {
     pub prev_output_tokens: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRoute {
+    pub provider: String,
+    pub model: String,
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
+impl ModelRoute {
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let trimmed = spec.trim();
+        let mut parts = trimmed.splitn(3, ':');
+        let provider = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("invalid route `{spec}`: expected provider:model[:effort]"))?;
+        let model = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("invalid route `{spec}`: expected provider:model[:effort]"))?;
+        let effort = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        Ok(Self {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            effort,
+        })
+    }
+
+    pub fn label(&self) -> String {
+        format!("{}:{}", self.provider, self.model)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepRoute {
+    pub provider: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub reason: &'static str,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct GearshiftEntry {
     pub step: u64,
@@ -32,6 +79,10 @@ pub struct GearshiftController {
     synthesis_done: bool,
     steps_since_ceiling: usize,
     recovery_hold: usize,
+    base_route: Option<ModelRoute>,
+    orient_route: Option<ModelRoute>,
+    escalate_route: Option<ModelRoute>,
+    route_counts: BTreeMap<String, usize>,
     pub history: Vec<GearshiftEntry>,
 }
 
@@ -60,8 +111,59 @@ impl GearshiftController {
             synthesis_done: false,
             steps_since_ceiling: 0,
             recovery_hold: 0,
+            base_route: None,
+            orient_route: None,
+            escalate_route: None,
+            route_counts: BTreeMap::new(),
             history: Vec::new(),
         }
+    }
+
+    pub fn with_routes(
+        mut self,
+        base: ModelRoute,
+        orient: Option<ModelRoute>,
+        escalate: Option<ModelRoute>,
+    ) -> Self {
+        self.base_route = Some(base);
+        self.orient_route = orient;
+        self.escalate_route = escalate;
+        self
+    }
+
+    pub fn next_route(&mut self, step: u64, last: Option<&StepFeedback>) -> StepRoute {
+        let (effort, reason) = self.next_effort(step, last);
+        let fallback = self.base_route.clone().unwrap_or(ModelRoute {
+            provider: String::new(),
+            model: String::new(),
+            effort: effort.clone(),
+        });
+        let chosen = match reason {
+            "init_orient" | "early_orient" | "cruise" => {
+                self.orient_route.clone().unwrap_or(fallback)
+            }
+            "synthesis_pivot"
+            | "escalate_recovery"
+            | "escalate_failure"
+            | "recovery_verify"
+            | "post_impl_audit"
+            | "periodic_audit" => self.escalate_route.clone().unwrap_or(fallback),
+            _ => fallback,
+        };
+        let label = chosen.label();
+        if !chosen.provider.is_empty() || !chosen.model.is_empty() {
+            *self.route_counts.entry(label).or_insert(0) += 1;
+        }
+        StepRoute {
+            provider: chosen.provider,
+            model: chosen.model,
+            effort: chosen.effort.or(effort),
+            reason,
+        }
+    }
+
+    pub fn counts_by_route(&self) -> BTreeMap<String, usize> {
+        self.route_counts.clone()
     }
 
     pub fn next_effort(&mut self, step: u64, last: Option<&StepFeedback>) -> (Option<String>, &'static str) {
@@ -199,5 +301,35 @@ mod tests {
         assert_eq!(counts.get("high"), Some(&5));
         assert_eq!(counts.get("xhigh"), Some(&5));
         assert_eq!(counts.get("low"), None);
+    }
+
+    #[test]
+    fn step_level_cross_provider_routing_switches_between_orient_and_escalate() {
+        let base = ModelRoute::parse("openai:gpt-base").unwrap();
+        let orient = ModelRoute::parse("google:gemini-fast:low").unwrap();
+        let escalate = ModelRoute::parse("anthropic:claude-strong:high").unwrap();
+        let mut gs = GearshiftController::new(Some("high".into()), EffortMode::Adaptive)
+            .with_routes(base, Some(orient), Some(escalate));
+
+        let r1 = gs.next_route(1, None);
+        assert_eq!(r1.provider, "google");
+        assert_eq!(r1.model, "gemini-fast");
+        assert_eq!(r1.effort.as_deref(), Some("low"));
+
+        let r2 = gs.next_route(2, Some(&StepFeedback::default()));
+        assert_eq!(r2.provider, "google");
+
+        let r3 = gs.next_route(3, Some(&StepFeedback::default()));
+        assert_eq!(r3.provider, "anthropic");
+        assert_eq!(r3.model, "claude-strong");
+        assert_eq!(r3.effort.as_deref(), Some("high"));
+
+        let r4 = gs.next_route(4, Some(&StepFeedback { has_error: true, is_test_failure: true, ..Default::default() }));
+        assert_eq!(r4.provider, "anthropic");
+        assert_eq!(r4.reason, "escalate_failure");
+
+        let counts = gs.counts_by_route();
+        assert_eq!(counts.get("google:gemini-fast"), Some(&2));
+        assert_eq!(counts.get("anthropic:claude-strong"), Some(&2));
     }
 }

@@ -10,11 +10,13 @@ mod mcp;
 mod mcp_bridge;
 mod note_cli;
 mod rpc;
+mod substrate;
 mod ui;
 
 use agent::{AgentConfig, AgentEvent, AgentLoop};
 use exit_hook::ExitHook;
-use gearshift::EffortMode;
+use gearshift::{EffortMode, ModelRoute};
+use substrate::{ClaudeAccountPool, EventSink, SubstrateEvent};
 use ui::Ui;
 use aether_auth::{
     build_auth_http_client, build_authorize_url, exchange_code, poll_device_token,
@@ -244,6 +246,24 @@ enum Commands {
             help = "Reuse supervisor exit-0 done-check receipts matching exact (state_hash, cmd) across workers"
         )]
         receipt_cache: bool,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Append unified substrate JSONL events (session/turn/tool/heartbeat/done-check) to this path"
+        )]
+        events: Option<PathBuf>,
+        #[arg(
+            long = "route-orient",
+            value_name = "PROVIDER:MODEL[:EFFORT]",
+            help = "Optional step-level route override for orient/cruise exploration steps"
+        )]
+        route_orient: Option<String>,
+        #[arg(
+            long = "route-escalate",
+            value_name = "PROVIDER:MODEL[:EFFORT]",
+            help = "Optional step-level route override for synthesis/recovery/audit escalation steps"
+        )]
+        route_escalate: Option<String>,
     },
     ApplyPatch {
         #[arg(long, default_value = ".")]
@@ -468,6 +488,18 @@ enum Commands {
             help = "Reuse supervisor exit-0 done-check receipts matching exact (state_hash, cmd) across workers"
         )]
         receipt_cache: bool,
+        #[arg(
+            long = "substrate-events",
+            value_name = "PATH",
+            help = "Append unified substrate JSONL events (matching `aether run --events`) to this path"
+        )]
+        substrate_events: Option<PathBuf>,
+        #[arg(
+            long = "claude-account-dir",
+            value_name = "DIR",
+            help = "Claude config directory for multi-account pooling and 429 failover (repeatable; or AETHER_CLAUDE_ACCOUNT_DIRS)"
+        )]
+        claude_account_dir: Vec<PathBuf>,
         #[arg(
             last = true,
             help = "Extra arguments passed through to claude after `--` (permission-bypass flags are always dropped)"
@@ -961,6 +993,8 @@ async fn real_main() -> Result<(), String> {
             done_check_max_retries,
             exec_detach_after,
             receipt_cache,
+            substrate_events,
+            claude_account_dir,
             claude_args,
         } => {
             let sandbox_name = sandbox.cli_name();
@@ -1035,6 +1069,15 @@ async fn real_main() -> Result<(), String> {
             } else {
                 None
             };
+            let event_sink = match substrate_events.as_deref() {
+                Some(p) => Some(EventSink::open(p)?),
+                None => None,
+            };
+            let claude_pool = ClaudeAccountPool::from_cli_or_env(
+                &claude_account_dir,
+                paths.state_dir.join("pool-cooldowns.json"),
+            );
+            let claude_pool = (claude_pool.len() > 0).then_some(claude_pool);
             if is_positional_prompt(&prompt) {
                 eprintln!("{POSITIONAL_PROMPT_WARNING}");
             }
@@ -1058,6 +1101,8 @@ async fn real_main() -> Result<(), String> {
                 baton_max: baton_max.0,
                 ledger_path: Some(&ledger_path),
                 job_dir: Some(&job_dir),
+                substrate_events: event_sink,
+                claude_pool,
                 exit_hook: exit_hook.is_enabled().then_some(exit_hook),
                 hook_ctx,
             })
@@ -1089,7 +1134,9 @@ async fn real_main() -> Result<(), String> {
     }
     let wire_http = wire_http_builder.build().map_err(|e| e.to_string())?;
     let pool = Arc::new(
-        AccountPool::load(vault, specs.clone(), auth_http.clone()).map_err(|e| e.to_string())?,
+        AccountPool::load(vault, specs.clone(), auth_http.clone())
+            .map_err(|e| e.to_string())?
+            .with_cooldown_store(paths.state_dir.join("pool-cooldowns.json")),
     );
     let wire = Arc::new(WireClient::with_timeouts(
         wire_http,
@@ -1373,7 +1420,22 @@ async fn real_main() -> Result<(), String> {
             ledger,
             exec_detach_after,
             receipt_cache,
+            events,
+            route_orient,
+            route_escalate,
         } => {
+            let parsed_route_orient = match route_orient.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(spec) => Some(ModelRoute::parse(spec)?),
+                None => None,
+            };
+            let parsed_route_escalate = match route_escalate.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(spec) => Some(ModelRoute::parse(spec)?),
+                None => None,
+            };
+            let event_sink = match events.as_deref() {
+                Some(p) => Some(EventSink::open(p)?),
+                None => None,
+            };
             let parsed_critic = match critic.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(spec_str) => {
                     let (p, m) = spec_str
@@ -1436,6 +1498,17 @@ async fn real_main() -> Result<(), String> {
             )?
             .with_receipt_cache(receipt_client);
             let job_dir = paths.state_dir.join("jobs").join(&sid);
+            if let Some(sink) = &event_sink {
+                sink.emit(&SubstrateEvent::SessionStart {
+                    engine: "run".into(),
+                    provider: provider.clone(),
+                    model: resolved_model.clone(),
+                    workspace: workspace.to_string_lossy().into_owned(),
+                    ledger_path: task_state_path.to_string_lossy().into_owned(),
+                    job_dir: job_dir.to_string_lossy().into_owned(),
+                    ts_ms: substrate::now_ms(),
+                });
+            }
             let exec_status_dir = tempfile::Builder::new()
                 .prefix("aether-exec-status-")
                 .tempdir()
@@ -1468,6 +1541,7 @@ async fn real_main() -> Result<(), String> {
             let usage_log_path = paths.state_dir.join(format!("{sid}.usage.jsonl"));
             let mut agent = AgentLoop::new(wire, ctx, identity, Some(task_state_path))
                 .with_effort_mode(effort_mode.into())
+                .with_route_overrides(parsed_route_orient, parsed_route_escalate)
                 .with_exit_hook(exit_hook)
                 .with_cow_rollback(!no_cow_rollback)
                 .with_usage_log_path(usage_log_path)
@@ -1479,7 +1553,9 @@ async fn real_main() -> Result<(), String> {
             }
             let (tx, mut rx) = mpsc::channel(64);
             let status_dir_for_hb = exec_status_path.clone();
+            let sink_for_printer = event_sink.clone();
             let hb_period = run_heartbeat_interval();
+            let run_started = std::time::Instant::now();
             let printer_handle = tokio::spawn(async move {
                 let ui = Ui::detect();
                 let started = std::time::Instant::now();
@@ -1510,6 +1586,15 @@ async fn real_main() -> Result<(), String> {
                                         .and_then(|v| v.as_str())
                                         .map(|s| s.lines().next().unwrap_or("").chars().take(80).collect::<String>())
                                         .unwrap_or_default();
+                                    if let Some(sink) = &sink_for_printer {
+                                        sink.emit(&SubstrateEvent::ToolStart {
+                                            engine: "run".into(),
+                                            name: name.clone(),
+                                            id: id.clone(),
+                                            cmd_preview: cmd_preview.clone(),
+                                            ts_ms: substrate::now_ms(),
+                                        });
+                                    }
                                     active_tools.insert(id.clone(), (name.clone(), cmd_preview, std::time::Instant::now()));
                                     if json {
                                         eprintln!("[aether] tool start {name} ({id})");
@@ -1520,6 +1605,15 @@ async fn real_main() -> Result<(), String> {
                                 }
                                 AgentEvent::ToolEnd { name, id, is_error, .. } => {
                                     active_tools.remove(&id);
+                                    if let Some(sink) = &sink_for_printer {
+                                        sink.emit(&SubstrateEvent::ToolEnd {
+                                            engine: "run".into(),
+                                            name: name.clone(),
+                                            id: id.clone(),
+                                            is_error,
+                                            ts_ms: substrate::now_ms(),
+                                        });
+                                    }
                                     if json {
                                         eprintln!("[aether] tool end {name} err={is_error}");
                                     } else {
@@ -1536,8 +1630,36 @@ async fn real_main() -> Result<(), String> {
                                     }
                                     last_stderr = std::time::Instant::now();
                                 }
-                                AgentEvent::Usage { context_tokens, .. } => {
+                                AgentEvent::Usage {
+                                    provider,
+                                    model,
+                                    effort,
+                                    route_reason,
+                                    input_tokens,
+                                    output_tokens,
+                                    cache_read_tokens,
+                                    cache_write_tokens,
+                                    context_tokens,
+                                    ..
+                                } => {
                                     latest_ctx = context_tokens;
+                                    if let Some(sink) = &sink_for_printer {
+                                        sink.emit(&SubstrateEvent::TurnUsage {
+                                            engine: "run".into(),
+                                            step: turns,
+                                            provider,
+                                            model,
+                                            effort,
+                                            route_reason: Some(route_reason),
+                                            input_tokens,
+                                            output_tokens,
+                                            cache_read_tokens,
+                                            cache_write_tokens,
+                                            context_tokens,
+                                            wall_s: started.elapsed().as_secs_f64(),
+                                            ts_ms: substrate::now_ms(),
+                                        });
+                                    }
                                 }
                                 AgentEvent::TurnDone { .. }
                                 | AgentEvent::Steered { .. }
@@ -1547,6 +1669,15 @@ async fn real_main() -> Result<(), String> {
                                     last_stderr = std::time::Instant::now();
                                 }
                                 AgentEvent::DoneCheck { passed, attempt, summary } => {
+                                    if let Some(sink) = &sink_for_printer {
+                                        sink.emit(&SubstrateEvent::DoneCheck {
+                                            engine: "run".into(),
+                                            passed,
+                                            attempt,
+                                            summary: summary.clone(),
+                                            ts_ms: substrate::now_ms(),
+                                        });
+                                    }
                                     eprintln!("[aether] done-check pass={passed} attempt={attempt} {summary}");
                                     last_stderr = std::time::Instant::now();
                                 }
@@ -1565,7 +1696,7 @@ async fn real_main() -> Result<(), String> {
                                 continue;
                             }
                             let wall_s = started.elapsed().as_secs();
-                            if !active_tools.is_empty() {
+                            let (phase, detail) = if !active_tools.is_empty() {
                                 let statuses = status_dir_for_hb
                                     .as_deref()
                                     .map(aether_exec::read_exec_statuses)
@@ -1576,23 +1707,31 @@ async fn real_main() -> Result<(), String> {
                                         Some(at) => format!("last output {}s ago", now_ms.saturating_sub(at) / 1000),
                                         None => "no output yet".to_string(),
                                     };
-                                    eprintln!(
-                                        "[aether] heartbeat phase=exec:{} elapsed={}s ({out_age}) turns={turns}",
-                                        rec.phase.as_str(),
-                                        wall_s
-                                    );
+                                    let p = format!("exec:{}", rec.phase.as_str());
+                                    let d = format!("{out_age} turns={turns}");
+                                    eprintln!("[aether] heartbeat phase={p} elapsed={wall_s}s ({out_age}) turns={turns}");
+                                    (p, d)
                                 } else if let Some((name, cmd, t0)) = active_tools.values().next() {
-                                    eprintln!(
-                                        "[aether] heartbeat phase=tool:{name} running={}s elapsed={}s: {cmd}",
-                                        t0.elapsed().as_secs(),
-                                        wall_s
-                                    );
+                                    let p = format!("tool:{name}");
+                                    let d = format!("running={}s {cmd}", t0.elapsed().as_secs());
+                                    eprintln!("[aether] heartbeat phase={p} running={}s elapsed={wall_s}s: {cmd}", t0.elapsed().as_secs());
+                                    (p, d)
+                                } else {
+                                    ("streaming".to_string(), format!("turns={turns} ctx={latest_ctx}"))
                                 }
                             } else {
-                                eprintln!(
-                                    "[aether] heartbeat phase=streaming elapsed={}s turns={turns} ctx={latest_ctx}",
-                                    wall_s
-                                );
+                                let d = format!("turns={turns} ctx={latest_ctx}");
+                                eprintln!("[aether] heartbeat phase=streaming elapsed={wall_s}s {d}");
+                                ("streaming".to_string(), d)
+                            };
+                            if let Some(sink) = &sink_for_printer {
+                                sink.emit(&SubstrateEvent::Heartbeat {
+                                    engine: "run".into(),
+                                    phase,
+                                    elapsed_s: wall_s,
+                                    detail,
+                                    ts_ms: substrate::now_ms(),
+                                });
                             }
                             last_stderr = std::time::Instant::now();
                         }
@@ -1620,6 +1759,16 @@ async fn real_main() -> Result<(), String> {
             let _ = printer_handle.await;
             drop(exec_status_dir);
             let _ = std::io::stdout().flush();
+            if let Some(sink) = &event_sink {
+                sink.emit(&SubstrateEvent::SessionEnd {
+                    engine: "run".into(),
+                    ok: res.is_ok(),
+                    turns: agent.meter().turns,
+                    wall_s: run_started.elapsed().as_secs_f64(),
+                    error: res.as_ref().err().cloned(),
+                    ts_ms: substrate::now_ms(),
+                });
+            }
             let final_text = res?;
             if json {
                 let m = agent.meter();
@@ -1630,6 +1779,7 @@ async fn real_main() -> Result<(), String> {
                     "turns": m.turns,
                     "effort_mode": effort_mode.as_str(),
                     "gearshift_counts": agent.gearshift_counts(),
+                    "route_counts": agent.route_counts(),
                     "branch_collapses": agent.branch_collapses(),
                     "contract_intercepts": agent.contract_intercepts(),
                     "done_check_receipts": agent.done_check_receipts(),

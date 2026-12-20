@@ -11,7 +11,7 @@ use aether_exec::{
 };
 use aether_wire::{CompletionRequest, StreamEvent, WireClient, WireError};
 use crate::exit_hook::{ExitHook, ExitHookOutcome};
-use crate::gearshift::{EffortMode, GearshiftController, StepFeedback};
+use crate::gearshift::{EffortMode, GearshiftController, ModelRoute, StepFeedback};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -40,7 +40,10 @@ pub enum AgentEvent {
     },
     MeterLine(String),
     Usage {
+        provider: String,
         model: String,
+        effort: Option<String>,
+        route_reason: String,
         input_tokens: u64,
         output_tokens: u64,
         cache_read_tokens: u64,
@@ -102,6 +105,9 @@ pub struct AgentLoop {
     bg_compaction: Option<tokio::task::JoinHandle<PreparedCompaction>>,
     last_compaction_step: u64,
     effort_mode: EffortMode,
+    route_orient: Option<ModelRoute>,
+    route_escalate: Option<ModelRoute>,
+    route_counts: BTreeMap<String, usize>,
     exit_hook: ExitHook,
     done_check_receipts: usize,
     cow_rollback_enabled: bool,
@@ -131,6 +137,9 @@ impl AgentLoop {
             bg_compaction: None,
             last_compaction_step: 0,
             effort_mode: EffortMode::Fixed,
+            route_orient: None,
+            route_escalate: None,
+            route_counts: BTreeMap::new(),
             exit_hook: ExitHook::disabled(),
             done_check_receipts: 0,
             cow_rollback_enabled: true,
@@ -145,6 +154,20 @@ impl AgentLoop {
     pub fn with_effort_mode(mut self, mode: EffortMode) -> Self {
         self.effort_mode = mode;
         self
+    }
+
+    pub fn with_route_overrides(
+        mut self,
+        orient: Option<ModelRoute>,
+        escalate: Option<ModelRoute>,
+    ) -> Self {
+        self.route_orient = orient;
+        self.route_escalate = escalate;
+        self
+    }
+
+    pub fn route_counts(&self) -> &BTreeMap<String, usize> {
+        &self.route_counts
     }
 
     pub fn with_exit_hook(mut self, hook: ExitHook) -> Self {
@@ -269,6 +292,7 @@ impl AgentLoop {
         self.last_turn_usage = Usage::default();
         self.last_cancel_scope = CancelScope::NoSubprocess;
         self.gearshift_counts.clear();
+        self.route_counts.clear();
         self.branch_collapses = 0;
         self.contract_intercepts = 0;
         self.done_check_receipts = 0;
@@ -299,7 +323,17 @@ impl AgentLoop {
         let effective_max_turns = cfg.max_turns.filter(|&n| n > 0);
         let mut step = 1u64;
         let mut loop_guard = crate::loop_guard::LoopGuard::default();
-        let mut gearshift = GearshiftController::new(cfg.reasoning_effort.clone(), self.effort_mode);
+        let base_route = ModelRoute {
+            provider: cfg.provider.clone(),
+            model: cfg.model.clone(),
+            effort: cfg.reasoning_effort.clone(),
+        };
+        let mut gearshift = GearshiftController::new(cfg.reasoning_effort.clone(), self.effort_mode)
+            .with_routes(
+                base_route,
+                self.route_orient.clone(),
+                self.route_escalate.clone(),
+            );
         let workspace_path = self.executor.context().gate.workspace().to_path_buf();
         let can_write_ws = self.executor.context().gate.policy() != SandboxPolicy::ReadOnly;
         let mut snapshotter = (self.cow_rollback_enabled && can_write_ws)
@@ -339,8 +373,13 @@ impl AgentLoop {
                     }
                 }
             }
-            let (step_effort, _) = gearshift.next_effort(step, last_feedback.as_ref());
+            let step_route = gearshift.next_route(step, last_feedback.as_ref());
+            let step_provider = step_route.provider;
+            let step_model = step_route.model;
+            let step_effort = step_route.effort;
+            let step_route_reason = step_route.reason;
             self.gearshift_counts = gearshift.counts_by_effort();
+            self.route_counts = gearshift.counts_by_route();
             if let Some(limit) = effective_max_turns {
                 if step > limit {
                     self.record_cancelled_note(Some("[turn terminated: exceeded max_turns]"));
@@ -511,7 +550,7 @@ impl AgentLoop {
                 let mut non_retryable = false;
 
                 let req = CompletionRequest {
-                    model: cfg.model.clone(),
+                    model: step_model.clone(),
                     system_prompt: assembled.system_prompt.clone(),
                     messages: assembled.messages.clone(),
                     tools: tools.clone(),
@@ -529,7 +568,7 @@ impl AgentLoop {
                 let stream_res = self
                     .wire
                     .stream_completion_with_billing(
-                        &cfg.provider,
+                        &step_provider,
                         req,
                         cfg.billing_policy,
                         stream_idle_override,
@@ -590,7 +629,7 @@ impl AgentLoop {
                         }
                         Ok(StreamEvent::Reasoning(mut r)) => {
                             if r.model.is_none() {
-                                r.model = Some(cfg.model.clone());
+                                r.model = Some(step_model.clone());
                             }
                             ordered_blocks.push(ContentBlock::Reasoning(r));
                         }
@@ -661,14 +700,25 @@ impl AgentLoop {
                 .record_turn(assembled.estimated_tokens as u64, turn_usage);
             self.last_turn_usage.add_assign(turn_usage);
             if let Some(ref log_path) = self.usage_log_path {
-                append_usage_jsonl(log_path, step, &cfg.model, turn_usage, step_effort.as_deref());
+                append_usage_jsonl(
+                    log_path,
+                    step,
+                    &step_provider,
+                    &step_model,
+                    turn_usage,
+                    step_effort.as_deref(),
+                    step_route_reason,
+                );
             }
             let meter_line = self.meter.format_line();
             if let Some(tx) = &events_tx {
                 let _ = tx.send(AgentEvent::MeterLine(meter_line.clone())).await;
                 let _ = tx
                     .send(AgentEvent::Usage {
-                        model: cfg.model.clone(),
+                        provider: step_provider.clone(),
+                        model: step_model.clone(),
+                        effort: step_effort.clone(),
+                        route_reason: step_route_reason.to_string(),
                         input_tokens: turn_usage.input_tokens,
                         output_tokens: turn_usage.output_tokens,
                         cache_read_tokens: turn_usage.cache_read_tokens,
@@ -1413,17 +1463,21 @@ async fn wait_cancelled(cancel_rx: &mut Option<watch::Receiver<bool>>) {
 fn append_usage_jsonl(
     path: &Path,
     step: u64,
+    provider: &str,
     model: &str,
     usage: Usage,
     effort: Option<&str>,
+    route_reason: &str,
 ) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let line = serde_json::json!({
         "step": step,
+        "provider": provider,
         "model": model,
         "effort": effort,
+        "route_reason": route_reason,
         "input_tokens": usage.input_tokens,
         "output_tokens": usage.output_tokens,
         "cache_read_tokens": usage.cache_read_tokens,

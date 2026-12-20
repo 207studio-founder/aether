@@ -1371,6 +1371,7 @@ struct ClaudeCall<'a> {
     heartbeat: Duration,
     status_dir: Option<&'a Path>,
     baton_threshold: Option<u64>,
+    claude_config_dir: Option<&'a Path>,
 }
 
 const WINDOWS_CMDLINE_LIMIT: usize = 32_767;
@@ -1429,6 +1430,7 @@ async fn stream_claude(
         heartbeat,
         status_dir,
         baton_threshold,
+        claude_config_dir,
     } = call;
     let mut events = match events_path {
         Some(path) => Some(open_events_file(path).await?),
@@ -1447,6 +1449,9 @@ async fn stream_claude(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if let Some(cfg_dir) = claude_config_dir {
+        command.env("CLAUDE_CONFIG_DIR", cfg_dir);
+    }
     #[cfg(windows)]
     let (mut child, _job) = aether_exec::wrap_child_in_kill_on_close_job(&mut command, 0)
         .map_err(|e| format!("failed to spawn `{bin}`: {e}"))?;
@@ -2025,6 +2030,8 @@ pub struct WrapClaudeOptions<'a> {
     pub baton_max: Option<u32>,
     pub ledger_path: Option<&'a Path>,
     pub job_dir: Option<&'a Path>,
+    pub substrate_events: Option<crate::substrate::EventSink>,
+    pub claude_pool: Option<crate::substrate::ClaudeAccountPool>,
     pub exit_hook: Option<crate::exit_hook::ExitHook>,
     pub hook_ctx: Option<Arc<ExecContext>>,
 }
@@ -2241,6 +2248,32 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
     let mut spent = UsageTally::default();
     let mut exit_hook = opts.exit_hook;
     let hook_ctx = opts.hook_ctx;
+    let substrate_events = opts.substrate_events;
+    let mut claude_pool = opts.claude_pool;
+    let mut active_account = claude_pool.as_mut().and_then(|p| p.pick_next());
+    let mut failovers = 0usize;
+    let max_failovers = claude_pool
+        .as_ref()
+        .map(|p| p.len().saturating_sub(1))
+        .unwrap_or(0);
+    let run_started = Instant::now();
+    if let Some(sink) = &substrate_events {
+        sink.emit(&crate::substrate::SubstrateEvent::SessionStart {
+            engine: "wrap-claude".into(),
+            provider: "anthropic-claude-cli".into(),
+            model: opts.model.to_string(),
+            workspace: ws_abs.to_string_lossy().into_owned(),
+            ledger_path: opts
+                .ledger_path
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            job_dir: opts
+                .job_dir
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            ts_ms: crate::substrate::now_ms(),
+        });
+    }
     let heartbeat = effective_wrap_heartbeat();
     loop {
         let threshold = baton_armed(opts.baton_threshold, opts.baton_max, batons);
@@ -2254,11 +2287,30 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
                 heartbeat,
                 status_dir: status_dir.as_ref().map(|d| d.path()),
                 baton_threshold: threshold,
+                claude_config_dir: active_account.as_deref(),
             },
             &mut emit,
         )
         .await?;
-        spent.add(&session_usage(&run));
+        let sess_usage = session_usage(&run);
+        spent.add(&sess_usage);
+        if let Some(sink) = &substrate_events {
+            sink.emit(&crate::substrate::SubstrateEvent::TurnUsage {
+                engine: "wrap-claude".into(),
+                step: (batons + 1) as u64,
+                provider: "anthropic-claude-cli".into(),
+                model: opts.model.to_string(),
+                effort: Some(opts.effort.to_string()),
+                route_reason: None,
+                input_tokens: sess_usage.input,
+                output_tokens: sess_usage.output,
+                cache_read_tokens: sess_usage.cache_read,
+                cache_write_tokens: sess_usage.cache_create,
+                context_tokens: run.progress.latest_ctx.unwrap_or(0),
+                wall_s: run.wall_s,
+                ts_ms: crate::substrate::now_ms(),
+            });
+        }
         let Some(ctx) = baton_trigger(&run, threshold) else {
             let reported_error = run
                 .progress
@@ -2267,6 +2319,46 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
                 .and_then(|r| r.get("is_error"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            if (!run.status.success() || reported_error)
+                && crate::substrate::is_claude_rate_limit_failure(
+                    run.progress.final_result.as_ref(),
+                    &run.stderr,
+                )
+                && failovers < max_failovers
+            {
+                if let (Some(pool), Some(prev_dir)) =
+                    (claude_pool.as_mut(), active_account.clone())
+                {
+                    pool.report_rate_limit(&prev_dir, Duration::from_secs(60));
+                    if let Some(next_dir) = pool.pick_next() {
+                        failovers += 1;
+                        eprintln!(
+                            "[aether wrap-claude] account rate-limited ({}) -> failover to {}",
+                            prev_dir.display(),
+                            next_dir.display()
+                        );
+                        if let Some(sink) = &substrate_events {
+                            sink.emit(&crate::substrate::SubstrateEvent::AccountFailover {
+                                engine: "wrap-claude".into(),
+                                provider: "anthropic-claude-cli".into(),
+                                from_account: prev_dir.to_string_lossy().into_owned(),
+                                to_account: next_dir.to_string_lossy().into_owned(),
+                                reason: "rate_limit".into(),
+                                ts_ms: crate::substrate::now_ms(),
+                            });
+                        }
+                        active_account = Some(next_dir);
+                        args = build_wrap_claude_args(
+                            opts.model,
+                            opts.effort,
+                            &mcp_cfg_str,
+                            None,
+                            &passthrough,
+                        );
+                        continue;
+                    }
+                }
+            }
             if run.status.success()
                 && !reported_error
                 && run.progress.final_result.is_some()
@@ -2283,6 +2375,15 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
                                     "[aether wrap-claude] done-check pass ({} checks, state={short})",
                                     receipts.len()
                                 );
+                                if let Some(sink) = &substrate_events {
+                                    sink.emit(&crate::substrate::SubstrateEvent::DoneCheck {
+                                        engine: "wrap-claude".into(),
+                                        passed: true,
+                                        attempt: hook.intercepts(),
+                                        summary: format!("passed ({} checks, state={short})", receipts.len()),
+                                        ts_ms: crate::substrate::now_ms(),
+                                    });
+                                }
                             }
                             crate::exit_hook::ExitHookOutcome::Retry {
                                 feedback,
@@ -2293,6 +2394,15 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
                                 eprintln!(
                                     "[aether wrap-claude] done-check retry {attempt}/{max_retries}"
                                 );
+                                if let Some(sink) = &substrate_events {
+                                    sink.emit(&crate::substrate::SubstrateEvent::DoneCheck {
+                                        engine: "wrap-claude".into(),
+                                        passed: false,
+                                        attempt,
+                                        summary: format!("retry {attempt}/{max_retries}"),
+                                        ts_ms: crate::substrate::now_ms(),
+                                    });
+                                }
                                 let resume_sid = run
                                     .progress
                                     .final_result
@@ -2332,6 +2442,23 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
                             }
                             crate::exit_hook::ExitHookOutcome::Exhausted { reason, .. } => {
                                 eprintln!("[aether wrap-claude] done-check failed: {reason}");
+                                if let Some(sink) = &substrate_events {
+                                    sink.emit(&crate::substrate::SubstrateEvent::DoneCheck {
+                                        engine: "wrap-claude".into(),
+                                        passed: false,
+                                        attempt: hook.intercepts(),
+                                        summary: reason.clone(),
+                                        ts_ms: crate::substrate::now_ms(),
+                                    });
+                                    sink.emit(&crate::substrate::SubstrateEvent::SessionEnd {
+                                        engine: "wrap-claude".into(),
+                                        ok: false,
+                                        turns: run.progress.turns(),
+                                        wall_s: run_started.elapsed().as_secs_f64(),
+                                        error: Some(reason.clone()),
+                                        ts_ms: crate::substrate::now_ms(),
+                                    });
+                                }
                                 return Err(format!("done_check_failed: {reason}"));
                             }
                         }
@@ -2339,6 +2466,16 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
                 }
             }
             let outcome = report_wrap_result(&run, opts.model, opts.json_output);
+            if let Some(sink) = &substrate_events {
+                sink.emit(&crate::substrate::SubstrateEvent::SessionEnd {
+                    engine: "wrap-claude".into(),
+                    ok: outcome.is_ok(),
+                    turns: run.progress.turns(),
+                    wall_s: run_started.elapsed().as_secs_f64(),
+                    error: outcome.as_ref().err().cloned(),
+                    ts_ms: crate::substrate::now_ms(),
+                });
+            }
             if batons > 0 {
                 eprintln!(
                     "[aether wrap-claude] batons={batons} sessions={} total in={} (cache_read={}) out={}",
@@ -2352,6 +2489,14 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
         };
         batons += 1;
         eprintln!("{}", baton_line(batons, opts.baton_max, ctx));
+        if let Some(sink) = &substrate_events {
+            sink.emit(&crate::substrate::SubstrateEvent::Baton {
+                engine: "wrap-claude".into(),
+                ordinal: batons,
+                ctx_tokens: ctx,
+                ts_ms: crate::substrate::now_ms(),
+            });
+        }
         let ledger_capsule = opts.ledger_path.and_then(|lp| {
             let mut st = TaskState::load_or_create(lp, "wrap-claude", opts.prompt).ok()?;
             for path in &run.progress.notes.edited {
@@ -3392,6 +3537,7 @@ mod tests {
                     heartbeat,
                     status_dir,
                     baton_threshold: None,
+                    claude_config_dir: None,
                 },
                 &mut emit,
             ),
@@ -3596,6 +3742,7 @@ exit 3
                 heartbeat: QUIET,
                 status_dir: None,
                 baton_threshold: None,
+                claude_config_dir: None,
             },
             &mut emit,
         )
@@ -4372,6 +4519,7 @@ exit 3
                     heartbeat: QUIET,
                     status_dir: None,
                     baton_threshold: threshold,
+                    claude_config_dir: None,
                 },
                 &mut emit,
             ),
