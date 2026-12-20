@@ -1,3 +1,7 @@
+use crate::async_job::{
+    format_job_completion, format_job_ticket, new_job_id, start_detached_job, wait_job,
+    AsyncJobSpec,
+};
 use crate::hooks::{HookError, HookRunner};
 use crate::patch::{apply_patch, PatchOp};
 use crate::policy::{is_mutating_shell_cmd, PolicyGate, SandboxPolicy};
@@ -87,6 +91,7 @@ pub struct ExecContext {
     pub approver: Option<ApprovalFn>,
     pub supervisor: SupervisorLauncher,
     pub default_shell_timeout_s: Mutex<Option<u64>>,
+    pub default_detach_after_s: Mutex<Option<u64>>,
     pub cancel_rx: Mutex<Option<watch::Receiver<bool>>>,
     pub exec_status_dir: Option<PathBuf>,
     pub ledger_path: Option<PathBuf>,
@@ -122,6 +127,7 @@ impl ExecContext {
             approver: None,
             supervisor: SupervisorLauncher::resolve_default(),
             default_shell_timeout_s: Mutex::new(Some(60)),
+            default_detach_after_s: Mutex::new(None),
             cancel_rx: Mutex::new(None),
             exec_status_dir: None,
             ledger_path: None,
@@ -178,6 +184,14 @@ impl ExecContext {
 
     pub fn default_shell_timeout(&self) -> Option<u64> {
         *self.default_shell_timeout_s.lock().unwrap()
+    }
+
+    pub fn set_default_detach_after(&self, detach_after_s: Option<u64>) {
+        *self.default_detach_after_s.lock().unwrap() = detach_after_s.filter(|&s| s > 0);
+    }
+
+    pub fn default_detach_after(&self) -> Option<u64> {
+        *self.default_detach_after_s.lock().unwrap()
     }
 
     pub fn set_cancel_rx(&self, rx: Option<watch::Receiver<bool>>) {
@@ -764,6 +778,95 @@ impl ToolExecutor {
             }
             _ => None,
         };
+
+        let detach_after_s = match parse_optional_u64_arg(
+            call.arguments.get("detach_after_s"),
+            "detach_after_s",
+            self.ctx.default_detach_after(),
+        ) {
+            Ok(v) => v.filter(|&s| s > 0),
+            Err(msg) => {
+                return OneOutcome {
+                    result: ToolResult {
+                        tool_call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        output: msg,
+                        is_error: true,
+                    },
+                    cancelled: false,
+                    termination_confirmed: true,
+                    termination_scope: CancelScope::NoSubprocess,
+                    unconfirmed_reason: None,
+                };
+            }
+        };
+
+        if let (Some(secs), Some(job_dir)) = (detach_after_s, self.ctx.job_dir.as_deref()) {
+            let trimmed = cmd.trim_start();
+            let is_bg_cmd = trimmed.starts_with("bg ") || trimmed == "bg";
+            if !is_bg_cmd {
+                if let Ok(exe) = std::env::current_exe() {
+                    let effective_cwd = cwd_override
+                        .clone()
+                        .unwrap_or_else(|| self.ctx.gate.workspace().to_path_buf());
+                    let job_id = new_job_id();
+                    let spec = AsyncJobSpec {
+                        id: job_id,
+                        cmd: cmd.to_string(),
+                        cwd: effective_cwd,
+                        workspace: self.ctx.gate.workspace().to_path_buf(),
+                        sandbox_policy: self.ctx.gate.policy(),
+                        sandbox: self.ctx.sandbox,
+                        timeout_s,
+                        ledger_path: self.ctx.ledger_path.clone(),
+                        blobs_dir: None,
+                    };
+                    match start_detached_job(job_dir, spec, &exe) {
+                        Ok(started) => {
+                            let waited = wait_job(
+                                job_dir,
+                                &started.id,
+                                Some(Duration::from_secs(secs)),
+                            )
+                            .await
+                            .unwrap_or(started);
+                            let (output, is_error) = if waited.state.is_terminal() {
+                                let code = waited.exit_code.unwrap_or(-1);
+                                (format_job_completion(&waited), code != 0)
+                            } else {
+                                (format_job_ticket(&waited, secs), false)
+                            };
+                            return OneOutcome {
+                                result: ToolResult {
+                                    tool_call_id: call.id.clone(),
+                                    name: call.name.clone(),
+                                    output,
+                                    is_error,
+                                },
+                                cancelled: false,
+                                termination_confirmed: true,
+                                termination_scope: CancelScope::NoSubprocess,
+                                unconfirmed_reason: None,
+                            };
+                        }
+                        Err(e) => {
+                            return OneOutcome {
+                                result: ToolResult {
+                                    tool_call_id: call.id.clone(),
+                                    name: call.name.clone(),
+                                    output: format!("async detach failed: {e}"),
+                                    is_error: true,
+                                },
+                                cancelled: false,
+                                termination_confirmed: true,
+                                termination_scope: CancelScope::NoSubprocess,
+                                unconfirmed_reason: None,
+                            };
+                        }
+                    }
+                }
+            }
+        }
 
         let mut extra_env = Vec::new();
         let mut extra_write_dirs = Vec::new();

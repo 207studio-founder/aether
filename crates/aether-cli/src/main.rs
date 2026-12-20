@@ -1,5 +1,6 @@
 mod agent;
 mod bench;
+mod bg_cli;
 mod config;
 mod exit_hook;
 mod gearshift;
@@ -27,7 +28,8 @@ use aether_core::{
     SYSTEM_PROMPT,
 };
 use aether_exec::{
-    builtin_manifests, ExecContext, HookRunner, SandboxConfig, SandboxPolicy, SupervisorLauncher,
+    builtin_manifests, ExecContext, HookRunner, ReceiptCacheClient, SandboxConfig, SandboxPolicy,
+    SupervisorLauncher, AETHER_JOB_DIR_ENV, BG_RUNNER_SUBCOMMAND, DEFAULT_DAEMON_IDLE_SECS,
 };
 use aether_wire::{WireClient, WireTimeouts};
 use base64::Engine as _;
@@ -230,6 +232,18 @@ enum Commands {
             help = "Persistent working ledger JSON path (defaults to workspace-scoped ledger under Aether state dir; never wiped on exit)"
         )]
         ledger: Option<PathBuf>,
+        #[arg(
+            long = "exec-detach-after",
+            default_value = "0",
+            help = "Detach long-running exec calls into background jobs after N seconds (0 disables auto-detach)"
+        )]
+        exec_detach_after: limits::LimitU64,
+        #[arg(
+            long = "receipt-cache",
+            default_value_t = false,
+            help = "Reuse supervisor exit-0 done-check receipts matching exact (state_hash, cmd) across workers"
+        )]
+        receipt_cache: bool,
     },
     ApplyPatch {
         #[arg(long, default_value = ".")]
@@ -249,6 +263,28 @@ enum Commands {
             value_name = "ARGS"
         )]
         args: Vec<String>,
+    },
+    #[command(
+        disable_help_flag = true,
+        about = "Manage detached async jobs (start|status|wait|tail|kill|list)"
+    )]
+    Bg {
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            num_args = 0..,
+            value_name = "ARGS"
+        )]
+        args: Vec<String>,
+    },
+    #[command(about = "Run on-demand auto-idle local receipt deduplication service (0 processes when idle)")]
+    ReceiptService {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = DEFAULT_DAEMON_IDLE_SECS)]
+        idle_timeout: u64,
     },
     Auth {
         #[command(subcommand)]
@@ -330,6 +366,12 @@ enum Commands {
             help = "Persistent working ledger JSON path (defaults to AETHER_LEDGER_PATH or workspace-scoped ledger)"
         )]
         ledger: Option<PathBuf>,
+        #[arg(
+            long = "exec-detach-after",
+            default_value = "0",
+            help = "Detach long-running exec calls into background jobs after N seconds (0 disables auto-detach)"
+        )]
+        exec_detach_after: limits::LimitU64,
     },
     WrapClaude {
         #[arg(
@@ -414,6 +456,18 @@ enum Commands {
             help = "Maximum retry cycles when --done-check fails (0 = unlimited)"
         )]
         done_check_max_retries: usize,
+        #[arg(
+            long = "exec-detach-after",
+            default_value_t = 0,
+            help = "Detach long-running exec calls into background jobs after N seconds (0 disables)"
+        )]
+        exec_detach_after: u64,
+        #[arg(
+            long = "receipt-cache",
+            default_value_t = false,
+            help = "Reuse supervisor exit-0 done-check receipts matching exact (state_hash, cmd) across workers"
+        )]
+        receipt_cache: bool,
         #[arg(
             last = true,
             help = "Extra arguments passed through to claude after `--` (permission-bypass flags are always dropped)"
@@ -671,6 +725,18 @@ fn main() {
         std::process::exit(aether_exec::supervisor::run_supervisor_main());
     }
     if std::env::args_os()
+        .nth(1)
+        .and_then(|s| s.to_str().map(|v| v == BG_RUNNER_SUBCOMMAND))
+        .unwrap_or(false)
+    {
+        let job_dir = std::env::args_os()
+            .nth(2)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let job_id = std::env::args().nth(3).unwrap_or_default();
+        std::process::exit(aether_exec::run_bg_runner_main(&job_dir, &job_id));
+    }
+    if std::env::args_os()
         .next()
         .and_then(|s| {
             std::path::Path::new(&s)
@@ -687,6 +753,12 @@ fn main() {
         .is_some_and(|a| note_cli::is_note_shim_name(&a))
     {
         std::process::exit(note_cli::run_note_cli_from_env());
+    }
+    if std::env::args_os()
+        .next()
+        .is_some_and(|a| bg_cli::is_bg_shim_name(&a))
+    {
+        std::process::exit(bg_cli::run_bg_cli_from_env());
     }
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if argv.first().is_some_and(|a| mcp_bridge::is_shim_name(a)) {
@@ -732,6 +804,35 @@ async fn real_main() -> Result<(), String> {
             }
             return Ok(());
         }
+        Commands::Bg { args } => {
+            let out = bg_cli::run_bg_cli(&args, None).await?;
+            if !out.is_empty() {
+                println!("{out}");
+            }
+            return Ok(());
+        }
+        Commands::ReceiptService {
+            socket,
+            cache_dir,
+            idle_timeout,
+        } => {
+            let cache_dir = cache_dir.unwrap_or_else(|| paths.state_dir.join("receipt-cache"));
+            let socket = socket.unwrap_or_else(|| paths.state_dir.join("receipt-service.sock"));
+            #[cfg(unix)]
+            {
+                return aether_exec::serve_auto_idle_receipt_daemon(
+                    &socket,
+                    &cache_dir,
+                    std::time::Duration::from_secs(idle_timeout.max(1)),
+                )
+                .await;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (socket, cache_dir, idle_timeout);
+                return Err("receipt-service Unix socket daemon is only supported on Unix".into());
+            }
+        }
         Commands::Mcp { args } => {
             let mut argv = vec![std::ffi::OsString::from("aether mcp")];
             argv.extend(args);
@@ -772,6 +873,7 @@ async fn real_main() -> Result<(), String> {
             read_root,
             write_scratch,
             ledger,
+            exec_detach_after,
         } => {
             let (read_roots, write_scratch) = authorize_operator_roots(
                 &workspace,
@@ -799,6 +901,10 @@ async fn real_main() -> Result<(), String> {
                         .map(PathBuf::from)
                 })
                 .unwrap_or_else(|| workspace_ledger_path(&paths.state_dir, &workspace));
+            let job_dir = std::env::var_os(AETHER_JOB_DIR_ENV)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| paths.state_dir.join("jobs").join(&sid));
             let state = TaskState::load_or_create(&ledger_path, &sid, "mcp-tools")
                 .map_err(|e| e.to_string())?;
             let hooks =
@@ -820,9 +926,11 @@ async fn real_main() -> Result<(), String> {
                 .with_operator_roots(read_roots, write_scratch)
                 .with_exec_status_dir(exec_status_dir_from_env())
                 .with_ledger_path(Some(ledger_path.clone()))
+                .with_job_dir(Some(job_dir))
                 .with_supervisor(default_cli_supervisor()),
             );
             ctx.set_default_shell_timeout(sh_timeout.0);
+            ctx.set_default_detach_after(exec_detach_after.0);
             let served = mcp::run_mcp_tools_server(ctx.clone()).await;
             if let Ok(st) = ctx.task_state.lock() {
                 let _ = st.save_locked_merge(&ledger_path);
@@ -851,6 +959,8 @@ async fn real_main() -> Result<(), String> {
             done_check,
             done_check_file,
             done_check_max_retries,
+            exec_detach_after,
+            receipt_cache,
             claude_args,
         } => {
             let sandbox_name = sandbox.cli_name();
@@ -869,12 +979,23 @@ async fn real_main() -> Result<(), String> {
             );
             let operator_args = operator_root_args(&read_roots, write_scratch.as_deref());
             let ledger_path = ledger.unwrap_or_else(|| workspace_ledger_path(&paths.state_dir, &workspace));
+            let job_dir = paths
+                .state_dir
+                .join("jobs")
+                .join(format!("wc-{}", &Uuid::new_v4().simple().to_string()[..8]));
+            let receipt_client = receipt_cache.then(|| {
+                ReceiptCacheClient::new(
+                    paths.state_dir.join("receipt-cache"),
+                    Some(paths.state_dir.join("receipt-service.sock")),
+                )
+            });
             let exit_hook = ExitHook::from_cli(
                 &workspace,
                 &done_check,
                 done_check_file.as_deref(),
                 done_check_max_retries,
-            )?;
+            )?
+            .with_receipt_cache(receipt_client);
             let hook_ctx = if exit_hook.is_enabled() {
                 let sid = format!("hook-{}", &Uuid::new_v4().simple().to_string()[..8]);
                 let blobs = BlobStore::new(&paths.blobs_dir).map_err(|e| e.to_string())?;
@@ -904,6 +1025,7 @@ async fn real_main() -> Result<(), String> {
                     .with_vault_dir(paths.vault_dir.clone())
                     .with_operator_roots(read_roots, write_scratch)
                     .with_ledger_path(Some(ledger_path.clone()))
+                    .with_job_dir(Some(job_dir.clone()))
                     .with_supervisor(default_cli_supervisor()),
                 );
                 if sh_timeout > 0 {
@@ -926,6 +1048,7 @@ async fn real_main() -> Result<(), String> {
                 sandbox_policy_name: &sandbox_policy_name,
                 json_output: json,
                 sh_timeout,
+                exec_detach_after,
                 events_path: events.as_deref(),
                 resume: resume.as_deref(),
                 claude_args: &claude_args,
@@ -934,6 +1057,7 @@ async fn real_main() -> Result<(), String> {
                 baton_threshold,
                 baton_max: baton_max.0,
                 ledger_path: Some(&ledger_path),
+                job_dir: Some(&job_dir),
                 exit_hook: exit_hook.is_enabled().then_some(exit_hook),
                 hook_ctx,
             })
@@ -1247,6 +1371,8 @@ async fn real_main() -> Result<(), String> {
             read_root,
             write_scratch,
             ledger,
+            exec_detach_after,
+            receipt_cache,
         } => {
             let parsed_critic = match critic.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(spec_str) => {
@@ -1296,12 +1422,20 @@ async fn real_main() -> Result<(), String> {
                 "[aether] sandbox: {}",
                 capability_line(sandbox_policy.into(), sandbox_cfg, &read_roots, write_scratch.as_deref())
             );
+            let receipt_client = receipt_cache.then(|| {
+                ReceiptCacheClient::new(
+                    paths.state_dir.join("receipt-cache"),
+                    Some(paths.state_dir.join("receipt-service.sock")),
+                )
+            });
             let exit_hook = ExitHook::from_cli(
                 &workspace,
                 &done_check,
                 done_check_file.as_deref(),
                 done_check_max_retries,
-            )?;
+            )?
+            .with_receipt_cache(receipt_client);
+            let job_dir = paths.state_dir.join("jobs").join(&sid);
             let exec_status_dir = tempfile::Builder::new()
                 .prefix("aether-exec-status-")
                 .tempdir()
@@ -1326,9 +1460,11 @@ async fn real_main() -> Result<(), String> {
                 .with_operator_roots(read_roots, write_scratch)
                 .with_exec_status_dir(exec_status_path.clone())
                 .with_ledger_path(Some(task_state_path.clone()))
+                .with_job_dir(Some(job_dir))
                 .with_supervisor(default_cli_supervisor()),
             );
             ctx.set_default_shell_timeout(sh_timeout.0);
+            ctx.set_default_detach_after(exec_detach_after.0);
             let usage_log_path = paths.state_dir.join(format!("{sid}.usage.jsonl"));
             let mut agent = AgentLoop::new(wire, ctx, identity, Some(task_state_path))
                 .with_effort_mode(effort_mode.into())
@@ -1526,7 +1662,9 @@ async fn real_main() -> Result<(), String> {
         | Commands::Mcp { .. }
         | Commands::WrapClaude { .. }
         | Commands::ApplyPatch { .. }
-        | Commands::Note { .. } => {}
+        | Commands::Note { .. }
+        | Commands::Bg { .. }
+        | Commands::ReceiptService { .. } => {}
     }
     Ok(())
 }

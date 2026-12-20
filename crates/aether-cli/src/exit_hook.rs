@@ -1,4 +1,7 @@
-use aether_exec::{run_shell_supervised_tracked, ExecContext};
+use aether_exec::{
+    receipt_cache_key, run_shell_supervised_tracked, unix_ms_now, CachedReceipt, ExecContext,
+    ReceiptCacheClient,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -86,6 +89,7 @@ pub struct ExitHook {
     last_failure_output: HashMap<String, String>,
     intercepts: usize,
     max_retries: usize,
+    receipt_cache: Option<ReceiptCacheClient>,
 }
 
 impl ExitHook {
@@ -97,6 +101,7 @@ impl ExitHook {
             last_failure_output: HashMap::new(),
             intercepts: 0,
             max_retries: 0,
+            receipt_cache: None,
         }
     }
 
@@ -143,7 +148,13 @@ impl ExitHook {
             last_failure_output: HashMap::new(),
             intercepts: 0,
             max_retries,
+            receipt_cache: None,
         })
+    }
+
+    pub fn with_receipt_cache(mut self, cache: Option<ReceiptCacheClient>) -> Self {
+        self.receipt_cache = cache;
+        self
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -208,6 +219,30 @@ impl ExitHook {
                 }
             }
 
+            let cwd_rel = check
+                .cwd
+                .as_deref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| ".".to_string());
+            let cache_key = receipt_cache_key(&state_hash, &cwd_rel, &check.cmd, "default");
+            if let Some(cache) = &self.receipt_cache {
+                if let Some(hit) = cache.claim_or_lookup(&cache_key).await {
+                    if hit.exit_code == 0 {
+                        let receipt = ExitReceipt {
+                            check_id: check.id.clone(),
+                            cmd: check.cmd.clone(),
+                            state_hash: state_hash.clone(),
+                            exit_code: 0,
+                            elapsed_ms: 0,
+                            output_hash: hit.output_hash.clone(),
+                        };
+                        self.receipts.insert(key, receipt.clone());
+                        passed_receipts.push(receipt);
+                        continue;
+                    }
+                }
+            }
+
             let cwd_override = check.cwd.as_deref().map(|p| {
                 if p.is_absolute() {
                     p.to_path_buf()
@@ -245,6 +280,20 @@ impl ExitHook {
                     self.last_failure_output.remove(&check.id);
                     self.receipts.insert(key, receipt.clone());
                     passed_receipts.push(receipt);
+                    if let Some(cache) = &self.receipt_cache {
+                        let _ = cache
+                            .store(CachedReceipt {
+                                key: cache_key,
+                                state_hash: state_hash.clone(),
+                                cmd: check.cmd.clone(),
+                                exit_code: 0,
+                                elapsed_ms: res.elapsed_ms,
+                                output_hash: output_hash.clone(),
+                                folded_output: tail_text(&res.output, 1_500),
+                                created_unix_ms: unix_ms_now(),
+                            })
+                            .await;
+                    }
                     if let Ok(mut st) = ctx.task_state.lock() {
                         let short_state = &state_hash[..state_hash.len().min(12)];
                         let short_out = &output_hash[..output_hash.len().min(12)];
@@ -267,6 +316,9 @@ impl ExitHook {
                     }
                 }
                 Ok(res) => {
+                    if let Some(cache) = &self.receipt_cache {
+                        cache.release(&cache_key).await;
+                    }
                     let prev = self.last_failure_output.get(&check.id).map(String::as_str);
                     let delta = compact_failure_delta(&res.output, prev);
                     self.last_failure_output
@@ -279,6 +331,9 @@ impl ExitHook {
                     });
                 }
                 Err(e) => {
+                    if let Some(cache) = &self.receipt_cache {
+                        cache.release(&cache_key).await;
+                    }
                     let err_text = format!("supervisor exec error: {e}");
                     let prev = self.last_failure_output.get(&check.id).map(String::as_str);
                     let delta = compact_failure_delta(&err_text, prev);

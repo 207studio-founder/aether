@@ -2,7 +2,8 @@ use crate::loop_guard::{call_signature, StaleRepeat};
 use aether_core::{builtin_tools, LedgerSource, TaskState, ToolCall};
 use aether_exec::{
     compact, exec_cmd_key, is_mutating_shell_cmd, read_exec_statuses, unix_ms_now, ExecContext,
-    ExecStatusRecord, SandboxPolicy, ToolExecutor, AETHER_LEDGER_PATH_ENV, EXEC_STATUS_DIR_ENV,
+    ExecStatusRecord, SandboxPolicy, ToolExecutor, AETHER_JOB_DIR_ENV, AETHER_LEDGER_PATH_ENV,
+    EXEC_STATUS_DIR_ENV,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -19,14 +20,14 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock};
 use tokio::task::JoinSet;
 
 pub const CLAUDE_WRAP_SYSTEM_PROMPT: &str = "\
-You are Aether, an autonomous software and systems engineer. Act directly with minimal preamble.
+You are Aether, an autonomous engineering and systems agent. Act directly with minimal preamble.
 
 Tool:
-- mcp__aether__exec(cmd, cwd?, timeout_s?): Run workspace shell commands and pipelines. `apply_patch` is pre-installed on PATH for atomic Codex (`*** Begin Patch`) or unified diffs via stdin. Large raw outputs are folded into previews; read the full output from the overflow log path in the fold header using `mcp__aether__exec`.
+- mcp__aether__exec(cmd, cwd?, timeout_s?, detach_after_s?): Run workspace shell commands. `apply_patch` (diffs), `note` (persistent ledger), and `bg` (async jobs) are on PATH. Large outputs fold into previews; read the full output from the overflow log path in the fold header using `mcp__aether__exec`.
 
 Rules:
 - Use only `mcp__aether__exec`. Batch independent read-only calls in parallel when helpful.
-- Verify deliverables, required outputs, and tests before finishing.
+- Detach long commands via `bg start` or `detach_after_s`; verify deliverables before finishing.
 - Do not delete build caches such as `.bench-target` after passing tests.
 - Keep final responses concise.";
 
@@ -548,15 +549,18 @@ fn resolve_fold_env(parent: Option<String>, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_mcp_config(
     exe: &str,
     workspace: &str,
     sandbox_name: &str,
     sandbox_policy_name: &str,
     sh_timeout: u64,
+    exec_detach_after: u64,
     operator_args: &[String],
     status_dir: Option<&Path>,
     ledger_path: Option<&Path>,
+    job_dir: Option<&Path>,
 ) -> Value {
     let mut server_args = vec![
         "mcp-tools".to_string(),
@@ -569,6 +573,10 @@ fn build_mcp_config(
         "--sh-timeout".to_string(),
         sh_timeout.to_string(),
     ];
+    if exec_detach_after > 0 {
+        server_args.push("--exec-detach-after".to_string());
+        server_args.push(exec_detach_after.to_string());
+    }
     server_args.extend(operator_args.iter().cloned());
     let mut cfg = json!({
         "mcpServers": {
@@ -594,6 +602,9 @@ fn build_mcp_config(
     }
     if let Some(lp) = ledger_path {
         cfg["mcpServers"]["aether"]["env"][AETHER_LEDGER_PATH_ENV] = json!(lp.to_string_lossy());
+    }
+    if let Some(jd) = job_dir {
+        cfg["mcpServers"]["aether"]["env"][AETHER_JOB_DIR_ENV] = json!(jd.to_string_lossy());
     }
     cfg
 }
@@ -2004,6 +2015,7 @@ pub struct WrapClaudeOptions<'a> {
     pub sandbox_policy_name: &'a str,
     pub json_output: bool,
     pub sh_timeout: u64,
+    pub exec_detach_after: u64,
     pub events_path: Option<&'a Path>,
     pub resume: Option<&'a str>,
     pub claude_args: &'a [String],
@@ -2012,6 +2024,7 @@ pub struct WrapClaudeOptions<'a> {
     pub baton_threshold: u64,
     pub baton_max: Option<u32>,
     pub ledger_path: Option<&'a Path>,
+    pub job_dir: Option<&'a Path>,
     pub exit_hook: Option<crate::exit_hook::ExitHook>,
     pub hook_ctx: Option<Arc<ExecContext>>,
 }
@@ -2199,9 +2212,11 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
         opts.sandbox_name,
         opts.sandbox_policy_name,
         opts.sh_timeout,
+        opts.exec_detach_after,
         opts.operator_args,
         status_dir.as_ref().map(|d| d.path()),
         opts.ledger_path,
+        opts.job_dir,
     );
     let mcp_cfg_str = serde_json::to_string(&mcp_config).map_err(|e| e.to_string())?;
     let passthrough = filter_claude_passthrough(opts.claude_args);
@@ -2711,7 +2726,7 @@ mod tests {
 
     #[test]
     fn mcp_config_always_loads_and_sets_fold_env() {
-        let cfg = build_mcp_config("/bin/aether", "/ws", "auto", "workspace-write", 0, &[], None, None);
+        let cfg = build_mcp_config("/bin/aether", "/ws", "auto", "workspace-write", 0, 0, &[], None, None, None);
         let server = &cfg["mcpServers"]["aether"];
         assert_eq!(server["command"], "/bin/aether");
         assert_eq!(server["alwaysLoad"], true);
@@ -2738,7 +2753,7 @@ mod tests {
                 "0"
             ]
         );
-        let cfg = build_mcp_config("/bin/aether", "/ws", "none", "read-only", 90, &[], None, None);
+        let cfg = build_mcp_config("/bin/aether", "/ws", "none", "read-only", 90, 0, &[], None, None, None);
         let args = cfg["mcpServers"]["aether"]["args"].as_array().unwrap();
         assert_eq!(args[args.len() - 1], "90");
         let operator = [
@@ -2753,12 +2768,15 @@ mod tests {
             "auto",
             "read-only",
             0,
+            0,
             &operator,
             Some(Path::new("/status")),
             Some(Path::new("/tmp/ledger.json")),
+            Some(Path::new("/tmp/jobs")),
         );
         assert_eq!(cfg["mcpServers"]["aether"]["env"][EXEC_STATUS_DIR_ENV], "/status");
         assert_eq!(cfg["mcpServers"]["aether"]["env"][AETHER_LEDGER_PATH_ENV], "/tmp/ledger.json");
+        assert_eq!(cfg["mcpServers"]["aether"]["env"][AETHER_JOB_DIR_ENV], "/tmp/jobs");
         let args: Vec<&str> = cfg["mcpServers"]["aether"]["args"]
             .as_array()
             .unwrap()

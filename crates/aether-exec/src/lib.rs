@@ -1,4 +1,5 @@
 pub mod apply_patch_cli;
+pub mod async_job;
 pub mod compact;
 pub mod driver;
 pub mod executor;
@@ -7,6 +8,7 @@ pub mod hooks;
 mod job;
 pub mod patch;
 pub mod policy;
+pub mod receipt_service;
 pub mod sandbox;
 pub mod shell;
 pub mod snapshot;
@@ -14,6 +16,11 @@ pub mod status;
 pub mod supervisor;
 
 pub use apply_patch_cli::run_apply_patch_stdin;
+pub use async_job::{
+    collect_newly_completed_jobs, format_job_completion, format_job_ticket, kill_job, list_jobs,
+    load_job, new_job_id, run_bg_runner_main, start_detached_job, tail_job_log, validate_job_id,
+    wait_job, AsyncJobRecord, AsyncJobSpec, AsyncJobState, BG_RUNNER_SUBCOMMAND,
+};
 pub use compact::{
     compact_cargo_text, compact_git_diff_text, compact_rg_text, compact_shell_output,
     fold_output_lossless,
@@ -34,6 +41,12 @@ pub use policy::{
     authorize_operator_root, is_mutating_shell_cmd, OperatorRootGuards, OperatorRootKind,
     PolicyError, PolicyGate, SandboxPolicy,
 };
+pub use receipt_service::{
+    receipt_cache_key, CachedReceipt, FileReceiptCache, ReceiptCacheClient,
+    DEFAULT_DAEMON_IDLE_SECS, DEFAULT_RECEIPT_TTL_MS,
+};
+#[cfg(unix)]
+pub use receipt_service::serve_auto_idle_receipt_daemon;
 pub use sandbox::{
     build_macos_sbpl, build_macos_sbpl_with_vault, effective_capability_line,
     macos_seatbelt_available, sanitize_sbpl_path, SandboxConfig, SandboxError,

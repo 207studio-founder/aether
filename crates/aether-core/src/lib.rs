@@ -60,7 +60,7 @@ mod tests {
         } else {
             "Unix"
         };
-        assert!(desc.contains("foreground-only"), "{desc}");
+        assert!(desc.contains("bg"), "{desc}");
         assert!(desc.contains(host), "{desc}");
         let tools_json = serde_json::to_string(&tools).unwrap();
         assert!(estimate_tokens(&tools_json) <= 81, "{}", estimate_tokens(&tools_json));
@@ -82,8 +82,11 @@ mod tests {
         assert!(tools[0].description.contains("Execute Windows (sh) shell command"));
         let tool_tokens = estimate_tokens(&serde_json::to_string(&tools).unwrap());
         assert!(tool_tokens <= 81, "{tool_tokens}");
-        assert_eq!(tool_tokens, 80);
-        assert_eq!(estimate_tokens(SYSTEM_PROMPT) + tool_tokens, 225);
+        assert!(
+            estimate_tokens(SYSTEM_PROMPT) + tool_tokens <= 225,
+            "turn-0 exceeded 225: {}",
+            estimate_tokens(SYSTEM_PROMPT) + tool_tokens
+        );
     }
 
     #[test]

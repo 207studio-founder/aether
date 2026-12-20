@@ -635,3 +635,84 @@ fn run_exposes_note_cli_on_path_and_persists_working_ledger_across_runs() {
     let saved = std::fs::read_to_string(&ledger).expect("ledger file must persist");
     assert!(saved.contains("DISCOVERED_TOKEN_42"), "{saved}");
 }
+
+#[cfg(unix)]
+#[test]
+fn run_exec_detach_after_and_bg_cli_decouple_long_commands() {
+    let server = MockServer::start(vec![
+        ok(tool_call_completion("sleep 1.4 && printf DETACH_DONE_77")),
+        ok(tool_call_completion("id=$(bg list | awk '{print $1}' | head -n 1); bg wait \"$id\" --timeout 10")),
+        ok(text_completion("detached-ok")),
+    ]);
+    let h = Harness::new(&server);
+    let out = h.run_with(
+        true,
+        "run long command",
+        &["--exec-detach-after".as_ref(), "1".as_ref()],
+    );
+    assert_clean_success(&out);
+    assert_eq!(json_final_text(&out), "detached-ok");
+    let (bodies, _) = server.snapshot();
+    assert_eq!(bodies.len(), 3);
+    assert!(
+        bodies[1].contains("[async job=j-") && bodies[1].contains("state=running"),
+        "expected async ticket in turn 2 request: {}",
+        bodies[1]
+    );
+    assert!(
+        bodies[2].contains("DETACH_DONE_77"),
+        "expected folded completion in turn 3 request: {}",
+        bodies[2]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_receipt_cache_reuses_supervisor_exit_0_receipt_on_unchanged_state() {
+    let server1 = MockServer::start(vec![ok(text_completion("first-worker"))]);
+    let h = Harness::new(&server1);
+    let counter_file = h.home.path().join("data/state/check.count");
+    let check_cmd = format!("printf x >> '{}'", counter_file.display());
+
+    let out1 = h.run_with(
+        true,
+        "first pass",
+        &[
+            "--done-check".as_ref(),
+            check_cmd.as_ref(),
+            "--receipt-cache".as_ref(),
+            "--sandbox".as_ref(),
+            "none".as_ref(),
+        ],
+    );
+    assert_clean_success(&out1);
+    assert_eq!(std::fs::read_to_string(&counter_file).unwrap(), "x");
+
+    let server2 = MockServer::start(vec![ok(text_completion("second-worker"))]);
+    let cfg = h.home.path().join("config/providers.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[providers.mock]\nid = \"mock\"\nwire = \"open_ai_chat\"\nbase_url = \"{}\"\ndefault_model = \"mock-model\"\nheader_name = \"authorization\"\nheader_prefix = \"Bearer \"\n",
+            server2.base_url()
+        ),
+    )
+    .unwrap();
+    let out2 = h.run_with(
+        true,
+        "second pass",
+        &[
+            "--done-check".as_ref(),
+            check_cmd.as_ref(),
+            "--receipt-cache".as_ref(),
+            "--sandbox".as_ref(),
+            "none".as_ref(),
+        ],
+    );
+    assert_clean_success(&out2);
+    assert_eq!(
+        std::fs::read_to_string(&counter_file).unwrap(),
+        "x",
+        "second run on identical state_hash must reuse cached exit-0 receipt"
+    );
+}

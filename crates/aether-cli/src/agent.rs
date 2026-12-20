@@ -6,8 +6,8 @@ use aether_core::{
     ToolResult, Usage, SYSTEM_PROMPT,
 };
 use aether_exec::{
-    is_mutating_shell_cmd, CancelScope, ExecContext, SandboxPolicy, ToolExecutor,
-    WorkspaceSnapshotter,
+    collect_newly_completed_jobs, format_job_completion, is_mutating_shell_cmd, CancelScope,
+    ExecContext, SandboxPolicy, ToolExecutor, WorkspaceSnapshotter,
 };
 use aether_wire::{CompletionRequest, StreamEvent, WireClient, WireError};
 use crate::exit_hook::{ExitHook, ExitHookOutcome};
@@ -309,8 +309,36 @@ impl AgentLoop {
         let mut any_mutation = false;
         let mut critic_ran = false;
         let mut last_feedback: Option<StepFeedback> = None;
+        let mut seen_completed_jobs: std::collections::HashSet<String> = self
+            .executor
+            .context()
+            .job_dir
+            .as_deref()
+            .map(|dir| {
+                aether_exec::list_jobs(dir)
+                    .into_iter()
+                    .filter(|j| j.state.is_terminal())
+                    .map(|j| j.id)
+                    .collect()
+            })
+            .unwrap_or_default();
 
         loop {
+            if step > 1 {
+                if let Some(dir) = self.executor.context().job_dir.as_deref() {
+                    let ready = collect_newly_completed_jobs(dir, &mut seen_completed_jobs);
+                    if !ready.is_empty() {
+                        let notices: Vec<String> =
+                            ready.iter().map(format_job_completion).collect();
+                        let mut tree = self.executor.context().tree.lock().unwrap();
+                        tree.append_message(Message::user_text(format!(
+                            "[async jobs completed]\n{}",
+                            notices.join("\n\n")
+                        )))
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
             let (step_effort, _) = gearshift.next_effort(step, last_feedback.as_ref());
             self.gearshift_counts = gearshift.counts_by_effort();
             if let Some(limit) = effective_max_turns {
