@@ -1046,9 +1046,11 @@ async fn real_main() -> Result<(), String> {
             let res = agent
                 .run_turn_with_media(&cfg, &effective_prompt, attachments.blocks, ev_tx)
                 .await;
-            if let Some((_, handle)) = printer {
+            if let Some((tx, handle)) = printer {
+                drop(tx);
                 let _ = handle.await;
             }
+            let _ = std::io::stdout().flush();
             let final_text = res?;
             if json {
                 let m = agent.meter();
@@ -1075,6 +1077,7 @@ async fn real_main() -> Result<(), String> {
             } else {
                 println!();
             }
+            let _ = std::io::stdout().flush();
         }
         Commands::Doctor => {
             run_doctor(&paths, &pool);
