@@ -1,0 +1,282 @@
+#![cfg(unix)]
+
+use serde_json::{json, Value};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const ORIGINAL: &str = "ORIGINAL_TASK_SENTINEL: fix the parser and make cargo test pass";
+
+fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn emit(events: &[Value]) -> String {
+    events
+        .iter()
+        .map(|e| format!("printf '%s\\n' {}\n", quote(&e.to_string())))
+        .collect()
+}
+
+fn usage(cache_read: u64) -> Value {
+    json!({
+        "input_tokens": 5,
+        "cache_creation_input_tokens": 1000,
+        "cache_read_input_tokens": cache_read,
+        "output_tokens": 1
+    })
+}
+
+fn start(id: &str, cache_read: u64) -> Value {
+    json!({
+        "type": "stream_event",
+        "event": { "type": "message_start", "message": { "id": id, "usage": usage(cache_read) } },
+        "parent_tool_use_id": null
+    })
+}
+
+fn stop(reason: &str) -> Value {
+    json!({
+        "type": "stream_event",
+        "event": { "type": "message_delta", "delta": { "stop_reason": reason }, "usage": { "output_tokens": 20 } },
+        "parent_tool_use_id": null
+    })
+}
+
+fn assistant(id: &str, blocks: Value, cache_read: u64) -> Value {
+    json!({
+        "type": "assistant",
+        "message": { "id": id, "content": blocks, "usage": usage(cache_read) },
+        "parent_tool_use_id": null
+    })
+}
+
+fn tool_result(id: &str, text: &str, is_error: bool) -> Value {
+    json!({
+        "type": "user",
+        "message": { "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": id, "content": text, "is_error": is_error }
+        ]},
+        "parent_tool_use_id": null
+    })
+}
+
+fn result(text: &str, cache_read: u64) -> Value {
+    json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "result": text,
+        "num_turns": 2,
+        "total_cost_usd": 0.01,
+        "usage": usage(cache_read)
+    })
+}
+
+fn init() -> Value {
+    json!({"type":"system","subtype":"init","mcp_servers":[{"name":"aether","status":"connected"}]})
+}
+
+fn finish(id: &str, cache_read: u64, text: &str) -> Vec<Value> {
+    vec![
+        start(id, cache_read),
+        assistant(id, json!([{ "type": "text", "text": text }]), cache_read),
+        stop("end_turn"),
+        result(text, cache_read),
+    ]
+}
+
+fn mock_script() -> String {
+    let patch = "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: src/parser.rs\n@@\n-old\n+new\n*** End Patch\nEOF";
+    let failure = "[exit=101, 900ms]\n   Compiling demo v0.1.0\nerror[E0425]: cannot find value `x` in this scope\nerror: could not compile `demo` (lib) due to 1 previous error";
+    let boundary = vec![
+        init(),
+        start("m1", 184_000),
+        assistant(
+            "m1",
+            json!([
+                { "type": "text", "text": "LAST_NOTE_SENTINEL patching the parser, then re-running tests." },
+                { "type": "tool_use", "id": "t1", "name": "mcp__aether__exec", "input": { "cmd": patch } },
+                { "type": "tool_use", "id": "t2", "name": "mcp__aether__exec", "input": { "cmd": "cargo test -p demo" } }
+            ]),
+            184_000,
+        ),
+        stop("tool_use"),
+        tool_result("t1", "Success. Updated the following files:\nM src/parser.rs", false),
+        tool_result("t2", failure, true),
+    ];
+    let mut fresh = vec![init()];
+    fresh.extend(finish("f1", 4_000, "FINISHED_AFTER_BATON"));
+    let mut clean = vec![init()];
+    clean.extend(finish("c1", 189_000, "CLEAN_FINISH"));
+    format!(
+        "#!/bin/sh\nprompt=$(cat)\nn=$(ls \"$MOCK_CLAUDE_LOG\" | wc -l | tr -d ' ')\nprintf '%s' \"$prompt\" > \"$MOCK_CLAUDE_LOG/prompt-$n.txt\"\n\
+if [ \"$MOCK_MODE\" = clean ]; then\n{}exit 0\nfi\n\
+case \"$prompt\" in\n*\"aether wrap-claude baton\"*) fresh=1 ;;\n*) fresh=0 ;;\nesac\n\
+if [ \"$fresh\" = 1 ] && [ \"$MOCK_MODE\" != always ]; then\n{}exit 0\nfi\n\
+{}\
+if [ \"$MOCK_MODE\" = always ]; then\nsleep 2\n{}exit 0\nfi\n\
+exec sleep 60\n",
+        emit(&clean),
+        emit(&fresh),
+        emit(&boundary),
+        emit(&finish("u1", 190_000, "DONE_UNARMED")),
+    )
+}
+
+struct Fixture {
+    _root: tempfile::TempDir,
+    ws: PathBuf,
+    bin_dir: PathBuf,
+    log_dir: PathBuf,
+    home: PathBuf,
+}
+
+fn git(ws: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .arg("-C")
+        .arg(ws)
+        .args(["-c", "user.email=e2e@example.com", "-c", "user.name=e2e", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+fn fixture() -> Fixture {
+    let root = tempfile::tempdir().unwrap();
+    let ws = root.path().join("ws");
+    let bin_dir = root.path().join("bin");
+    let log_dir = root.path().join("log");
+    let home = root.path().join("home");
+    for dir in [&ws, &bin_dir, &log_dir, &home] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let claude = bin_dir.join("claude");
+    std::fs::write(&claude, mock_script()).unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(ws.join("tracked.txt"), "one\n").unwrap();
+    git(&ws, &["init", "-q"]);
+    git(&ws, &["add", "tracked.txt"]);
+    git(&ws, &["commit", "-q", "-m", "initial commit for baton e2e"]);
+    std::fs::write(ws.join("tracked.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(ws.join("new.txt"), "fresh\n").unwrap();
+    Fixture {
+        _root: root,
+        ws,
+        bin_dir,
+        log_dir,
+        home,
+    }
+}
+
+fn run_wrap(fx: &Fixture, mode: &str, extra: &[&str]) -> (Output, Duration) {
+    let path = format!("{}:{}", fx.bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+    let started = Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aether"))
+        .args(["wrap-claude", "-", "--workspace"])
+        .arg(&fx.ws)
+        .args(extra)
+        .env("PATH", path)
+        .env("AETHER_HOME", &fx.home)
+        .env("MOCK_CLAUDE_LOG", &fx.log_dir)
+        .env("MOCK_MODE", mode)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(ORIGINAL.as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    (output, started.elapsed())
+}
+
+fn prompts(fx: &Fixture) -> Vec<String> {
+    let mut found = Vec::new();
+    for n in 0.. {
+        match std::fs::read_to_string(fx.log_dir.join(format!("prompt-{n}.txt"))) {
+            Ok(text) => found.push(text),
+            Err(_) => break,
+        }
+    }
+    found
+}
+
+fn baton_lines(stderr: &str) -> Vec<&str> {
+    stderr.lines().filter(|l| l.contains("] baton ")).collect()
+}
+
+#[test]
+fn wrap_claude_batons_at_a_clean_tool_boundary_and_finishes_in_a_fresh_session() {
+    let fx = fixture();
+    let (out, elapsed) = run_wrap(&fx, "boundary", &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(elapsed < Duration::from_secs(40), "{elapsed:?}");
+    assert_eq!(stdout.trim(), "FINISHED_AFTER_BATON");
+    assert_eq!(baton_lines(&stderr), vec!["[aether wrap-claude] baton 1/2 ctx=185k -> fresh session"]);
+    assert!(stderr.contains("[aether wrap-claude] batons=1 sessions=2 total in="), "{stderr}");
+    assert!(!stderr.contains("advisory:"), "{stderr}");
+    let sent = prompts(&fx);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0], ORIGINAL);
+    let capsule = &sent[1];
+    assert!(capsule.starts_with("[aether wrap-claude baton 1/2] The previous Claude session reached ctx=185005 tokens"), "{capsule}");
+    for needle in [
+        &format!("## ORIGINAL TASK\n{ORIGINAL}\n"),
+        "## WORKSPACE (git)\n$ git status --short\n",
+        " M tracked.txt",
+        "?? new.txt",
+        "$ git diff --stat\n",
+        "tracked.txt | 1 +",
+        "initial commit for baton e2e",
+        "## FILES EDITED VIA EXEC PATCHES\n- src/parser.rs\n",
+        "- [exit=101] cargo test -p demo\n",
+        "$ cargo test -p demo  [exit=101]\nerror[E0425]: cannot find value `x` in this scope\n",
+        "## LAST ASSISTANT NOTE\nLAST_NOTE_SENTINEL patching the parser",
+    ] {
+        assert!(capsule.contains(needle), "missing {needle:?} in\n{capsule}");
+    }
+    assert!(capsule.len() < 6_000, "{}", capsule.len());
+}
+
+#[test]
+fn wrap_claude_does_not_baton_when_the_first_session_finishes_cleanly() {
+    let fx = fixture();
+    let (out, _) = run_wrap(&fx, "clean", &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(stdout.trim(), "CLEAN_FINISH");
+    assert!(baton_lines(&stderr).is_empty(), "{stderr}");
+    assert!(!stderr.contains("batons="), "{stderr}");
+    assert_eq!(prompts(&fx), vec![ORIGINAL.to_string()]);
+}
+
+#[test]
+fn wrap_claude_baton_count_is_bounded_by_baton_max_and_can_be_disabled() {
+    let fx = fixture();
+    let (out, _) = run_wrap(&fx, "always", &["--baton-max", "1"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "DONE_UNARMED");
+    assert_eq!(baton_lines(&stderr), vec!["[aether wrap-claude] baton 1/1 ctx=185k -> fresh session"]);
+    assert_eq!(stderr.matches("advisory:").count(), 1, "{stderr}");
+    assert_eq!(prompts(&fx).len(), 2);
+
+    for flags in [["--baton-max", "0"], ["--baton-threshold", "0"]] {
+        let fx = fixture();
+        let (out, _) = run_wrap(&fx, "always", &flags);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{flags:?}: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "DONE_UNARMED");
+        assert!(baton_lines(&stderr).is_empty(), "{flags:?}: {stderr}");
+        assert_eq!(prompts(&fx), vec![ORIGINAL.to_string()], "{flags:?}");
+    }
+}

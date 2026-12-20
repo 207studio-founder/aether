@@ -1,13 +1,13 @@
 use crate::loop_guard::{call_signature, StaleRepeat};
 use aether_core::{builtin_tools, ToolCall};
 use aether_exec::{
-    exec_cmd_key, is_mutating_shell_cmd, read_exec_statuses, unix_ms_now, ExecContext,
+    compact, exec_cmd_key, is_mutating_shell_cmd, read_exec_statuses, unix_ms_now, ExecContext,
     ExecStatusRecord, SandboxPolicy, ToolExecutor, EXEC_STATUS_DIR_ENV,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
@@ -36,9 +36,26 @@ const EXEC_HEARTBEAT: Duration = Duration::from_secs(30);
 const CONTEXT_ADVISORY_TOKENS: u64 = 180_000;
 const CMD_DISPLAY_MAX: usize = 80;
 const FAILURE_REASON_MAX: usize = 300;
+const BATON_GIT_TIMEOUT: Duration = Duration::from_secs(10);
+const CAPSULE_COMMANDS_MAX: usize = 12;
+const CAPSULE_FILES_MAX: usize = 40;
+const CAPSULE_FAILURES_MAX: usize = 3;
+const CAPSULE_ERROR_LINES_MAX: usize = 12;
+const CAPSULE_GIT_LINES_MAX: usize = 40;
+const CAPSULE_CMD_MAX: usize = 160;
+const CAPSULE_LINE_MAX: usize = 300;
+const CAPSULE_NOTE_MAX: usize = 1500;
+const PATCH_PATH_PREFIXES: [&str; 5] = [
+    "*** Add File: ",
+    "*** Update File: ",
+    "*** Delete File: ",
+    "*** Move to: ",
+    "+++ b/",
+];
 
-const FOLD_MAX_LINES_DEFAULT: &str = "1000";
-const FOLD_MAX_CHARS_DEFAULT: &str = "49152";
+const FOLD_MAX_LINES_DEFAULT: &str = "240";
+const FOLD_MAX_CHARS_DEFAULT: &str = "16384";
+const REPEAT_COLLAPSE_MIN_BYTES: usize = 512;
 
 #[derive(Debug, Deserialize)]
 struct McpRequest {
@@ -109,7 +126,7 @@ where
     let executor = Arc::new(ToolExecutor::new(exec_ctx));
     let exec_lock = Arc::new(RwLock::new(()));
     let inflight: Arc<Mutex<InflightMap>> = Arc::new(Mutex::new(HashMap::new()));
-    let stale: Arc<StdMutex<StaleRepeat>> = Arc::new(StdMutex::new(StaleRepeat::default()));
+    let memory: Arc<StdMutex<ResultMemory>> = Arc::new(StdMutex::new(ResultMemory::default()));
     let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<McpResponse>();
 
     let writer_fut = async move {
@@ -202,7 +219,7 @@ where
                 executor.clone(),
                 exec_lock.clone(),
                 inflight.clone(),
-                stale.clone(),
+                memory.clone(),
                 resp_tx.clone(),
             ));
             let _ = queued_rx.await;
@@ -275,9 +292,44 @@ async fn finish_tool_call(
     let _ = resp_tx.send(McpResponse::ok(id, payload));
 }
 
-fn observe_stale(stale: &StdMutex<StaleRepeat>, call_sig: &str, output: &str) -> bool {
-    let mut guard = stale.lock().unwrap_or_else(|e| e.into_inner());
-    guard.observe(call_sig, output)
+#[derive(Debug, Default)]
+struct RepeatGuard {
+    last: Option<(String, String)>,
+}
+
+impl RepeatGuard {
+    fn observe(&mut self, call_sig: &str, eligible: bool, output: &str) -> bool {
+        let same = eligible
+            && matches!(&self.last, Some((sig, out)) if sig == call_sig && out == output);
+        self.last = eligible.then(|| (call_sig.to_string(), output.to_string()));
+        same && output.len() >= REPEAT_COLLAPSE_MIN_BYTES
+    }
+}
+
+#[derive(Debug, Default)]
+struct ResultMemory {
+    stale: StaleRepeat,
+    repeat: RepeatGuard,
+}
+
+fn observe_result(
+    memory: &StdMutex<ResultMemory>,
+    call_sig: &str,
+    collapsible: bool,
+    output: &str,
+) -> (bool, bool) {
+    let mut guard = memory.lock().unwrap_or_else(|e| e.into_inner());
+    let stale = guard.stale.observe(call_sig, output);
+    let repeated = guard.repeat.observe(call_sig, collapsible, output);
+    (stale, repeated)
+}
+
+fn unchanged_notice(output: &str) -> String {
+    format!(
+        "[unchanged: same read-only command, exit=0, output identical to the previous call ({}B) -> full output at {}]",
+        output.len(),
+        compact::output_log_path(output)
+    )
 }
 
 async fn run_tool_call_job(
@@ -285,7 +337,7 @@ async fn run_tool_call_job(
     executor: Arc<ToolExecutor>,
     exec_lock: Arc<RwLock<()>>,
     inflight: Arc<Mutex<InflightMap>>,
-    stale: Arc<StdMutex<StaleRepeat>>,
+    memory: Arc<StdMutex<ResultMemory>>,
     resp_tx: mpsc::UnboundedSender<McpResponse>,
 ) {
     let ToolCallJob {
@@ -316,15 +368,32 @@ async fn run_tool_call_job(
     match held {
         Some(_guard) => {
             let call_sig = call_signature(&call.name, &call.arguments);
+            let shapes_exec = matches!(call.name.as_str(), "exec" | "sh");
+            let cmd = call
+                .arguments
+                .get("cmd")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
             let cancel_probe = cancel_rx.clone();
             let res = executor
                 .execute_one_with_cancel(call, Some(cancel_rx))
                 .await;
             let mut output = res.output;
             let cancelled = *cancel_probe.borrow();
-            if !cancelled && observe_stale(&stale, &call_sig, &output) {
-                output.push('\n');
-                output.push_str(STALE_HINT);
+            if !cancelled {
+                if shapes_exec {
+                    output = compact::diet_tool_output(&cmd, &output);
+                }
+                let collapsible = shapes_exec && !mutating && !res.is_error;
+                let (stale, repeated) = observe_result(&memory, &call_sig, collapsible, &output);
+                if repeated {
+                    output = unchanged_notice(&output);
+                }
+                if stale {
+                    output.push('\n');
+                    output.push_str(STALE_HINT);
+                }
             }
             let payload = json!({
                 "content": [{ "type": "text", "text": output }],
@@ -570,6 +639,129 @@ struct StreamProgress {
     latest_ctx: Option<u64>,
     context_advised: bool,
     final_result: Option<Value>,
+    baton_threshold: Option<u64>,
+    stop_reason: Option<String>,
+    announced_tools: HashSet<String>,
+    at_tool_boundary: bool,
+    notes: BatonNotes,
+}
+
+#[derive(Debug, Default)]
+struct BatonNotes {
+    pending: HashMap<String, String>,
+    commands: VecDeque<String>,
+    edited: Vec<String>,
+    failures: VecDeque<String>,
+    last_text: String,
+}
+
+fn push_bounded(queue: &mut VecDeque<String>, item: String, max: usize) {
+    queue.push_back(item);
+    while queue.len() > max {
+        queue.pop_front();
+    }
+}
+
+fn exit_label(text: &str, is_error: bool) -> String {
+    let code = text
+        .strip_prefix("[exit=")
+        .and_then(|rest| rest.split([',', ']']).next())
+        .filter(|code| !code.is_empty());
+    match code {
+        Some(code) => format!("exit={code}"),
+        None if is_error => "error".to_string(),
+        None => "exit=0".to_string(),
+    }
+}
+
+fn capsule_command(raw: &str) -> String {
+    truncate_chars(&collapse_whitespace(&redact_secrets(raw)), CAPSULE_CMD_MAX)
+}
+
+fn edited_paths(cmd: &str) -> Vec<String> {
+    cmd.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            PATCH_PATH_PREFIXES
+                .iter()
+                .find_map(|prefix| line.strip_prefix(prefix))
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+fn is_shaping_header(line: &str) -> bool {
+    line.starts_with("[exit=")
+        || line.starts_with("[unchanged: ")
+        || compact::overflow_path_in_header(line).is_some()
+}
+
+fn failure_lines(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !is_shaping_header(l))
+        .collect();
+    let mut picked: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| compact::is_diagnostic_anchor(l))
+        .collect();
+    if picked.is_empty() {
+        picked = lines[lines.len().saturating_sub(3)..].to_vec();
+    }
+    if picked.len() > CAPSULE_ERROR_LINES_MAX {
+        let last = picked[picked.len() - 1];
+        picked.truncate(CAPSULE_ERROR_LINES_MAX - 1);
+        picked.push(last);
+    }
+    picked
+        .into_iter()
+        .map(|l| truncate_chars(&redact_secrets(l.trim_end()), CAPSULE_LINE_MAX))
+        .collect()
+}
+
+impl BatonNotes {
+    fn note_tool_use(&mut self, id: &str, raw_cmd: &str) {
+        for path in edited_paths(raw_cmd) {
+            if !self.edited.contains(&path) && self.edited.len() < CAPSULE_FILES_MAX {
+                self.edited.push(path);
+            }
+        }
+        self.pending
+            .entry(id.to_string())
+            .or_insert_with(|| raw_cmd.to_string());
+    }
+
+    fn note_result(&mut self, id: Option<&str>, text: &str, is_error: bool) {
+        let Some(raw) = id.and_then(|id| self.pending.remove(id)) else {
+            return;
+        };
+        let label = exit_label(text, is_error);
+        let shown = capsule_command(&raw);
+        push_bounded(
+            &mut self.commands,
+            format!("[{label}] {shown}"),
+            CAPSULE_COMMANDS_MAX,
+        );
+        if label == "exit=0" {
+            return;
+        }
+        let mut block = format!("$ {shown}  [{label}]");
+        for line in failure_lines(text) {
+            block.push('\n');
+            block.push_str(&line);
+        }
+        push_bounded(&mut self.failures, block, CAPSULE_FAILURES_MAX);
+    }
+
+    fn note_text(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            self.last_text = trimmed.to_string();
+        }
+    }
 }
 
 fn is_top_level(event: &Value) -> bool {
@@ -690,6 +882,9 @@ impl StreamProgress {
             return Vec::new();
         }
         self.latest_ctx = Some(ctx);
+        if self.baton_threshold.is_some() {
+            return Vec::new();
+        }
         if ctx < CONTEXT_ADVISORY_TOKENS {
             self.context_advised = false;
             return Vec::new();
@@ -707,6 +902,7 @@ impl StreamProgress {
     }
 
     fn observe(&mut self, line: &str, wall_s: f64) -> Result<Vec<String>, String> {
+        self.at_tool_boundary = false;
         let Ok(event) = serde_json::from_str::<Value>(line) else {
             return Ok(Vec::new());
         };
@@ -739,6 +935,7 @@ impl StreamProgress {
         };
         match inner.get("type").and_then(|v| v.as_str()) {
             Some("message_start") => {
+                self.stop_reason = None;
                 let message = inner.get("message");
                 let tally = message
                     .and_then(|m| m.get("usage"))
@@ -755,6 +952,13 @@ impl StreamProgress {
                 self.note_context(&merged)
             }
             Some("message_delta") => {
+                if let Some(reason) = inner
+                    .get("delta")
+                    .and_then(|d| d.get("stop_reason"))
+                    .and_then(|v| v.as_str())
+                {
+                    self.stop_reason = Some(reason.to_string());
+                }
                 let Some(id) = self.active_message.clone() else {
                     return Vec::new();
                 };
@@ -775,6 +979,15 @@ impl StreamProgress {
                 lines.extend(advisory);
                 lines
             }
+            Some("content_block_start") => {
+                let block = inner.get("content_block");
+                if block.and_then(|b| b.get("type")).and_then(|v| v.as_str()) == Some("tool_use") {
+                    if let Some(id) = block.and_then(|b| b.get("id")).and_then(|v| v.as_str()) {
+                        self.announced_tools.insert(id.to_string());
+                    }
+                }
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
@@ -791,6 +1004,11 @@ impl StreamProgress {
         let message_id = message.and_then(|m| m.get("id")).and_then(|v| v.as_str());
         for block in content_blocks(event) {
             self.track_tool_use(block);
+            if block.get("type").and_then(|v| v.as_str()) == Some("text") {
+                if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                    self.notes.note_text(text);
+                }
+            }
         }
         let is_new_message = match message_id {
             Some(mid) => self.merge_message(mid, tally),
@@ -827,6 +1045,9 @@ impl StreamProgress {
             .and_then(|i| i.get("cmd"))
             .and_then(|c| c.as_str())
         {
+            if !self.running.contains_key(id) {
+                self.notes.note_tool_use(id, raw);
+            }
             self.running_keys
                 .entry(id.to_string())
                 .or_insert_with(|| exec_cmd_key(raw));
@@ -848,22 +1069,44 @@ impl StreamProgress {
         }
         self.user_events += 1;
         let mut warnings = Vec::new();
+        let mut saw_result = false;
         for block in content_blocks(event) {
             if block.get("type").and_then(|v| v.as_str()) != Some("tool_result") {
                 continue;
             }
+            saw_result = true;
             let tool_use_id = block.get("tool_use_id").and_then(|v| v.as_str());
             if let Some(id) = tool_use_id {
                 self.running_keys.remove(id);
+                self.announced_tools.remove(id);
             }
             let cmd = tool_use_id
                 .and_then(|id| self.running.remove(id))
                 .map(|(cmd, _)| cmd);
-            if tool_result_text(block).trim_end().ends_with(STALE_HINT) {
+            let text = tool_result_text(block);
+            let is_error = block
+                .get("is_error")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            self.notes.note_result(tool_use_id, &text, is_error);
+            if text.trim_end().ends_with(STALE_HINT) {
                 warnings.push(stale_warning_line(cmd.as_deref()));
             }
         }
+        self.at_tool_boundary = saw_result
+            && self.running.is_empty()
+            && self.announced_tools.is_empty()
+            && self.saw_stream_event
+            && self.stop_reason.as_deref() == Some("tool_use");
         warnings
+    }
+
+    fn baton_due(&self) -> Option<u64> {
+        let threshold = self.baton_threshold?;
+        if !self.at_tool_boundary || self.final_result.is_some() {
+            return None;
+        }
+        self.latest_ctx.filter(|&ctx| ctx >= threshold)
     }
 
     fn drift_warning(&self, result: &Value) -> Vec<String> {
@@ -1014,6 +1257,7 @@ struct ClaudeRun {
     status: ExitStatus,
     stderr: String,
     wall_s: f64,
+    baton_ctx: Option<u64>,
 }
 
 async fn open_events_file(path: &Path) -> Result<tokio::fs::File, String> {
@@ -1082,6 +1326,7 @@ struct ClaudeCall<'a> {
     events_path: Option<&'a Path>,
     heartbeat: Duration,
     status_dir: Option<&'a Path>,
+    baton_threshold: Option<u64>,
 }
 
 const WINDOWS_CMDLINE_LIMIT: usize = 32_767;
@@ -1139,6 +1384,7 @@ async fn stream_claude(
         events_path,
         heartbeat,
         status_dir,
+        baton_threshold,
     } = call;
     let mut events = match events_path {
         Some(path) => Some(open_events_file(path).await?),
@@ -1211,7 +1457,11 @@ async fn stream_claude(
         }
     });
 
-    let mut progress = StreamProgress::default();
+    let mut progress = StreamProgress {
+        baton_threshold,
+        ..StreamProgress::default()
+    };
+    let mut baton_ctx = None;
     let period = heartbeat.max(Duration::from_millis(1));
     let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1231,6 +1481,12 @@ async fn stream_claude(
                     Ok(messages) => {
                         for message in messages {
                             emit(&message);
+                        }
+                        if let Some(ctx) = progress.baton_due() {
+                            let _ = child.kill().await;
+                            reader_task.abort();
+                            baton_ctx = Some(ctx);
+                            break;
                         }
                     }
                     Err(e) => {
@@ -1275,6 +1531,7 @@ async fn stream_claude(
         status,
         stderr: stderr_text,
         wall_s: t0.elapsed().as_secs_f64(),
+        baton_ctx,
     })
 }
 
@@ -1704,6 +1961,151 @@ pub struct WrapClaudeOptions<'a> {
     pub claude_args: &'a [String],
     pub capability: &'a str,
     pub operator_args: &'a [String],
+    pub baton_threshold: u64,
+    pub baton_max: u32,
+}
+
+fn baton_armed(threshold: u64, max: u32, used: u32) -> Option<u64> {
+    (threshold > 0 && used < max).then_some(threshold)
+}
+
+fn baton_trigger(run: &ClaudeRun, threshold: Option<u64>) -> Option<u64> {
+    if run.baton_ctx.is_some() {
+        return run.baton_ctx;
+    }
+    let threshold = threshold?;
+    let result = run.progress.final_result.as_ref()?;
+    if result.get("subtype").and_then(|v| v.as_str()) != Some("error_max_turns") {
+        return None;
+    }
+    run.progress.latest_ctx.filter(|&ctx| ctx >= threshold)
+}
+
+fn baton_line(ordinal: u32, max: u32, ctx: u64) -> String {
+    format!(
+        "[aether wrap-claude] baton {ordinal}/{max} ctx={}k -> fresh session",
+        ctx / 1000
+    )
+}
+
+fn session_usage(run: &ClaudeRun) -> UsageTally {
+    run.progress
+        .final_result
+        .as_ref()
+        .and_then(|r| r.get("usage"))
+        .map(UsageTally::from_usage)
+        .unwrap_or_else(|| run.progress.totals())
+}
+
+fn bounded_lines(text: &str, max: usize) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return "(none)".to_string();
+    }
+    let mut out = lines[..lines.len().min(max)].join("\n");
+    if lines.len() > max {
+        out.push_str(&format!("\n[... {} more lines]", lines.len() - max));
+    }
+    out
+}
+
+fn tail_chars(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    let kept: String = text.chars().skip(count - max).collect();
+    format!("...{kept}")
+}
+
+async fn git_output(workspace: &Path, args: &[&str]) -> Option<String> {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(workspace)
+        .arg("--no-optional-locks")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(BATON_GIT_TIMEOUT, command.output())
+        .await
+        .ok()?
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+async fn git_snapshot(workspace: &Path) -> Option<String> {
+    let status = git_output(workspace, &["status", "--short"]).await?;
+    let stat = git_output(workspace, &["diff", "--stat"]).await.unwrap_or_default();
+    let log = git_output(workspace, &["log", "-n", "3", "--oneline"])
+        .await
+        .unwrap_or_default();
+    let mut out = String::new();
+    for (label, body) in [
+        ("git status --short", status),
+        ("git diff --stat", stat),
+        ("git log -n 3 --oneline", log),
+    ] {
+        out.push_str(&format!("$ {label}\n{}\n", bounded_lines(&body, CAPSULE_GIT_LINES_MAX)));
+    }
+    Some(out)
+}
+
+struct BatonCapsule<'a> {
+    original: &'a str,
+    ordinal: u32,
+    max: u32,
+    ctx: u64,
+    git: Option<String>,
+    notes: &'a BatonNotes,
+}
+
+fn render_baton_capsule(capsule: &BatonCapsule<'_>) -> String {
+    let BatonCapsule {
+        original,
+        ordinal,
+        max,
+        ctx,
+        git,
+        notes,
+    } = capsule;
+    let mut out = format!(
+        "[aether wrap-claude baton {ordinal}/{max}] The previous Claude session reached ctx={ctx} tokens and was handed off at a clean tool boundary with no command running. This is a fresh session: continue the ORIGINAL TASK from the current workspace state, do not redo finished work, and verify before finishing.\n\n## ORIGINAL TASK\n{}\n",
+        original.trim_end()
+    );
+    if let Some(git) = git {
+        out.push_str(&format!("\n## WORKSPACE (git)\n{git}"));
+    }
+    if !notes.edited.is_empty() {
+        out.push_str("\n## FILES EDITED VIA EXEC PATCHES\n");
+        for path in &notes.edited {
+            out.push_str(&format!("- {path}\n"));
+        }
+    }
+    if !notes.commands.is_empty() {
+        out.push_str("\n## RECENT EXEC COMMANDS (oldest first)\n");
+        for cmd in &notes.commands {
+            out.push_str(&format!("- {cmd}\n"));
+        }
+    }
+    if !notes.failures.is_empty() {
+        out.push_str("\n## LAST FAILURES (error lines)\n");
+        for failure in &notes.failures {
+            out.push_str(&format!("{failure}\n"));
+        }
+    }
+    if !notes.last_text.is_empty() {
+        out.push_str(&format!(
+            "\n## LAST ASSISTANT NOTE\n{}\n",
+            tail_chars(&notes.last_text, CAPSULE_NOTE_MAX)
+        ));
+    }
+    out
 }
 
 pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> {
@@ -1746,20 +2148,53 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
 
     let claude_bin = resolve_claude_bin();
     let mut emit = |message: &str| eprintln!("{message}");
-    let run = stream_claude(
-        ClaudeCall {
-            bin: &claude_bin,
-            args: &args,
-            prompt: opts.prompt,
-            cwd: &ws_abs,
-            events_path: opts.events_path,
-            heartbeat: EXEC_HEARTBEAT,
-            status_dir: status_dir.as_ref().map(|d| d.path()),
-        },
-        &mut emit,
-    )
-    .await?;
-    report_wrap_result(&run, opts.model, opts.json_output)
+    let mut prompt = opts.prompt.to_string();
+    let mut args = args;
+    let mut batons = 0u32;
+    let mut spent = UsageTally::default();
+    loop {
+        let threshold = baton_armed(opts.baton_threshold, opts.baton_max, batons);
+        let run = stream_claude(
+            ClaudeCall {
+                bin: &claude_bin,
+                args: &args,
+                prompt: &prompt,
+                cwd: &ws_abs,
+                events_path: opts.events_path,
+                heartbeat: EXEC_HEARTBEAT,
+                status_dir: status_dir.as_ref().map(|d| d.path()),
+                baton_threshold: threshold,
+            },
+            &mut emit,
+        )
+        .await?;
+        spent.add(&session_usage(&run));
+        let Some(ctx) = baton_trigger(&run, threshold) else {
+            let outcome = report_wrap_result(&run, opts.model, opts.json_output);
+            if batons > 0 {
+                eprintln!(
+                    "[aether wrap-claude] batons={batons} sessions={} total in={} (cache_read={}) out={}",
+                    batons + 1,
+                    spent.total_in(),
+                    spent.cache_read,
+                    spent.output
+                );
+            }
+            return outcome;
+        };
+        batons += 1;
+        eprintln!("{}", baton_line(batons, opts.baton_max, ctx));
+        let git = git_snapshot(&ws_abs).await;
+        prompt = render_baton_capsule(&BatonCapsule {
+            original: opts.prompt,
+            ordinal: batons,
+            max: opts.baton_max,
+            ctx,
+            git,
+            notes: &run.progress.notes,
+        });
+        args = build_wrap_claude_args(opts.model, opts.effort, &mcp_cfg_str, None, &passthrough);
+    }
 }
 
 #[cfg(test)]
@@ -2766,6 +3201,7 @@ mod tests {
                     events_path: events,
                     heartbeat,
                     status_dir,
+                    baton_threshold: None,
                 },
                 &mut emit,
             ),
@@ -2969,6 +3405,7 @@ exit 3
                 events_path: None,
                 heartbeat: QUIET,
                 status_dir: None,
+                baton_threshold: None,
             },
             &mut emit,
         )
@@ -3361,5 +3798,408 @@ exit 3
         for line in &lines {
             assert!(!output_text(line).contains("identical command and output"));
         }
+    }
+
+    #[test]
+    fn wrap_claude_starts_mcp_tools_with_the_lean_diet_budget() {
+        assert_eq!(FOLD_MAX_LINES_DEFAULT, "240");
+        assert_eq!(FOLD_MAX_CHARS_DEFAULT, "16384");
+        assert_eq!(resolve_fold_env(None, FOLD_MAX_CHARS_DEFAULT), "16384");
+        assert_eq!(resolve_fold_env(Some("49152".to_string()), FOLD_MAX_CHARS_DEFAULT), "49152");
+    }
+
+    #[test]
+    fn repeat_guard_collapses_only_consecutive_identical_successful_reads() {
+        let big = "x".repeat(2048);
+        let mut guard = RepeatGuard::default();
+        assert!(!guard.observe("exec:a", true, &big));
+        assert!(guard.observe("exec:a", true, &big));
+        assert!(guard.observe("exec:a", true, &big));
+        assert!(!guard.observe("exec:b", true, &big));
+        assert!(!guard.observe("exec:a", true, &big));
+        assert!(guard.observe("exec:a", true, &big));
+        assert!(!guard.observe("exec:a", false, &big));
+        assert!(!guard.observe("exec:a", false, &big));
+        assert!(!guard.observe("exec:a", true, &big));
+        let changed = format!("{big}y");
+        assert!(!guard.observe("exec:a", true, &changed));
+        assert!(!guard.observe("exec:small", true, "tiny"));
+        assert!(!guard.observe("exec:small", true, "tiny"));
+    }
+
+    #[test]
+    fn unchanged_notice_is_one_line_and_points_at_a_real_overflow_log() {
+        let folded = "[folded: raw 9B/2 lines -> full output at /tmp/aether-out/feedc0ffee12.log]\na\nb";
+        let notice = unchanged_notice(folded);
+        assert!(!notice.contains('\n'));
+        assert!(notice.starts_with("[unchanged: same read-only command, exit=0"));
+        assert!(notice.ends_with("-> full output at /tmp/aether-out/feedc0ffee12.log]"), "{notice}");
+        let plain = format!("plain output {}\n{}", uuid::Uuid::new_v4(), "row\n".repeat(200));
+        let notice = unchanged_notice(&plain);
+        let path = notice.rsplit_once("full output at ").unwrap().1.trim_end_matches(']');
+        assert_eq!(std::fs::read_to_string(path).unwrap(), plain);
+    }
+
+    fn noisy_build_script() -> (String, Vec<&'static str>) {
+        let errors = vec![
+            "error[E0599]: no method named `frobnicate` found for struct `Parser`",
+            "test parser::rejects_bad_input ... FAILED",
+            "thread 'parser::rejects_bad_input' panicked at src/parser.rs:40:9:",
+            "assertion `left == right` failed",
+            "error: test failed, to rerun pass `--lib`",
+        ];
+        let mut script = String::from("i=0\nwhile [ $i -lt 150 ]; do echo \"   Compiling dep_$i v0.1.$i\"; i=$((i+1)); done\n");
+        script.push_str(&format!("echo '{}'\necho ' --> src/parser.rs:12:5'\n", errors[0]));
+        script.push_str("echo '     Running unittests src/lib.rs (target/debug/deps/demo-01)'\necho 'running 160 tests'\n");
+        script.push_str("i=0\nwhile [ $i -lt 160 ]; do echo \"test parser::case_${i}_error_path ... ok\"; i=$((i+1)); done\n");
+        for line in &errors[1..] {
+            script.push_str(&format!("echo \"{}\"\n", line.replace('`', "\\`")));
+        }
+        script.push_str("exit 101\n");
+        (script, errors)
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_diet_folds_progress_keeps_errors_and_never_collapses_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, ws) = build_ctx(dir.path(), SandboxPolicy::WorkspaceWrite);
+        let (script, errors) = noisy_build_script();
+        std::fs::write(ws.join("build.sh"), script).unwrap();
+        let mut reqs = String::new();
+        reqs.push_str(&call_line(1, "exec", "sh build.sh"));
+        reqs.push_str(&call_line(2, "exec", "sh build.sh"));
+        let lines = serve_input(ctx, reqs).await;
+        assert_eq!(lines.len(), 2);
+        for line in &lines {
+            assert_eq!(line["result"]["isError"], true);
+            let text = output_text(line);
+            assert!(text.starts_with("[exit=101, "), "{text}");
+            assert!(!text.starts_with("[unchanged"));
+            for error in &errors {
+                assert!(text.lines().any(|l| l == *error), "missing {error:?} in\n{text}");
+            }
+            assert!(text.contains("progress lines folded"), "{text}");
+            assert!(!text.contains("case_42_error_path"), "{text}");
+            assert!(text.lines().count() < 60, "{text}");
+            let log = compact::overflow_path_in_header(text.split_once('\n').unwrap().1).unwrap();
+            let full = std::fs::read_to_string(log).unwrap();
+            assert!(full.contains("test parser::case_42_error_path ... ok"));
+            assert!(full.contains("   Compiling dep_149 v0.1.149"));
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_collapses_one_of_two_identical_successful_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, ws) = build_ctx(dir.path(), SandboxPolicy::WorkspaceWrite);
+        let raw: String = (0..400)
+            .map(|i| format!("row_{}{}_payload {}\n", (b'a' + (i / 26) as u8) as char, (b'a' + (i % 26) as u8) as char, "z".repeat(i % 7)))
+            .collect();
+        std::fs::write(ws.join("big.txt"), &raw).unwrap();
+        let mut reqs = String::new();
+        reqs.push_str(&call_line(1, "exec", "cat big.txt"));
+        reqs.push_str(&call_line(2, "exec", "cat big.txt"));
+        let lines = serve_input(ctx, reqs).await;
+        let texts: Vec<String> = lines.iter().map(output_text).collect();
+        let notices: Vec<&String> = texts.iter().filter(|t| t.starts_with("[unchanged: ")).collect();
+        assert_eq!(notices.len(), 1, "{texts:?}");
+        let full = texts.iter().find(|t| !t.starts_with("[unchanged: ")).unwrap();
+        let path = compact::overflow_path_in_header(full).unwrap();
+        assert!(notices[0].ends_with(&format!("full output at {path}]")), "{}", notices[0]);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), raw);
+        for line in &lines {
+            assert_eq!(line["result"]["isError"], false);
+        }
+    }
+
+    fn ev_stop(reason: &str, output: u64) -> String {
+        json!({
+            "type": "stream_event",
+            "event": {
+                "type": "message_delta",
+                "delta": { "stop_reason": reason },
+                "usage": { "output_tokens": output }
+            },
+            "parent_tool_use_id": null
+        })
+        .to_string()
+    }
+
+    fn ev_tool_result(id: &str, text: &str, is_error: bool) -> String {
+        json!({
+            "type": "user",
+            "message": { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": id, "content": text, "is_error": is_error }
+            ]},
+            "parent_tool_use_id": null
+        })
+        .to_string()
+    }
+
+    const PATCH_CMD: &str = "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: src/parser.rs\n@@\n-old\n+new\n*** End Patch\nEOF";
+    const FAIL_TEXT: &str = "[exit=101, 900ms]\n   Compiling demo v0.1.0\nerror[E0425]: cannot find value `x` in this scope\n --> src/parser.rs:3:5\nerror: could not compile `demo` (lib) due to 1 previous error";
+
+    fn boundary_events() -> Vec<String> {
+        vec![
+            ev_init(),
+            ev_message_start("m1", usage_json(5, 1_000, 184_000, 1)),
+            ev_assistant(
+                "m1",
+                json!([
+                    { "type": "text", "text": "Patching the parser, then re-running tests." },
+                    tool_use("t1", PATCH_CMD),
+                    tool_use("t2", "cargo test -p demo")
+                ]),
+                usage_json(5, 1_000, 184_000, 30),
+            ),
+            ev_stop("tool_use", 40),
+            ev_tool_result("t1", "Success. Updated the following files:\nM src/parser.rs", false),
+            ev_tool_result("t2", FAIL_TEXT, true),
+        ]
+    }
+
+    fn armed(threshold: u64) -> StreamProgress {
+        StreamProgress {
+            baton_threshold: Some(threshold),
+            ..StreamProgress::default()
+        }
+    }
+
+    #[test]
+    fn baton_is_due_only_after_message_stop_and_every_tool_result() {
+        let mut progress = armed(180_000);
+        let events = boundary_events();
+        let last = events.len() - 1;
+        for (i, line) in events.iter().enumerate() {
+            let printed = progress.observe(line, i as f64).unwrap();
+            assert!(printed.iter().all(|l| !l.contains("advisory:")), "{printed:?}");
+            let due = progress.baton_due();
+            if i == last {
+                assert_eq!(due, Some(185_005));
+            } else {
+                assert_eq!(due, None, "event {i} must not be a baton boundary");
+            }
+        }
+        progress
+            .observe(&ev_message_start("m2", usage_json(1, 0, 186_000, 1)), 9.0)
+            .unwrap();
+        assert_eq!(progress.baton_due(), None);
+        let notes = &progress.notes;
+        assert_eq!(notes.edited, vec!["src/parser.rs".to_string()]);
+        assert_eq!(notes.commands.len(), 2);
+        assert!(notes.commands[0].starts_with("[exit=0] apply_patch <<'EOF' *** Begin Patch"), "{:?}", notes.commands);
+        assert_eq!(notes.commands[1], "[exit=101] cargo test -p demo");
+        assert_eq!(notes.failures.len(), 1);
+        assert_eq!(
+            notes.failures[0],
+            "$ cargo test -p demo  [exit=101]\nerror[E0425]: cannot find value `x` in this scope\nerror: could not compile `demo` (lib) due to 1 previous error"
+        );
+        assert_eq!(notes.last_text, "Patching the parser, then re-running tests.");
+        assert!(notes.pending.is_empty());
+    }
+
+    #[test]
+    fn baton_never_fires_unarmed_below_threshold_on_end_turn_or_without_stream_events() {
+        let mut unarmed = StreamProgress::default();
+        let printed = feed(&mut unarmed, &boundary_events());
+        assert_eq!(unarmed.baton_due(), None);
+        assert_eq!(printed.iter().filter(|l| l.contains("advisory:")).count(), 1);
+
+        let mut high_bar = armed(200_000);
+        feed(&mut high_bar, &boundary_events());
+        assert!(high_bar.at_tool_boundary);
+        assert_eq!(high_bar.baton_due(), None);
+
+        let mut end_turn = armed(180_000);
+        let mut events = boundary_events();
+        events[3] = ev_stop("end_turn", 40);
+        feed(&mut end_turn, &events);
+        assert_eq!(end_turn.baton_due(), None);
+
+        let mut fallback = armed(180_000);
+        let events: Vec<String> = boundary_events()
+            .into_iter()
+            .filter(|l| !l.contains("stream_event"))
+            .collect();
+        feed(&mut fallback, &events);
+        assert_eq!(fallback.baton_due(), None);
+
+        let mut finished = armed(180_000);
+        feed(&mut finished, &boundary_events()[..5]);
+        finished.final_result = Some(json!({ "type": "result" }));
+        finished
+            .observe(&boundary_events()[5], 6.0)
+            .unwrap();
+        assert_eq!(finished.baton_due(), None);
+    }
+
+    fn ev_block_start_tool(id: &str) -> String {
+        json!({
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": { "type": "tool_use", "id": id, "name": "mcp__aether__exec", "input": {} }
+            },
+            "parent_tool_use_id": null
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn baton_waits_for_tool_calls_announced_by_stream_blocks_even_before_their_assistant_event() {
+        let mut progress = armed(180_000);
+        let events = vec![
+            ev_init(),
+            ev_message_start("m1", usage_json(5, 1_000, 184_000, 1)),
+            ev_block_start_tool("t1"),
+            ev_assistant("m1", json!([tool_use("t1", "ls")]), usage_json(5, 1_000, 184_000, 2)),
+            ev_block_start_tool("t2"),
+            ev_stop("tool_use", 9),
+            ev_tool_result("t1", "a.txt", false),
+        ];
+        for line in &events {
+            progress.observe(line, 1.0).unwrap();
+            assert_eq!(progress.baton_due(), None);
+        }
+        assert!(progress.announced_tools.contains("t2"));
+        progress
+            .observe(&ev_assistant("m1", json!([tool_use("t2", "make all")]), usage_json(5, 1_000, 184_000, 9)), 2.0)
+            .unwrap();
+        assert_eq!(progress.baton_due(), None);
+        progress
+            .observe(&ev_tool_result("t2", "built", false), 3.0)
+            .unwrap();
+        assert_eq!(progress.baton_due(), Some(185_005));
+        assert!(progress.announced_tools.is_empty());
+    }
+
+    #[test]
+    fn baton_switches_and_lines_are_bounded_and_exact() {
+        assert_eq!(baton_armed(180_000, 2, 0), Some(180_000));
+        assert_eq!(baton_armed(180_000, 2, 1), Some(180_000));
+        assert_eq!(baton_armed(180_000, 2, 2), None);
+        assert_eq!(baton_armed(0, 2, 0), None);
+        assert_eq!(baton_armed(180_000, 0, 0), None);
+        assert_eq!(
+            baton_line(1, 2, 185_005),
+            "[aether wrap-claude] baton 1/2 ctx=185k -> fresh session"
+        );
+        assert_eq!(exit_label("[exit=7, 3ms]\nx", true), "exit=7");
+        assert_eq!(exit_label("[unchanged: same]", false), "exit=0");
+        assert_eq!(exit_label("tool execution cancelled", true), "error");
+        assert_eq!(bounded_lines("", 3), "(none)");
+        assert_eq!(bounded_lines("a\nb\n\nc\nd\n", 3), "a\nb\nc\n[... 1 more lines]");
+        assert_eq!(tail_chars("abcdef", 3), "...def");
+        assert_eq!(
+            edited_paths("*** Add File: a.rs\n*** Move to: b.rs\n+++ b/c.rs\n+++ /dev/null\n+ plain"),
+            vec!["a.rs", "b.rs", "c.rs"]
+        );
+    }
+
+    #[test]
+    fn baton_capsule_is_deterministic_bounded_and_carries_continuity() {
+        let mut progress = armed(180_000);
+        feed(&mut progress, &boundary_events());
+        for i in 0..30 {
+            progress.notes.note_tool_use(&format!("x{i}"), &format!("ls dir_{i}"));
+            progress.notes.note_result(Some(&format!("x{i}")), "ok", false);
+        }
+        progress.notes.note_text(&"long note ".repeat(400));
+        let capsule = BatonCapsule {
+            original: "ORIGINAL_TASK_SENTINEL: fix the parser and pass tests\n",
+            ordinal: 1,
+            max: 2,
+            ctx: 185_005,
+            git: Some("$ git status --short\n M src/parser.rs\n".to_string()),
+            notes: &progress.notes,
+        };
+        let text = render_baton_capsule(&capsule);
+        assert_eq!(text, render_baton_capsule(&capsule));
+        assert!(text.starts_with("[aether wrap-claude baton 1/2] The previous Claude session reached ctx=185005 tokens"));
+        assert!(text.contains("## ORIGINAL TASK\nORIGINAL_TASK_SENTINEL: fix the parser and pass tests\n"));
+        assert!(text.contains("## WORKSPACE (git)\n$ git status --short\n M src/parser.rs\n"));
+        assert!(text.contains("## FILES EDITED VIA EXEC PATCHES\n- src/parser.rs\n"));
+        assert!(text.contains("## LAST FAILURES (error lines)\n$ cargo test -p demo  [exit=101]\nerror[E0425]"));
+        assert!(text.contains("- [exit=0] ls dir_29\n"));
+        assert!(!text.contains("dir_17\n"));
+        assert!(text.contains("## LAST ASSISTANT NOTE\n..."));
+        assert!(text.len() < 6_000, "{}", text.len());
+        assert!(!CLAUDE_WRAP_SYSTEM_PROMPT.contains("baton"));
+    }
+
+    fn baton_script(tail: &str) -> String {
+        printf_script("cat > /dev/null\n", &boundary_events(), tail)
+    }
+
+    async fn run_fake_baton(script: &str, threshold: Option<u64>) -> (ClaudeRun, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let args = sh_args(script);
+        let mut emitted: Vec<String> = Vec::new();
+        let mut emit = |message: &str| emitted.push(message.to_string());
+        let run = tokio::time::timeout(
+            Duration::from_secs(20),
+            stream_claude(
+                ClaudeCall {
+                    bin: "sh",
+                    args: &args,
+                    prompt: "go",
+                    cwd: dir.path(),
+                    events_path: None,
+                    heartbeat: QUIET,
+                    status_dir: None,
+                    baton_threshold: threshold,
+                },
+                &mut emit,
+            ),
+        )
+        .await
+        .expect("baton boundary must stop the session promptly")
+        .unwrap();
+        (run, emitted)
+    }
+
+    #[tokio::test]
+    async fn stream_claude_stops_the_session_at_an_armed_baton_boundary() {
+        let started = Instant::now();
+        let (run, emitted) = run_fake_baton(&baton_script("exec sleep 60\n"), Some(180_000)).await;
+        assert!(started.elapsed() < Duration::from_secs(15));
+        assert_eq!(run.baton_ctx, Some(185_005));
+        assert!(run.progress.final_result.is_none());
+        assert_eq!(baton_trigger(&run, Some(180_000)), Some(185_005));
+        assert!(emitted.iter().all(|l| !l.contains("advisory:")));
+    }
+
+    #[tokio::test]
+    async fn stream_claude_finishing_cleanly_never_triggers_a_baton() {
+        let finish = printf_script(
+            "",
+            &[
+                ev_message_start("m2", usage_json(5, 0, 190_000, 1)),
+                ev_stop("end_turn", 3),
+                ev_result(2, usage_json(10, 1_000, 374_000, 43)),
+            ],
+            "",
+        );
+        let (run, _) = run_fake_baton(&baton_script(&finish), None).await;
+        assert_eq!(run.baton_ctx, None);
+        assert!(run.progress.final_result.is_some());
+        assert_eq!(baton_trigger(&run, Some(180_000)), None);
+        assert!(run.status.success());
+
+        let max_turns = json!({
+            "type": "result",
+            "subtype": "error_max_turns",
+            "is_error": true,
+            "num_turns": 2,
+            "usage": usage_json(10, 1_000, 374_000, 43)
+        })
+        .to_string();
+        let script = printf_script("cat > /dev/null\n", &[ev_init(), ev_message_start("m1", usage_json(5, 1_000, 184_000, 1)), max_turns], "exit 1\n");
+        let (run, _) = run_fake_baton(&script, Some(180_000)).await;
+        assert_eq!(run.baton_ctx, None);
+        assert_eq!(baton_trigger(&run, Some(180_000)), Some(185_005));
+        assert_eq!(baton_trigger(&run, Some(190_000)), None);
+        assert_eq!(baton_trigger(&run, None), None);
     }
 }

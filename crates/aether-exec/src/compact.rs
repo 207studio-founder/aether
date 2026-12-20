@@ -1,5 +1,5 @@
 use aether_core::{BlobStore, DEFAULT_SPILL_THRESHOLD};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,6 +12,15 @@ const FOLD_CHAR_LIMIT_ENV: &str = "AETHER_FOLD_MAX_CHARS";
 const FOLD_LINE_LIMIT_ENV: &str = "AETHER_FOLD_MAX_LINES";
 const HEAD_KEEP_DIVISOR: usize = 3;
 const TAIL_KEEP_DIVISOR: usize = 4;
+const LINE_CAP_DIVISOR: usize = 4;
+const CARGO_BLOCK_MAX: usize = 40;
+const DIET_RUN_MIN: usize = 3;
+const OVERFLOW_HEADER_PREFIXES: [&str; 4] = [
+    "[folded: ",
+    "[cargo compacted: ",
+    "[git diff compacted: ",
+    "[rg compacted: ",
+];
 
 fn parse_positive_limit(raw: Option<&str>, default: usize) -> usize {
     raw.and_then(|v| v.trim().parse::<usize>().ok())
@@ -131,6 +140,15 @@ pub fn fold_output_lossless(raw: &[u8], _blobs: &BlobStore) -> String {
 }
 
 fn fold_output_with_mode(raw: &[u8], preserve_similar_lines: bool) -> String {
+    fold_output_with_limits(raw, preserve_similar_lines, fold_char_limit(), fold_line_limit())
+}
+
+fn fold_output_with_limits(
+    raw: &[u8],
+    preserve_similar_lines: bool,
+    char_limit: usize,
+    line_limit: usize,
+) -> String {
     let raw_text = String::from_utf8_lossy(raw);
     let cleaned = normalize_terminal_frames(&raw_text);
     let lines: Vec<&str> = cleaned.lines().collect();
@@ -146,8 +164,6 @@ fn fold_output_with_mode(raw: &[u8], preserve_similar_lines: bool) -> String {
     let did_inline_fold = !preserve_similar_lines && folded_lines.len() < lines.len();
     let folded_text = folded_lines.join("\n");
 
-    let char_limit = fold_char_limit();
-    let line_limit = fold_line_limit();
     if folded_text.len() <= char_limit && folded_lines.len() <= line_limit {
         if did_inline_fold {
             let path_note = overflow_handle(raw);
@@ -163,7 +179,6 @@ fn fold_output_with_mode(raw: &[u8], preserve_similar_lines: bool) -> String {
     let overflow_path = write_overflow_log(raw);
     let anchor_indices = collect_anchor_window(&folded_lines);
 
-    let mut out_lines: Vec<String> = Vec::new();
     let total_folded = folded_lines.len();
     let head_keep = (line_limit / HEAD_KEEP_DIVISOR).max(1);
     let tail_keep = (line_limit / TAIL_KEEP_DIVISOR).max(1);
@@ -184,20 +199,9 @@ fn fold_output_with_mode(raw: &[u8], preserve_similar_lines: bool) -> String {
     let mut sorted: Vec<usize> = emitted.into_iter().collect();
     sorted.sort_unstable();
 
-    let mut prev: Option<usize> = None;
-    for idx in sorted {
-        if let Some(p) = prev {
-            if idx > p + 1 {
-                out_lines.push(format!("  [... {} lines omitted ...]", idx - p - 1));
-            }
-        }
-        out_lines.push(folded_lines[idx].clone());
-        prev = Some(idx);
-    }
-
-    let mut preview = out_lines.join("\n");
+    let mut preview = render_selection(&folded_lines, &sorted, usize::MAX);
     if preview.len() > char_limit {
-        preview = truncate_chars_safe(&preview, char_limit);
+        preview = fit_selection_to_budget(&folded_lines, &sorted, head_end, tail_start, char_limit);
     }
     let path_note = overflow_path
         .map(|p| shell_safe_path_text(&p, cfg!(windows)))
@@ -275,7 +279,7 @@ fn strip_ansi(input: &str) -> String {
     out
 }
 
-fn is_diagnostic_anchor(line: &str) -> bool {
+pub fn is_diagnostic_anchor(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     lower.contains("error")
         || lower.contains("failed")
@@ -349,15 +353,131 @@ fn fold_repetitive_runs(lines: &[&str]) -> Vec<String> {
     out
 }
 
-fn truncate_chars_safe(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
+fn omitted_marker(count: usize) -> String {
+    format!("  [... {count} lines omitted ...]")
+}
+
+fn cap_line(line: &str, cap: usize) -> String {
+    if line.len() <= cap {
+        return line.to_string();
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
+    let mut end = cap;
+    while end > 0 && !line.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}\n[... truncated at {}B ...]", &s[..end], end)
+    format!("{} [... +{}B truncated ...]", &line[..end], line.len() - end)
+}
+
+fn render_selection(lines: &[String], kept: &[usize], line_cap: usize) -> String {
+    let mut out: Vec<String> = Vec::with_capacity(kept.len());
+    let mut prev: Option<usize> = None;
+    for &idx in kept {
+        if let Some(p) = prev {
+            if idx > p + 1 {
+                out.push(omitted_marker(idx - p - 1));
+            }
+        }
+        out.push(cap_line(&lines[idx], line_cap));
+        prev = Some(idx);
+    }
+    out.join("\n")
+}
+
+fn gap_cost(left: Option<usize>, right: Option<usize>) -> usize {
+    match (left, right) {
+        (Some(a), Some(b)) if b > a + 1 => omitted_marker(b - a - 1).len() + 1,
+        _ => 0,
+    }
+}
+
+fn try_keep(kept: &mut BTreeSet<usize>, used: &mut usize, idx: usize, cost: usize, limit: usize) -> bool {
+    let prev = kept.range(..idx).next_back().copied();
+    let next = kept.range(idx + 1..).next().copied();
+    let total = (*used + cost + gap_cost(prev, Some(idx)) + gap_cost(Some(idx), next))
+        .saturating_sub(gap_cost(prev, next));
+    if total > limit {
+        return false;
+    }
+    *used = total;
+    kept.insert(idx);
+    true
+}
+
+fn fit_selection_to_budget(
+    lines: &[String],
+    selected: &[usize],
+    head_end: usize,
+    tail_start: usize,
+    char_limit: usize,
+) -> String {
+    let line_cap = (char_limit / LINE_CAP_DIVISOR).max(1);
+    let cost = |idx: usize| cap_line(&lines[idx], line_cap).len() + 1;
+    let (anchors, rest): (Vec<usize>, Vec<usize>) = selected
+        .iter()
+        .partition(|&&idx| is_diagnostic_anchor(&lines[idx]));
+    let mut kept: BTreeSet<usize> = BTreeSet::new();
+    let mut used = 0usize;
+    let mut elided = 0usize;
+    for &idx in &anchors {
+        if !try_keep(&mut kept, &mut used, idx, cost(idx), char_limit) {
+            elided += 1;
+        }
+    }
+    for &idx in rest.iter().rev().filter(|&&idx| idx >= tail_start) {
+        if !try_keep(&mut kept, &mut used, idx, cost(idx), char_limit) {
+            break;
+        }
+    }
+    for &idx in rest.iter().filter(|&&idx| idx < head_end) {
+        if !try_keep(&mut kept, &mut used, idx, cost(idx), char_limit) {
+            break;
+        }
+    }
+    for &idx in rest.iter().filter(|&&idx| idx >= head_end && idx < tail_start) {
+        try_keep(&mut kept, &mut used, idx, cost(idx), char_limit);
+    }
+    let order: Vec<usize> = kept.into_iter().collect();
+    let mut out = render_selection(lines, &order, line_cap);
+    if elided > 0 {
+        out.push_str(&format!(
+            "\n  [... {elided} more diagnostic lines exceed the {char_limit}-char budget; read them in the full output ...]"
+        ));
+    }
+    out
+}
+
+fn is_cargo_item_start(trimmed: &str) -> bool {
+    trimmed.starts_with("error")
+        || trimmed.starts_with("warning")
+        || trimmed.starts_with("test ")
+        || trimmed.starts_with("---- ")
+        || trimmed.starts_with("failures:")
+        || trimmed.starts_with("For more information")
+        || progress_kind(trimmed).is_some()
+}
+
+fn budget_cargo_keep(keep: Vec<String>, budget: usize) -> (Vec<String>, usize) {
+    let mut chosen = vec![false; keep.len()];
+    let mut used = 0usize;
+    let mut dropped = 0usize;
+    let diagnostics_first = (0..keep.len())
+        .filter(|&i| is_diagnostic_anchor(&keep[i]))
+        .chain((0..keep.len()).filter(|&i| !is_diagnostic_anchor(&keep[i])));
+    for i in diagnostics_first {
+        let cost = keep[i].len() + 1;
+        if used + cost > budget {
+            dropped += 1;
+            continue;
+        }
+        used += cost;
+        chosen[i] = true;
+    }
+    let kept = keep
+        .into_iter()
+        .zip(chosen)
+        .filter_map(|(line, keep_it)| keep_it.then_some(line))
+        .collect();
+    (kept, dropped)
 }
 
 pub fn compact_cargo_text(text: &str, total_bytes: usize, exit_code: i32, handle: &str) -> String {
@@ -372,12 +492,16 @@ pub fn compact_cargo_text(text: &str, total_bytes: usize, exit_code: i32, handle
         let trimmed = line.trim_start();
         if trimmed.starts_with("error[") || trimmed.starts_with("error:") {
             keep.push(line.to_string());
-            for j in 1..=3 {
-                if i + j < lines.len() {
-                    keep.push(lines[i + j].to_string());
-                }
+            let mut j = i + 1;
+            while j < lines.len()
+                && j - i <= CARGO_BLOCK_MAX
+                && !lines[j].trim().is_empty()
+                && !is_cargo_item_start(lines[j].trim_start())
+            {
+                keep.push(lines[j].to_string());
+                j += 1;
             }
-            i += 4;
+            i = j;
             continue;
         }
         if trimmed.starts_with("---- ") && trimmed.ends_with(" ----") {
@@ -423,9 +547,13 @@ pub fn compact_cargo_text(text: &str, total_bytes: usize, exit_code: i32, handle
             out.push('\n');
         }
     } else {
-        for k in keep.into_iter().take(60) {
+        let (kept, dropped) = budget_cargo_keep(keep, fold_char_limit());
+        for k in kept {
             out.push_str(&k);
             out.push('\n');
+        }
+        if dropped > 0 {
+            out.push_str(&format!("[... {dropped} more lines -> {handle}]\n"));
         }
     }
     out
@@ -506,6 +634,213 @@ pub fn compact_rg_text(text: &str, total_bytes: usize, handle: &str) -> String {
         }
     }
     out
+}
+
+const FILE_READERS: [&str; 13] = [
+    "sed", "cat", "nl", "head", "tail", "awk", "grep", "rg", "uniq", "diff", "wc", "less", "bat",
+];
+const SEGMENT_PRELUDES: [&str; 5] = ["cd", "pushd", "export", "set", "source"];
+
+fn leads_with_file_reader(cmd: &str) -> bool {
+    let mut segment_start = true;
+    let mut tokens = cmd.split_whitespace();
+    while let Some(raw_tok) = tokens.next() {
+        if matches!(raw_tok, "|" | "&&" | "||" | ";") {
+            segment_start = true;
+            continue;
+        }
+        if segment_start {
+            let tok = raw_tok.trim_start_matches(['(', '{']).trim_end_matches(';');
+            let bin = tok.rsplit('/').next().unwrap_or(tok);
+            let is_prefix = bin.is_empty()
+                || (bin.contains('=') && !bin.starts_with('='))
+                || matches!(bin, "env" | "command" | "time" | "nice");
+            if !is_prefix {
+                if bin == "git" {
+                    return tokens.next().is_some_and(|sub| matches!(sub, "show" | "diff"));
+                }
+                if !SEGMENT_PRELUDES.contains(&bin) {
+                    return FILE_READERS.contains(&bin);
+                }
+                segment_start = false;
+            }
+        }
+        if raw_tok.ends_with(';') {
+            segment_start = true;
+        }
+    }
+    false
+}
+
+fn is_version_token(word: &str) -> bool {
+    word.strip_prefix('v')
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+fn is_cmake_progress(t: &str) -> bool {
+    t.starts_with('[')
+        && ["%] Building ", "%] Linking ", "%] Built target ", "%] Scanning dependencies"]
+            .iter()
+            .any(|marker| t.contains(marker))
+}
+
+fn is_pytest_progress(words: &[&str], t: &str) -> bool {
+    let dots = words.get(1).copied().unwrap_or_default();
+    words.len() >= 3
+        && t.ends_with("%]")
+        && !dots.is_empty()
+        && dots.chars().all(|c| matches!(c, '.' | 's' | 'x'))
+}
+
+fn progress_kind(line: &str) -> Option<&'static str> {
+    let t = line.trim();
+    let words: Vec<&str> = t.split_whitespace().take(4).collect();
+    let first = *words.first()?;
+    let second = words.get(1).copied().unwrap_or_default();
+    let versioned = words.get(2).is_some_and(|w| is_version_token(w));
+    let kind = match first {
+        "Compiling" if versioned => "Compiling",
+        "Checking" if versioned => "Checking",
+        "Downloaded" if versioned => "Downloaded",
+        "Fresh" if versioned => "Fresh",
+        "Documenting" if versioned => "Documenting",
+        "Running" if t.contains("unittests ") || t.contains("(target") => "Running",
+        "Doc-tests" if words.len() == 2 => "Doc-tests",
+        "Blocking" if t.starts_with("Blocking waiting for file lock") => "Blocking",
+        "Downloading" if t.starts_with("Downloading crates") || t.ends_with(" MB)") || t.ends_with(" kB)") => {
+            "Downloading"
+        }
+        "Updating" if t.ends_with(" index") => "Updating",
+        "running"
+            if words.len() == 3
+                && second.bytes().all(|b| b.is_ascii_digit())
+                && matches!(words[2], "test" | "tests") =>
+        {
+            "running"
+        }
+        "test" if t.ends_with(" ... ok") || t.ends_with(" ... ignored") || t.contains(" ... ignored, ") => {
+            "test ok"
+        }
+        "===" if matches!(second, "RUN" | "PAUSE" | "CONT") => "=== RUN",
+        "---" if matches!(second, "PASS:" | "SKIP:") => "--- PASS",
+        "PASS" if words.len() >= 2 => "PASS",
+        "✓" | "✔" | "√" => "✓",
+        "Collecting" => "pip",
+        "Requirement" if second == "already" => "pip",
+        "Using" if second == "cached" => "pip",
+        _ if first.starts_with("make") && matches!(second, "Entering" | "Leaving") => "make",
+        _ if is_cmake_progress(t) => "cmake",
+        _ if is_pytest_progress(&words, t) => "pytest",
+        _ if t.contains("::")
+            && t.contains(" PASSED")
+            && !t.contains("FAILED")
+            && !t.contains("ERROR") =>
+        {
+            "PASSED"
+        }
+        _ => return None,
+    };
+    Some(kind)
+}
+
+fn similar_fold_count(line: &str) -> Option<usize> {
+    line.trim()
+        .strip_prefix("[... ×")?
+        .strip_suffix(" similar lines folded ...]")?
+        .parse()
+        .ok()
+}
+
+fn fold_progress_runs(lines: &[&str]) -> (Vec<String>, usize) {
+    let kinds: Vec<Option<&'static str>> = lines.iter().map(|l| progress_kind(l)).collect();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut folded = 0usize;
+    let mut i = 0usize;
+    while i < lines.len() {
+        if kinds[i].is_none() {
+            out.push(lines[i].to_string());
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        let mut j = i + 1;
+        while j < lines.len() {
+            if kinds[j].is_some() {
+                end = j;
+            } else if !lines[j].trim().is_empty() && similar_fold_count(lines[j]).is_none() {
+                break;
+            }
+            j += 1;
+        }
+        let mut counts: Vec<(&'static str, usize)> = Vec::new();
+        let mut last_kind: Option<&'static str> = None;
+        for idx in i..=end {
+            let (kind, n) = match (kinds[idx], last_kind, similar_fold_count(lines[idx])) {
+                (Some(kind), _, _) => (kind, 1),
+                (None, Some(kind), Some(n)) => (kind, n),
+                _ => continue,
+            };
+            last_kind = Some(kind);
+            match counts.iter_mut().find(|(k, _)| *k == kind) {
+                Some((_, total)) => *total += n,
+                None => counts.push((kind, n)),
+            }
+        }
+        let progress: usize = counts.iter().map(|(_, n)| n).sum();
+        if progress >= DIET_RUN_MIN {
+            let summary = counts
+                .iter()
+                .map(|(kind, n)| format!("{kind} ×{n}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push(format!("  [... {progress} progress lines folded: {summary} ...]"));
+            folded += progress;
+        } else {
+            out.extend(lines[i..=end].iter().map(|l| (*l).to_string()));
+        }
+        i = end + 1;
+    }
+    (out, folded)
+}
+
+pub fn overflow_path_in_header(output: &str) -> Option<&str> {
+    output.lines().take(2).find_map(|line| {
+        if !OVERFLOW_HEADER_PREFIXES.iter().any(|p| line.starts_with(p)) {
+            return None;
+        }
+        let tail = line.rsplit_once("-> ")?.1.strip_suffix(']')?;
+        let path = tail.strip_prefix("full output at ").unwrap_or(tail);
+        (path != "unavailable").then_some(path)
+    })
+}
+
+pub fn output_log_path(output: &str) -> String {
+    match overflow_path_in_header(output) {
+        Some(path) => path.to_string(),
+        None => overflow_handle(output.as_bytes()),
+    }
+}
+
+pub fn diet_tool_output(cmd: &str, output: &str) -> String {
+    if leads_with_file_reader(cmd) {
+        return output.to_string();
+    }
+    let lines: Vec<&str> = output.lines().collect();
+    let (mut dieted, folded) = fold_progress_runs(&lines);
+    if folded == 0 {
+        return output.to_string();
+    }
+    if overflow_path_in_header(output).is_none() {
+        let at = usize::from(lines.first().is_some_and(|l| l.starts_with("[exit=")));
+        dieted.insert(
+            at,
+            format!(
+                "[folded: {folded} build/test progress lines -> full output at {}]",
+                overflow_handle(output.as_bytes())
+            ),
+        );
+    }
+    dieted.join("\n")
 }
 
 #[cfg(test)]
@@ -709,5 +1044,228 @@ mod tests {
         let unix = Path::new("/tmp/aether-out/abc123.log");
         assert_eq!(shell_safe_path_text(unix, true), "/tmp/aether-out/abc123.log");
         assert_eq!(shell_safe_path_text(unix, false), "/tmp/aether-out/abc123.log");
+    }
+
+    fn noisy_build_output(unique: &Uuid) -> (String, Vec<String>) {
+        let mut out = String::new();
+        for i in 0..60 {
+            out.push_str(&format!("   Compiling dep_{i} v0.{i}.1 ({unique})\n"));
+        }
+        out.push_str("   Compiling thiserror v1.0.69\n");
+        let errors = vec![
+            "error[E0425]: cannot find value `foo` in this scope".to_string(),
+            " --> src/lib.rs:12:5".to_string(),
+            "warning: unused import: `std::fmt`".to_string(),
+            "test parser::rejects_bad_input ... FAILED".to_string(),
+            "thread 'parser::rejects_bad_input' panicked at src/parser.rs:40:9:".to_string(),
+            "assertion `left == right` failed".to_string(),
+            "test result: FAILED. 120 passed; 1 failed; 0 ignored".to_string(),
+            "error: test failed, to rerun pass `--lib`".to_string(),
+        ];
+        out.push_str(&format!("{}\n{}\n{}\n", errors[0], errors[1], errors[2]));
+        out.push_str("    Finished `test` profile [unoptimized] target(s) in 3.2s\n");
+        out.push_str("     Running unittests src/lib.rs (target/debug/deps/demo-0123)\n\nrunning 121 tests\n");
+        for i in 0..120 {
+            out.push_str(&format!("test parser::case_{i}_error_path ... ok\n"));
+        }
+        for line in &errors[3..] {
+            out.push_str(line);
+            out.push('\n');
+        }
+        (out, errors)
+    }
+
+    #[test]
+    fn diet_folds_build_and_test_progress_but_keeps_every_error_line_verbatim() {
+        let unique = Uuid::new_v4();
+        let (raw, errors) = noisy_build_output(&unique);
+        let shaped = format!("[exit=101, 3200ms]\n{}", raw.trim_end());
+        let dieted = diet_tool_output("cargo test 2>&1 | tail -n 400", &shaped);
+        let lines: Vec<&str> = dieted.lines().collect();
+        assert_eq!(lines[0], "[exit=101, 3200ms]");
+        assert!(lines[1].starts_with("[folded: 183 build/test progress lines -> full output at "), "{}", lines[1]);
+        for line in &errors {
+            assert!(lines.contains(&line.as_str()), "missing {line:?} in\n{dieted}");
+        }
+        assert!(lines.contains(&"    Finished `test` profile [unoptimized] target(s) in 3.2s"));
+        assert!(dieted.contains("  [... 61 progress lines folded: Compiling ×61 ...]"), "{dieted}");
+        assert!(dieted.contains("  [... 122 progress lines folded: Running ×1, running ×1, test ok ×120 ...]"), "{dieted}");
+        assert!(!dieted.contains("case_7_error_path"));
+        assert!(lines.len() < 20, "{dieted}");
+        let path = PathBuf::from(overflow_path_in_header(&dieted).unwrap());
+        assert!(path.is_absolute());
+        assert_eq!(fs::read_to_string(&path).unwrap(), shaped);
+        assert_eq!(output_log_path(&dieted), path.display().to_string());
+    }
+
+    #[test]
+    fn diet_leaves_file_reads_short_runs_and_plain_output_untouched() {
+        let unique = Uuid::new_v4();
+        let (raw, _) = noisy_build_output(&unique);
+        for cmd in [
+            "cat build.log",
+            "sed -n '1,400p' fixtures/cargo.txt",
+            "cd crates/demo && tail -n 300 out.log",
+            "FOO=1 grep -n ok build.log",
+            "git show HEAD:build.log",
+        ] {
+            assert_eq!(diet_tool_output(cmd, &raw), raw, "{cmd}");
+        }
+        for cmd in ["cargo test", "cd crates/demo && cargo test 2>&1 | tail -n 300", "make -j8", "git log -n 400"] {
+            assert_ne!(diet_tool_output(cmd, &raw), raw, "{cmd}");
+        }
+        let short = "   Compiling a v0.1.0\n   Compiling b v0.1.0\nerror: boom";
+        assert_eq!(diet_tool_output("cargo build", short), short);
+        let plain = "alpha\nbeta\ngamma";
+        assert_eq!(diet_tool_output("ls", plain), plain);
+    }
+
+    #[test]
+    fn diet_reuses_an_existing_overflow_header_instead_of_adding_one() {
+        let mut shaped = String::from("[exit=2, 9ms]\n[folded: raw 99B/40 lines -> full output at /tmp/aether-out/abc123.log]\n");
+        for i in 0..5 {
+            shaped.push_str(&format!("=== RUN   TestCase{i}\n--- PASS: TestCase{i} (0.00s)\n"));
+        }
+        shaped.push_str("--- FAIL: TestBroken (0.01s)\nFAIL\texample.com/demo\t0.2s");
+        let dieted = diet_tool_output("go test ./... -v", &shaped);
+        let lines: Vec<&str> = dieted.lines().collect();
+        assert_eq!(lines[0], "[exit=2, 9ms]");
+        assert!(lines[1].starts_with("[folded: raw 99B/40 lines"));
+        assert_eq!(lines[2], "  [... 10 progress lines folded: === RUN ×5, --- PASS ×5 ...]");
+        assert_eq!(&lines[3..], ["--- FAIL: TestBroken (0.01s)", "FAIL\texample.com/demo\t0.2s"]);
+        assert_eq!(overflow_path_in_header(&dieted), Some("/tmp/aether-out/abc123.log"));
+        assert_eq!(overflow_path_in_header("[cargo compacted: exit=0, raw=1B/1 lines -> /x/y.log]\nok"), Some("/x/y.log"));
+        assert_eq!(overflow_path_in_header("[folded: raw 1B/1 lines -> full output at unavailable]"), None);
+        assert_eq!(overflow_path_in_header("plain\n[folded: x -> full output at /late.log]"), Some("/late.log"));
+        assert_eq!(overflow_path_in_header("a\nb\n[folded: x -> full output at /too-late.log]"), None);
+    }
+
+    #[test]
+    fn diet_absorbs_similar_line_markers_only_inside_progress_runs() {
+        let shaped = "   Compiling dep_0 v0.1.0\n  [... ×298 similar lines folded ...]\n   Compiling dep_299 v0.1.299\nerror[E0599]: boom\nrow 1\n  [... ×5 similar lines folded ...]\nrow 7";
+        let dieted = diet_tool_output("cargo build", shaped);
+        let lines: Vec<&str> = dieted.lines().collect();
+        assert!(lines[0].starts_with("[folded: 300 build/test progress lines -> full output at "), "{dieted}");
+        assert_eq!(
+            &lines[1..],
+            [
+                "  [... 300 progress lines folded: Compiling ×300 ...]",
+                "error[E0599]: boom",
+                "row 1",
+                "  [... ×5 similar lines folded ...]",
+                "row 7"
+            ]
+        );
+        assert_eq!(similar_fold_count("  [... ×12 similar lines folded ...]"), Some(12));
+        assert_eq!(similar_fold_count("  [... 12 lines omitted ...]"), None);
+    }
+
+    #[test]
+    fn progress_classifier_only_matches_strict_noise_shapes() {
+        for noisy in [
+            "   Compiling serde v1.0.200",
+            "    Checking error-chain v0.12.4 (/ws/vendor/error-chain)",
+            "   Downloaded thiserror-impl v1.0.69",
+            "  Downloading crates ...",
+            "    Blocking waiting for file lock on build directory",
+            "     Running tests/e2e.rs (target/debug/deps/e2e-1234)",
+            "   Doc-tests demo",
+            "running 12 tests",
+            "test handles_error_case ... ok",
+            "test slow_path ... ignored",
+            "=== RUN   TestParse",
+            "--- PASS: TestParseError (0.00s)",
+            "PASS src/app.test.js (1.2 s)",
+            "✓ renders error banner (4 ms)",
+            "make[2]: Entering directory '/src/errors'",
+            "[ 45%] Building CXX object src/error.cpp.o",
+            "tests/test_api.py::test_error_page PASSED [ 50%]",
+            "tests/test_api.py ....s.  [ 60%]",
+            "Requirement already satisfied: requests in ./venv",
+        ] {
+            assert!(progress_kind(noisy).is_some(), "{noisy}");
+        }
+        for kept in [
+            "error[E0308]: mismatched types",
+            "   Compiling",
+            "Compiling the report now",
+            "test it ... FAILED",
+            "test result: ok. 12 passed; 0 failed",
+            "--- FAIL: TestParse (0.00s)",
+            "PASS",
+            "FAIL src/app.test.js",
+            "tests/test_api.py::test_x FAILED [ 50%]",
+            "tests/test_api.py ..F.  [ 60%]",
+            "warning: unused variable `x`",
+            "    Finished `dev` profile in 1.0s",
+            "",
+        ] {
+            assert!(progress_kind(kept).is_none(), "{kept}");
+        }
+    }
+
+    #[test]
+    fn over_budget_fold_keeps_head_error_lines_and_tail_instead_of_truncating() {
+        let unique = Uuid::new_v4();
+        let pad = "x".repeat(90);
+        let mut raw = format!("HEAD_FIRST {unique}\n");
+        let mut errors = Vec::new();
+        for i in 0..600 {
+            if i % 100 == 50 {
+                let line = format!("error: failure number {i} in module_{i}");
+                raw.push_str(&line);
+                raw.push('\n');
+                errors.push(line);
+            } else {
+                raw.push_str(&format!("row {i} {pad}\n"));
+            }
+        }
+        raw.push_str("TAIL_LAST summary line");
+        let out = fold_output_with_limits(raw.as_bytes(), false, 4000, 60);
+        let body = out.split_once('\n').unwrap().1;
+        assert!(body.len() <= 4000, "{}", body.len());
+        assert!(body.starts_with(&format!("HEAD_FIRST {unique}")), "{body}");
+        assert!(body.ends_with("TAIL_LAST summary line"), "{body}");
+        for line in &errors {
+            assert!(body.lines().any(|l| l == line), "missing {line}");
+        }
+        assert!(!body.contains("truncated at"));
+        let path = header_path(&out.replace("full output at ", ""));
+        assert_eq!(fs::read(&path).unwrap(), raw.as_bytes());
+
+        let mut flood = String::new();
+        for i in 0..400 {
+            flood.push_str(&format!("error: flood {i} {pad}\n"));
+        }
+        let out = fold_output_with_limits(flood.as_bytes(), false, 4000, 60);
+        let body = out.split_once('\n').unwrap().1;
+        assert!(body.starts_with("error: flood 0 "), "{body}");
+        assert!(body.contains("more diagnostic lines exceed the 4000-char budget"), "{body}");
+        assert!(body.len() <= 4000 + 120, "{}", body.len());
+    }
+
+    #[test]
+    fn cargo_compactor_keeps_whole_rustc_diagnostics_within_budget() {
+        let mut raw = String::new();
+        for i in 0..200 {
+            raw.push_str(&format!("   Compiling dep_{i} v0.1.{i}\n"));
+        }
+        let mut error_lines = Vec::new();
+        for i in 0..30 {
+            let head = format!("error[E0425]: cannot find value `v{i}` in this scope");
+            raw.push_str(&format!(
+                "{head}\n  --> src/m{i}.rs:{i}:5\n   |\n{i:>2} |     v{i}\n   |     ^^ not found in this scope\n   |\nhelp: a local variable with a similar name exists: `w{i}`\n\n"
+            ));
+            error_lines.push(head);
+        }
+        raw.push_str("error: could not compile `demo` (lib) due to 30 previous errors\n");
+        let out = compact_cargo_text(&raw, raw.len(), 101, "/tmp/aether-out/x.log");
+        for head in &error_lines {
+            assert!(out.lines().any(|l| l == head), "missing {head}");
+        }
+        assert!(out.contains("   |     ^^ not found in this scope"));
+        assert!(out.contains("help: a local variable with a similar name exists: `w29`"));
+        assert!(out.contains("error: could not compile `demo` (lib) due to 30 previous errors"));
+        assert!(!out.contains("Compiling dep_"));
     }
 }

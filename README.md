@@ -6,7 +6,7 @@
   <a href="https://github.com/207studio-founder/aether/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/207studio-founder/aether/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"/></a>
   <img src="https://img.shields.io/badge/Rust-2021-orange?style=flat-square" alt="Rust 2021"/>
   <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-0ea5e9?style=flat-square" alt="macOS, Linux, Windows"/>
-  <img src="https://img.shields.io/badge/Tests-379%20macOS%20Pass-10b981?style=flat-square" alt="379 macOS Tests Pass"/>
+  <img src="https://img.shields.io/badge/Tests-402%20macOS%20Pass-10b981?style=flat-square" alt="402 macOS Tests Pass"/>
   <img src="https://img.shields.io/badge/Binary-5.96%20MiB-06b6d4?style=flat-square" alt="5.96 MiB Binary"/>
   <img src="https://img.shields.io/badge/Turn--0-225%20Tokens-a855f7?style=flat-square" alt="225 Turn-0 Tokens"/>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-3b82f6?style=flat-square" alt="MIT License"/></a>
@@ -148,7 +148,7 @@ aether mcp-tools --workspace /path/to/repo
 | Vault (AES-256-GCM) | file mode `0600` | file mode `0600` | user-profile ACL (`%LOCALAPPDATA%\aether\vault`), no POSIX mode bits |
 | Shell tool | `/bin/sh` | `/bin/sh` | POSIX `sh.exe` (Git for Windows, or `AETHER_SHELL`); falls back to `cmd.exe` with a one-time note, where `ReadOnly` is refused; `aether doctor` reports the resolved shell |
 | Browser OAuth launch | `open` | `xdg-open` | `rundll32 url.dll,FileProtocolHandler` |
-| Local test evidence | **379 tests passing** (macOS arm64) | **342 tests passing** (Linux aarch64, Docker) | CI |
+| Local test evidence | **402 tests passing** (macOS arm64) | **342 tests passing** (Linux aarch64, Docker) | CI |
 
 PolicyGate is a best-effort command filter, not an isolation boundary: on Linux and Windows there is no OS-level sandbox, so use `--sandbox-policy read-only` as a guard rail rather than a security guarantee.
 
@@ -157,9 +157,22 @@ PolicyGate is a best-effort command filter, not an isolation boundary: on Linux 
 | | `aether run` (native) | `aether wrap-claude` |
 | --- | --- | --- |
 | Loop & auth | Aether's Rust loop; OAuth / BYOK from the Aether vault | Official `claude` CLI with its own login; Aether only serves the `exec` MCP tool (no credential scraping) |
-| Context | Native compaction at **80k** tokens | Runs **outside** Aether's 80k compaction loop; the stderr meter shows `ctx=` (latest-turn context) next to cumulative `in=`, plus one zero-LLM handoff advisory when `ctx` reaches 180k (stderr only, never in the prompt) |
-| Tool execution | Aether `exec` (PolicyGate + Seatbelt) | Same `exec` via `mcp-tools`; calls past 30 s report `exec running\|draining\|reaping Ns (last output Ms ago)` from supervisor state |
+| Context | Native compaction at **80k** tokens | Runs **outside** Aether's 80k compaction loop; the stderr meter shows `ctx=` (latest-turn context) next to cumulative `in=`. Automatic **baton-touch** hands off to a fresh `claude` session when `ctx` reaches `--baton-threshold` (default `180000`), up to `--baton-max` times (default `2`; `0` disables either). Once batons are off or used up, a one-time zero-LLM advisory prints at 180k (stderr only, never in the prompt) |
+| Tool execution | Aether `exec` (PolicyGate + Seatbelt) | Same `exec` via `mcp-tools` with a lean **16 KiB / 240-line** output budget (`AETHER_FOLD_MAX_CHARS` / `AETHER_FOLD_MAX_LINES` override it); calls past 30 s report `exec running\|draining\|reaping Ns (last output Ms ago)` from supervisor state |
 | Exit | Deterministic exit + stdout/stderr EOF in text and `--json` modes | Exits when `claude` exits |
+
+**`wrap-claude` output diet and baton-touch (deterministic, zero extra LLM calls, no extra processes).**
+- **Output diet**: `mcp-tools` folds runs of build/test progress lines into one counted line, for example `[... 402 progress lines folded: Running ×1, running ×1, test ok ×400 ...]`. Folded lines include `Compiling`, `Checking`, `Running`, passing `test … ok`, `=== RUN` / `--- PASS`, `PASS` / `✓`, and `make` / `cmake` / `pip` progress. Every other line is kept verbatim. Over the budget, the preview keeps diagnostic lines first, then the tail, then the head, instead of cutting the end. The cargo compactor keeps whole rustc diagnostics. If diagnostic lines alone exceed the budget, the excess is counted rather than shown. The full raw output always goes to the overflow log named in the fold header. File reads (`cat`, `sed`, `grep`, `git diff`, …) are never dieted.
+- **Repeat collapse**: a read-only `exec` that exits 0 with the same command and byte-identical output as the call just before it (≥ 512 B) returns a one-line `[unchanged: … -> full output at <log>]` notice. Non-zero exits are never collapsed.
+- **Baton-touch**: a handoff fires only at a clean tool boundary, after the assistant message stopped with `stop_reason=tool_use` and every tool call has its result, so no `exec` is in flight. It also fires when `claude` stops with `error_max_turns` above the threshold, and never after a normal final result. The fresh session receives a capsule with:
+  - the original prompt;
+  - `git status --short`, `git diff --stat`, and `git log -n 3 --oneline`;
+  - files touched by patches;
+  - recent commands with exit codes;
+  - error lines from recent failures;
+  - the last assistant note.
+
+  Each handoff logs one stderr line: `[aether wrap-claude] baton 1/2 ctx=185k -> fresh session`. Regression tests: [`wrap_claude_baton_e2e.rs`](./crates/aether-cli/tests/wrap_claude_baton_e2e.rs) (mock `claude`) and [`mcp_tools_diet_e2e.rs`](./crates/aether-cli/tests/mcp_tools_diet_e2e.rs).
 
 **Sandbox enforcement.** One capability line is printed to stderr at startup and never sent to the model:
 

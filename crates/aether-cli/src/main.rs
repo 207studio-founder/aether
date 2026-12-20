@@ -320,6 +320,20 @@ enum Commands {
         )]
         write_scratch: Option<PathBuf>,
         #[arg(
+            long,
+            value_name = "TOKENS",
+            default_value_t = 180_000,
+            help = "Hand off to a fresh claude session with a deterministic zero-LLM baton capsule once latest-turn context reaches this many tokens at a clean tool boundary (0 disables)"
+        )]
+        baton_threshold: u64,
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = 2,
+            help = "Maximum automatic baton handoffs per wrap-claude run (0 disables)"
+        )]
+        baton_max: u32,
+        #[arg(
             last = true,
             help = "Extra arguments passed through to claude after `--` (permission-bypass flags are always dropped)"
         )]
@@ -726,6 +740,8 @@ async fn real_main() -> Result<(), String> {
             resume,
             read_root,
             write_scratch,
+            baton_threshold,
+            baton_max,
             claude_args,
         } => {
             let sandbox_name = sandbox.cli_name();
@@ -761,6 +777,8 @@ async fn real_main() -> Result<(), String> {
                 claude_args: &claude_args,
                 capability: &capability,
                 operator_args: &operator_args,
+                baton_threshold,
+                baton_max,
             })
             .await;
         }
