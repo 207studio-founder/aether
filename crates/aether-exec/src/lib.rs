@@ -10,6 +10,7 @@ pub mod policy;
 pub mod sandbox;
 pub mod shell;
 pub mod snapshot;
+pub mod status;
 pub mod supervisor;
 
 pub use apply_patch_cli::run_apply_patch_stdin;
@@ -39,10 +40,13 @@ pub use sandbox::{
 };
 pub use shell::{
     probe_host_shell, run_shell, run_shell_cancellable, run_shell_supervised, run_shell_supervised_in_cwd,
-    run_shell_supervised_options, run_shell_with_options, run_shell_with_vault, HostShellProbe,
-    ShellError, ShellOutcome,
+    run_shell_supervised_options, run_shell_supervised_tracked, run_shell_with_options,
+    run_shell_with_vault, HostShellProbe, ShellError, ShellOutcome,
 };
 pub use snapshot::WorkspaceSnapshotter;
+pub use status::{
+    exec_cmd_key, read_exec_statuses, unix_ms_now, ExecPhase, ExecStatusRecord, EXEC_STATUS_DIR_ENV,
+};
 pub use supervisor::{
     run_supervisor_main, CancelScope, ControlCmd, LineFramer, SpawnSpec, SupervisedProcess,
     SupervisorEvent, SupervisorLauncher, SUPERVISOR_SUBCOMMAND,

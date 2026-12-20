@@ -4,12 +4,13 @@ use crate::sandbox::{
     build_macos_sbpl_operator, macos_seatbelt_available, readonly_scratch_is_isolated, SandboxConfig,
     SandboxError,
 };
+use crate::status::{mark_phase, unix_ms_now, ExecPhase, ExecStatusFile};
 use crate::supervisor::{
     CancelScope, ControlCmd, SpawnSpec, SupervisedProcess, SupervisorEvent, SupervisorLauncher,
 };
 use aether_core::BlobStore;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -21,6 +22,7 @@ const MAX_RAM_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 const CANCEL_EVENT_WAIT: Duration = Duration::from_secs(3);
 const HELPER_EXIT_WAIT: Duration = Duration::from_millis(2_500);
 const STDIO_EOF_VERIFY_WAIT: Duration = Duration::from_millis(400);
+const EXEC_STATUS_TICK: Duration = Duration::from_secs(1);
 const TIMEOUT_EXIT_CODE: i32 = 124;
 const ENV_PASSTHROUGH_VAR: &str = "AETHER_ENV_PASSTHROUGH";
 const SHIM_DIR_PREFIX: &str = "aether-red-bin-";
@@ -382,7 +384,35 @@ pub async fn run_shell_supervised_in_cwd(
     blobs: &BlobStore,
     vault_dir: Option<&Path>,
     launcher: &SupervisorLauncher,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Result<ShellOutcome, ShellError> {
+    run_shell_supervised_tracked(
+        cmd,
+        gate,
+        cwd_override,
+        timeout_s,
+        sandbox,
+        blobs,
+        vault_dir,
+        launcher,
+        cancel_rx,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_shell_supervised_tracked(
+    cmd: &str,
+    gate: &PolicyGate,
+    cwd_override: Option<&Path>,
+    timeout_s: Option<u64>,
+    sandbox: SandboxConfig,
+    blobs: &BlobStore,
+    vault_dir: Option<&Path>,
+    launcher: &SupervisorLauncher,
     mut cancel_rx: Option<watch::Receiver<bool>>,
+    status_dir: Option<&Path>,
 ) -> Result<ShellOutcome, ShellError> {
     if is_cancelled(&cancel_rx) {
         return Err(ShellError::Cancelled(CancelScope::NoSubprocess));
@@ -515,34 +545,51 @@ pub async fn run_shell_supervised_in_cwd(
 
     let stdout = sup.take_stdout();
     let stderr = sup.take_stderr();
+    let mut status = status_dir.and_then(|dir| ExecStatusFile::start(dir, cmd));
+    let activity = status.as_ref().map(|_| Arc::new(AtomicU64::new(0)));
+    let out_activity = activity.clone();
+    let err_activity = activity.clone();
     let out_sink: CaptureSink = Arc::new(Mutex::new(Vec::new()));
     let err_sink: CaptureSink = Arc::new(Mutex::new(Vec::new()));
     let out_task_sink = Arc::clone(&out_sink);
     let err_task_sink = Arc::clone(&err_sink);
     let mut out_task = AbortOnDrop::new(tokio::spawn(async move {
-        read_capped_into(stdout, MAX_RAM_CAPTURE_BYTES, out_task_sink).await
+        read_capped_into(stdout, MAX_RAM_CAPTURE_BYTES, out_task_sink, out_activity).await
     }));
     let mut err_task = AbortOnDrop::new(tokio::spawn(async move {
-        read_capped_into(stderr, MAX_RAM_CAPTURE_BYTES, err_task_sink).await
+        read_capped_into(stderr, MAX_RAM_CAPTURE_BYTES, err_task_sink, err_activity).await
     }));
+    let mut status_tick = tokio::time::interval(EXEC_STATUS_TICK);
+    status_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         enum WaitStep {
             Cancelled,
             Event(Result<Option<SupervisorEvent>, String>),
+            StatusTick,
         }
         let step = tokio::select! {
             biased;
             _ = wait_cancelled(&mut cancel_rx) => WaitStep::Cancelled,
             ev = sup.next_event() => WaitStep::Event(ev),
+            _ = status_tick.tick(), if status.is_some() => WaitStep::StatusTick,
         };
         match step {
+            WaitStep::StatusTick => {
+                if let (Some(file), Some(seen)) = (status.as_mut(), activity.as_ref()) {
+                    file.note_output_at(seen.load(Ordering::Relaxed));
+                }
+                continue;
+            }
             WaitStep::Cancelled => {
+                mark_phase(&mut status, ExecPhase::Reaping);
                 return Err(finish_cancel_wait(&mut sup, &mut out_task, &mut err_task).await);
             }
             WaitStep::Event(Ok(Some(SupervisorEvent::Spawned))) => continue,
             WaitStep::Event(Ok(Some(SupervisorEvent::ChildExited))) => {
+                mark_phase(&mut status, ExecPhase::Draining);
                 if is_cancelled(&cancel_rx) {
+                    mark_phase(&mut status, ExecPhase::Reaping);
                     return Err(finish_cancel_wait(&mut sup, &mut out_task, &mut err_task).await);
                 }
                 let (out_res, err_res) = tokio::join!(
@@ -569,6 +616,7 @@ pub async fn run_shell_supervised_in_cwd(
                 let mut pipes_closed_cleanly = !io_failed;
                 let mut pre_reaped: Option<(i32, bool, u32)> = None;
                 if out_done.is_none() || err_done.is_none() {
+                    mark_phase(&mut status, ExecPhase::Reaping);
                     if let Err(send_err) = sup.send_cmd(&ControlCmd::KillGroup).await {
                         match await_reaped(&mut sup).await {
                             Ok((code, true, lingering)) => {
@@ -659,6 +707,7 @@ pub async fn run_shell_supervised_in_cwd(
                     }
                     (code, lingering)
                 } else {
+                    mark_phase(&mut status, ExecPhase::Reaping);
                     let send_res = sup.send_cmd(&ControlCmd::CleanupAndReap).await;
                     let reaped_res = await_reaped(&mut sup).await;
                     sup.wait_helper_exit(HELPER_EXIT_WAIT).await;
@@ -713,6 +762,7 @@ pub async fn run_shell_supervised_in_cwd(
                 pgid_signaled,
                 lingering,
             }))) => {
+                mark_phase(&mut status, ExecPhase::Reaping);
                 let (out_res, err_res) = tokio::join!(
                     out_task.join_with_timeout(STDIO_EOF_VERIFY_WAIT),
                     err_task.join_with_timeout(STDIO_EOF_VERIFY_WAIT),
@@ -1116,13 +1166,14 @@ pub(crate) async fn read_capped<R: AsyncRead + Unpin>(
     reader_opt: Option<R>,
     cap: usize,
 ) -> Result<(Vec<u8>, bool), String> {
-    read_capped_into(reader_opt, cap, Arc::new(Mutex::new(Vec::new()))).await
+    read_capped_into(reader_opt, cap, Arc::new(Mutex::new(Vec::new())), None).await
 }
 
 async fn read_capped_into<R: AsyncRead + Unpin>(
     reader_opt: Option<R>,
     cap: usize,
     sink: CaptureSink,
+    activity: Option<Arc<AtomicU64>>,
 ) -> Result<(Vec<u8>, bool), String> {
     let Some(mut reader) = reader_opt else {
         return Ok((Vec::new(), false));
@@ -1133,6 +1184,9 @@ async fn read_capped_into<R: AsyncRead + Unpin>(
         match reader.read(&mut chunk).await {
             Ok(0) => break,
             Ok(n) => {
+                if let Some(seen) = &activity {
+                    seen.store(unix_ms_now(), Ordering::Relaxed);
+                }
                 let mut buf = sink.lock().unwrap_or_else(|e| e.into_inner());
                 if buf.len() < cap {
                     let take = (cap - buf.len()).min(n);

@@ -2,7 +2,7 @@ use crate::hooks::{HookError, HookRunner};
 use crate::patch::{apply_patch, PatchOp};
 use crate::policy::{is_mutating_shell_cmd, PolicyGate, SandboxPolicy};
 use crate::sandbox::SandboxConfig;
-use crate::shell::{is_cancelled, run_shell_supervised_in_cwd, wait_cancelled, ShellError};
+use crate::shell::{is_cancelled, run_shell_supervised_tracked, wait_cancelled, ShellError};
 use crate::supervisor::{CancelScope, SupervisorLauncher};
 use aether_core::{
     BlobStore, SessionTree, TaskState, ToolCall, ToolReceipt, ToolReceiptLedger, ToolResult,
@@ -84,6 +84,7 @@ pub struct ExecContext {
     pub supervisor: SupervisorLauncher,
     pub default_shell_timeout_s: Mutex<Option<u64>>,
     pub cancel_rx: Mutex<Option<watch::Receiver<bool>>>,
+    pub exec_status_dir: Option<PathBuf>,
 }
 
 impl ExecContext {
@@ -116,7 +117,13 @@ impl ExecContext {
             supervisor: SupervisorLauncher::resolve_default(),
             default_shell_timeout_s: Mutex::new(Some(60)),
             cancel_rx: Mutex::new(None),
+            exec_status_dir: None,
         }
+    }
+
+    pub fn with_exec_status_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.exec_status_dir = dir;
+        self
     }
 
     pub fn with_vault_dir(mut self, dir: PathBuf) -> Self {
@@ -740,7 +747,7 @@ impl ToolExecutor {
             _ => None,
         };
 
-        match run_shell_supervised_in_cwd(
+        match run_shell_supervised_tracked(
             cmd,
             &self.ctx.gate,
             cwd_override.as_deref(),
@@ -750,6 +757,7 @@ impl ToolExecutor {
             self.ctx.vault_dir.as_deref(),
             &self.ctx.supervisor,
             effective_cancel,
+            self.ctx.exec_status_dir.as_deref(),
         )
         .await
         {

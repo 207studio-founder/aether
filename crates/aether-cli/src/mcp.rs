@@ -1,6 +1,9 @@
 use crate::loop_guard::{call_signature, StaleRepeat};
 use aether_core::{builtin_tools, ToolCall};
-use aether_exec::{is_mutating_shell_cmd, ExecContext, SandboxPolicy, ToolExecutor};
+use aether_exec::{
+    exec_cmd_key, is_mutating_shell_cmd, read_exec_statuses, unix_ms_now, ExecContext,
+    ExecStatusRecord, SandboxPolicy, ToolExecutor, EXEC_STATUS_DIR_ENV,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::hash_map::Entry;
@@ -30,6 +33,7 @@ Rules:
 pub const STALE_HINT: &str = "[aether] identical command and output seen 3+ times in a row; the state is not changing, so try a different approach instead of re-running it.";
 
 const EXEC_HEARTBEAT: Duration = Duration::from_secs(30);
+const CONTEXT_ADVISORY_TOKENS: u64 = 180_000;
 const CMD_DISPLAY_MAX: usize = 80;
 const FAILURE_REASON_MAX: usize = 300;
 
@@ -473,6 +477,7 @@ fn build_mcp_config(
     sandbox_policy_name: &str,
     sh_timeout: u64,
     operator_args: &[String],
+    status_dir: Option<&Path>,
 ) -> Value {
     let mut server_args = vec![
         "mcp-tools".to_string(),
@@ -486,7 +491,7 @@ fn build_mcp_config(
         sh_timeout.to_string(),
     ];
     server_args.extend(operator_args.iter().cloned());
-    json!({
+    let mut cfg = json!({
         "mcpServers": {
             "aether": {
                 "command": exe,
@@ -504,7 +509,11 @@ fn build_mcp_config(
                 }
             }
         }
-    })
+    });
+    if let Some(dir) = status_dir {
+        cfg["mcpServers"]["aether"]["env"][EXEC_STATUS_DIR_ENV] = json!(dir.to_string_lossy());
+    }
+    cfg
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -557,6 +566,9 @@ struct StreamProgress {
     active_message: Option<String>,
     saw_stream_event: bool,
     running: HashMap<String, (String, Instant)>,
+    running_keys: HashMap<String, String>,
+    latest_ctx: Option<u64>,
+    context_advised: bool,
     final_result: Option<Value>,
 }
 
@@ -632,22 +644,66 @@ impl StreamProgress {
         }
     }
 
-    fn running_lines(&self, older_than: Duration) -> Vec<String> {
-        let mut active: Vec<&(String, Instant)> = self
+    fn running_lines(&self, older_than: Duration, statuses: &[ExecStatusRecord]) -> Vec<String> {
+        let mut active: Vec<(&String, &(String, Instant))> = self
             .running
-            .values()
-            .filter(|(_, started)| started.elapsed() >= older_than)
+            .iter()
+            .filter(|(_, (_, started))| started.elapsed() >= older_than)
             .collect();
-        active.sort_by_key(|(_, started)| *started);
+        active.sort_by_key(|(_, (_, started))| *started);
+        let mut order: Vec<usize> = (0..statuses.len()).collect();
+        order.sort_by_key(|&i| statuses[i].started_unix_ms);
+        let mut used = vec![false; statuses.len()];
+        let now_ms = unix_ms_now();
         active
             .into_iter()
-            .map(|(cmd, started)| {
-                format!(
-                    "[aether wrap-claude] exec running {}s: {cmd}",
-                    started.elapsed().as_secs()
-                )
+            .map(|(id, (cmd, started))| {
+                let elapsed = started.elapsed().as_secs();
+                let matched = self.running_keys.get(id).and_then(|key| {
+                    order
+                        .iter()
+                        .copied()
+                        .find(|&i| !used[i] && statuses[i].cmd_key == *key)
+                });
+                match matched {
+                    Some(i) => {
+                        used[i] = true;
+                        let rec = &statuses[i];
+                        let output = match rec.last_output_unix_ms {
+                            Some(at) => format!("last output {}s ago", now_ms.saturating_sub(at) / 1000),
+                            None => "no output yet".to_string(),
+                        };
+                        format!(
+                            "[aether wrap-claude] exec {} {elapsed}s ({output}): {cmd}",
+                            rec.phase.as_str()
+                        )
+                    }
+                    None => format!("[aether wrap-claude] exec running {elapsed}s: {cmd}"),
+                }
             })
             .collect()
+    }
+
+    fn note_context(&mut self, tally: &UsageTally) -> Vec<String> {
+        let ctx = tally.total_in();
+        if ctx == 0 {
+            return Vec::new();
+        }
+        self.latest_ctx = Some(ctx);
+        if ctx < CONTEXT_ADVISORY_TOKENS {
+            self.context_advised = false;
+            return Vec::new();
+        }
+        if self.context_advised {
+            return Vec::new();
+        }
+        self.context_advised = true;
+        vec![context_advisory_line(ctx)]
+    }
+
+    fn message_tally(&self, id: Option<&str>, fallback: UsageTally) -> UsageTally {
+        id.and_then(|mid| self.per_message.get(mid).copied())
+            .unwrap_or(fallback)
     }
 
     fn observe(&mut self, line: &str, wall_s: f64) -> Result<Vec<String>, String> {
@@ -694,8 +750,9 @@ impl StreamProgress {
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("stream-anon-{}", self.per_message.len()));
                 self.merge_message(&id, tally);
+                let merged = self.message_tally(Some(&id), tally);
                 self.active_message = Some(id);
-                Vec::new()
+                self.note_context(&merged)
             }
             Some("message_delta") => {
                 let Some(id) = self.active_message.clone() else {
@@ -706,12 +763,17 @@ impl StreamProgress {
                     .map(UsageTally::from_usage)
                     .unwrap_or_default();
                 self.merge_message(&id, tally);
-                vec![wrap_progress_line(
+                let merged = self.message_tally(Some(&id), tally);
+                let advisory = self.note_context(&merged);
+                let mut lines = vec![wrap_progress_line(
                     self.turns(),
                     &self.totals(),
+                    self.latest_ctx,
                     wall_s,
                     true,
-                )]
+                )];
+                lines.extend(advisory);
+                lines
             }
             _ => Vec::new(),
         }
@@ -737,15 +799,20 @@ impl StreamProgress {
                 true
             }
         };
+        let merged = self.message_tally(message_id, tally);
+        let advisory = self.note_context(&merged);
         if !is_new_message || self.saw_stream_event {
-            return Vec::new();
+            return advisory;
         }
-        vec![wrap_progress_line(
+        let mut lines = vec![wrap_progress_line(
             self.turns(),
             &self.totals(),
+            self.latest_ctx,
             wall_s,
             false,
-        )]
+        )];
+        lines.extend(advisory);
+        lines
     }
 
     fn track_tool_use(&mut self, block: &Value) {
@@ -755,6 +822,15 @@ impl StreamProgress {
         let Some(id) = block.get("id").and_then(|v| v.as_str()) else {
             return;
         };
+        if let Some(raw) = block
+            .get("input")
+            .and_then(|i| i.get("cmd"))
+            .and_then(|c| c.as_str())
+        {
+            self.running_keys
+                .entry(id.to_string())
+                .or_insert_with(|| exec_cmd_key(raw));
+        }
         let label = block
             .get("input")
             .and_then(|i| i.get("cmd"))
@@ -776,9 +852,11 @@ impl StreamProgress {
             if block.get("type").and_then(|v| v.as_str()) != Some("tool_result") {
                 continue;
             }
-            let cmd = block
-                .get("tool_use_id")
-                .and_then(|v| v.as_str())
+            let tool_use_id = block.get("tool_use_id").and_then(|v| v.as_str());
+            if let Some(id) = tool_use_id {
+                self.running_keys.remove(id);
+            }
+            let cmd = tool_use_id
                 .and_then(|id| self.running.remove(id))
                 .map(|(cmd, _)| cmd);
             if tool_result_text(block).trim_end().ends_with(STALE_HINT) {
@@ -840,13 +918,26 @@ fn check_mcp_init(event: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn wrap_progress_line(turn: u64, tally: &UsageTally, wall_s: f64, exact: bool) -> String {
+fn wrap_progress_line(
+    turn: u64,
+    tally: &UsageTally,
+    latest_ctx: Option<u64>,
+    wall_s: f64,
+    exact: bool,
+) -> String {
     let out_op = if exact { "=" } else { ">=" };
+    let ctx = latest_ctx.map(|c| format!(" ctx={c}")).unwrap_or_default();
     format!(
-        "[aether wrap-claude] turn={turn} in={} (cache_read={}) out{out_op}{} wall={wall_s:.1}s",
+        "[aether wrap-claude] turn={turn}{ctx} in={} (cache_read={}) out{out_op}{} wall={wall_s:.1}s",
         tally.total_in(),
         tally.cache_read,
         tally.output
+    )
+}
+
+fn context_advisory_line(ctx: u64) -> String {
+    format!(
+        "[aether wrap-claude] advisory: latest-turn context ctx={ctx} crossed {CONTEXT_ADVISORY_TOKENS} tokens; wrap-claude runs outside Aether's native 80k compaction loop, so consider finishing this step and continuing in a fresh session from a short handoff note (or `aether run`)"
     )
 }
 
@@ -990,6 +1081,7 @@ struct ClaudeCall<'a> {
     cwd: &'a Path,
     events_path: Option<&'a Path>,
     heartbeat: Duration,
+    status_dir: Option<&'a Path>,
 }
 
 const WINDOWS_CMDLINE_LIMIT: usize = 32_767;
@@ -1046,6 +1138,7 @@ async fn stream_claude(
         cwd,
         events_path,
         heartbeat,
+        status_dir,
     } = call;
     let mut events = match events_path {
         Some(path) => Some(open_events_file(path).await?),
@@ -1149,7 +1242,8 @@ async fn stream_claude(
                 }
             }
             _ = ticker.tick() => {
-                for message in progress.running_lines(period) {
+                let statuses = status_dir.map(read_exec_statuses).unwrap_or_default();
+                for message in progress.running_lines(period, &statuses) {
                     emit(&message);
                 }
             }
@@ -1622,6 +1716,10 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
             .map_err(|e| format!("resolve cwd: {e}"))?
             .join(opts.workspace)
     };
+    let status_dir = tempfile::Builder::new()
+        .prefix("aether-exec-status-")
+        .tempdir()
+        .ok();
     let mcp_config = build_mcp_config(
         &exe.to_string_lossy(),
         &ws_abs.to_string_lossy(),
@@ -1629,6 +1727,7 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
         opts.sandbox_policy_name,
         opts.sh_timeout,
         opts.operator_args,
+        status_dir.as_ref().map(|d| d.path()),
     );
     let mcp_cfg_str = serde_json::to_string(&mcp_config).map_err(|e| e.to_string())?;
     let passthrough = filter_claude_passthrough(opts.claude_args);
@@ -1655,6 +1754,7 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
             cwd: &ws_abs,
             events_path: opts.events_path,
             heartbeat: EXEC_HEARTBEAT,
+            status_dir: status_dir.as_ref().map(|d| d.path()),
         },
         &mut emit,
     )
@@ -2006,12 +2106,13 @@ mod tests {
 
     #[test]
     fn mcp_config_always_loads_and_sets_fold_env() {
-        let cfg = build_mcp_config("/bin/aether", "/ws", "auto", "workspace-write", 0, &[]);
+        let cfg = build_mcp_config("/bin/aether", "/ws", "auto", "workspace-write", 0, &[], None);
         let server = &cfg["mcpServers"]["aether"];
         assert_eq!(server["command"], "/bin/aether");
         assert_eq!(server["alwaysLoad"], true);
         assert!(server["env"]["AETHER_FOLD_MAX_LINES"].as_str().is_some());
         assert!(server["env"]["AETHER_FOLD_MAX_CHARS"].as_str().is_some());
+        assert!(server["env"].get(EXEC_STATUS_DIR_ENV).is_none());
         let args: Vec<&str> = server["args"]
             .as_array()
             .unwrap()
@@ -2032,7 +2133,7 @@ mod tests {
                 "0"
             ]
         );
-        let cfg = build_mcp_config("/bin/aether", "/ws", "none", "read-only", 90, &[]);
+        let cfg = build_mcp_config("/bin/aether", "/ws", "none", "read-only", 90, &[], None);
         let args = cfg["mcpServers"]["aether"]["args"].as_array().unwrap();
         assert_eq!(args[args.len() - 1], "90");
         let operator = [
@@ -2041,7 +2142,16 @@ mod tests {
             "--write-scratch".to_string(),
             "/scratch".to_string(),
         ];
-        let cfg = build_mcp_config("/bin/aether", "/ws", "auto", "read-only", 0, &operator);
+        let cfg = build_mcp_config(
+            "/bin/aether",
+            "/ws",
+            "auto",
+            "read-only",
+            0,
+            &operator,
+            Some(Path::new("/status")),
+        );
+        assert_eq!(cfg["mcpServers"]["aether"]["env"][EXEC_STATUS_DIR_ENV], "/status");
         let args: Vec<&str> = cfg["mcpServers"]["aether"]["args"]
             .as_array()
             .unwrap()
@@ -2193,7 +2303,7 @@ mod tests {
         assert_eq!(printed.len(), 2);
         assert_eq!(
             printed[0],
-            "[aether wrap-claude] turn=1 in=103 (cache_read=0) out=20 wall=4.0s"
+            "[aether wrap-claude] turn=1 ctx=103 in=103 (cache_read=0) out=20 wall=4.0s"
         );
         let last = printed.last().unwrap();
         let summary = format_wrap_summary(
@@ -2271,11 +2381,11 @@ mod tests {
         assert_eq!(printed.len(), 2);
         assert_eq!(
             printed[0],
-            "[aether wrap-claude] turn=1 in=110 (cache_read=0) out>=5 wall=1.0s"
+            "[aether wrap-claude] turn=1 ctx=110 in=110 (cache_read=0) out>=5 wall=1.0s"
         );
         assert_eq!(
             printed[1],
-            "[aether wrap-claude] turn=2 in=222 (cache_read=110) out>=13 wall=4.0s"
+            "[aether wrap-claude] turn=2 ctx=112 in=222 (cache_read=110) out>=13 wall=4.0s"
         );
         assert!(printed.iter().all(|l| !l.contains(" out=")));
     }
@@ -2443,10 +2553,89 @@ mod tests {
                 0.0,
             )
             .unwrap();
-        assert!(progress.running_lines(Duration::from_secs(60)).is_empty());
-        let lines = progress.running_lines(Duration::ZERO);
+        assert!(progress.running_lines(Duration::from_secs(60), &[]).is_empty());
+        let lines = progress.running_lines(Duration::ZERO, &[]);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with("[aether wrap-claude] exec running 0s: make all"));
+    }
+
+    #[test]
+    fn running_lines_report_supervisor_phase_and_last_output_age_when_tracked() {
+        let mut progress = StreamProgress::default();
+        progress
+            .observe(
+                &ev_assistant(
+                    "m1",
+                    json!([tool_use("t1", "cargo test"), tool_use("t2", "make all"), tool_use("t3", "ls")]),
+                    usage_json(1, 0, 0, 1),
+                ),
+                0.0,
+            )
+            .unwrap();
+        let now = unix_ms_now();
+        let statuses = vec![
+            ExecStatusRecord {
+                cmd_key: exec_cmd_key("cargo test"),
+                phase: aether_exec::ExecPhase::Draining,
+                started_unix_ms: now.saturating_sub(40_000),
+                last_output_unix_ms: Some(now.saturating_sub(12_000)),
+            },
+            ExecStatusRecord {
+                cmd_key: exec_cmd_key("make all"),
+                phase: aether_exec::ExecPhase::Running,
+                started_unix_ms: now.saturating_sub(40_000),
+                last_output_unix_ms: None,
+            },
+            ExecStatusRecord {
+                cmd_key: exec_cmd_key("unrelated"),
+                phase: aether_exec::ExecPhase::Reaping,
+                started_unix_ms: now,
+                last_output_unix_ms: None,
+            },
+        ];
+        let lines = progress.running_lines(Duration::ZERO, &statuses);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        let find = |cmd: &str| lines.iter().find(|l| l.ends_with(&format!(": {cmd}"))).unwrap().clone();
+        let cargo = find("cargo test");
+        assert!(cargo.starts_with("[aether wrap-claude] exec draining 0s (last output 1"), "{cargo}");
+        assert!(cargo.contains("s ago): cargo test"), "{cargo}");
+        assert_eq!(find("make all"), "[aether wrap-claude] exec running 0s (no output yet): make all");
+        assert_eq!(find("ls"), "[aether wrap-claude] exec running 0s: ls");
+        progress
+            .observe(&ev_user(&[("t1", "ok")], None), 1.0)
+            .unwrap();
+        assert!(!progress.running_keys.contains_key("t1"));
+        assert_eq!(progress.running_lines(Duration::ZERO, &statuses).len(), 2);
+    }
+
+    #[test]
+    fn context_meter_advises_once_per_crossing_without_touching_the_prompt() {
+        let mut progress = StreamProgress::default();
+        let mut advisories = Vec::new();
+        let turns = [
+            ("m1", usage_json(10, 0, 150_000, 1), false),
+            ("m2", usage_json(10, 5_000, 176_000, 1), true),
+            ("m3", usage_json(10, 0, 185_000, 1), false),
+            ("m4", usage_json(10, 0, 60_000, 1), false),
+            ("m5", usage_json(10, 0, 190_000, 1), true),
+        ];
+        for (i, (id, usage, expect_advice)) in turns.iter().enumerate() {
+            let mut printed = progress.observe(&ev_message_start(id, usage.clone()), i as f64).unwrap();
+            printed.extend(progress.observe(&ev_message_delta(1), i as f64).unwrap());
+            let advice: Vec<&String> = printed.iter().filter(|l| l.contains("advisory:")).collect();
+            assert_eq!(advice.len(), usize::from(*expect_advice), "{id}: {printed:?}");
+            let meter = printed.iter().find(|l| l.contains(" turn=")).unwrap();
+            let expected_ctx = UsageTally::from_usage(usage).total_in();
+            assert_eq!(field(meter, "ctx"), expected_ctx, "{meter}");
+            advisories.extend(advice.into_iter().cloned());
+        }
+        assert_eq!(advisories.len(), 2);
+        assert!(advisories[0].contains("ctx=181010 crossed 180000 tokens"), "{}", advisories[0]);
+        assert!(advisories[0].contains("outside Aether's native 80k compaction loop"));
+        let last = progress.observe(&ev_message_delta(2), 9.0).unwrap();
+        assert!(field(&last[0], "in") > field(&last[0], "ctx"), "{last:?}");
+        assert!(!CLAUDE_WRAP_SYSTEM_PROMPT.contains("advisory"));
+        assert!(!CLAUDE_WRAP_SYSTEM_PROMPT.contains("180"));
     }
 
     #[test]
@@ -2552,6 +2741,17 @@ mod tests {
         events: Option<&Path>,
         heartbeat: Duration,
     ) -> (Result<ClaudeRun, String>, Vec<String>) {
+        run_fake_tracked(script, prompt, dir, events, heartbeat, None).await
+    }
+
+    async fn run_fake_tracked(
+        script: &str,
+        prompt: &str,
+        dir: &Path,
+        events: Option<&Path>,
+        heartbeat: Duration,
+        status_dir: Option<&Path>,
+    ) -> (Result<ClaudeRun, String>, Vec<String>) {
         let args = sh_args(script);
         let mut emitted: Vec<String> = Vec::new();
         let mut emit = |message: &str| emitted.push(message.to_string());
@@ -2565,6 +2765,7 @@ mod tests {
                     cwd: dir,
                     events_path: events,
                     heartbeat,
+                    status_dir,
                 },
                 &mut emit,
             ),
@@ -2656,6 +2857,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_claude_heartbeat_reads_exec_phase_from_status_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = tempfile::tempdir().unwrap();
+        let raw_cmd = "cargo build --release";
+        let record = ExecStatusRecord {
+            cmd_key: exec_cmd_key(raw_cmd),
+            phase: aether_exec::ExecPhase::Draining,
+            started_unix_ms: unix_ms_now(),
+            last_output_unix_ms: Some(unix_ms_now()),
+        };
+        std::fs::write(
+            status.path().join("1-0.exec-status.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        let first = vec![
+            ev_init(),
+            ev_assistant("m1", json!([tool_use("t1", raw_cmd)]), usage_json(1, 0, 0, 1)),
+        ];
+        let second = vec![
+            ev_user(&[("t1", "finished")], None),
+            ev_result(2, usage_json(1, 0, 0, 1)),
+        ];
+        let mut script = printf_script("cat > /dev/null\n", &first, "sleep 1\n");
+        script.push_str(&printf_script("", &second, ""));
+        let (run, emitted) = run_fake_tracked(
+            &script,
+            "go",
+            dir.path(),
+            None,
+            Duration::from_millis(250),
+            Some(status.path()),
+        )
+        .await;
+        assert!(run.unwrap().status.success());
+        let phased: Vec<&String> = emitted
+            .iter()
+            .filter(|l| l.starts_with("[aether wrap-claude] exec draining "))
+            .collect();
+        assert!(!phased.is_empty(), "no phase heartbeat in {emitted:?}");
+        assert!(phased[0].contains("(last output 0s ago): cargo build --release"), "{}", phased[0]);
+    }
+
+    #[tokio::test]
     async fn stream_claude_stays_quiet_without_long_running_calls() {
         let dir = tempfile::tempdir().unwrap();
         let stream = vec![ev_init(), ev_result(1, usage_json(0, 0, 0, 0))];
@@ -2723,6 +2968,7 @@ exit 3
                 cwd: dir.path(),
                 events_path: None,
                 heartbeat: QUIET,
+                status_dir: None,
             },
             &mut emit,
         )

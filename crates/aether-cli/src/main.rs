@@ -520,6 +520,12 @@ fn capability_line(
     aether_exec::effective_capability_line(policy, sandbox, available, read_roots.len(), write_scratch)
 }
 
+fn exec_status_dir_from_env() -> Option<PathBuf> {
+    std::env::var_os(aether_exec::EXEC_STATUS_DIR_ENV)
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute() && dir.is_dir())
+}
+
 fn operator_root_args(read_roots: &[PathBuf], write_scratch: Option<&std::path::Path>) -> Vec<String> {
     let mut args = Vec::new();
     for root in read_roots {
@@ -697,6 +703,7 @@ async fn real_main() -> Result<(), String> {
                 )
                 .with_vault_dir(paths.vault_dir.clone())
                 .with_operator_roots(read_roots, write_scratch)
+                .with_exec_status_dir(exec_status_dir_from_env())
                 .with_supervisor(default_cli_supervisor()),
             );
             ctx.set_default_shell_timeout(sh_timeout.0);
