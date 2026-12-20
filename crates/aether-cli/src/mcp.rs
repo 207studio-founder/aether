@@ -1,8 +1,9 @@
 use crate::loop_guard::{call_signature, StaleRepeat};
-use aether_core::{builtin_tools, ToolCall};
+use aether_core::{builtin_tools, LedgerSource, TaskState, ToolCall};
 use aether_exec::{
     compact, exec_cmd_key, is_mutating_shell_cmd, read_exec_statuses, unix_ms_now, ExecContext,
-    ExecStatusRecord, SandboxPolicy, ToolExecutor, EXEC_STATUS_DIR_ENV,
+    ExecStatusRecord, SandboxPolicy, ToolExecutor, AETHER_JOB_DIR_ENV, AETHER_LEDGER_PATH_ENV,
+    EXEC_STATUS_DIR_ENV,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -19,20 +20,29 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock};
 use tokio::task::JoinSet;
 
 pub const CLAUDE_WRAP_SYSTEM_PROMPT: &str = "\
-You are Aether, an autonomous software and systems engineer. Act directly with minimal preamble.
+You are Aether, an autonomous engineering and systems agent. Act directly with minimal preamble.
 
 Tool:
-- mcp__aether__exec(cmd, cwd?, timeout_s?): Run workspace shell commands and pipelines. `apply_patch` is pre-installed on PATH for atomic Codex (`*** Begin Patch`) or unified diffs via stdin. Large raw outputs are folded into previews; read the full output from the overflow log path in the fold header using `mcp__aether__exec`.
+- mcp__aether__exec(cmd, cwd?, timeout_s?, detach_after_s?): Run workspace shell commands. `apply_patch` (diffs), `note` (persistent ledger), and `bg` (async jobs) are on PATH. Large outputs fold into previews; read the full output from the overflow log path in the fold header using `mcp__aether__exec`.
 
 Rules:
 - Use only `mcp__aether__exec`. Batch independent read-only calls in parallel when helpful.
-- Verify deliverables, required outputs, and tests before finishing.
+- Detach long commands via `bg start` or `detach_after_s`; verify deliverables before finishing.
 - Do not delete build caches such as `.bench-target` after passing tests.
 - Keep final responses concise.";
 
 pub const STALE_HINT: &str = "[aether] identical command and output seen 3+ times in a row; the state is not changing, so try a different approach instead of re-running it.";
 
-const EXEC_HEARTBEAT: Duration = Duration::from_secs(30);
+const EXEC_HEARTBEAT: Duration = Duration::from_secs(15);
+
+fn effective_wrap_heartbeat() -> Duration {
+    std::env::var("AETHER_HEARTBEAT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(|ms| Duration::from_millis(ms.max(50)))
+        .unwrap_or(EXEC_HEARTBEAT)
+}
 const CONTEXT_ADVISORY_TOKENS: u64 = 180_000;
 const CMD_DISPLAY_MAX: usize = 80;
 const FAILURE_REASON_MAX: usize = 300;
@@ -539,14 +549,18 @@ fn resolve_fold_env(parent: Option<String>, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_mcp_config(
     exe: &str,
     workspace: &str,
     sandbox_name: &str,
     sandbox_policy_name: &str,
     sh_timeout: u64,
+    exec_detach_after: u64,
     operator_args: &[String],
     status_dir: Option<&Path>,
+    ledger_path: Option<&Path>,
+    job_dir: Option<&Path>,
 ) -> Value {
     let mut server_args = vec![
         "mcp-tools".to_string(),
@@ -559,6 +573,10 @@ fn build_mcp_config(
         "--sh-timeout".to_string(),
         sh_timeout.to_string(),
     ];
+    if exec_detach_after > 0 {
+        server_args.push("--exec-detach-after".to_string());
+        server_args.push(exec_detach_after.to_string());
+    }
     server_args.extend(operator_args.iter().cloned());
     let mut cfg = json!({
         "mcpServers": {
@@ -581,6 +599,12 @@ fn build_mcp_config(
     });
     if let Some(dir) = status_dir {
         cfg["mcpServers"]["aether"]["env"][EXEC_STATUS_DIR_ENV] = json!(dir.to_string_lossy());
+    }
+    if let Some(lp) = ledger_path {
+        cfg["mcpServers"]["aether"]["env"][AETHER_LEDGER_PATH_ENV] = json!(lp.to_string_lossy());
+    }
+    if let Some(jd) = job_dir {
+        cfg["mcpServers"]["aether"]["env"][AETHER_JOB_DIR_ENV] = json!(jd.to_string_lossy());
     }
     cfg
 }
@@ -643,6 +667,7 @@ struct StreamProgress {
     stop_reason: Option<String>,
     announced_tools: HashSet<String>,
     at_tool_boundary: bool,
+    consecutive_tool_errors: u32,
     notes: BatonNotes,
 }
 
@@ -1070,6 +1095,7 @@ impl StreamProgress {
         self.user_events += 1;
         let mut warnings = Vec::new();
         let mut saw_result = false;
+        let mut any_error = false;
         for block in content_blocks(event) {
             if block.get("type").and_then(|v| v.as_str()) != Some("tool_result") {
                 continue;
@@ -1088,9 +1114,19 @@ impl StreamProgress {
                 .get("is_error")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            if is_error {
+                any_error = true;
+            }
             self.notes.note_result(tool_use_id, &text, is_error);
             if text.trim_end().ends_with(STALE_HINT) {
                 warnings.push(stale_warning_line(cmd.as_deref()));
+            }
+        }
+        if saw_result {
+            if any_error {
+                self.consecutive_tool_errors = self.consecutive_tool_errors.saturating_add(1);
+            } else {
+                self.consecutive_tool_errors = 0;
             }
         }
         self.at_tool_boundary = saw_result
@@ -1106,7 +1142,15 @@ impl StreamProgress {
         if !self.at_tool_boundary || self.final_result.is_some() {
             return None;
         }
-        self.latest_ctx.filter(|&ctx| ctx >= threshold)
+        let ctx = self.latest_ctx?;
+        if ctx < threshold {
+            return None;
+        }
+        let hard_ceiling = threshold.saturating_mul(3).max(180_000);
+        if self.consecutive_tool_errors >= 2 && ctx < hard_ceiling {
+            return None;
+        }
+        Some(ctx)
     }
 
     fn drift_warning(&self, result: &Value) -> Vec<String> {
@@ -1327,6 +1371,7 @@ struct ClaudeCall<'a> {
     heartbeat: Duration,
     status_dir: Option<&'a Path>,
     baton_threshold: Option<u64>,
+    claude_config_dir: Option<&'a Path>,
 }
 
 const WINDOWS_CMDLINE_LIMIT: usize = 32_767;
@@ -1385,6 +1430,7 @@ async fn stream_claude(
         heartbeat,
         status_dir,
         baton_threshold,
+        claude_config_dir,
     } = call;
     let mut events = match events_path {
         Some(path) => Some(open_events_file(path).await?),
@@ -1403,6 +1449,9 @@ async fn stream_claude(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if let Some(cfg_dir) = claude_config_dir {
+        command.env("CLAUDE_CONFIG_DIR", cfg_dir);
+    }
     #[cfg(windows)]
     let (mut child, _job) = aether_exec::wrap_child_in_kill_on_close_job(&mut command, 0)
         .map_err(|e| format!("failed to spawn `{bin}`: {e}"))?;
@@ -1462,6 +1511,7 @@ async fn stream_claude(
         ..StreamProgress::default()
     };
     let mut baton_ctx = None;
+    let mut last_emit = Instant::now();
     let period = heartbeat.max(Duration::from_millis(1));
     let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1481,6 +1531,7 @@ async fn stream_claude(
                     Ok(messages) => {
                         for message in messages {
                             emit(&message);
+                            last_emit = Instant::now();
                         }
                         if let Some(ctx) = progress.baton_due() {
                             let _ = child.kill().await;
@@ -1499,8 +1550,21 @@ async fn stream_claude(
             }
             _ = ticker.tick() => {
                 let statuses = status_dir.map(read_exec_statuses).unwrap_or_default();
-                for message in progress.running_lines(period, &statuses) {
-                    emit(&message);
+                let running = progress.running_lines(period, &statuses);
+                if !running.is_empty() {
+                    for message in running {
+                        emit(&message);
+                        last_emit = Instant::now();
+                    }
+                } else if progress.final_result.is_none() && last_emit.elapsed() >= period {
+                    let ctx_k = progress.latest_ctx.unwrap_or(0) / 1000;
+                    emit(&format!(
+                        "[aether wrap-claude] heartbeat phase=thinking elapsed={}s turns={} ctx={}k",
+                        t0.elapsed().as_secs(),
+                        progress.turns(),
+                        ctx_k
+                    ));
+                    last_emit = Instant::now();
                 }
             }
             sig = signals.recv() => {
@@ -1956,17 +2020,30 @@ pub struct WrapClaudeOptions<'a> {
     pub sandbox_policy_name: &'a str,
     pub json_output: bool,
     pub sh_timeout: u64,
+    pub exec_detach_after: u64,
     pub events_path: Option<&'a Path>,
     pub resume: Option<&'a str>,
     pub claude_args: &'a [String],
     pub capability: &'a str,
     pub operator_args: &'a [String],
     pub baton_threshold: u64,
-    pub baton_max: u32,
+    pub baton_max: Option<u32>,
+    pub ledger_path: Option<&'a Path>,
+    pub job_dir: Option<&'a Path>,
+    pub substrate_events: Option<crate::substrate::EventSink>,
+    pub claude_pool: Option<crate::substrate::ClaudeAccountPool>,
+    pub exit_hook: Option<crate::exit_hook::ExitHook>,
+    pub hook_ctx: Option<Arc<ExecContext>>,
 }
 
-fn baton_armed(threshold: u64, max: u32, used: u32) -> Option<u64> {
-    (threshold > 0 && used < max).then_some(threshold)
+fn baton_armed(threshold: u64, max: Option<u32>, used: u32) -> Option<u64> {
+    if threshold == 0 {
+        return None;
+    }
+    match max {
+        None => Some(threshold),
+        Some(limit) => (used < limit).then_some(threshold),
+    }
 }
 
 fn baton_trigger(run: &ClaudeRun, threshold: Option<u64>) -> Option<u64> {
@@ -1981,9 +2058,17 @@ fn baton_trigger(run: &ClaudeRun, threshold: Option<u64>) -> Option<u64> {
     run.progress.latest_ctx.filter(|&ctx| ctx >= threshold)
 }
 
-fn baton_line(ordinal: u32, max: u32, ctx: u64) -> String {
+fn baton_tag(ordinal: u32, max: Option<u32>) -> String {
+    match max {
+        Some(limit) => format!("{ordinal}/{limit}"),
+        None => format!("#{ordinal}"),
+    }
+}
+
+fn baton_line(ordinal: u32, max: Option<u32>, ctx: u64) -> String {
+    let tag = baton_tag(ordinal, max);
     format!(
-        "[aether wrap-claude] baton {ordinal}/{max} ctx={}k -> fresh session",
+        "[aether wrap-claude] baton {tag} ctx={}k -> fresh session",
         ctx / 1000
     )
 }
@@ -2059,8 +2144,9 @@ async fn git_snapshot(workspace: &Path) -> Option<String> {
 struct BatonCapsule<'a> {
     original: &'a str,
     ordinal: u32,
-    max: u32,
+    max: Option<u32>,
     ctx: u64,
+    ledger: Option<String>,
     git: Option<String>,
     notes: &'a BatonNotes,
 }
@@ -2071,13 +2157,18 @@ fn render_baton_capsule(capsule: &BatonCapsule<'_>) -> String {
         ordinal,
         max,
         ctx,
+        ledger,
         git,
         notes,
     } = capsule;
+    let tag = baton_tag(*ordinal, *max);
     let mut out = format!(
-        "[aether wrap-claude baton {ordinal}/{max}] The previous Claude session reached ctx={ctx} tokens and was handed off at a clean tool boundary with no command running. This is a fresh session: continue the ORIGINAL TASK from the current workspace state, do not redo finished work, and verify before finishing.\n\n## ORIGINAL TASK\n{}\n",
+        "[aether wrap-claude baton {tag}] The previous Claude session reached ctx={ctx} tokens and was handed off at a clean tool boundary with no command running. This is a fresh session: continue the ORIGINAL TASK from the current workspace state, do not redo finished work, and verify before finishing.\n\n## ORIGINAL TASK\n{}\n",
         original.trim_end()
     );
+    if let Some(ledger_capsule) = ledger.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("\n## WORKING LEDGER (persistent)\n{ledger_capsule}\n"));
+    }
     if let Some(git) = git {
         out.push_str(&format!("\n## WORKSPACE (git)\n{git}"));
     }
@@ -2128,8 +2219,11 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
         opts.sandbox_name,
         opts.sandbox_policy_name,
         opts.sh_timeout,
+        opts.exec_detach_after,
         opts.operator_args,
         status_dir.as_ref().map(|d| d.path()),
+        opts.ledger_path,
+        opts.job_dir,
     );
     let mcp_cfg_str = serde_json::to_string(&mcp_config).map_err(|e| e.to_string())?;
     let passthrough = filter_claude_passthrough(opts.claude_args);
@@ -2152,6 +2246,35 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
     let mut args = args;
     let mut batons = 0u32;
     let mut spent = UsageTally::default();
+    let mut exit_hook = opts.exit_hook;
+    let hook_ctx = opts.hook_ctx;
+    let substrate_events = opts.substrate_events;
+    let mut claude_pool = opts.claude_pool;
+    let mut active_account = claude_pool.as_mut().and_then(|p| p.pick_next());
+    let mut failovers = 0usize;
+    let max_failovers = claude_pool
+        .as_ref()
+        .map(|p| p.len().saturating_sub(1))
+        .unwrap_or(0);
+    let run_started = Instant::now();
+    if let Some(sink) = &substrate_events {
+        sink.emit(&crate::substrate::SubstrateEvent::SessionStart {
+            engine: "wrap-claude".into(),
+            provider: "anthropic-claude-cli".into(),
+            model: opts.model.to_string(),
+            workspace: ws_abs.to_string_lossy().into_owned(),
+            ledger_path: opts
+                .ledger_path
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            job_dir: opts
+                .job_dir
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            ts_ms: crate::substrate::now_ms(),
+        });
+    }
+    let heartbeat = effective_wrap_heartbeat();
     loop {
         let threshold = baton_armed(opts.baton_threshold, opts.baton_max, batons);
         let run = stream_claude(
@@ -2161,16 +2284,198 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
                 prompt: &prompt,
                 cwd: &ws_abs,
                 events_path: opts.events_path,
-                heartbeat: EXEC_HEARTBEAT,
+                heartbeat,
                 status_dir: status_dir.as_ref().map(|d| d.path()),
                 baton_threshold: threshold,
+                claude_config_dir: active_account.as_deref(),
             },
             &mut emit,
         )
         .await?;
-        spent.add(&session_usage(&run));
+        let sess_usage = session_usage(&run);
+        spent.add(&sess_usage);
+        if let Some(sink) = &substrate_events {
+            sink.emit(&crate::substrate::SubstrateEvent::TurnUsage {
+                engine: "wrap-claude".into(),
+                step: (batons + 1) as u64,
+                provider: "anthropic-claude-cli".into(),
+                model: opts.model.to_string(),
+                effort: Some(opts.effort.to_string()),
+                route_reason: None,
+                input_tokens: sess_usage.input,
+                output_tokens: sess_usage.output,
+                cache_read_tokens: sess_usage.cache_read,
+                cache_write_tokens: sess_usage.cache_create,
+                context_tokens: run.progress.latest_ctx.unwrap_or(0),
+                wall_s: run.wall_s,
+                ts_ms: crate::substrate::now_ms(),
+            });
+        }
         let Some(ctx) = baton_trigger(&run, threshold) else {
+            let reported_error = run
+                .progress
+                .final_result
+                .as_ref()
+                .and_then(|r| r.get("is_error"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if (!run.status.success() || reported_error)
+                && crate::substrate::is_claude_rate_limit_failure(
+                    run.progress.final_result.as_ref(),
+                    &run.stderr,
+                )
+                && failovers < max_failovers
+            {
+                if let (Some(pool), Some(prev_dir)) =
+                    (claude_pool.as_mut(), active_account.clone())
+                {
+                    pool.report_rate_limit(&prev_dir, Duration::from_secs(60));
+                    if let Some(next_dir) = pool.pick_next() {
+                        failovers += 1;
+                        eprintln!(
+                            "[aether wrap-claude] account rate-limited ({}) -> failover to {}",
+                            prev_dir.display(),
+                            next_dir.display()
+                        );
+                        if let Some(sink) = &substrate_events {
+                            sink.emit(&crate::substrate::SubstrateEvent::AccountFailover {
+                                engine: "wrap-claude".into(),
+                                provider: "anthropic-claude-cli".into(),
+                                from_account: prev_dir.to_string_lossy().into_owned(),
+                                to_account: next_dir.to_string_lossy().into_owned(),
+                                reason: "rate_limit".into(),
+                                ts_ms: crate::substrate::now_ms(),
+                            });
+                        }
+                        active_account = Some(next_dir);
+                        args = build_wrap_claude_args(
+                            opts.model,
+                            opts.effort,
+                            &mcp_cfg_str,
+                            None,
+                            &passthrough,
+                        );
+                        continue;
+                    }
+                }
+            }
+            if run.status.success()
+                && !reported_error
+                && run.progress.final_result.is_some()
+            {
+                if let (Some(hook), Some(hctx)) = (exit_hook.as_mut(), hook_ctx.as_ref()) {
+                    if hook.is_enabled() {
+                        match hook.evaluate(hctx).await {
+                            crate::exit_hook::ExitHookOutcome::Pass {
+                                receipts,
+                                state_hash,
+                            } => {
+                                let short = &state_hash[..state_hash.len().min(12)];
+                                eprintln!(
+                                    "[aether wrap-claude] done-check pass ({} checks, state={short})",
+                                    receipts.len()
+                                );
+                                if let Some(sink) = &substrate_events {
+                                    sink.emit(&crate::substrate::SubstrateEvent::DoneCheck {
+                                        engine: "wrap-claude".into(),
+                                        passed: true,
+                                        attempt: hook.intercepts(),
+                                        summary: format!("passed ({} checks, state={short})", receipts.len()),
+                                        ts_ms: crate::substrate::now_ms(),
+                                    });
+                                }
+                            }
+                            crate::exit_hook::ExitHookOutcome::Retry {
+                                feedback,
+                                attempt,
+                                max_retries,
+                                ..
+                            } => {
+                                eprintln!(
+                                    "[aether wrap-claude] done-check retry {attempt}/{max_retries}"
+                                );
+                                if let Some(sink) = &substrate_events {
+                                    sink.emit(&crate::substrate::SubstrateEvent::DoneCheck {
+                                        engine: "wrap-claude".into(),
+                                        passed: false,
+                                        attempt,
+                                        summary: format!("retry {attempt}/{max_retries}"),
+                                        ts_ms: crate::substrate::now_ms(),
+                                    });
+                                }
+                                let resume_sid = run
+                                    .progress
+                                    .final_result
+                                    .as_ref()
+                                    .and_then(|r| r.get("session_id"))
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                if let Some(sid) = resume_sid {
+                                    prompt = feedback;
+                                    args = build_wrap_claude_args(
+                                        opts.model,
+                                        opts.effort,
+                                        &mcp_cfg_str,
+                                        Some(sid),
+                                        &passthrough,
+                                    );
+                                } else {
+                                    let git = git_snapshot(&ws_abs).await;
+                                    let mut cont = format!(
+                                        "{feedback}\n\n## ORIGINAL TASK\n{}\n",
+                                        opts.prompt.trim_end()
+                                    );
+                                    if let Some(git) = git {
+                                        cont.push_str(&format!("\n## WORKSPACE (git)\n{git}"));
+                                    }
+                                    prompt = cont;
+                                    args = build_wrap_claude_args(
+                                        opts.model,
+                                        opts.effort,
+                                        &mcp_cfg_str,
+                                        None,
+                                        &passthrough,
+                                    );
+                                }
+                                continue;
+                            }
+                            crate::exit_hook::ExitHookOutcome::Exhausted { reason, .. } => {
+                                eprintln!("[aether wrap-claude] done-check failed: {reason}");
+                                if let Some(sink) = &substrate_events {
+                                    sink.emit(&crate::substrate::SubstrateEvent::DoneCheck {
+                                        engine: "wrap-claude".into(),
+                                        passed: false,
+                                        attempt: hook.intercepts(),
+                                        summary: reason.clone(),
+                                        ts_ms: crate::substrate::now_ms(),
+                                    });
+                                    sink.emit(&crate::substrate::SubstrateEvent::SessionEnd {
+                                        engine: "wrap-claude".into(),
+                                        ok: false,
+                                        turns: run.progress.turns(),
+                                        wall_s: run_started.elapsed().as_secs_f64(),
+                                        error: Some(reason.clone()),
+                                        ts_ms: crate::substrate::now_ms(),
+                                    });
+                                }
+                                return Err(format!("done_check_failed: {reason}"));
+                            }
+                        }
+                    }
+                }
+            }
             let outcome = report_wrap_result(&run, opts.model, opts.json_output);
+            if let Some(sink) = &substrate_events {
+                sink.emit(&crate::substrate::SubstrateEvent::SessionEnd {
+                    engine: "wrap-claude".into(),
+                    ok: outcome.is_ok(),
+                    turns: run.progress.turns(),
+                    wall_s: run_started.elapsed().as_secs_f64(),
+                    error: outcome.as_ref().err().cloned(),
+                    ts_ms: crate::substrate::now_ms(),
+                });
+            }
             if batons > 0 {
                 eprintln!(
                     "[aether wrap-claude] batons={batons} sessions={} total in={} (cache_read={}) out={}",
@@ -2184,12 +2489,37 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
         };
         batons += 1;
         eprintln!("{}", baton_line(batons, opts.baton_max, ctx));
+        if let Some(sink) = &substrate_events {
+            sink.emit(&crate::substrate::SubstrateEvent::Baton {
+                engine: "wrap-claude".into(),
+                ordinal: batons,
+                ctx_tokens: ctx,
+                ts_ms: crate::substrate::now_ms(),
+            });
+        }
+        let ledger_capsule = opts.ledger_path.and_then(|lp| {
+            let mut st = TaskState::load_or_create(lp, "wrap-claude", opts.prompt).ok()?;
+            for path in &run.progress.notes.edited {
+                let hash = std::fs::read(ws_abs.join(path))
+                    .ok()
+                    .map(|b| blake3::hash(&b).to_hex().to_string());
+                st.record_working_target(path.clone(), None, hash);
+            }
+            for fail in &run.progress.notes.failures {
+                let first = fail.lines().next().unwrap_or(fail).trim();
+                let ev = blake3::hash(fail.as_bytes()).to_hex().to_string();
+                st.record_dead_end(first.to_string(), None, Some(ev), LedgerSource::Harness);
+            }
+            let merged = st.save_locked_merge(lp).ok()?;
+            Some(merged.render_handoff_capsule(2_000))
+        });
         let git = git_snapshot(&ws_abs).await;
         prompt = render_baton_capsule(&BatonCapsule {
             original: opts.prompt,
             ordinal: batons,
             max: opts.baton_max,
             ctx,
+            ledger: ledger_capsule,
             git,
             notes: &run.progress.notes,
         });
@@ -2541,7 +2871,7 @@ mod tests {
 
     #[test]
     fn mcp_config_always_loads_and_sets_fold_env() {
-        let cfg = build_mcp_config("/bin/aether", "/ws", "auto", "workspace-write", 0, &[], None);
+        let cfg = build_mcp_config("/bin/aether", "/ws", "auto", "workspace-write", 0, 0, &[], None, None, None);
         let server = &cfg["mcpServers"]["aether"];
         assert_eq!(server["command"], "/bin/aether");
         assert_eq!(server["alwaysLoad"], true);
@@ -2568,7 +2898,7 @@ mod tests {
                 "0"
             ]
         );
-        let cfg = build_mcp_config("/bin/aether", "/ws", "none", "read-only", 90, &[], None);
+        let cfg = build_mcp_config("/bin/aether", "/ws", "none", "read-only", 90, 0, &[], None, None, None);
         let args = cfg["mcpServers"]["aether"]["args"].as_array().unwrap();
         assert_eq!(args[args.len() - 1], "90");
         let operator = [
@@ -2583,10 +2913,15 @@ mod tests {
             "auto",
             "read-only",
             0,
+            0,
             &operator,
             Some(Path::new("/status")),
+            Some(Path::new("/tmp/ledger.json")),
+            Some(Path::new("/tmp/jobs")),
         );
         assert_eq!(cfg["mcpServers"]["aether"]["env"][EXEC_STATUS_DIR_ENV], "/status");
+        assert_eq!(cfg["mcpServers"]["aether"]["env"][AETHER_LEDGER_PATH_ENV], "/tmp/ledger.json");
+        assert_eq!(cfg["mcpServers"]["aether"]["env"][AETHER_JOB_DIR_ENV], "/tmp/jobs");
         let args: Vec<&str> = cfg["mcpServers"]["aether"]["args"]
             .as_array()
             .unwrap()
@@ -3202,6 +3537,7 @@ mod tests {
                     heartbeat,
                     status_dir,
                     baton_threshold: None,
+                    claude_config_dir: None,
                 },
                 &mut emit,
             ),
@@ -3406,6 +3742,7 @@ exit 3
                 heartbeat: QUIET,
                 status_dir: None,
                 baton_threshold: None,
+                claude_config_dir: None,
             },
             &mut emit,
         )
@@ -4076,14 +4413,20 @@ exit 3
 
     #[test]
     fn baton_switches_and_lines_are_bounded_and_exact() {
-        assert_eq!(baton_armed(180_000, 2, 0), Some(180_000));
-        assert_eq!(baton_armed(180_000, 2, 1), Some(180_000));
-        assert_eq!(baton_armed(180_000, 2, 2), None);
-        assert_eq!(baton_armed(0, 2, 0), None);
-        assert_eq!(baton_armed(180_000, 0, 0), None);
+        assert_eq!(baton_armed(65_000, None, 0), Some(65_000));
+        assert_eq!(baton_armed(65_000, None, 10), Some(65_000));
+        assert_eq!(baton_armed(180_000, Some(2), 0), Some(180_000));
+        assert_eq!(baton_armed(180_000, Some(2), 1), Some(180_000));
+        assert_eq!(baton_armed(180_000, Some(2), 2), None);
+        assert_eq!(baton_armed(0, None, 0), None);
+        assert_eq!(baton_armed(0, Some(2), 0), None);
         assert_eq!(
-            baton_line(1, 2, 185_005),
+            baton_line(1, Some(2), 185_005),
             "[aether wrap-claude] baton 1/2 ctx=185k -> fresh session"
+        );
+        assert_eq!(
+            baton_line(3, None, 68_000),
+            "[aether wrap-claude] baton #3 ctx=68k -> fresh session"
         );
         assert_eq!(exit_label("[exit=7, 3ms]\nx", true), "exit=7");
         assert_eq!(exit_label("[unchanged: same]", false), "exit=0");
@@ -4098,6 +4441,30 @@ exit 3
     }
 
     #[test]
+    fn baton_defers_mid_deep_debugging_and_fires_on_clean_checkpoint() {
+        let mut progress = armed(65_000);
+        progress.observe(&ev_message_start("m1", usage_json(10, 0, 70_000, 1)), 1.0).unwrap();
+        progress.observe(&ev_assistant("m1", json!([tool_use("t1", "check 1")]), usage_json(10, 0, 70_000, 1)), 1.1).unwrap();
+        progress.observe(&ev_stop("tool_use", 20), 1.2).unwrap();
+        progress.observe(&ev_tool_result("t1", "err 1", true), 1.3).unwrap();
+        assert_eq!(progress.consecutive_tool_errors, 1);
+
+        progress.observe(&ev_message_start("m2", usage_json(10, 0, 72_000, 1)), 2.0).unwrap();
+        progress.observe(&ev_assistant("m2", json!([tool_use("t2", "check 2")]), usage_json(10, 0, 72_000, 1)), 2.1).unwrap();
+        progress.observe(&ev_stop("tool_use", 20), 2.2).unwrap();
+        progress.observe(&ev_tool_result("t2", "err 2", true), 2.3).unwrap();
+        assert_eq!(progress.consecutive_tool_errors, 2);
+        assert_eq!(progress.baton_due(), None);
+
+        progress.observe(&ev_message_start("m3", usage_json(10, 0, 74_000, 1)), 3.0).unwrap();
+        progress.observe(&ev_assistant("m3", json!([tool_use("t3", "check 3")]), usage_json(10, 0, 74_000, 1)), 3.1).unwrap();
+        progress.observe(&ev_stop("tool_use", 20), 3.2).unwrap();
+        progress.observe(&ev_tool_result("t3", "ok", false), 3.3).unwrap();
+        assert_eq!(progress.consecutive_tool_errors, 0);
+        assert_eq!(progress.baton_due(), Some(74_010));
+    }
+
+    #[test]
     fn baton_capsule_is_deterministic_bounded_and_carries_continuity() {
         let mut progress = armed(180_000);
         feed(&mut progress, &boundary_events());
@@ -4109,14 +4476,17 @@ exit 3
         let capsule = BatonCapsule {
             original: "ORIGINAL_TASK_SENTINEL: fix the parser and pass tests\n",
             ordinal: 1,
-            max: 2,
+            max: Some(2),
             ctx: 185_005,
+            ledger: Some("[TASK_STATE rev=3 id=w1]\nverified_facts:\n- [harness ev:aabbccddee] parser tests green\n".into()),
             git: Some("$ git status --short\n M src/parser.rs\n".to_string()),
             notes: &progress.notes,
         };
         let text = render_baton_capsule(&capsule);
         assert_eq!(text, render_baton_capsule(&capsule));
         assert!(text.starts_with("[aether wrap-claude baton 1/2] The previous Claude session reached ctx=185005 tokens"));
+        assert!(text.contains("## WORKING LEDGER (persistent)\n[TASK_STATE rev=3 id=w1]"));
+        assert!(text.contains("parser tests green"));
         assert!(text.contains("## ORIGINAL TASK\nORIGINAL_TASK_SENTINEL: fix the parser and pass tests\n"));
         assert!(text.contains("## WORKSPACE (git)\n$ git status --short\n M src/parser.rs\n"));
         assert!(text.contains("## FILES EDITED VIA EXEC PATCHES\n- src/parser.rs\n"));
@@ -4124,7 +4494,7 @@ exit 3
         assert!(text.contains("- [exit=0] ls dir_29\n"));
         assert!(!text.contains("dir_17\n"));
         assert!(text.contains("## LAST ASSISTANT NOTE\n..."));
-        assert!(text.len() < 6_000, "{}", text.len());
+        assert!(text.len() < 7_000, "{}", text.len());
         assert!(!CLAUDE_WRAP_SYSTEM_PROMPT.contains("baton"));
     }
 
@@ -4149,6 +4519,7 @@ exit 3
                     heartbeat: QUIET,
                     status_dir: None,
                     baton_threshold: threshold,
+                    claude_config_dir: None,
                 },
                 &mut emit,
             ),

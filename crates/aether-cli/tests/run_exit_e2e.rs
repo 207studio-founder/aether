@@ -513,3 +513,272 @@ fn run_rejects_unauthorized_read_root_before_contacting_provider() {
     let (bodies, _) = server.snapshot();
     assert!(bodies.is_empty(), "provider must not be contacted");
 }
+
+#[cfg(unix)]
+#[test]
+fn run_json_mode_emits_stderr_progress_and_heartbeat_while_keeping_stdout_pure_json() {
+    let server = MockServer::start(vec![
+        ok(tool_call_completion("sleep 0.35 && printf hb-ok")),
+        ok(text_completion("hb-done")),
+    ]);
+    let h = Harness::new(&server);
+    let mut cmd = base_command(h.home.path());
+    cmd.env("AETHER_HEARTBEAT_MS", "100")
+        .arg("run")
+        .arg("wait briefly then answer")
+        .args(["--provider", "mock", "--max-turns", "4", "--sh-timeout", "10", "--json"])
+        .arg("--workspace")
+        .arg(h.workspace.path())
+        .args(["--stream-idle-timeout", "120"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = run_bounded(cmd);
+    assert_clean_success(&out);
+    assert_eq!(json_final_text(&out), "hb-done");
+    assert_eq!(
+        out.stdout.lines().filter(|l| !l.trim().is_empty()).count(),
+        1,
+        "stdout must stay a single pure JSON line: {}",
+        out.stdout
+    );
+    assert!(
+        out.stderr.contains("[aether] tool start exec"),
+        "missing tool progress on stderr:\n{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("[aether] heartbeat "),
+        "missing periodic heartbeat on stderr:\n{}",
+        out.stderr
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_done_check_blocks_premature_exit_and_fails_nonzero_when_unmet() {
+    let server = MockServer::start(vec![
+        ok(text_completion("claimed done early")),
+        ok(tool_call_completion("printf ok > verified.ok")),
+        ok(text_completion("now actually verified")),
+    ]);
+    let h = Harness::new(&server);
+    let out = h.run_with(
+        true,
+        "create verified.ok",
+        &[
+            "--done-check".as_ref(),
+            "test -f verified.ok".as_ref(),
+            "--done-check-max-retries".as_ref(),
+            "3".as_ref(),
+        ],
+    );
+    assert_clean_success(&out);
+    assert_eq!(json_final_text(&out), "now actually verified");
+    let summary: serde_json::Value =
+        serde_json::from_str(out.stdout.trim()).expect("valid json summary");
+    assert_eq!(summary["contract_intercepts"], 1);
+    assert_eq!(summary["done_check_receipts"], 1);
+    let (bodies, _) = server.snapshot();
+    assert_eq!(bodies.len(), 3);
+    assert!(
+        bodies[1].contains("[done-check failed"),
+        "retry prompt missing failure delta: {}",
+        bodies[1]
+    );
+
+    let server_fail = MockServer::start(vec![
+        ok(text_completion("still missing")),
+        ok(text_completion("still missing 2")),
+    ]);
+    let h_fail = Harness::new(&server_fail);
+    let out_fail = h_fail.run_with(
+        true,
+        "never satisfy check",
+        &[
+            "--done-check".as_ref(),
+            "test -f never_exists.ok".as_ref(),
+            "--done-check-max-retries".as_ref(),
+            "1".as_ref(),
+        ],
+    );
+    assert_ne!(out_fail.code, Some(0), "must exit non-zero when done-check fails");
+    assert!(
+        out_fail.stderr.contains("done_check_failed"),
+        "stderr:\n{}",
+        out_fail.stderr
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_exposes_note_cli_on_path_and_persists_working_ledger_across_runs() {
+    let server = MockServer::start(vec![
+        ok(tool_call_completion("note fact 'DISCOVERED_TOKEN_42' --cmd 'probe' && note show")),
+        ok(text_completion("noted")),
+    ]);
+    let h = Harness::new(&server);
+    let ledger = h.home.path().join("data/state/ledgers/custom/ledger.json");
+    let out = h.run_with(
+        true,
+        "record a note",
+        &["--ledger".as_ref(), ledger.as_os_str()],
+    );
+    assert_clean_success(&out);
+    let (bodies, _) = server.snapshot();
+    assert_eq!(bodies.len(), 2);
+    assert!(
+        bodies[1].contains("verified_facts:") && bodies[1].contains("DISCOVERED_TOKEN_42"),
+        "note output missing from tool result: {}",
+        bodies[1]
+    );
+    let saved = std::fs::read_to_string(&ledger).expect("ledger file must persist");
+    assert!(saved.contains("DISCOVERED_TOKEN_42"), "{saved}");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_exec_detach_after_and_bg_cli_decouple_long_commands() {
+    let server = MockServer::start(vec![
+        ok(tool_call_completion("sleep 1.4 && printf DETACH_DONE_77")),
+        ok(tool_call_completion("id=$(bg list | awk '{print $1}' | head -n 1); bg wait \"$id\" --timeout 10")),
+        ok(text_completion("detached-ok")),
+    ]);
+    let h = Harness::new(&server);
+    let out = h.run_with(
+        true,
+        "run long command",
+        &["--exec-detach-after".as_ref(), "1".as_ref()],
+    );
+    assert_clean_success(&out);
+    assert_eq!(json_final_text(&out), "detached-ok");
+    let (bodies, _) = server.snapshot();
+    assert_eq!(bodies.len(), 3);
+    assert!(
+        bodies[1].contains("[async job=j-") && bodies[1].contains("state=running"),
+        "expected async ticket in turn 2 request: {}",
+        bodies[1]
+    );
+    assert!(
+        bodies[2].contains("DETACH_DONE_77"),
+        "expected folded completion in turn 3 request: {}",
+        bodies[2]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_receipt_cache_reuses_supervisor_exit_0_receipt_on_unchanged_state() {
+    let server1 = MockServer::start(vec![ok(text_completion("first-worker"))]);
+    let h = Harness::new(&server1);
+    let counter_file = h.home.path().join("data/state/check.count");
+    let check_cmd = format!("printf x >> '{}'", counter_file.display());
+
+    let out1 = h.run_with(
+        true,
+        "first pass",
+        &[
+            "--done-check".as_ref(),
+            check_cmd.as_ref(),
+            "--receipt-cache".as_ref(),
+            "--sandbox".as_ref(),
+            "none".as_ref(),
+        ],
+    );
+    assert_clean_success(&out1);
+    assert_eq!(std::fs::read_to_string(&counter_file).unwrap(), "x");
+
+    let server2 = MockServer::start(vec![ok(text_completion("second-worker"))]);
+    let cfg = h.home.path().join("config/providers.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[providers.mock]\nid = \"mock\"\nwire = \"open_ai_chat\"\nbase_url = \"{}\"\ndefault_model = \"mock-model\"\nheader_name = \"authorization\"\nheader_prefix = \"Bearer \"\n",
+            server2.base_url()
+        ),
+    )
+    .unwrap();
+    let out2 = h.run_with(
+        true,
+        "second pass",
+        &[
+            "--done-check".as_ref(),
+            check_cmd.as_ref(),
+            "--receipt-cache".as_ref(),
+            "--sandbox".as_ref(),
+            "none".as_ref(),
+        ],
+    );
+    assert_clean_success(&out2);
+    assert_eq!(
+        std::fs::read_to_string(&counter_file).unwrap(),
+        "x",
+        "second run on identical state_hash must reuse cached exit-0 receipt"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_routes_steps_across_providers_and_emits_unified_substrate_events() {
+    let fast_server = MockServer::start(vec![
+        ok(tool_call_completion("printf step1")),
+        ok(tool_call_completion("printf step2")),
+    ]);
+    let strong_server = MockServer::start(vec![ok(text_completion("synthesized-strong"))]);
+    let h = Harness::new(&strong_server);
+    let cfg = h.home.path().join("config/providers.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[providers.mock]\nid = \"mock\"\nwire = \"open_ai_chat\"\nbase_url = \"{}\"\ndefault_model = \"mock-strong\"\nheader_name = \"authorization\"\nheader_prefix = \"Bearer \"\n\n[providers.fast]\nid = \"fast\"\nwire = \"open_ai_chat\"\nbase_url = \"{}\"\ndefault_model = \"fast-m\"\nheader_name = \"authorization\"\nheader_prefix = \"Bearer \"\n",
+            strong_server.base_url(),
+            fast_server.base_url()
+        ),
+    )
+    .unwrap();
+    let mut add = base_command(h.home.path())
+        .args(["auth", "add-key", "--provider", "fast", "--key-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    add.stdin
+        .take()
+        .unwrap()
+        .write_all(b"sk-fast-key\n")
+        .unwrap();
+    assert!(add.wait_with_output().unwrap().status.success());
+
+    let ev_path = h.home.path().join("run.substrate.jsonl");
+    let out = h.run_with(
+        true,
+        "orient then synthesize",
+        &[
+            "--reasoning-effort".as_ref(),
+            "high".as_ref(),
+            "--route-orient".as_ref(),
+            "fast:fast-m:low".as_ref(),
+            "--events".as_ref(),
+            ev_path.as_os_str(),
+        ],
+    );
+    assert_clean_success(&out);
+    assert_eq!(json_final_text(&out), "synthesized-strong");
+    let summary: serde_json::Value = serde_json::from_str(out.stdout.trim()).unwrap();
+    assert_eq!(summary["route_counts"]["fast:fast-m"], 2);
+    assert_eq!(summary["route_counts"]["mock:mock-strong"], 1);
+    assert_eq!(fast_server.snapshot().0.len(), 2);
+    assert_eq!(strong_server.snapshot().0.len(), 1);
+
+    let ev_raw = std::fs::read_to_string(&ev_path).unwrap();
+    let events: Vec<String> = ev_raw
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["event"].as_str().unwrap().to_string())
+        .collect();
+    assert!(events.contains(&"session_start".to_string()), "{events:?}");
+    assert!(events.contains(&"turn_usage".to_string()), "{events:?}");
+    assert!(events.contains(&"tool_start".to_string()), "{events:?}");
+    assert!(events.contains(&"tool_end".to_string()), "{events:?}");
+    assert!(events.contains(&"session_end".to_string()), "{events:?}");
+}

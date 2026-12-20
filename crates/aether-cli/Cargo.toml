@@ -19,6 +19,7 @@ aether-auth = { path = "../aether-auth" }
 aether-wire = { path = "../aether-wire" }
 aether-exec = { path = "../aether-exec" }
 base64.workspace = true
+blake3.workspace = true
 clap.workspace = true
 dirs.workspace = true
 reqwest.workspace = true

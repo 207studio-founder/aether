@@ -6,12 +6,12 @@ use aether_core::{
     ToolResult, Usage, SYSTEM_PROMPT,
 };
 use aether_exec::{
-    is_mutating_shell_cmd, CancelScope, ExecContext, SandboxPolicy, ToolExecutor,
-    WorkspaceSnapshotter,
+    collect_newly_completed_jobs, format_job_completion, is_mutating_shell_cmd, CancelScope,
+    ExecContext, SandboxPolicy, ToolExecutor, WorkspaceSnapshotter,
 };
 use aether_wire::{CompletionRequest, StreamEvent, WireClient, WireError};
-use crate::contract_gate::{is_verification_command, DeliverableContract};
-use crate::gearshift::{EffortMode, GearshiftController, StepFeedback};
+use crate::exit_hook::{ExitHook, ExitHookOutcome};
+use crate::gearshift::{EffortMode, GearshiftController, ModelRoute, StepFeedback};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -40,7 +40,10 @@ pub enum AgentEvent {
     },
     MeterLine(String),
     Usage {
+        provider: String,
         model: String,
+        effort: Option<String>,
+        route_reason: String,
         input_tokens: u64,
         output_tokens: u64,
         cache_read_tokens: u64,
@@ -65,6 +68,11 @@ pub enum AgentEvent {
     LoopFallback {
         kind: String,
         stage: u8,
+        summary: String,
+    },
+    DoneCheck {
+        passed: bool,
+        attempt: usize,
         summary: String,
     },
     Error(String),
@@ -97,7 +105,11 @@ pub struct AgentLoop {
     bg_compaction: Option<tokio::task::JoinHandle<PreparedCompaction>>,
     last_compaction_step: u64,
     effort_mode: EffortMode,
-    contract_gate_enabled: bool,
+    route_orient: Option<ModelRoute>,
+    route_escalate: Option<ModelRoute>,
+    route_counts: BTreeMap<String, usize>,
+    exit_hook: ExitHook,
+    done_check_receipts: usize,
     cow_rollback_enabled: bool,
     usage_log_path: Option<PathBuf>,
     critic: Option<(String, String)>,
@@ -125,7 +137,11 @@ impl AgentLoop {
             bg_compaction: None,
             last_compaction_step: 0,
             effort_mode: EffortMode::Fixed,
-            contract_gate_enabled: true,
+            route_orient: None,
+            route_escalate: None,
+            route_counts: BTreeMap::new(),
+            exit_hook: ExitHook::disabled(),
+            done_check_receipts: 0,
             cow_rollback_enabled: true,
             usage_log_path: None,
             critic: None,
@@ -140,8 +156,22 @@ impl AgentLoop {
         self
     }
 
-    pub fn with_contract_gate(mut self, enabled: bool) -> Self {
-        self.contract_gate_enabled = enabled;
+    pub fn with_route_overrides(
+        mut self,
+        orient: Option<ModelRoute>,
+        escalate: Option<ModelRoute>,
+    ) -> Self {
+        self.route_orient = orient;
+        self.route_escalate = escalate;
+        self
+    }
+
+    pub fn route_counts(&self) -> &BTreeMap<String, usize> {
+        &self.route_counts
+    }
+
+    pub fn with_exit_hook(mut self, hook: ExitHook) -> Self {
+        self.exit_hook = hook;
         self
     }
 
@@ -170,6 +200,10 @@ impl AgentLoop {
 
     pub fn contract_intercepts(&self) -> usize {
         self.contract_intercepts
+    }
+
+    pub fn done_check_receipts(&self) -> usize {
+        self.done_check_receipts
     }
 
     pub fn executor(&self) -> &Arc<ToolExecutor> {
@@ -258,8 +292,10 @@ impl AgentLoop {
         self.last_turn_usage = Usage::default();
         self.last_cancel_scope = CancelScope::NoSubprocess;
         self.gearshift_counts.clear();
+        self.route_counts.clear();
         self.branch_collapses = 0;
         self.contract_intercepts = 0;
+        self.done_check_receipts = 0;
 
         {
             let ctx = self.executor.context();
@@ -287,14 +323,19 @@ impl AgentLoop {
         let effective_max_turns = cfg.max_turns.filter(|&n| n > 0);
         let mut step = 1u64;
         let mut loop_guard = crate::loop_guard::LoopGuard::default();
-        let mut gearshift = GearshiftController::new(cfg.reasoning_effort.clone(), self.effort_mode);
+        let base_route = ModelRoute {
+            provider: cfg.provider.clone(),
+            model: cfg.model.clone(),
+            effort: cfg.reasoning_effort.clone(),
+        };
+        let mut gearshift = GearshiftController::new(cfg.reasoning_effort.clone(), self.effort_mode)
+            .with_routes(
+                base_route,
+                self.route_orient.clone(),
+                self.route_escalate.clone(),
+            );
         let workspace_path = self.executor.context().gate.workspace().to_path_buf();
         let can_write_ws = self.executor.context().gate.policy() != SandboxPolicy::ReadOnly;
-        let mut contract = DeliverableContract::from_prompt(
-            user_prompt,
-            &workspace_path,
-            self.contract_gate_enabled && can_write_ws,
-        );
         let mut snapshotter = (self.cow_rollback_enabled && can_write_ws)
             .then(|| WorkspaceSnapshotter::new(&self.identity.task_id));
         let mut last_clean_checkpoint: Option<String> = None;
@@ -302,10 +343,43 @@ impl AgentLoop {
         let mut any_mutation = false;
         let mut critic_ran = false;
         let mut last_feedback: Option<StepFeedback> = None;
+        let mut seen_completed_jobs: std::collections::HashSet<String> = self
+            .executor
+            .context()
+            .job_dir
+            .as_deref()
+            .map(|dir| {
+                aether_exec::list_jobs(dir)
+                    .into_iter()
+                    .filter(|j| j.state.is_terminal())
+                    .map(|j| j.id)
+                    .collect()
+            })
+            .unwrap_or_default();
 
         loop {
-            let (step_effort, _) = gearshift.next_effort(step, last_feedback.as_ref());
+            if step > 1 {
+                if let Some(dir) = self.executor.context().job_dir.as_deref() {
+                    let ready = collect_newly_completed_jobs(dir, &mut seen_completed_jobs);
+                    if !ready.is_empty() {
+                        let notices: Vec<String> =
+                            ready.iter().map(format_job_completion).collect();
+                        let mut tree = self.executor.context().tree.lock().unwrap();
+                        tree.append_message(Message::user_text(format!(
+                            "[async jobs completed]\n{}",
+                            notices.join("\n\n")
+                        )))
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            let step_route = gearshift.next_route(step, last_feedback.as_ref());
+            let step_provider = step_route.provider;
+            let step_model = step_route.model;
+            let step_effort = step_route.effort;
+            let step_route_reason = step_route.reason;
             self.gearshift_counts = gearshift.counts_by_effort();
+            self.route_counts = gearshift.counts_by_route();
             if let Some(limit) = effective_max_turns {
                 if step > limit {
                     self.record_cancelled_note(Some("[turn terminated: exceeded max_turns]"));
@@ -476,7 +550,7 @@ impl AgentLoop {
                 let mut non_retryable = false;
 
                 let req = CompletionRequest {
-                    model: cfg.model.clone(),
+                    model: step_model.clone(),
                     system_prompt: assembled.system_prompt.clone(),
                     messages: assembled.messages.clone(),
                     tools: tools.clone(),
@@ -494,7 +568,7 @@ impl AgentLoop {
                 let stream_res = self
                     .wire
                     .stream_completion_with_billing(
-                        &cfg.provider,
+                        &step_provider,
                         req,
                         cfg.billing_policy,
                         stream_idle_override,
@@ -555,7 +629,7 @@ impl AgentLoop {
                         }
                         Ok(StreamEvent::Reasoning(mut r)) => {
                             if r.model.is_none() {
-                                r.model = Some(cfg.model.clone());
+                                r.model = Some(step_model.clone());
                             }
                             ordered_blocks.push(ContentBlock::Reasoning(r));
                         }
@@ -626,14 +700,25 @@ impl AgentLoop {
                 .record_turn(assembled.estimated_tokens as u64, turn_usage);
             self.last_turn_usage.add_assign(turn_usage);
             if let Some(ref log_path) = self.usage_log_path {
-                append_usage_jsonl(log_path, step, &cfg.model, turn_usage, step_effort.as_deref());
+                append_usage_jsonl(
+                    log_path,
+                    step,
+                    &step_provider,
+                    &step_model,
+                    turn_usage,
+                    step_effort.as_deref(),
+                    step_route_reason,
+                );
             }
             let meter_line = self.meter.format_line();
             if let Some(tx) = &events_tx {
                 let _ = tx.send(AgentEvent::MeterLine(meter_line.clone())).await;
                 let _ = tx
                     .send(AgentEvent::Usage {
-                        model: cfg.model.clone(),
+                        provider: step_provider.clone(),
+                        model: step_model.clone(),
+                        effort: step_effort.clone(),
+                        route_reason: step_route_reason.to_string(),
                         input_tokens: turn_usage.input_tokens,
                         output_tokens: turn_usage.output_tokens,
                         cache_read_tokens: turn_usage.cache_read_tokens,
@@ -680,20 +765,79 @@ impl AgentLoop {
                         step += 1;
                         continue;
                     }
-                    if let Some(gate_msg) = contract.evaluate() {
-                        self.contract_intercepts = contract.intercepts();
-                        {
-                            let mut tree = self.executor.context().tree.lock().unwrap();
-                            tree.append_message(Message::user_text(gate_msg))
-                                .map_err(|e| e.to_string())?;
+                    if self.exit_hook.is_enabled() {
+                        match self.exit_hook.evaluate(self.executor.context()).await {
+                            ExitHookOutcome::Pass {
+                                receipts,
+                                state_hash,
+                            } => {
+                                self.done_check_receipts = receipts.len();
+                                self.contract_intercepts = self.exit_hook.intercepts();
+                                if let Some(tx) = &events_tx {
+                                    let short = &state_hash[..state_hash.len().min(12)];
+                                    let _ = tx
+                                        .send(AgentEvent::DoneCheck {
+                                            passed: true,
+                                            attempt: self.exit_hook.intercepts(),
+                                            summary: format!(
+                                                "passed ({} checks, state={short})",
+                                                receipts.len()
+                                            ),
+                                        })
+                                        .await;
+                                }
+                            }
+                            ExitHookOutcome::Retry {
+                                feedback,
+                                attempt,
+                                max_retries,
+                                failed,
+                            } => {
+                                self.contract_intercepts = self.exit_hook.intercepts();
+                                let brief = failed
+                                    .iter()
+                                    .map(|f| format!("{}(exit={})", f.check_id, f.exit_code))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                if let Some(tx) = &events_tx {
+                                    let _ = tx
+                                        .send(AgentEvent::DoneCheck {
+                                            passed: false,
+                                            attempt,
+                                            summary: format!("failed {attempt}/{max_retries}: {brief}"),
+                                        })
+                                        .await;
+                                }
+                                {
+                                    let mut tree = self.executor.context().tree.lock().unwrap();
+                                    tree.append_message(Message::user_text(feedback))
+                                        .map_err(|e| e.to_string())?;
+                                }
+                                self.persist_task_state();
+                                last_feedback = Some(StepFeedback {
+                                    contract_intercept: true,
+                                    ..Default::default()
+                                });
+                                step += 1;
+                                continue;
+                            }
+                            ExitHookOutcome::Exhausted { reason, .. } => {
+                                self.contract_intercepts = self.exit_hook.intercepts();
+                                let msg = format!("done_check_failed: {reason}");
+                                if let Some(tx) = &events_tx {
+                                    let _ = tx
+                                        .send(AgentEvent::DoneCheck {
+                                            passed: false,
+                                            attempt: self.exit_hook.intercepts(),
+                                            summary: reason.clone(),
+                                        })
+                                        .await;
+                                    let _ = tx.send(AgentEvent::Error(msg.clone())).await;
+                                }
+                                self.persist_task_state();
+                                return Err(msg);
+                            }
                         }
-                        self.persist_task_state();
-                        last_feedback = Some(StepFeedback {
-                            contract_intercept: true,
-                            ..Default::default()
-                        });
-                        step += 1;
-                        continue;
                     }
                     if !critic_ran && any_mutation {
                         if let Some((critic_provider, critic_model)) = self.critic.as_ref() {
@@ -731,7 +875,51 @@ impl AgentLoop {
                         }
                     }
                 }
-                self.contract_intercepts = contract.intercepts();
+                if !is_cancelled(&cancel_rx)
+                    && self.exit_hook.is_enabled()
+                    && effective_max_turns.is_some_and(|limit| step >= limit)
+                {
+                    match self.exit_hook.evaluate(self.executor.context()).await {
+                        ExitHookOutcome::Pass {
+                            receipts,
+                            state_hash,
+                        } => {
+                            self.done_check_receipts = receipts.len();
+                            self.contract_intercepts = self.exit_hook.intercepts();
+                            if let Some(tx) = &events_tx {
+                                let short = &state_hash[..state_hash.len().min(12)];
+                                let _ = tx
+                                    .send(AgentEvent::DoneCheck {
+                                        passed: true,
+                                        attempt: self.exit_hook.intercepts(),
+                                        summary: format!(
+                                            "passed ({} checks, state={short})",
+                                            receipts.len()
+                                        ),
+                                    })
+                                    .await;
+                            }
+                        }
+                        ExitHookOutcome::Retry { failed, .. }
+                        | ExitHookOutcome::Exhausted { failed, .. } => {
+                            self.contract_intercepts = self.exit_hook.intercepts();
+                            let brief = failed
+                                .iter()
+                                .map(|f| format!("{} (`{}` exit={})", f.check_id, f.cmd, f.exit_code))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let msg = format!(
+                                "done_check_failed: max_turns reached before checks passed ({brief})"
+                            );
+                            if let Some(tx) = &events_tx {
+                                let _ = tx.send(AgentEvent::Error(msg.clone())).await;
+                            }
+                            self.persist_task_state();
+                            return Err(msg);
+                        }
+                    }
+                }
+                self.contract_intercepts = self.exit_hook.intercepts();
                 self.persist_task_state();
                 if let Some(tx) = &events_tx {
                     let _ = tx
@@ -833,10 +1021,9 @@ impl AgentLoop {
                     step_fb.has_error = true;
                 }
                 let cmd_opt = tc.arguments.get("cmd").and_then(|v| v.as_str());
-                contract.observe_tool(&tc.name, cmd_opt, res.is_error, step);
                 if matches!(tc.name.as_str(), "exec" | "sh") {
                     if let Some(cmd) = cmd_opt {
-                        if is_verification_command(cmd) {
+                        if !is_mutating_shell_cmd(cmd) && any_mutation {
                             saw_verify = true;
                             if res.is_error {
                                 step_fb.is_test_failure = true;
@@ -1053,8 +1240,10 @@ impl AgentLoop {
 
     fn persist_task_state(&self) {
         if let Some(path) = &self.task_state_path {
-            let st = self.executor.context().task_state.lock().unwrap().clone();
-            let _ = st.save_atomic(path);
+            let mut st = self.executor.context().task_state.lock().unwrap();
+            if let Ok(merged) = st.save_locked_merge(path) {
+                *st = merged;
+            }
         }
     }
 }
@@ -1274,17 +1463,21 @@ async fn wait_cancelled(cancel_rx: &mut Option<watch::Receiver<bool>>) {
 fn append_usage_jsonl(
     path: &Path,
     step: u64,
+    provider: &str,
     model: &str,
     usage: Usage,
     effort: Option<&str>,
+    route_reason: &str,
 ) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let line = serde_json::json!({
         "step": step,
+        "provider": provider,
         "model": model,
         "effort": effort,
+        "route_reason": route_reason,
         "input_tokens": usage.input_tokens,
         "output_tokens": usage.output_tokens,
         "cache_read_tokens": usage.cache_read_tokens,

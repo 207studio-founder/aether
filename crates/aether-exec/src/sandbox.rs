@@ -89,15 +89,43 @@ pub(crate) fn build_macos_sbpl_operator(
     read_roots: &[PathBuf],
     write_scratch: Option<&Path>,
 ) -> Result<String, SandboxError> {
+    build_macos_sbpl_with_extras(
+        workspace,
+        policy,
+        vault_dir,
+        scratch,
+        read_roots,
+        write_scratch,
+        &[],
+    )
+}
+
+pub(crate) fn build_macos_sbpl_with_extras(
+    workspace: &Path,
+    policy: SandboxPolicy,
+    vault_dir: Option<&Path>,
+    scratch: Option<&Path>,
+    read_roots: &[PathBuf],
+    write_scratch: Option<&Path>,
+    extra_write_dirs: &[PathBuf],
+) -> Result<String, SandboxError> {
     let ws = sanitize_sbpl_path(workspace)?;
     let ws_canon_path = workspace
         .canonicalize()
         .unwrap_or_else(|_| workspace.to_path_buf());
     let ws_canon = sanitize_sbpl_path(&ws_canon_path)?;
-    let operator_allow = match write_scratch {
+    let mut operator_allow = match write_scratch {
         Some(dir) => format!(" (subpath \"{}\")", sanitize_sbpl_path(dir)?),
         None => String::new(),
     };
+    for extra in extra_write_dirs {
+        let canon = extra.canonicalize().unwrap_or_else(|_| extra.clone());
+        if readonly_scratch_is_isolated(workspace, vault_dir, &canon) {
+            if let Ok(raw) = sanitize_sbpl_path(&canon) {
+                operator_allow.push_str(&format!(" (subpath \"{raw}\")"));
+            }
+        }
+    }
     let mut read_root_denies = String::new();
     for root in read_roots {
         let r = sanitize_sbpl_path(root)?;

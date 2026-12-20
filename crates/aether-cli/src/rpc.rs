@@ -1424,7 +1424,10 @@ fn event_to_notification(session_id: &str, ev: &AgentEvent) -> RpcNotification {
             params: json!({ "session_id": session_id, "meter": line }),
         },
         AgentEvent::Usage {
+            provider,
             model,
+            effort,
+            route_reason,
             input_tokens,
             output_tokens,
             cache_read_tokens,
@@ -1436,7 +1439,10 @@ fn event_to_notification(session_id: &str, ev: &AgentEvent) -> RpcNotification {
             method: "usage/update",
             params: json!({
                 "session_id": session_id,
+                "provider": provider,
                 "model": model,
+                "effort": effort,
+                "route_reason": route_reason,
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
                 "cache_read_tokens": cache_read_tokens,
@@ -1493,6 +1499,20 @@ fn event_to_notification(session_id: &str, ev: &AgentEvent) -> RpcNotification {
                 "session_id": session_id,
                 "kind": kind,
                 "stage": stage,
+                "summary": summary,
+            }),
+        },
+        AgentEvent::DoneCheck {
+            passed,
+            attempt,
+            summary,
+        } => RpcNotification {
+            jsonrpc: "2.0",
+            method: "turn/done_check",
+            params: json!({
+                "session_id": session_id,
+                "passed": passed,
+                "attempt": attempt,
                 "summary": summary,
             }),
         },

@@ -1,17 +1,22 @@
 mod agent;
 mod bench;
+mod bg_cli;
 mod config;
-mod contract_gate;
+mod exit_hook;
 mod gearshift;
 mod limits;
 mod loop_guard;
 mod mcp;
 mod mcp_bridge;
+mod note_cli;
 mod rpc;
+mod substrate;
 mod ui;
 
 use agent::{AgentConfig, AgentEvent, AgentLoop};
-use gearshift::EffortMode;
+use exit_hook::ExitHook;
+use gearshift::{EffortMode, ModelRoute};
+use substrate::{ClaudeAccountPool, EventSink, SubstrateEvent};
 use ui::Ui;
 use aether_auth::{
     build_auth_http_client, build_authorize_url, exchange_code, poll_device_token,
@@ -20,11 +25,13 @@ use aether_auth::{
     PkcePair, ProviderAuthSpec, TokenSet,
 };
 use aether_core::{
-    current_rss_bytes, turn_zero_overhead_tokens, validate_session_id, AttemptIdentity, BlobStore,
-    CompactionPolicy, SessionTree, TaskState, ToolReceiptLedger, SYSTEM_PROMPT,
+    current_rss_bytes, turn_zero_overhead_tokens, validate_session_id, workspace_ledger_path,
+    AttemptIdentity, BlobStore, CompactionPolicy, SessionTree, TaskState, ToolReceiptLedger,
+    SYSTEM_PROMPT,
 };
 use aether_exec::{
-    builtin_manifests, ExecContext, HookRunner, SandboxConfig, SandboxPolicy, SupervisorLauncher,
+    builtin_manifests, ExecContext, HookRunner, ReceiptCacheClient, SandboxConfig, SandboxPolicy,
+    SupervisorLauncher, AETHER_JOB_DIR_ENV, BG_RUNNER_SUBCOMMAND, DEFAULT_DAEMON_IDLE_SECS,
 };
 use aether_wire::{WireClient, WireTimeouts};
 use base64::Engine as _;
@@ -35,6 +42,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use uuid::Uuid;
+
+const RUN_HEARTBEAT_SECS: u64 = 15;
+
+fn run_heartbeat_interval() -> std::time::Duration {
+    std::env::var("AETHER_HEARTBEAT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(|ms| std::time::Duration::from_millis(ms.max(50)))
+        .unwrap_or_else(|| std::time::Duration::from_secs(RUN_HEARTBEAT_SECS))
+}
 
 fn value_enum_name<T: ValueEnum>(value: &T) -> String {
     value
@@ -172,8 +190,26 @@ enum Commands {
         service_tier: Option<String>,
         #[arg(long, value_enum, default_value = "adaptive")]
         effort_mode: EffortModeArg,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, hide = true)]
         no_contract_gate: bool,
+        #[arg(
+            long = "done-check",
+            value_name = "CMD",
+            help = "Opt-in supervisor exit check command (repeatable; prefix with @PATH to load a spec file). Omitting allows immediate exit"
+        )]
+        done_check: Vec<String>,
+        #[arg(
+            long = "done-check-file",
+            value_name = "PATH",
+            help = "Opt-in file (e.g. .aether/done-checks.json or line-delimited commands) defining supervisor exit checks"
+        )]
+        done_check_file: Option<PathBuf>,
+        #[arg(
+            long = "done-check-max-retries",
+            default_value_t = 6,
+            help = "Maximum retry cycles when --done-check fails (0 = unlimited)"
+        )]
+        done_check_max_retries: usize,
         #[arg(long, default_value_t = false)]
         no_cow_rollback: bool,
         #[arg(long)]
@@ -192,12 +228,83 @@ enum Commands {
             help = "Opt-in writable scratch directory outside the workspace (exported as AETHER_WRITE_SCRATCH; writable under Seatbelt even with read-only policy)"
         )]
         write_scratch: Option<PathBuf>,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Persistent working ledger JSON path (defaults to workspace-scoped ledger under Aether state dir; never wiped on exit)"
+        )]
+        ledger: Option<PathBuf>,
+        #[arg(
+            long = "exec-detach-after",
+            default_value = "0",
+            help = "Detach long-running exec calls into background jobs after N seconds (0 disables auto-detach)"
+        )]
+        exec_detach_after: limits::LimitU64,
+        #[arg(
+            long = "receipt-cache",
+            default_value_t = false,
+            help = "Reuse supervisor exit-0 done-check receipts matching exact (state_hash, cmd) across workers"
+        )]
+        receipt_cache: bool,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Append unified substrate JSONL events (session/turn/tool/heartbeat/done-check) to this path"
+        )]
+        events: Option<PathBuf>,
+        #[arg(
+            long = "route-orient",
+            value_name = "PROVIDER:MODEL[:EFFORT]",
+            help = "Optional step-level route override for orient/cruise exploration steps"
+        )]
+        route_orient: Option<String>,
+        #[arg(
+            long = "route-escalate",
+            value_name = "PROVIDER:MODEL[:EFFORT]",
+            help = "Optional step-level route override for synthesis/recovery/audit escalation steps"
+        )]
+        route_escalate: Option<String>,
     },
     ApplyPatch {
         #[arg(long, default_value = ".")]
         workspace: PathBuf,
         #[arg(long, value_enum, default_value = "workspace-write")]
         sandbox_policy: SandboxPolicyArg,
+    },
+    #[command(
+        disable_help_flag = true,
+        about = "Record or inspect persistent working ledger entries (fact|dead-end|hyp|resolve|target|show)"
+    )]
+    Note {
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            num_args = 0..,
+            value_name = "ARGS"
+        )]
+        args: Vec<String>,
+    },
+    #[command(
+        disable_help_flag = true,
+        about = "Manage detached async jobs (start|status|wait|tail|kill|list)"
+    )]
+    Bg {
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            num_args = 0..,
+            value_name = "ARGS"
+        )]
+        args: Vec<String>,
+    },
+    #[command(about = "Run on-demand auto-idle local receipt deduplication service (0 processes when idle)")]
+    ReceiptService {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = DEFAULT_DAEMON_IDLE_SECS)]
+        idle_timeout: u64,
     },
     Auth {
         #[command(subcommand)]
@@ -273,6 +380,18 @@ enum Commands {
             help = "Opt-in writable scratch directory outside the workspace (exported as AETHER_WRITE_SCRATCH; writable under Seatbelt even with read-only policy)"
         )]
         write_scratch: Option<PathBuf>,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Persistent working ledger JSON path (defaults to AETHER_LEDGER_PATH or workspace-scoped ledger)"
+        )]
+        ledger: Option<PathBuf>,
+        #[arg(
+            long = "exec-detach-after",
+            default_value = "0",
+            help = "Detach long-running exec calls into background jobs after N seconds (0 disables auto-detach)"
+        )]
+        exec_detach_after: limits::LimitU64,
     },
     WrapClaude {
         #[arg(
@@ -322,17 +441,65 @@ enum Commands {
         #[arg(
             long,
             value_name = "TOKENS",
-            default_value_t = 180_000,
-            help = "Hand off to a fresh claude session with a deterministic zero-LLM baton capsule once latest-turn context reaches this many tokens at a clean tool boundary (0 disables)"
+            default_value_t = 65_000,
+            help = "Hand off to a fresh claude session with a persistent-ledger baton capsule once latest-turn context reaches this many tokens at a clean checkpoint (0 disables)"
         )]
         baton_threshold: u64,
         #[arg(
             long,
             value_name = "N",
-            default_value_t = 2,
-            help = "Maximum automatic baton handoffs per wrap-claude run (0 disables)"
+            default_value = "0",
+            help = "Maximum automatic baton handoffs per wrap-claude run (0 = unlimited; disable batons with --baton-threshold 0)"
         )]
-        baton_max: u32,
+        baton_max: limits::LimitU32,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Persistent working ledger JSON path shared across sessions and batons (defaults to workspace-scoped ledger)"
+        )]
+        ledger: Option<PathBuf>,
+        #[arg(
+            long = "done-check",
+            value_name = "CMD",
+            help = "Opt-in supervisor exit check command (repeatable; prefix with @PATH to load a spec file). Omitting allows immediate exit"
+        )]
+        done_check: Vec<String>,
+        #[arg(
+            long = "done-check-file",
+            value_name = "PATH",
+            help = "Opt-in file (e.g. .aether/done-checks.json or line-delimited commands) defining supervisor exit checks"
+        )]
+        done_check_file: Option<PathBuf>,
+        #[arg(
+            long = "done-check-max-retries",
+            default_value_t = 6,
+            help = "Maximum retry cycles when --done-check fails (0 = unlimited)"
+        )]
+        done_check_max_retries: usize,
+        #[arg(
+            long = "exec-detach-after",
+            default_value_t = 0,
+            help = "Detach long-running exec calls into background jobs after N seconds (0 disables)"
+        )]
+        exec_detach_after: u64,
+        #[arg(
+            long = "receipt-cache",
+            default_value_t = false,
+            help = "Reuse supervisor exit-0 done-check receipts matching exact (state_hash, cmd) across workers"
+        )]
+        receipt_cache: bool,
+        #[arg(
+            long = "substrate-events",
+            value_name = "PATH",
+            help = "Append unified substrate JSONL events (matching `aether run --events`) to this path"
+        )]
+        substrate_events: Option<PathBuf>,
+        #[arg(
+            long = "claude-account-dir",
+            value_name = "DIR",
+            help = "Claude config directory for multi-account pooling and 429 failover (repeatable; or AETHER_CLAUDE_ACCOUNT_DIRS)"
+        )]
+        claude_account_dir: Vec<PathBuf>,
         #[arg(
             last = true,
             help = "Extra arguments passed through to claude after `--` (permission-bypass flags are always dropped)"
@@ -590,6 +757,18 @@ fn main() {
         std::process::exit(aether_exec::supervisor::run_supervisor_main());
     }
     if std::env::args_os()
+        .nth(1)
+        .and_then(|s| s.to_str().map(|v| v == BG_RUNNER_SUBCOMMAND))
+        .unwrap_or(false)
+    {
+        let job_dir = std::env::args_os()
+            .nth(2)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let job_id = std::env::args().nth(3).unwrap_or_default();
+        std::process::exit(aether_exec::run_bg_runner_main(&job_dir, &job_id));
+    }
+    if std::env::args_os()
         .next()
         .and_then(|s| {
             std::path::Path::new(&s)
@@ -600,6 +779,18 @@ fn main() {
         .unwrap_or(false)
     {
         std::process::exit(run_apply_patch_cli_from_env());
+    }
+    if std::env::args_os()
+        .next()
+        .is_some_and(|a| note_cli::is_note_shim_name(&a))
+    {
+        std::process::exit(note_cli::run_note_cli_from_env());
+    }
+    if std::env::args_os()
+        .next()
+        .is_some_and(|a| bg_cli::is_bg_shim_name(&a))
+    {
+        std::process::exit(bg_cli::run_bg_cli_from_env());
     }
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if argv.first().is_some_and(|a| mcp_bridge::is_shim_name(a)) {
@@ -637,6 +828,42 @@ async fn real_main() -> Result<(), String> {
             let out = aether_exec::run_apply_patch_stdin(&workspace, sandbox_policy.into(), &input)?;
             println!("{out}");
             return Ok(());
+        }
+        Commands::Note { args } => {
+            let out = note_cli::run_note_cli(&args, None)?;
+            if !out.is_empty() {
+                println!("{out}");
+            }
+            return Ok(());
+        }
+        Commands::Bg { args } => {
+            let out = bg_cli::run_bg_cli(&args, None).await?;
+            if !out.is_empty() {
+                println!("{out}");
+            }
+            return Ok(());
+        }
+        Commands::ReceiptService {
+            socket,
+            cache_dir,
+            idle_timeout,
+        } => {
+            let cache_dir = cache_dir.unwrap_or_else(|| paths.state_dir.join("receipt-cache"));
+            let socket = socket.unwrap_or_else(|| paths.state_dir.join("receipt-service.sock"));
+            #[cfg(unix)]
+            {
+                return aether_exec::serve_auto_idle_receipt_daemon(
+                    &socket,
+                    &cache_dir,
+                    std::time::Duration::from_secs(idle_timeout.max(1)),
+                )
+                .await;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (socket, cache_dir, idle_timeout);
+                return Err("receipt-service Unix socket daemon is only supported on Unix".into());
+            }
         }
         Commands::Mcp { args } => {
             let mut argv = vec![std::ffi::OsString::from("aether mcp")];
@@ -677,6 +904,8 @@ async fn real_main() -> Result<(), String> {
             sh_timeout,
             read_root,
             write_scratch,
+            ledger,
+            exec_detach_after,
         } => {
             let (read_roots, write_scratch) = authorize_operator_roots(
                 &workspace,
@@ -693,12 +922,22 @@ async fn real_main() -> Result<(), String> {
             let blobs = BlobStore::new(&paths.blobs_dir).map_err(|e| e.to_string())?;
             let tree = SessionTree::open_or_create(&paths.sessions_dir, &sid)
                 .map_err(|e| e.to_string())?;
-            let ledger = ToolReceiptLedger::open_or_create(
+            let receipt_ledger = ToolReceiptLedger::open_or_create(
                 paths.state_dir.join(format!("{sid}.receipts.jsonl")),
             )
             .map_err(|e| e.to_string())?;
-            let task_state_path = paths.state_dir.join(format!("{sid}.task.json"));
-            let state = TaskState::load_or_create(&task_state_path, &sid, "mcp-tools")
+            let ledger_path = ledger
+                .or_else(|| {
+                    std::env::var_os(aether_exec::AETHER_LEDGER_PATH_ENV)
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                })
+                .unwrap_or_else(|| workspace_ledger_path(&paths.state_dir, &workspace));
+            let job_dir = std::env::var_os(AETHER_JOB_DIR_ENV)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| paths.state_dir.join("jobs").join(&sid));
+            let state = TaskState::load_or_create(&ledger_path, &sid, "mcp-tools")
                 .map_err(|e| e.to_string())?;
             let hooks =
                 HookRunner::load_from_workspace(&workspace, trust_hooks).map_err(|e| e.to_string())?;
@@ -711,17 +950,23 @@ async fn real_main() -> Result<(), String> {
                     hooks,
                     blobs,
                     tree,
-                    ledger,
+                    receipt_ledger,
                     state,
                     identity.attempt_id.clone(),
                 )
                 .with_vault_dir(paths.vault_dir.clone())
                 .with_operator_roots(read_roots, write_scratch)
                 .with_exec_status_dir(exec_status_dir_from_env())
+                .with_ledger_path(Some(ledger_path.clone()))
+                .with_job_dir(Some(job_dir))
                 .with_supervisor(default_cli_supervisor()),
             );
             ctx.set_default_shell_timeout(sh_timeout.0);
-            let served = mcp::run_mcp_tools_server(ctx).await;
+            ctx.set_default_detach_after(exec_detach_after.0);
+            let served = mcp::run_mcp_tools_server(ctx.clone()).await;
+            if let Ok(st) = ctx.task_state.lock() {
+                let _ = st.save_locked_merge(&ledger_path);
+            }
             if served.is_ok() {
                 cleanup_mcp_session_state(&paths, &sid);
             }
@@ -742,6 +987,14 @@ async fn real_main() -> Result<(), String> {
             write_scratch,
             baton_threshold,
             baton_max,
+            ledger,
+            done_check,
+            done_check_file,
+            done_check_max_retries,
+            exec_detach_after,
+            receipt_cache,
+            substrate_events,
+            claude_account_dir,
             claude_args,
         } => {
             let sandbox_name = sandbox.cli_name();
@@ -759,6 +1012,72 @@ async fn real_main() -> Result<(), String> {
                 write_scratch.as_deref(),
             );
             let operator_args = operator_root_args(&read_roots, write_scratch.as_deref());
+            let ledger_path = ledger.unwrap_or_else(|| workspace_ledger_path(&paths.state_dir, &workspace));
+            let job_dir = paths
+                .state_dir
+                .join("jobs")
+                .join(format!("wc-{}", &Uuid::new_v4().simple().to_string()[..8]));
+            let receipt_client = receipt_cache.then(|| {
+                ReceiptCacheClient::new(
+                    paths.state_dir.join("receipt-cache"),
+                    Some(paths.state_dir.join("receipt-service.sock")),
+                )
+            });
+            let exit_hook = ExitHook::from_cli(
+                &workspace,
+                &done_check,
+                done_check_file.as_deref(),
+                done_check_max_retries,
+            )?
+            .with_receipt_cache(receipt_client);
+            let hook_ctx = if exit_hook.is_enabled() {
+                let sid = format!("hook-{}", &Uuid::new_v4().simple().to_string()[..8]);
+                let blobs = BlobStore::new(&paths.blobs_dir).map_err(|e| e.to_string())?;
+                let tree = SessionTree::open_or_create(&paths.sessions_dir, &sid)
+                    .map_err(|e| e.to_string())?;
+                let receipt_ledger = ToolReceiptLedger::open_or_create(
+                    paths.state_dir.join(format!("{sid}.receipts.jsonl")),
+                )
+                .map_err(|e| e.to_string())?;
+                let state = TaskState::load_or_create(&ledger_path, &sid, "wrap-claude-done-check")
+                    .map_err(|e| e.to_string())?;
+                let hooks = HookRunner::load_from_workspace(&workspace, false)
+                    .map_err(|e| e.to_string())?;
+                let identity = AttemptIdentity::new(&sid, "hook_1", "turn_1");
+                let ctx = Arc::new(
+                    ExecContext::new(
+                        &workspace,
+                        sandbox_policy.into(),
+                        sandbox.into(),
+                        hooks,
+                        blobs,
+                        tree,
+                        receipt_ledger,
+                        state,
+                        identity.attempt_id,
+                    )
+                    .with_vault_dir(paths.vault_dir.clone())
+                    .with_operator_roots(read_roots, write_scratch)
+                    .with_ledger_path(Some(ledger_path.clone()))
+                    .with_job_dir(Some(job_dir.clone()))
+                    .with_supervisor(default_cli_supervisor()),
+                );
+                if sh_timeout > 0 {
+                    ctx.set_default_shell_timeout(Some(sh_timeout));
+                }
+                Some(ctx)
+            } else {
+                None
+            };
+            let event_sink = match substrate_events.as_deref() {
+                Some(p) => Some(EventSink::open(p)?),
+                None => None,
+            };
+            let claude_pool = ClaudeAccountPool::from_cli_or_env(
+                &claude_account_dir,
+                paths.state_dir.join("pool-cooldowns.json"),
+            );
+            let claude_pool = (claude_pool.len() > 0).then_some(claude_pool);
             if is_positional_prompt(&prompt) {
                 eprintln!("{POSITIONAL_PROMPT_WARNING}");
             }
@@ -772,13 +1091,20 @@ async fn real_main() -> Result<(), String> {
                 sandbox_policy_name: &sandbox_policy_name,
                 json_output: json,
                 sh_timeout,
+                exec_detach_after,
                 events_path: events.as_deref(),
                 resume: resume.as_deref(),
                 claude_args: &claude_args,
                 capability: &capability,
                 operator_args: &operator_args,
                 baton_threshold,
-                baton_max,
+                baton_max: baton_max.0,
+                ledger_path: Some(&ledger_path),
+                job_dir: Some(&job_dir),
+                substrate_events: event_sink,
+                claude_pool,
+                exit_hook: exit_hook.is_enabled().then_some(exit_hook),
+                hook_ctx,
             })
             .await;
         }
@@ -808,7 +1134,9 @@ async fn real_main() -> Result<(), String> {
     }
     let wire_http = wire_http_builder.build().map_err(|e| e.to_string())?;
     let pool = Arc::new(
-        AccountPool::load(vault, specs.clone(), auth_http.clone()).map_err(|e| e.to_string())?,
+        AccountPool::load(vault, specs.clone(), auth_http.clone())
+            .map_err(|e| e.to_string())?
+            .with_cooldown_store(paths.state_dir.join("pool-cooldowns.json")),
     );
     let wire = Arc::new(WireClient::with_timeouts(
         wire_http,
@@ -1076,7 +1404,10 @@ async fn real_main() -> Result<(), String> {
             reasoning_effort,
             service_tier,
             effort_mode,
-            no_contract_gate,
+            no_contract_gate: _,
+            done_check,
+            done_check_file,
+            done_check_max_retries,
             no_cow_rollback,
             critic,
             max_tokens,
@@ -1086,7 +1417,25 @@ async fn real_main() -> Result<(), String> {
             attach,
             read_root,
             write_scratch,
+            ledger,
+            exec_detach_after,
+            receipt_cache,
+            events,
+            route_orient,
+            route_escalate,
         } => {
+            let parsed_route_orient = match route_orient.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(spec) => Some(ModelRoute::parse(spec)?),
+                None => None,
+            };
+            let parsed_route_escalate = match route_escalate.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(spec) => Some(ModelRoute::parse(spec)?),
+                None => None,
+            };
+            let event_sink = match events.as_deref() {
+                Some(p) => Some(EventSink::open(p)?),
+                None => None,
+            };
             let parsed_critic = match critic.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(spec_str) => {
                     let (p, m) = spec_str
@@ -1116,11 +1465,12 @@ async fn real_main() -> Result<(), String> {
             let blobs = BlobStore::new(&paths.blobs_dir).map_err(|e| e.to_string())?;
             let tree = SessionTree::open_or_create(&paths.sessions_dir, &sid)
                 .map_err(|e| e.to_string())?;
-            let ledger = ToolReceiptLedger::open_or_create(
+            let receipt_ledger = ToolReceiptLedger::open_or_create(
                 paths.state_dir.join(format!("{sid}.receipts.jsonl")),
             )
             .map_err(|e| e.to_string())?;
-            let task_state_path = paths.state_dir.join(format!("{sid}.task.json"));
+            let task_state_path = ledger
+                .unwrap_or_else(|| workspace_ledger_path(&paths.state_dir, &workspace));
             let state = TaskState::load_or_create(&task_state_path, &sid, &prompt)
                 .map_err(|e| e.to_string())?;
             let (read_roots, write_scratch) = authorize_operator_roots(
@@ -1134,6 +1484,36 @@ async fn real_main() -> Result<(), String> {
                 "[aether] sandbox: {}",
                 capability_line(sandbox_policy.into(), sandbox_cfg, &read_roots, write_scratch.as_deref())
             );
+            let receipt_client = receipt_cache.then(|| {
+                ReceiptCacheClient::new(
+                    paths.state_dir.join("receipt-cache"),
+                    Some(paths.state_dir.join("receipt-service.sock")),
+                )
+            });
+            let exit_hook = ExitHook::from_cli(
+                &workspace,
+                &done_check,
+                done_check_file.as_deref(),
+                done_check_max_retries,
+            )?
+            .with_receipt_cache(receipt_client);
+            let job_dir = paths.state_dir.join("jobs").join(&sid);
+            if let Some(sink) = &event_sink {
+                sink.emit(&SubstrateEvent::SessionStart {
+                    engine: "run".into(),
+                    provider: provider.clone(),
+                    model: resolved_model.clone(),
+                    workspace: workspace.to_string_lossy().into_owned(),
+                    ledger_path: task_state_path.to_string_lossy().into_owned(),
+                    job_dir: job_dir.to_string_lossy().into_owned(),
+                    ts_ms: substrate::now_ms(),
+                });
+            }
+            let exec_status_dir = tempfile::Builder::new()
+                .prefix("aether-exec-status-")
+                .tempdir()
+                .ok();
+            let exec_status_path = exec_status_dir.as_ref().map(|d| d.path().to_path_buf());
             let hooks =
                 HookRunner::load_from_workspace(&workspace, trust_hooks).map_err(|e| e.to_string())?;
             let identity = AttemptIdentity::new(&sid, "run_1", "turn_1");
@@ -1145,61 +1525,219 @@ async fn real_main() -> Result<(), String> {
                     hooks,
                     blobs,
                     tree,
-                    ledger,
+                    receipt_ledger,
                     state,
                     identity.attempt_id.clone(),
                 )
                 .with_vault_dir(paths.vault_dir.clone())
                 .with_operator_roots(read_roots, write_scratch)
+                .with_exec_status_dir(exec_status_path.clone())
+                .with_ledger_path(Some(task_state_path.clone()))
+                .with_job_dir(Some(job_dir))
                 .with_supervisor(default_cli_supervisor()),
             );
             ctx.set_default_shell_timeout(sh_timeout.0);
+            ctx.set_default_detach_after(exec_detach_after.0);
             let usage_log_path = paths.state_dir.join(format!("{sid}.usage.jsonl"));
             let mut agent = AgentLoop::new(wire, ctx, identity, Some(task_state_path))
                 .with_effort_mode(effort_mode.into())
-                .with_contract_gate(!no_contract_gate)
+                .with_route_overrides(parsed_route_orient, parsed_route_escalate)
+                .with_exit_hook(exit_hook)
                 .with_cow_rollback(!no_cow_rollback)
                 .with_usage_log_path(usage_log_path)
                 .with_critic(parsed_critic);
 
             let ui = Ui::detect();
-            let printer = if json {
-                None
-            } else {
+            if !json {
                 ui.print_banner(env!("CARGO_PKG_VERSION"), &provider, &resolved_model);
-                let (tx, mut rx) = mpsc::channel(64);
-                let handle = tokio::spawn(async move {
-                    let ui = Ui::detect();
-                    while let Some(ev) = rx.recv().await {
-                        match ev {
-                            AgentEvent::TextDelta(d) => {
-                                print!("{d}");
-                                let _ = std::io::stdout().flush();
-                            }
-                            AgentEvent::ToolStart { name, id, .. } => {
-                                ui.print_tool_start(&name, &id);
-                            }
-                            AgentEvent::ToolEnd { name, is_error, .. } => {
-                                ui.print_tool_end(&name, is_error);
-                            }
-                            AgentEvent::MeterLine(m) => {
-                                ui.print_meter(&m);
-                            }
-                            AgentEvent::Usage { .. }
-                            | AgentEvent::TurnDone { .. }
-                            | AgentEvent::Steered { .. }
-                            | AgentEvent::ContextCompacted { .. } => {}
-                            AgentEvent::LoopFallback { kind, stage, summary } => {
-                                eprintln!("[loop-guard stage {stage} ({kind})] {summary}");
-                            }
-                            AgentEvent::Error(e) => {
-                                ui.print_error(&e);
+            }
+            let (tx, mut rx) = mpsc::channel(64);
+            let status_dir_for_hb = exec_status_path.clone();
+            let sink_for_printer = event_sink.clone();
+            let hb_period = run_heartbeat_interval();
+            let run_started = std::time::Instant::now();
+            let printer_handle = tokio::spawn(async move {
+                let ui = Ui::detect();
+                let started = std::time::Instant::now();
+                let mut last_stderr = std::time::Instant::now();
+                let mut active_tools: std::collections::HashMap<String, (String, String, std::time::Instant)> =
+                    std::collections::HashMap::new();
+                let mut turns = 0u64;
+                let mut latest_ctx = 0u64;
+                let mut ticker = tokio::time::interval_at(
+                    tokio::time::Instant::now() + hb_period,
+                    hb_period,
+                );
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        ev_opt = rx.recv() => {
+                            let Some(ev) = ev_opt else { break; };
+                            match ev {
+                                AgentEvent::TextDelta(d) => {
+                                    if !json {
+                                        print!("{d}");
+                                        let _ = std::io::stdout().flush();
+                                    }
+                                }
+                                AgentEvent::ToolStart { name, id, arguments } => {
+                                    let cmd_preview = arguments
+                                        .get("cmd")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.lines().next().unwrap_or("").chars().take(80).collect::<String>())
+                                        .unwrap_or_default();
+                                    if let Some(sink) = &sink_for_printer {
+                                        sink.emit(&SubstrateEvent::ToolStart {
+                                            engine: "run".into(),
+                                            name: name.clone(),
+                                            id: id.clone(),
+                                            cmd_preview: cmd_preview.clone(),
+                                            ts_ms: substrate::now_ms(),
+                                        });
+                                    }
+                                    active_tools.insert(id.clone(), (name.clone(), cmd_preview, std::time::Instant::now()));
+                                    if json {
+                                        eprintln!("[aether] tool start {name} ({id})");
+                                    } else {
+                                        ui.print_tool_start(&name, &id);
+                                    }
+                                    last_stderr = std::time::Instant::now();
+                                }
+                                AgentEvent::ToolEnd { name, id, is_error, .. } => {
+                                    active_tools.remove(&id);
+                                    if let Some(sink) = &sink_for_printer {
+                                        sink.emit(&SubstrateEvent::ToolEnd {
+                                            engine: "run".into(),
+                                            name: name.clone(),
+                                            id: id.clone(),
+                                            is_error,
+                                            ts_ms: substrate::now_ms(),
+                                        });
+                                    }
+                                    if json {
+                                        eprintln!("[aether] tool end {name} err={is_error}");
+                                    } else {
+                                        ui.print_tool_end(&name, is_error);
+                                    }
+                                    last_stderr = std::time::Instant::now();
+                                }
+                                AgentEvent::MeterLine(m) => {
+                                    turns += 1;
+                                    if json {
+                                        eprintln!("[aether] {m}");
+                                    } else {
+                                        ui.print_meter(&m);
+                                    }
+                                    last_stderr = std::time::Instant::now();
+                                }
+                                AgentEvent::Usage {
+                                    provider,
+                                    model,
+                                    effort,
+                                    route_reason,
+                                    input_tokens,
+                                    output_tokens,
+                                    cache_read_tokens,
+                                    cache_write_tokens,
+                                    context_tokens,
+                                    ..
+                                } => {
+                                    latest_ctx = context_tokens;
+                                    if let Some(sink) = &sink_for_printer {
+                                        sink.emit(&SubstrateEvent::TurnUsage {
+                                            engine: "run".into(),
+                                            step: turns,
+                                            provider,
+                                            model,
+                                            effort,
+                                            route_reason: Some(route_reason),
+                                            input_tokens,
+                                            output_tokens,
+                                            cache_read_tokens,
+                                            cache_write_tokens,
+                                            context_tokens,
+                                            wall_s: started.elapsed().as_secs_f64(),
+                                            ts_ms: substrate::now_ms(),
+                                        });
+                                    }
+                                }
+                                AgentEvent::TurnDone { .. }
+                                | AgentEvent::Steered { .. }
+                                | AgentEvent::ContextCompacted { .. } => {}
+                                AgentEvent::LoopFallback { kind, stage, summary } => {
+                                    eprintln!("[loop-guard stage {stage} ({kind})] {summary}");
+                                    last_stderr = std::time::Instant::now();
+                                }
+                                AgentEvent::DoneCheck { passed, attempt, summary } => {
+                                    if let Some(sink) = &sink_for_printer {
+                                        sink.emit(&SubstrateEvent::DoneCheck {
+                                            engine: "run".into(),
+                                            passed,
+                                            attempt,
+                                            summary: summary.clone(),
+                                            ts_ms: substrate::now_ms(),
+                                        });
+                                    }
+                                    eprintln!("[aether] done-check pass={passed} attempt={attempt} {summary}");
+                                    last_stderr = std::time::Instant::now();
+                                }
+                                AgentEvent::Error(e) => {
+                                    if json {
+                                        eprintln!("[aether] error: {e}");
+                                    } else {
+                                        ui.print_error(&e);
+                                    }
+                                    last_stderr = std::time::Instant::now();
+                                }
                             }
                         }
+                        _ = ticker.tick() => {
+                            if last_stderr.elapsed() < hb_period {
+                                continue;
+                            }
+                            let wall_s = started.elapsed().as_secs();
+                            let (phase, detail) = if !active_tools.is_empty() {
+                                let statuses = status_dir_for_hb
+                                    .as_deref()
+                                    .map(aether_exec::read_exec_statuses)
+                                    .unwrap_or_default();
+                                let now_ms = aether_exec::unix_ms_now();
+                                if let Some(rec) = statuses.first() {
+                                    let out_age = match rec.last_output_unix_ms {
+                                        Some(at) => format!("last output {}s ago", now_ms.saturating_sub(at) / 1000),
+                                        None => "no output yet".to_string(),
+                                    };
+                                    let p = format!("exec:{}", rec.phase.as_str());
+                                    let d = format!("{out_age} turns={turns}");
+                                    eprintln!("[aether] heartbeat phase={p} elapsed={wall_s}s ({out_age}) turns={turns}");
+                                    (p, d)
+                                } else if let Some((name, cmd, t0)) = active_tools.values().next() {
+                                    let p = format!("tool:{name}");
+                                    let d = format!("running={}s {cmd}", t0.elapsed().as_secs());
+                                    eprintln!("[aether] heartbeat phase={p} running={}s elapsed={wall_s}s: {cmd}", t0.elapsed().as_secs());
+                                    (p, d)
+                                } else {
+                                    ("streaming".to_string(), format!("turns={turns} ctx={latest_ctx}"))
+                                }
+                            } else {
+                                let d = format!("turns={turns} ctx={latest_ctx}");
+                                eprintln!("[aether] heartbeat phase=streaming elapsed={wall_s}s {d}");
+                                ("streaming".to_string(), d)
+                            };
+                            if let Some(sink) = &sink_for_printer {
+                                sink.emit(&SubstrateEvent::Heartbeat {
+                                    engine: "run".into(),
+                                    phase,
+                                    elapsed_s: wall_s,
+                                    detail,
+                                    ts_ms: substrate::now_ms(),
+                                });
+                            }
+                            last_stderr = std::time::Instant::now();
+                        }
                     }
-                });
-                Some((tx, handle))
-            };
+                }
+            });
 
             let cfg = AgentConfig {
                 provider,
@@ -1215,15 +1753,22 @@ async fn real_main() -> Result<(), String> {
                 compaction_threshold_tokens: Some(80_000),
                 compaction: CompactionPolicy::default(),
             };
-            let ev_tx = printer.as_ref().map(|(tx, _)| tx.clone());
             let res = agent
-                .run_turn_with_media(&cfg, &effective_prompt, attachments.blocks, ev_tx)
+                .run_turn_with_media(&cfg, &effective_prompt, attachments.blocks, Some(tx))
                 .await;
-            if let Some((tx, handle)) = printer {
-                drop(tx);
-                let _ = handle.await;
-            }
+            let _ = printer_handle.await;
+            drop(exec_status_dir);
             let _ = std::io::stdout().flush();
+            if let Some(sink) = &event_sink {
+                sink.emit(&SubstrateEvent::SessionEnd {
+                    engine: "run".into(),
+                    ok: res.is_ok(),
+                    turns: agent.meter().turns,
+                    wall_s: run_started.elapsed().as_secs_f64(),
+                    error: res.as_ref().err().cloned(),
+                    ts_ms: substrate::now_ms(),
+                });
+            }
             let final_text = res?;
             if json {
                 let m = agent.meter();
@@ -1234,8 +1779,10 @@ async fn real_main() -> Result<(), String> {
                     "turns": m.turns,
                     "effort_mode": effort_mode.as_str(),
                     "gearshift_counts": agent.gearshift_counts(),
+                    "route_counts": agent.route_counts(),
                     "branch_collapses": agent.branch_collapses(),
                     "contract_intercepts": agent.contract_intercepts(),
+                    "done_check_receipts": agent.done_check_receipts(),
                     "usage": {
                         "input_tokens": u.input_tokens,
                         "output_tokens": u.output_tokens,
@@ -1264,7 +1811,10 @@ async fn real_main() -> Result<(), String> {
         | Commands::McpTools { .. }
         | Commands::Mcp { .. }
         | Commands::WrapClaude { .. }
-        | Commands::ApplyPatch { .. } => {}
+        | Commands::ApplyPatch { .. }
+        | Commands::Note { .. }
+        | Commands::Bg { .. }
+        | Commands::ReceiptService { .. } => {}
     }
     Ok(())
 }
