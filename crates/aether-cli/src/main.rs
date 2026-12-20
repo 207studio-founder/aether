@@ -1,7 +1,7 @@
 mod agent;
 mod bench;
 mod config;
-mod contract_gate;
+mod exit_hook;
 mod gearshift;
 mod limits;
 mod loop_guard;
@@ -11,6 +11,7 @@ mod rpc;
 mod ui;
 
 use agent::{AgentConfig, AgentEvent, AgentLoop};
+use exit_hook::ExitHook;
 use gearshift::EffortMode;
 use ui::Ui;
 use aether_auth::{
@@ -35,6 +36,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use uuid::Uuid;
+
+const RUN_HEARTBEAT_SECS: u64 = 15;
+
+fn run_heartbeat_interval() -> std::time::Duration {
+    std::env::var("AETHER_HEARTBEAT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(|ms| std::time::Duration::from_millis(ms.max(50)))
+        .unwrap_or_else(|| std::time::Duration::from_secs(RUN_HEARTBEAT_SECS))
+}
 
 fn value_enum_name<T: ValueEnum>(value: &T) -> String {
     value
@@ -172,8 +184,26 @@ enum Commands {
         service_tier: Option<String>,
         #[arg(long, value_enum, default_value = "adaptive")]
         effort_mode: EffortModeArg,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, hide = true)]
         no_contract_gate: bool,
+        #[arg(
+            long = "done-check",
+            value_name = "CMD",
+            help = "Opt-in supervisor exit check command (repeatable; prefix with @PATH to load a spec file). Omitting allows immediate exit"
+        )]
+        done_check: Vec<String>,
+        #[arg(
+            long = "done-check-file",
+            value_name = "PATH",
+            help = "Opt-in file (e.g. .aether/done-checks.json or line-delimited commands) defining supervisor exit checks"
+        )]
+        done_check_file: Option<PathBuf>,
+        #[arg(
+            long = "done-check-max-retries",
+            default_value_t = 6,
+            help = "Maximum retry cycles when --done-check fails (0 = unlimited)"
+        )]
+        done_check_max_retries: usize,
         #[arg(long, default_value_t = false)]
         no_cow_rollback: bool,
         #[arg(long)]
@@ -333,6 +363,24 @@ enum Commands {
             help = "Maximum automatic baton handoffs per wrap-claude run (0 disables)"
         )]
         baton_max: u32,
+        #[arg(
+            long = "done-check",
+            value_name = "CMD",
+            help = "Opt-in supervisor exit check command (repeatable; prefix with @PATH to load a spec file). Omitting allows immediate exit"
+        )]
+        done_check: Vec<String>,
+        #[arg(
+            long = "done-check-file",
+            value_name = "PATH",
+            help = "Opt-in file (e.g. .aether/done-checks.json or line-delimited commands) defining supervisor exit checks"
+        )]
+        done_check_file: Option<PathBuf>,
+        #[arg(
+            long = "done-check-max-retries",
+            default_value_t = 6,
+            help = "Maximum retry cycles when --done-check fails (0 = unlimited)"
+        )]
+        done_check_max_retries: usize,
         #[arg(
             last = true,
             help = "Extra arguments passed through to claude after `--` (permission-bypass flags are always dropped)"
@@ -742,6 +790,9 @@ async fn real_main() -> Result<(), String> {
             write_scratch,
             baton_threshold,
             baton_max,
+            done_check,
+            done_check_file,
+            done_check_max_retries,
             claude_args,
         } => {
             let sandbox_name = sandbox.cli_name();
@@ -759,6 +810,48 @@ async fn real_main() -> Result<(), String> {
                 write_scratch.as_deref(),
             );
             let operator_args = operator_root_args(&read_roots, write_scratch.as_deref());
+            let exit_hook = ExitHook::from_cli(
+                &workspace,
+                &done_check,
+                done_check_file.as_deref(),
+                done_check_max_retries,
+            )?;
+            let hook_ctx = if exit_hook.is_enabled() {
+                let sid = format!("hook-{}", &Uuid::new_v4().simple().to_string()[..8]);
+                let blobs = BlobStore::new(&paths.blobs_dir).map_err(|e| e.to_string())?;
+                let tree = SessionTree::open_or_create(&paths.sessions_dir, &sid)
+                    .map_err(|e| e.to_string())?;
+                let ledger = ToolReceiptLedger::open_or_create(
+                    paths.state_dir.join(format!("{sid}.receipts.jsonl")),
+                )
+                .map_err(|e| e.to_string())?;
+                let state = TaskState::new(&sid, "wrap-claude-done-check");
+                let hooks = HookRunner::load_from_workspace(&workspace, false)
+                    .map_err(|e| e.to_string())?;
+                let identity = AttemptIdentity::new(&sid, "hook_1", "turn_1");
+                let ctx = Arc::new(
+                    ExecContext::new(
+                        &workspace,
+                        sandbox_policy.into(),
+                        sandbox.into(),
+                        hooks,
+                        blobs,
+                        tree,
+                        ledger,
+                        state,
+                        identity.attempt_id,
+                    )
+                    .with_vault_dir(paths.vault_dir.clone())
+                    .with_operator_roots(read_roots, write_scratch)
+                    .with_supervisor(default_cli_supervisor()),
+                );
+                if sh_timeout > 0 {
+                    ctx.set_default_shell_timeout(Some(sh_timeout));
+                }
+                Some(ctx)
+            } else {
+                None
+            };
             if is_positional_prompt(&prompt) {
                 eprintln!("{POSITIONAL_PROMPT_WARNING}");
             }
@@ -779,6 +872,8 @@ async fn real_main() -> Result<(), String> {
                 operator_args: &operator_args,
                 baton_threshold,
                 baton_max,
+                exit_hook: exit_hook.is_enabled().then_some(exit_hook),
+                hook_ctx,
             })
             .await;
         }
@@ -1076,7 +1171,10 @@ async fn real_main() -> Result<(), String> {
             reasoning_effort,
             service_tier,
             effort_mode,
-            no_contract_gate,
+            no_contract_gate: _,
+            done_check,
+            done_check_file,
+            done_check_max_retries,
             no_cow_rollback,
             critic,
             max_tokens,
@@ -1134,6 +1232,17 @@ async fn real_main() -> Result<(), String> {
                 "[aether] sandbox: {}",
                 capability_line(sandbox_policy.into(), sandbox_cfg, &read_roots, write_scratch.as_deref())
             );
+            let exit_hook = ExitHook::from_cli(
+                &workspace,
+                &done_check,
+                done_check_file.as_deref(),
+                done_check_max_retries,
+            )?;
+            let exec_status_dir = tempfile::Builder::new()
+                .prefix("aether-exec-status-")
+                .tempdir()
+                .ok();
+            let exec_status_path = exec_status_dir.as_ref().map(|d| d.path().to_path_buf());
             let hooks =
                 HookRunner::load_from_workspace(&workspace, trust_hooks).map_err(|e| e.to_string())?;
             let identity = AttemptIdentity::new(&sid, "run_1", "turn_1");
@@ -1151,55 +1260,144 @@ async fn real_main() -> Result<(), String> {
                 )
                 .with_vault_dir(paths.vault_dir.clone())
                 .with_operator_roots(read_roots, write_scratch)
+                .with_exec_status_dir(exec_status_path.clone())
                 .with_supervisor(default_cli_supervisor()),
             );
             ctx.set_default_shell_timeout(sh_timeout.0);
             let usage_log_path = paths.state_dir.join(format!("{sid}.usage.jsonl"));
             let mut agent = AgentLoop::new(wire, ctx, identity, Some(task_state_path))
                 .with_effort_mode(effort_mode.into())
-                .with_contract_gate(!no_contract_gate)
+                .with_exit_hook(exit_hook)
                 .with_cow_rollback(!no_cow_rollback)
                 .with_usage_log_path(usage_log_path)
                 .with_critic(parsed_critic);
 
             let ui = Ui::detect();
-            let printer = if json {
-                None
-            } else {
+            if !json {
                 ui.print_banner(env!("CARGO_PKG_VERSION"), &provider, &resolved_model);
-                let (tx, mut rx) = mpsc::channel(64);
-                let handle = tokio::spawn(async move {
-                    let ui = Ui::detect();
-                    while let Some(ev) = rx.recv().await {
-                        match ev {
-                            AgentEvent::TextDelta(d) => {
-                                print!("{d}");
-                                let _ = std::io::stdout().flush();
-                            }
-                            AgentEvent::ToolStart { name, id, .. } => {
-                                ui.print_tool_start(&name, &id);
-                            }
-                            AgentEvent::ToolEnd { name, is_error, .. } => {
-                                ui.print_tool_end(&name, is_error);
-                            }
-                            AgentEvent::MeterLine(m) => {
-                                ui.print_meter(&m);
-                            }
-                            AgentEvent::Usage { .. }
-                            | AgentEvent::TurnDone { .. }
-                            | AgentEvent::Steered { .. }
-                            | AgentEvent::ContextCompacted { .. } => {}
-                            AgentEvent::LoopFallback { kind, stage, summary } => {
-                                eprintln!("[loop-guard stage {stage} ({kind})] {summary}");
-                            }
-                            AgentEvent::Error(e) => {
-                                ui.print_error(&e);
+            }
+            let (tx, mut rx) = mpsc::channel(64);
+            let status_dir_for_hb = exec_status_path.clone();
+            let hb_period = run_heartbeat_interval();
+            let printer_handle = tokio::spawn(async move {
+                let ui = Ui::detect();
+                let started = std::time::Instant::now();
+                let mut last_stderr = std::time::Instant::now();
+                let mut active_tools: std::collections::HashMap<String, (String, String, std::time::Instant)> =
+                    std::collections::HashMap::new();
+                let mut turns = 0u64;
+                let mut latest_ctx = 0u64;
+                let mut ticker = tokio::time::interval_at(
+                    tokio::time::Instant::now() + hb_period,
+                    hb_period,
+                );
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        ev_opt = rx.recv() => {
+                            let Some(ev) = ev_opt else { break; };
+                            match ev {
+                                AgentEvent::TextDelta(d) => {
+                                    if !json {
+                                        print!("{d}");
+                                        let _ = std::io::stdout().flush();
+                                    }
+                                }
+                                AgentEvent::ToolStart { name, id, arguments } => {
+                                    let cmd_preview = arguments
+                                        .get("cmd")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.lines().next().unwrap_or("").chars().take(80).collect::<String>())
+                                        .unwrap_or_default();
+                                    active_tools.insert(id.clone(), (name.clone(), cmd_preview, std::time::Instant::now()));
+                                    if json {
+                                        eprintln!("[aether] tool start {name} ({id})");
+                                    } else {
+                                        ui.print_tool_start(&name, &id);
+                                    }
+                                    last_stderr = std::time::Instant::now();
+                                }
+                                AgentEvent::ToolEnd { name, id, is_error, .. } => {
+                                    active_tools.remove(&id);
+                                    if json {
+                                        eprintln!("[aether] tool end {name} err={is_error}");
+                                    } else {
+                                        ui.print_tool_end(&name, is_error);
+                                    }
+                                    last_stderr = std::time::Instant::now();
+                                }
+                                AgentEvent::MeterLine(m) => {
+                                    turns += 1;
+                                    if json {
+                                        eprintln!("[aether] {m}");
+                                    } else {
+                                        ui.print_meter(&m);
+                                    }
+                                    last_stderr = std::time::Instant::now();
+                                }
+                                AgentEvent::Usage { context_tokens, .. } => {
+                                    latest_ctx = context_tokens;
+                                }
+                                AgentEvent::TurnDone { .. }
+                                | AgentEvent::Steered { .. }
+                                | AgentEvent::ContextCompacted { .. } => {}
+                                AgentEvent::LoopFallback { kind, stage, summary } => {
+                                    eprintln!("[loop-guard stage {stage} ({kind})] {summary}");
+                                    last_stderr = std::time::Instant::now();
+                                }
+                                AgentEvent::DoneCheck { passed, attempt, summary } => {
+                                    eprintln!("[aether] done-check pass={passed} attempt={attempt} {summary}");
+                                    last_stderr = std::time::Instant::now();
+                                }
+                                AgentEvent::Error(e) => {
+                                    if json {
+                                        eprintln!("[aether] error: {e}");
+                                    } else {
+                                        ui.print_error(&e);
+                                    }
+                                    last_stderr = std::time::Instant::now();
+                                }
                             }
                         }
+                        _ = ticker.tick() => {
+                            if last_stderr.elapsed() < hb_period {
+                                continue;
+                            }
+                            let wall_s = started.elapsed().as_secs();
+                            if !active_tools.is_empty() {
+                                let statuses = status_dir_for_hb
+                                    .as_deref()
+                                    .map(aether_exec::read_exec_statuses)
+                                    .unwrap_or_default();
+                                let now_ms = aether_exec::unix_ms_now();
+                                if let Some(rec) = statuses.first() {
+                                    let out_age = match rec.last_output_unix_ms {
+                                        Some(at) => format!("last output {}s ago", now_ms.saturating_sub(at) / 1000),
+                                        None => "no output yet".to_string(),
+                                    };
+                                    eprintln!(
+                                        "[aether] heartbeat phase=exec:{} elapsed={}s ({out_age}) turns={turns}",
+                                        rec.phase.as_str(),
+                                        wall_s
+                                    );
+                                } else if let Some((name, cmd, t0)) = active_tools.values().next() {
+                                    eprintln!(
+                                        "[aether] heartbeat phase=tool:{name} running={}s elapsed={}s: {cmd}",
+                                        t0.elapsed().as_secs(),
+                                        wall_s
+                                    );
+                                }
+                            } else {
+                                eprintln!(
+                                    "[aether] heartbeat phase=streaming elapsed={}s turns={turns} ctx={latest_ctx}",
+                                    wall_s
+                                );
+                            }
+                            last_stderr = std::time::Instant::now();
+                        }
                     }
-                });
-                Some((tx, handle))
-            };
+                }
+            });
 
             let cfg = AgentConfig {
                 provider,
@@ -1215,14 +1413,11 @@ async fn real_main() -> Result<(), String> {
                 compaction_threshold_tokens: Some(80_000),
                 compaction: CompactionPolicy::default(),
             };
-            let ev_tx = printer.as_ref().map(|(tx, _)| tx.clone());
             let res = agent
-                .run_turn_with_media(&cfg, &effective_prompt, attachments.blocks, ev_tx)
+                .run_turn_with_media(&cfg, &effective_prompt, attachments.blocks, Some(tx))
                 .await;
-            if let Some((tx, handle)) = printer {
-                drop(tx);
-                let _ = handle.await;
-            }
+            let _ = printer_handle.await;
+            drop(exec_status_dir);
             let _ = std::io::stdout().flush();
             let final_text = res?;
             if json {
@@ -1236,6 +1431,7 @@ async fn real_main() -> Result<(), String> {
                     "gearshift_counts": agent.gearshift_counts(),
                     "branch_collapses": agent.branch_collapses(),
                     "contract_intercepts": agent.contract_intercepts(),
+                    "done_check_receipts": agent.done_check_receipts(),
                     "usage": {
                         "input_tokens": u.input_tokens,
                         "output_tokens": u.output_tokens,

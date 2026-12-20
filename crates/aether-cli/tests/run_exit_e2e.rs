@@ -513,3 +513,99 @@ fn run_rejects_unauthorized_read_root_before_contacting_provider() {
     let (bodies, _) = server.snapshot();
     assert!(bodies.is_empty(), "provider must not be contacted");
 }
+
+#[cfg(unix)]
+#[test]
+fn run_json_mode_emits_stderr_progress_and_heartbeat_while_keeping_stdout_pure_json() {
+    let server = MockServer::start(vec![
+        ok(tool_call_completion("sleep 0.35 && printf hb-ok")),
+        ok(text_completion("hb-done")),
+    ]);
+    let h = Harness::new(&server);
+    let mut cmd = base_command(h.home.path());
+    cmd.env("AETHER_HEARTBEAT_MS", "100")
+        .arg("run")
+        .arg("wait briefly then answer")
+        .args(["--provider", "mock", "--max-turns", "4", "--sh-timeout", "10", "--json"])
+        .arg("--workspace")
+        .arg(h.workspace.path())
+        .args(["--stream-idle-timeout", "120"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = run_bounded(cmd);
+    assert_clean_success(&out);
+    assert_eq!(json_final_text(&out), "hb-done");
+    assert_eq!(
+        out.stdout.lines().filter(|l| !l.trim().is_empty()).count(),
+        1,
+        "stdout must stay a single pure JSON line: {}",
+        out.stdout
+    );
+    assert!(
+        out.stderr.contains("[aether] tool start exec"),
+        "missing tool progress on stderr:\n{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("[aether] heartbeat "),
+        "missing periodic heartbeat on stderr:\n{}",
+        out.stderr
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_done_check_blocks_premature_exit_and_fails_nonzero_when_unmet() {
+    let server = MockServer::start(vec![
+        ok(text_completion("claimed done early")),
+        ok(tool_call_completion("printf ok > verified.ok")),
+        ok(text_completion("now actually verified")),
+    ]);
+    let h = Harness::new(&server);
+    let out = h.run_with(
+        true,
+        "create verified.ok",
+        &[
+            "--done-check".as_ref(),
+            "test -f verified.ok".as_ref(),
+            "--done-check-max-retries".as_ref(),
+            "3".as_ref(),
+        ],
+    );
+    assert_clean_success(&out);
+    assert_eq!(json_final_text(&out), "now actually verified");
+    let summary: serde_json::Value =
+        serde_json::from_str(out.stdout.trim()).expect("valid json summary");
+    assert_eq!(summary["contract_intercepts"], 1);
+    assert_eq!(summary["done_check_receipts"], 1);
+    let (bodies, _) = server.snapshot();
+    assert_eq!(bodies.len(), 3);
+    assert!(
+        bodies[1].contains("[done-check failed"),
+        "retry prompt missing failure delta: {}",
+        bodies[1]
+    );
+
+    let server_fail = MockServer::start(vec![
+        ok(text_completion("still missing")),
+        ok(text_completion("still missing 2")),
+    ]);
+    let h_fail = Harness::new(&server_fail);
+    let out_fail = h_fail.run_with(
+        true,
+        "never satisfy check",
+        &[
+            "--done-check".as_ref(),
+            "test -f never_exists.ok".as_ref(),
+            "--done-check-max-retries".as_ref(),
+            "1".as_ref(),
+        ],
+    );
+    assert_ne!(out_fail.code, Some(0), "must exit non-zero when done-check fails");
+    assert!(
+        out_fail.stderr.contains("done_check_failed"),
+        "stderr:\n{}",
+        out_fail.stderr
+    );
+}

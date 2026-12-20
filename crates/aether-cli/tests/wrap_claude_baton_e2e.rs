@@ -280,3 +280,48 @@ fn wrap_claude_baton_count_is_bounded_by_baton_max_and_can_be_disabled() {
         assert_eq!(prompts(&fx), vec![ORIGINAL.to_string()], "{flags:?}");
     }
 }
+
+#[test]
+fn wrap_claude_done_check_blocks_premature_exit_and_fails_nonzero_if_unmet() {
+    let fx = fixture();
+    let script = format!(
+        "#!/bin/sh\nprompt=$(cat)\nn=$(ls \"$MOCK_CLAUDE_LOG\" | wc -l | tr -d ' ')\nprintf '%s' \"$prompt\" > \"$MOCK_CLAUDE_LOG/prompt-$n.txt\"\n\
+if [ \"$MOCK_MODE\" = fix_on_retry ] && [ \"$n\" = 1 ]; then\n  printf ok > done.marker\nfi\n\
+{}\nexit 0\n",
+        emit(&[
+            init(),
+            start("d1", 2_000),
+            assistant("d1", json!([{ "type": "text", "text": "WRAP_DONE" }]), 2_000),
+            stop("end_turn"),
+            result("WRAP_DONE", 2_000),
+        ])
+    );
+    let claude = fx.bin_dir.join("claude");
+    std::fs::write(&claude, script).unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (out, _) = run_wrap(
+        &fx,
+        "fix_on_retry",
+        &["--done-check", "test -f done.marker", "--done-check-max-retries", "2"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("done-check retry 1/2"), "{stderr}");
+    assert!(stderr.contains("done-check pass (1 checks"), "{stderr}");
+    let sent = prompts(&fx);
+    assert_eq!(sent.len(), 2);
+    assert!(sent[1].contains("[done-check failed"), "{}", sent[1]);
+
+    let fx2 = fixture();
+    let claude2 = fx2.bin_dir.join("claude");
+    std::fs::copy(&claude, &claude2).unwrap();
+    let (out2, _) = run_wrap(
+        &fx2,
+        "never_fix",
+        &["--done-check", "test -f never.marker", "--done-check-max-retries", "1"],
+    );
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(!out2.status.success(), "must fail non-zero when check unmet");
+    assert!(stderr2.contains("done_check_failed"), "{stderr2}");
+}

@@ -1496,6 +1496,20 @@ fn event_to_notification(session_id: &str, ev: &AgentEvent) -> RpcNotification {
                 "summary": summary,
             }),
         },
+        AgentEvent::DoneCheck {
+            passed,
+            attempt,
+            summary,
+        } => RpcNotification {
+            jsonrpc: "2.0",
+            method: "turn/done_check",
+            params: json!({
+                "session_id": session_id,
+                "passed": passed,
+                "attempt": attempt,
+                "summary": summary,
+            }),
+        },
         AgentEvent::Error(e) => RpcNotification {
             jsonrpc: "2.0",
             method: "turn/error",

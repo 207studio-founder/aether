@@ -32,7 +32,16 @@ Rules:
 
 pub const STALE_HINT: &str = "[aether] identical command and output seen 3+ times in a row; the state is not changing, so try a different approach instead of re-running it.";
 
-const EXEC_HEARTBEAT: Duration = Duration::from_secs(30);
+const EXEC_HEARTBEAT: Duration = Duration::from_secs(15);
+
+fn effective_wrap_heartbeat() -> Duration {
+    std::env::var("AETHER_HEARTBEAT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(|ms| Duration::from_millis(ms.max(50)))
+        .unwrap_or(EXEC_HEARTBEAT)
+}
 const CONTEXT_ADVISORY_TOKENS: u64 = 180_000;
 const CMD_DISPLAY_MAX: usize = 80;
 const FAILURE_REASON_MAX: usize = 300;
@@ -1462,6 +1471,7 @@ async fn stream_claude(
         ..StreamProgress::default()
     };
     let mut baton_ctx = None;
+    let mut last_emit = Instant::now();
     let period = heartbeat.max(Duration::from_millis(1));
     let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1481,6 +1491,7 @@ async fn stream_claude(
                     Ok(messages) => {
                         for message in messages {
                             emit(&message);
+                            last_emit = Instant::now();
                         }
                         if let Some(ctx) = progress.baton_due() {
                             let _ = child.kill().await;
@@ -1499,8 +1510,21 @@ async fn stream_claude(
             }
             _ = ticker.tick() => {
                 let statuses = status_dir.map(read_exec_statuses).unwrap_or_default();
-                for message in progress.running_lines(period, &statuses) {
-                    emit(&message);
+                let running = progress.running_lines(period, &statuses);
+                if !running.is_empty() {
+                    for message in running {
+                        emit(&message);
+                        last_emit = Instant::now();
+                    }
+                } else if progress.final_result.is_none() && last_emit.elapsed() >= period {
+                    let ctx_k = progress.latest_ctx.unwrap_or(0) / 1000;
+                    emit(&format!(
+                        "[aether wrap-claude] heartbeat phase=thinking elapsed={}s turns={} ctx={}k",
+                        t0.elapsed().as_secs(),
+                        progress.turns(),
+                        ctx_k
+                    ));
+                    last_emit = Instant::now();
                 }
             }
             sig = signals.recv() => {
@@ -1963,6 +1987,8 @@ pub struct WrapClaudeOptions<'a> {
     pub operator_args: &'a [String],
     pub baton_threshold: u64,
     pub baton_max: u32,
+    pub exit_hook: Option<crate::exit_hook::ExitHook>,
+    pub hook_ctx: Option<Arc<ExecContext>>,
 }
 
 fn baton_armed(threshold: u64, max: u32, used: u32) -> Option<u64> {
@@ -2152,6 +2178,9 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
     let mut args = args;
     let mut batons = 0u32;
     let mut spent = UsageTally::default();
+    let mut exit_hook = opts.exit_hook;
+    let hook_ctx = opts.hook_ctx;
+    let heartbeat = effective_wrap_heartbeat();
     loop {
         let threshold = baton_armed(opts.baton_threshold, opts.baton_max, batons);
         let run = stream_claude(
@@ -2161,7 +2190,7 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
                 prompt: &prompt,
                 cwd: &ws_abs,
                 events_path: opts.events_path,
-                heartbeat: EXEC_HEARTBEAT,
+                heartbeat,
                 status_dir: status_dir.as_ref().map(|d| d.path()),
                 baton_threshold: threshold,
             },
@@ -2170,6 +2199,84 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
         .await?;
         spent.add(&session_usage(&run));
         let Some(ctx) = baton_trigger(&run, threshold) else {
+            let reported_error = run
+                .progress
+                .final_result
+                .as_ref()
+                .and_then(|r| r.get("is_error"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if run.status.success()
+                && !reported_error
+                && run.progress.final_result.is_some()
+            {
+                if let (Some(hook), Some(hctx)) = (exit_hook.as_mut(), hook_ctx.as_ref()) {
+                    if hook.is_enabled() {
+                        match hook.evaluate(hctx).await {
+                            crate::exit_hook::ExitHookOutcome::Pass {
+                                receipts,
+                                state_hash,
+                            } => {
+                                let short = &state_hash[..state_hash.len().min(12)];
+                                eprintln!(
+                                    "[aether wrap-claude] done-check pass ({} checks, state={short})",
+                                    receipts.len()
+                                );
+                            }
+                            crate::exit_hook::ExitHookOutcome::Retry {
+                                feedback,
+                                attempt,
+                                max_retries,
+                                ..
+                            } => {
+                                eprintln!(
+                                    "[aether wrap-claude] done-check retry {attempt}/{max_retries}"
+                                );
+                                let resume_sid = run
+                                    .progress
+                                    .final_result
+                                    .as_ref()
+                                    .and_then(|r| r.get("session_id"))
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                if let Some(sid) = resume_sid {
+                                    prompt = feedback;
+                                    args = build_wrap_claude_args(
+                                        opts.model,
+                                        opts.effort,
+                                        &mcp_cfg_str,
+                                        Some(sid),
+                                        &passthrough,
+                                    );
+                                } else {
+                                    let git = git_snapshot(&ws_abs).await;
+                                    let mut cont = format!(
+                                        "{feedback}\n\n## ORIGINAL TASK\n{}\n",
+                                        opts.prompt.trim_end()
+                                    );
+                                    if let Some(git) = git {
+                                        cont.push_str(&format!("\n## WORKSPACE (git)\n{git}"));
+                                    }
+                                    prompt = cont;
+                                    args = build_wrap_claude_args(
+                                        opts.model,
+                                        opts.effort,
+                                        &mcp_cfg_str,
+                                        None,
+                                        &passthrough,
+                                    );
+                                }
+                                continue;
+                            }
+                            crate::exit_hook::ExitHookOutcome::Exhausted { reason, .. } => {
+                                eprintln!("[aether wrap-claude] done-check failed: {reason}");
+                                return Err(format!("done_check_failed: {reason}"));
+                            }
+                        }
+                    }
+                }
+            }
             let outcome = report_wrap_result(&run, opts.model, opts.json_output);
             if batons > 0 {
                 eprintln!(
