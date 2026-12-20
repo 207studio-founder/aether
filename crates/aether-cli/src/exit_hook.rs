@@ -252,6 +252,18 @@ impl ExitHook {
                             "[done-check:{}] {} -> exit=0 ({}ms, state={}, out={})",
                             check.id, check.cmd, res.elapsed_ms, short_state, short_out
                         ));
+                        st.record_verified_fact(
+                            format!("done-check `{}` passed ({}ms)", check.id, res.elapsed_ms),
+                            Some(check.cmd.clone()),
+                            Some(output_hash.clone()),
+                            Some(state_hash.clone()),
+                            aether_core::LedgerSource::Harness,
+                        );
+                        if let Some(lp) = &ctx.ledger_path {
+                            if let Ok(merged) = st.save_locked_merge(lp) {
+                                *st = merged;
+                            }
+                        }
                     }
                 }
                 Ok(res) => {

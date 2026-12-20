@@ -1,8 +1,8 @@
 use crate::compact::compact_shell_output;
 use crate::policy::{PolicyError, PolicyGate, SandboxPolicy};
 use crate::sandbox::{
-    build_macos_sbpl_operator, macos_seatbelt_available, readonly_scratch_is_isolated, SandboxConfig,
-    SandboxError,
+    build_macos_sbpl_with_extras, macos_seatbelt_available, readonly_scratch_is_isolated,
+    SandboxConfig, SandboxError,
 };
 use crate::status::{mark_phase, unix_ms_now, ExecPhase, ExecStatusFile};
 use crate::supervisor::{
@@ -401,6 +401,9 @@ pub async fn run_shell_supervised_in_cwd(
     .await
 }
 
+pub const AETHER_LEDGER_PATH_ENV: &str = "AETHER_LEDGER_PATH";
+pub const AETHER_JOB_DIR_ENV: &str = "AETHER_JOB_DIR";
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_shell_supervised_tracked(
     cmd: &str,
@@ -411,8 +414,40 @@ pub async fn run_shell_supervised_tracked(
     blobs: &BlobStore,
     vault_dir: Option<&Path>,
     launcher: &SupervisorLauncher,
+    cancel_rx: Option<watch::Receiver<bool>>,
+    status_dir: Option<&Path>,
+) -> Result<ShellOutcome, ShellError> {
+    run_shell_supervised_full(
+        cmd,
+        gate,
+        cwd_override,
+        timeout_s,
+        sandbox,
+        blobs,
+        vault_dir,
+        launcher,
+        cancel_rx,
+        status_dir,
+        &[],
+        &[],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_shell_supervised_full(
+    cmd: &str,
+    gate: &PolicyGate,
+    cwd_override: Option<&Path>,
+    timeout_s: Option<u64>,
+    sandbox: SandboxConfig,
+    blobs: &BlobStore,
+    vault_dir: Option<&Path>,
+    launcher: &SupervisorLauncher,
     mut cancel_rx: Option<watch::Receiver<bool>>,
     status_dir: Option<&Path>,
+    extra_env: &[(String, String)],
+    extra_write_dirs: &[PathBuf],
 ) -> Result<ShellOutcome, ShellError> {
     if is_cancelled(&cancel_rx) {
         return Err(ShellError::Cancelled(CancelScope::NoSubprocess));
@@ -444,13 +479,14 @@ pub async fn run_shell_supervised_tracked(
     let mut shell_note: Option<&'static str> = None;
     let mut shell_env: Vec<(String, String)> = Vec::new();
     let (program, args) = if seatbelt_on {
-        let profile = build_macos_sbpl_operator(
+        let profile = build_macos_sbpl_with_extras(
             gate.workspace(),
             gate.policy(),
             vault_dir,
             ro_scratch.as_deref(),
             gate.read_roots(),
             gate.write_scratch(),
+            extra_write_dirs,
         )?;
         (
             "/usr/bin/sandbox-exec".to_string(),
@@ -480,8 +516,14 @@ pub async fn run_shell_supervised_tracked(
     }
     if let Ok(extra) = std::env::var(ENV_PASSTHROUGH_VAR) {
         for name in extra.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-            if matches!(name, "AETHER_WORKSPACE" | "AETHER_SANDBOX_POLICY" | "AETHER_WRITE_SCRATCH")
-                || env.iter().any(|(k, _)| k == name)
+            if matches!(
+                name,
+                "AETHER_WORKSPACE"
+                    | "AETHER_SANDBOX_POLICY"
+                    | "AETHER_WRITE_SCRATCH"
+                    | "AETHER_LEDGER_PATH"
+                    | "AETHER_JOB_DIR"
+            ) || env.iter().any(|(k, _)| k == name)
             {
                 continue;
             }
@@ -527,6 +569,10 @@ pub async fn run_shell_supervised_tracked(
     env.push(("AETHER_SANDBOX_POLICY".into(), policy_str.to_string()));
     if let Some(dir) = gate.write_scratch() {
         env.push(("AETHER_WRITE_SCRATCH".into(), native_path_string(dir)));
+    }
+    for (k, v) in extra_env {
+        env.retain(|(ek, _)| ek != k);
+        env.push((k.clone(), v.clone()));
     }
 
     let spec = SpawnSpec {
@@ -1235,17 +1281,24 @@ fn shim_dir_for_exe(base: &Path, exe: &Path) -> Option<PathBuf> {
         }
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
+    for stem in ["apply_patch", "note", "bg"] {
+        ensure_shim_link(&dir, exe, stem)?;
+    }
+    Some(dir)
+}
+
+fn ensure_shim_link(dir: &Path, exe: &Path, stem: &str) -> Option<()> {
     let link = dir.join(if cfg!(windows) {
-        "apply_patch.exe"
+        format!("{stem}.exe")
     } else {
-        "apply_patch"
+        stem.to_string()
     });
     #[cfg(unix)]
     {
         if std::fs::read_link(&link).is_ok_and(|target| target == exe) {
-            return Some(dir);
+            return Some(());
         }
-        let staging = dir.join(format!(".apply_patch-{}", uuid::Uuid::new_v4()));
+        let staging = dir.join(format!(".{stem}-{}", uuid::Uuid::new_v4()));
         std::os::unix::fs::symlink(exe, &staging).ok()?;
         if std::fs::rename(&staging, &link).is_err() {
             let _ = std::fs::remove_file(&staging);
@@ -1255,9 +1308,9 @@ fn shim_dir_for_exe(base: &Path, exe: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     {
         if shim_link_is_current(&link, exe) {
-            return Some(dir);
+            return Some(());
         }
-        let staging = dir.join(format!(".apply_patch-{}.exe", uuid::Uuid::new_v4()));
+        let staging = dir.join(format!(".{stem}-{}.exe", uuid::Uuid::new_v4()));
         if std::fs::hard_link(exe, &staging).is_err() && std::fs::copy(exe, &staging).is_err() {
             let _ = std::fs::remove_file(&staging);
             return None;
@@ -1267,7 +1320,7 @@ fn shim_dir_for_exe(base: &Path, exe: &Path) -> Option<PathBuf> {
             return None;
         }
     }
-    Some(dir)
+    Some(())
 }
 
 #[cfg(windows)]

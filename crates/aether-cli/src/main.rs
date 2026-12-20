@@ -7,6 +7,7 @@ mod limits;
 mod loop_guard;
 mod mcp;
 mod mcp_bridge;
+mod note_cli;
 mod rpc;
 mod ui;
 
@@ -21,8 +22,9 @@ use aether_auth::{
     PkcePair, ProviderAuthSpec, TokenSet,
 };
 use aether_core::{
-    current_rss_bytes, turn_zero_overhead_tokens, validate_session_id, AttemptIdentity, BlobStore,
-    CompactionPolicy, SessionTree, TaskState, ToolReceiptLedger, SYSTEM_PROMPT,
+    current_rss_bytes, turn_zero_overhead_tokens, validate_session_id, workspace_ledger_path,
+    AttemptIdentity, BlobStore, CompactionPolicy, SessionTree, TaskState, ToolReceiptLedger,
+    SYSTEM_PROMPT,
 };
 use aether_exec::{
     builtin_manifests, ExecContext, HookRunner, SandboxConfig, SandboxPolicy, SupervisorLauncher,
@@ -222,12 +224,31 @@ enum Commands {
             help = "Opt-in writable scratch directory outside the workspace (exported as AETHER_WRITE_SCRATCH; writable under Seatbelt even with read-only policy)"
         )]
         write_scratch: Option<PathBuf>,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Persistent working ledger JSON path (defaults to workspace-scoped ledger under Aether state dir; never wiped on exit)"
+        )]
+        ledger: Option<PathBuf>,
     },
     ApplyPatch {
         #[arg(long, default_value = ".")]
         workspace: PathBuf,
         #[arg(long, value_enum, default_value = "workspace-write")]
         sandbox_policy: SandboxPolicyArg,
+    },
+    #[command(
+        disable_help_flag = true,
+        about = "Record or inspect persistent working ledger entries (fact|dead-end|hyp|resolve|target|show)"
+    )]
+    Note {
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            num_args = 0..,
+            value_name = "ARGS"
+        )]
+        args: Vec<String>,
     },
     Auth {
         #[command(subcommand)]
@@ -303,6 +324,12 @@ enum Commands {
             help = "Opt-in writable scratch directory outside the workspace (exported as AETHER_WRITE_SCRATCH; writable under Seatbelt even with read-only policy)"
         )]
         write_scratch: Option<PathBuf>,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Persistent working ledger JSON path (defaults to AETHER_LEDGER_PATH or workspace-scoped ledger)"
+        )]
+        ledger: Option<PathBuf>,
     },
     WrapClaude {
         #[arg(
@@ -352,17 +379,23 @@ enum Commands {
         #[arg(
             long,
             value_name = "TOKENS",
-            default_value_t = 180_000,
-            help = "Hand off to a fresh claude session with a deterministic zero-LLM baton capsule once latest-turn context reaches this many tokens at a clean tool boundary (0 disables)"
+            default_value_t = 65_000,
+            help = "Hand off to a fresh claude session with a persistent-ledger baton capsule once latest-turn context reaches this many tokens at a clean checkpoint (0 disables)"
         )]
         baton_threshold: u64,
         #[arg(
             long,
             value_name = "N",
-            default_value_t = 2,
-            help = "Maximum automatic baton handoffs per wrap-claude run (0 disables)"
+            default_value = "0",
+            help = "Maximum automatic baton handoffs per wrap-claude run (0 = unlimited; disable batons with --baton-threshold 0)"
         )]
-        baton_max: u32,
+        baton_max: limits::LimitU32,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Persistent working ledger JSON path shared across sessions and batons (defaults to workspace-scoped ledger)"
+        )]
+        ledger: Option<PathBuf>,
         #[arg(
             long = "done-check",
             value_name = "CMD",
@@ -649,6 +682,12 @@ fn main() {
     {
         std::process::exit(run_apply_patch_cli_from_env());
     }
+    if std::env::args_os()
+        .next()
+        .is_some_and(|a| note_cli::is_note_shim_name(&a))
+    {
+        std::process::exit(note_cli::run_note_cli_from_env());
+    }
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if argv.first().is_some_and(|a| mcp_bridge::is_shim_name(a)) {
         std::process::exit(mcp_bridge::run_blocking(argv));
@@ -684,6 +723,13 @@ async fn real_main() -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             let out = aether_exec::run_apply_patch_stdin(&workspace, sandbox_policy.into(), &input)?;
             println!("{out}");
+            return Ok(());
+        }
+        Commands::Note { args } => {
+            let out = note_cli::run_note_cli(&args, None)?;
+            if !out.is_empty() {
+                println!("{out}");
+            }
             return Ok(());
         }
         Commands::Mcp { args } => {
@@ -725,6 +771,7 @@ async fn real_main() -> Result<(), String> {
             sh_timeout,
             read_root,
             write_scratch,
+            ledger,
         } => {
             let (read_roots, write_scratch) = authorize_operator_roots(
                 &workspace,
@@ -741,12 +788,18 @@ async fn real_main() -> Result<(), String> {
             let blobs = BlobStore::new(&paths.blobs_dir).map_err(|e| e.to_string())?;
             let tree = SessionTree::open_or_create(&paths.sessions_dir, &sid)
                 .map_err(|e| e.to_string())?;
-            let ledger = ToolReceiptLedger::open_or_create(
+            let receipt_ledger = ToolReceiptLedger::open_or_create(
                 paths.state_dir.join(format!("{sid}.receipts.jsonl")),
             )
             .map_err(|e| e.to_string())?;
-            let task_state_path = paths.state_dir.join(format!("{sid}.task.json"));
-            let state = TaskState::load_or_create(&task_state_path, &sid, "mcp-tools")
+            let ledger_path = ledger
+                .or_else(|| {
+                    std::env::var_os(aether_exec::AETHER_LEDGER_PATH_ENV)
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                })
+                .unwrap_or_else(|| workspace_ledger_path(&paths.state_dir, &workspace));
+            let state = TaskState::load_or_create(&ledger_path, &sid, "mcp-tools")
                 .map_err(|e| e.to_string())?;
             let hooks =
                 HookRunner::load_from_workspace(&workspace, trust_hooks).map_err(|e| e.to_string())?;
@@ -759,17 +812,21 @@ async fn real_main() -> Result<(), String> {
                     hooks,
                     blobs,
                     tree,
-                    ledger,
+                    receipt_ledger,
                     state,
                     identity.attempt_id.clone(),
                 )
                 .with_vault_dir(paths.vault_dir.clone())
                 .with_operator_roots(read_roots, write_scratch)
                 .with_exec_status_dir(exec_status_dir_from_env())
+                .with_ledger_path(Some(ledger_path.clone()))
                 .with_supervisor(default_cli_supervisor()),
             );
             ctx.set_default_shell_timeout(sh_timeout.0);
-            let served = mcp::run_mcp_tools_server(ctx).await;
+            let served = mcp::run_mcp_tools_server(ctx.clone()).await;
+            if let Ok(st) = ctx.task_state.lock() {
+                let _ = st.save_locked_merge(&ledger_path);
+            }
             if served.is_ok() {
                 cleanup_mcp_session_state(&paths, &sid);
             }
@@ -790,6 +847,7 @@ async fn real_main() -> Result<(), String> {
             write_scratch,
             baton_threshold,
             baton_max,
+            ledger,
             done_check,
             done_check_file,
             done_check_max_retries,
@@ -810,6 +868,7 @@ async fn real_main() -> Result<(), String> {
                 write_scratch.as_deref(),
             );
             let operator_args = operator_root_args(&read_roots, write_scratch.as_deref());
+            let ledger_path = ledger.unwrap_or_else(|| workspace_ledger_path(&paths.state_dir, &workspace));
             let exit_hook = ExitHook::from_cli(
                 &workspace,
                 &done_check,
@@ -821,11 +880,12 @@ async fn real_main() -> Result<(), String> {
                 let blobs = BlobStore::new(&paths.blobs_dir).map_err(|e| e.to_string())?;
                 let tree = SessionTree::open_or_create(&paths.sessions_dir, &sid)
                     .map_err(|e| e.to_string())?;
-                let ledger = ToolReceiptLedger::open_or_create(
+                let receipt_ledger = ToolReceiptLedger::open_or_create(
                     paths.state_dir.join(format!("{sid}.receipts.jsonl")),
                 )
                 .map_err(|e| e.to_string())?;
-                let state = TaskState::new(&sid, "wrap-claude-done-check");
+                let state = TaskState::load_or_create(&ledger_path, &sid, "wrap-claude-done-check")
+                    .map_err(|e| e.to_string())?;
                 let hooks = HookRunner::load_from_workspace(&workspace, false)
                     .map_err(|e| e.to_string())?;
                 let identity = AttemptIdentity::new(&sid, "hook_1", "turn_1");
@@ -837,12 +897,13 @@ async fn real_main() -> Result<(), String> {
                         hooks,
                         blobs,
                         tree,
-                        ledger,
+                        receipt_ledger,
                         state,
                         identity.attempt_id,
                     )
                     .with_vault_dir(paths.vault_dir.clone())
                     .with_operator_roots(read_roots, write_scratch)
+                    .with_ledger_path(Some(ledger_path.clone()))
                     .with_supervisor(default_cli_supervisor()),
                 );
                 if sh_timeout > 0 {
@@ -871,7 +932,8 @@ async fn real_main() -> Result<(), String> {
                 capability: &capability,
                 operator_args: &operator_args,
                 baton_threshold,
-                baton_max,
+                baton_max: baton_max.0,
+                ledger_path: Some(&ledger_path),
                 exit_hook: exit_hook.is_enabled().then_some(exit_hook),
                 hook_ctx,
             })
@@ -1184,6 +1246,7 @@ async fn real_main() -> Result<(), String> {
             attach,
             read_root,
             write_scratch,
+            ledger,
         } => {
             let parsed_critic = match critic.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(spec_str) => {
@@ -1214,11 +1277,12 @@ async fn real_main() -> Result<(), String> {
             let blobs = BlobStore::new(&paths.blobs_dir).map_err(|e| e.to_string())?;
             let tree = SessionTree::open_or_create(&paths.sessions_dir, &sid)
                 .map_err(|e| e.to_string())?;
-            let ledger = ToolReceiptLedger::open_or_create(
+            let receipt_ledger = ToolReceiptLedger::open_or_create(
                 paths.state_dir.join(format!("{sid}.receipts.jsonl")),
             )
             .map_err(|e| e.to_string())?;
-            let task_state_path = paths.state_dir.join(format!("{sid}.task.json"));
+            let task_state_path = ledger
+                .unwrap_or_else(|| workspace_ledger_path(&paths.state_dir, &workspace));
             let state = TaskState::load_or_create(&task_state_path, &sid, &prompt)
                 .map_err(|e| e.to_string())?;
             let (read_roots, write_scratch) = authorize_operator_roots(
@@ -1254,13 +1318,14 @@ async fn real_main() -> Result<(), String> {
                     hooks,
                     blobs,
                     tree,
-                    ledger,
+                    receipt_ledger,
                     state,
                     identity.attempt_id.clone(),
                 )
                 .with_vault_dir(paths.vault_dir.clone())
                 .with_operator_roots(read_roots, write_scratch)
                 .with_exec_status_dir(exec_status_path.clone())
+                .with_ledger_path(Some(task_state_path.clone()))
                 .with_supervisor(default_cli_supervisor()),
             );
             ctx.set_default_shell_timeout(sh_timeout.0);
@@ -1460,7 +1525,8 @@ async fn real_main() -> Result<(), String> {
         | Commands::McpTools { .. }
         | Commands::Mcp { .. }
         | Commands::WrapClaude { .. }
-        | Commands::ApplyPatch { .. } => {}
+        | Commands::ApplyPatch { .. }
+        | Commands::Note { .. } => {}
     }
     Ok(())
 }

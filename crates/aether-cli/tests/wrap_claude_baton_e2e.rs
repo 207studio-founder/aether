@@ -220,14 +220,15 @@ fn wrap_claude_batons_at_a_clean_tool_boundary_and_finishes_in_a_fresh_session()
     assert!(out.status.success(), "{stderr}");
     assert!(elapsed < Duration::from_secs(40), "{elapsed:?}");
     assert_eq!(stdout.trim(), "FINISHED_AFTER_BATON");
-    assert_eq!(baton_lines(&stderr), vec!["[aether wrap-claude] baton 1/2 ctx=185k -> fresh session"]);
+    assert_eq!(baton_lines(&stderr), vec!["[aether wrap-claude] baton #1 ctx=185k -> fresh session"]);
     assert!(stderr.contains("[aether wrap-claude] batons=1 sessions=2 total in="), "{stderr}");
     assert!(!stderr.contains("advisory:"), "{stderr}");
     let sent = prompts(&fx);
     assert_eq!(sent.len(), 2, "{sent:?}");
     assert_eq!(sent[0], ORIGINAL);
     let capsule = &sent[1];
-    assert!(capsule.starts_with("[aether wrap-claude baton 1/2] The previous Claude session reached ctx=185005 tokens"), "{capsule}");
+    assert!(capsule.starts_with("[aether wrap-claude baton #1] The previous Claude session reached ctx=185005 tokens"), "{capsule}");
+    assert!(capsule.contains("## WORKING LEDGER (persistent)"), "{capsule}");
     for needle in [
         &format!("## ORIGINAL TASK\n{ORIGINAL}\n"),
         "## WORKSPACE (git)\n$ git status --short\n",
@@ -243,7 +244,7 @@ fn wrap_claude_batons_at_a_clean_tool_boundary_and_finishes_in_a_fresh_session()
     ] {
         assert!(capsule.contains(needle), "missing {needle:?} in\n{capsule}");
     }
-    assert!(capsule.len() < 6_000, "{}", capsule.len());
+    assert!(capsule.len() < 8_000, "{}", capsule.len());
 }
 
 #[test]
@@ -270,15 +271,74 @@ fn wrap_claude_baton_count_is_bounded_by_baton_max_and_can_be_disabled() {
     assert_eq!(stderr.matches("advisory:").count(), 1, "{stderr}");
     assert_eq!(prompts(&fx).len(), 2);
 
-    for flags in [["--baton-max", "0"], ["--baton-threshold", "0"]] {
-        let fx = fixture();
-        let (out, _) = run_wrap(&fx, "always", &flags);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{flags:?}: {stderr}");
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "DONE_UNARMED");
-        assert!(baton_lines(&stderr).is_empty(), "{flags:?}: {stderr}");
-        assert_eq!(prompts(&fx), vec![ORIGINAL.to_string()], "{flags:?}");
-    }
+    let fx = fixture();
+    let (out, _) = run_wrap(&fx, "always", &["--baton-threshold", "0"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "DONE_UNARMED");
+    assert!(baton_lines(&stderr).is_empty(), "{stderr}");
+    assert_eq!(prompts(&fx), vec![ORIGINAL.to_string()]);
+}
+
+#[test]
+fn wrap_claude_supports_unlimited_batons_past_two_and_passes_persistent_note_ledger() {
+    let fx = fixture();
+    let ledger = fx._root.path().join("persistent.ledger.json");
+    let status = Command::new(env!("CARGO_BIN_EXE_aether"))
+        .args([
+            "note",
+            "--ledger",
+            ledger.to_str().unwrap(),
+            "fact",
+            "LEDGER_SURVIVED_BATON",
+            "--hash",
+            "1234567890ab",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let mut three_batons = format!(
+        "#!/bin/sh\nprompt=$(cat)\nn=$(ls \"$MOCK_CLAUDE_LOG\" | wc -l | tr -d ' ')\nprintf '%s' \"$prompt\" > \"$MOCK_CLAUDE_LOG/prompt-$n.txt\"\n\
+if [ \"$n\" = 3 ]; then\n{}exit 0\nfi\n{}\nexec sleep 60\n",
+        emit(&[
+            init(),
+            start("done", 4_000),
+            assistant("done", json!([{ "type": "text", "text": "AFTER_THREE_BATONS" }]), 4_000),
+            stop("end_turn"),
+            result("AFTER_THREE_BATONS", 4_000),
+        ]),
+        emit(&[
+            init(),
+            start("b", 70_000),
+            assistant(
+                "b",
+                json!([{ "type": "tool_use", "id": "tb1", "name": "mcp__aether__exec", "input": { "cmd": "echo ok" } }]),
+                70_000,
+            ),
+            stop("tool_use"),
+            tool_result("tb1", "ok", false),
+        ])
+    );
+    let _ = &mut three_batons;
+    let claude = fx.bin_dir.join("claude");
+    std::fs::write(&claude, three_batons).unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (out, _) = run_wrap(
+        &fx,
+        "unlimited",
+        &["--ledger", ledger.to_str().unwrap()],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "AFTER_THREE_BATONS");
+    assert_eq!(baton_lines(&stderr).len(), 3, "{stderr}");
+    assert!(stderr.contains("baton #3 ctx=71k -> fresh session"), "{stderr}");
+    let sent = prompts(&fx);
+    assert_eq!(sent.len(), 4);
+    assert!(sent[3].contains("LEDGER_SURVIVED_BATON"), "{}", sent[3]);
+    assert!(ledger.exists(), "persistent ledger must never be wiped");
 }
 
 #[test]

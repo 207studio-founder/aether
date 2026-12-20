@@ -27,8 +27,10 @@ pub use session::{
     SessionError, SessionLockBusy, SessionNode, SessionTree,
 };
 pub use task_state::{
-    AttemptIdentity, DeterministicGate, PersistenceDrift, RequirementConflict, RequirementEntry,
-    RequirementPolarity, TaskState, TaskStateError, ToolReceipt, ToolReceiptLedger, DEFAULT_CAPSULE_TOKENS,
+    workspace_ledger_path, ActiveHypothesis, AttemptIdentity, DeadEnd, DeterministicGate,
+    LedgerSource, PersistenceDrift, RequirementConflict, RequirementEntry, RequirementPolarity,
+    TaskState, TaskStateError, ToolReceipt, ToolReceiptLedger, VerifiedFact, WorkingTarget,
+    DEFAULT_CAPSULE_TOKENS,
 };
 pub use types::{ContentBlock, Message, ReasoningBlock, Role, ToolCall, ToolResult, ToolSpec, Usage};
 

@@ -17,6 +17,10 @@ const MAX_DRIFTS: usize = 16;
 const MAX_EVIDENCE_REFS: usize = 64;
 const MAX_DECISIONS: usize = 32;
 const MAX_CONSTRAINTS: usize = 32;
+const MAX_VERIFIED_FACTS: usize = 48;
+const MAX_DEAD_ENDS: usize = 32;
+const MAX_HYPOTHESES: usize = 24;
+const MAX_WORKING_TARGETS: usize = 48;
 
 #[derive(Debug, Error)]
 pub enum TaskStateError {
@@ -93,6 +97,93 @@ pub struct PersistenceDrift {
     pub kind: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LedgerSource {
+    #[default]
+    Harness,
+    Agent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedFact {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub evidence_hash: Option<String>,
+    #[serde(default)]
+    pub state_hash: Option<String>,
+    #[serde(default)]
+    pub source: LedgerSource,
+    #[serde(default)]
+    pub recorded_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadEnd {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub evidence_hash: Option<String>,
+    #[serde(default)]
+    pub source: LedgerSource,
+    #[serde(default)]
+    pub recorded_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveHypothesis {
+    pub id: String,
+    pub text: String,
+    #[serde(default = "default_true")]
+    pub active: bool,
+    #[serde(default)]
+    pub resolution: Option<String>,
+    #[serde(default)]
+    pub source: LedgerSource,
+    #[serde(default)]
+    pub recorded_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkingTarget {
+    pub path: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub blake3: Option<String>,
+    #[serde(default)]
+    pub recorded_at_ms: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn workspace_ledger_path(state_dir: &Path, workspace: &Path) -> PathBuf {
+    let canon = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let hex = blake3::hash(canon.to_string_lossy().as_bytes())
+        .to_hex()
+        .to_string();
+    state_dir
+        .join("ledgers")
+        .join(&hex[..16])
+        .join("ledger.json")
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskState {
     pub task_id: String,
@@ -110,6 +201,14 @@ pub struct TaskState {
     pub active_conflicts: Vec<RequirementConflict>,
     #[serde(default)]
     pub persistence_drifts: Vec<PersistenceDrift>,
+    #[serde(default)]
+    pub verified_facts: Vec<VerifiedFact>,
+    #[serde(default)]
+    pub dead_ends: Vec<DeadEnd>,
+    #[serde(default)]
+    pub active_hypotheses: Vec<ActiveHypothesis>,
+    #[serde(default)]
+    pub working_targets: Vec<WorkingTarget>,
     pub next_action: String,
     pub revision: u64,
 }
@@ -130,6 +229,10 @@ impl TaskState {
             requirements: Vec::new(),
             active_conflicts: Vec::new(),
             persistence_drifts: Vec::new(),
+            verified_facts: Vec::new(),
+            dead_ends: Vec::new(),
+            active_hypotheses: Vec::new(),
+            working_targets: Vec::new(),
             next_action: String::new(),
             revision: 1,
         }
@@ -195,6 +298,329 @@ impl TaskState {
             }
         }
         self.revision += 1;
+    }
+
+    pub fn record_verified_fact(
+        &mut self,
+        text: impl Into<String>,
+        command: Option<String>,
+        evidence_hash: Option<String>,
+        state_hash: Option<String>,
+        source: LedgerSource,
+    ) -> String {
+        let text = text.into().trim().to_string();
+        if text.is_empty() {
+            return String::new();
+        }
+        let now = now_epoch_ms();
+        if let Some(existing) = self
+            .verified_facts
+            .iter_mut()
+            .find(|f| f.text == text && f.command == command)
+        {
+            if evidence_hash.is_some() {
+                existing.evidence_hash = evidence_hash;
+            }
+            if state_hash.is_some() {
+                existing.state_hash = state_hash;
+            }
+            if source == LedgerSource::Harness {
+                existing.source = LedgerSource::Harness;
+            }
+            existing.recorded_at_ms = now;
+            self.revision += 1;
+            return existing.id.clone();
+        }
+        self.revision += 1;
+        let id = format!("fact_{}_{}", self.revision, self.verified_facts.len() + 1);
+        self.verified_facts.push(VerifiedFact {
+            id: id.clone(),
+            text,
+            command,
+            evidence_hash,
+            state_hash,
+            source,
+            recorded_at_ms: now,
+        });
+        if self.verified_facts.len() > MAX_VERIFIED_FACTS {
+            let drop_n = self.verified_facts.len() - MAX_VERIFIED_FACTS;
+            self.verified_facts.drain(0..drop_n);
+        }
+        id
+    }
+
+    pub fn record_dead_end(
+        &mut self,
+        text: impl Into<String>,
+        reason: Option<String>,
+        evidence_hash: Option<String>,
+        source: LedgerSource,
+    ) -> String {
+        let text = text.into().trim().to_string();
+        if text.is_empty() {
+            return String::new();
+        }
+        let now = now_epoch_ms();
+        if let Some(existing) = self.dead_ends.iter_mut().find(|d| d.text == text) {
+            if reason.is_some() {
+                existing.reason = reason;
+            }
+            if evidence_hash.is_some() {
+                existing.evidence_hash = evidence_hash;
+            }
+            existing.recorded_at_ms = now;
+            self.revision += 1;
+            return existing.id.clone();
+        }
+        self.revision += 1;
+        let id = format!("dead_{}_{}", self.revision, self.dead_ends.len() + 1);
+        self.dead_ends.push(DeadEnd {
+            id: id.clone(),
+            text,
+            reason,
+            evidence_hash,
+            source,
+            recorded_at_ms: now,
+        });
+        if self.dead_ends.len() > MAX_DEAD_ENDS {
+            let drop_n = self.dead_ends.len() - MAX_DEAD_ENDS;
+            self.dead_ends.drain(0..drop_n);
+        }
+        id
+    }
+
+    pub fn record_hypothesis(&mut self, text: impl Into<String>, source: LedgerSource) -> String {
+        let text = text.into().trim().to_string();
+        if text.is_empty() {
+            return String::new();
+        }
+        let now = now_epoch_ms();
+        if let Some(existing) = self
+            .active_hypotheses
+            .iter_mut()
+            .find(|h| h.active && h.text == text)
+        {
+            existing.recorded_at_ms = now;
+            self.revision += 1;
+            return existing.id.clone();
+        }
+        self.revision += 1;
+        let id = format!("hyp_{}_{}", self.revision, self.active_hypotheses.len() + 1);
+        self.active_hypotheses.push(ActiveHypothesis {
+            id: id.clone(),
+            text,
+            active: true,
+            resolution: None,
+            source,
+            recorded_at_ms: now,
+        });
+        if self.active_hypotheses.len() > MAX_HYPOTHESES {
+            let drop_n = self.active_hypotheses.len() - MAX_HYPOTHESES;
+            self.active_hypotheses.drain(0..drop_n);
+        }
+        id
+    }
+
+    pub fn resolve_hypothesis(&mut self, query: &str, resolution: Option<String>) -> bool {
+        let needle = query.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        let found = self
+            .active_hypotheses
+            .iter_mut()
+            .rev()
+            .find(|h| h.active && (h.id == needle || h.text.contains(needle)));
+        if let Some(hyp) = found {
+            hyp.active = false;
+            hyp.resolution = resolution.filter(|r| !r.trim().is_empty());
+            hyp.recorded_at_ms = now_epoch_ms();
+            self.revision += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn record_working_target(
+        &mut self,
+        path: impl Into<String>,
+        summary: Option<String>,
+        blake3: Option<String>,
+    ) {
+        let path = path.into().trim().to_string();
+        if path.is_empty() {
+            return;
+        }
+        let now = now_epoch_ms();
+        if let Some(existing) = self.working_targets.iter_mut().find(|t| t.path == path) {
+            if summary.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                existing.summary = summary;
+            }
+            if blake3.is_some() {
+                existing.blake3 = blake3;
+            }
+            existing.recorded_at_ms = now;
+            self.revision += 1;
+            return;
+        }
+        self.revision += 1;
+        self.working_targets.push(WorkingTarget {
+            path,
+            summary,
+            blake3,
+            recorded_at_ms: now,
+        });
+        if self.working_targets.len() > MAX_WORKING_TARGETS {
+            let drop_n = self.working_targets.len() - MAX_WORKING_TARGETS;
+            self.working_targets.drain(0..drop_n);
+        }
+    }
+
+    pub fn merge_verified_from(&mut self, other: &TaskState) {
+        for fact in &other.verified_facts {
+            if fact.evidence_hash.is_some() {
+                self.record_verified_fact(
+                    fact.text.clone(),
+                    fact.command.clone(),
+                    fact.evidence_hash.clone(),
+                    fact.state_hash.clone(),
+                    fact.source,
+                );
+            }
+        }
+        for dead in &other.dead_ends {
+            if dead.evidence_hash.is_some() {
+                self.record_dead_end(
+                    dead.text.clone(),
+                    dead.reason.clone(),
+                    dead.evidence_hash.clone(),
+                    dead.source,
+                );
+            }
+        }
+        for target in &other.working_targets {
+            self.record_working_target(
+                target.path.clone(),
+                target.summary.clone(),
+                target.blake3.clone(),
+            );
+        }
+    }
+
+    pub fn merge_session_state(&mut self, other: &TaskState) {
+        for (p, h) in &other.changed_files {
+            self.changed_files.insert(p.clone(), h.clone());
+        }
+        for v in &other.verified_results {
+            if !self.verified_results.contains(v) {
+                self.verified_results.push(v.clone());
+            }
+        }
+        if self.verified_results.len() > 24 {
+            let drop_n = self.verified_results.len() - 24;
+            self.verified_results.drain(0..drop_n);
+        }
+        for fact in &other.verified_facts {
+            if let Some(existing) = self
+                .verified_facts
+                .iter_mut()
+                .find(|f| f.id == fact.id || (f.text == fact.text && f.command == fact.command))
+            {
+                if fact.evidence_hash.is_some() {
+                    existing.evidence_hash = fact.evidence_hash.clone();
+                }
+                if fact.state_hash.is_some() {
+                    existing.state_hash = fact.state_hash.clone();
+                }
+                if fact.source == LedgerSource::Harness {
+                    existing.source = LedgerSource::Harness;
+                }
+                existing.recorded_at_ms = existing.recorded_at_ms.max(fact.recorded_at_ms);
+            } else {
+                self.verified_facts.push(fact.clone());
+                self.revision += 1;
+            }
+        }
+        if self.verified_facts.len() > MAX_VERIFIED_FACTS {
+            let drop_n = self.verified_facts.len() - MAX_VERIFIED_FACTS;
+            self.verified_facts.drain(0..drop_n);
+        }
+        for dead in &other.dead_ends {
+            if let Some(existing) = self
+                .dead_ends
+                .iter_mut()
+                .find(|d| d.id == dead.id || d.text == dead.text)
+            {
+                if dead.reason.is_some() {
+                    existing.reason = dead.reason.clone();
+                }
+                if dead.evidence_hash.is_some() {
+                    existing.evidence_hash = dead.evidence_hash.clone();
+                }
+                existing.recorded_at_ms = existing.recorded_at_ms.max(dead.recorded_at_ms);
+            } else {
+                self.dead_ends.push(dead.clone());
+                self.revision += 1;
+            }
+        }
+        if self.dead_ends.len() > MAX_DEAD_ENDS {
+            let drop_n = self.dead_ends.len() - MAX_DEAD_ENDS;
+            self.dead_ends.drain(0..drop_n);
+        }
+        for hyp in &other.active_hypotheses {
+            if let Some(existing) = self
+                .active_hypotheses
+                .iter_mut()
+                .find(|h| h.id == hyp.id || h.text == hyp.text)
+            {
+                if !hyp.active {
+                    existing.active = false;
+                    if hyp.resolution.is_some() {
+                        existing.resolution = hyp.resolution.clone();
+                    }
+                }
+                existing.recorded_at_ms = existing.recorded_at_ms.max(hyp.recorded_at_ms);
+            } else {
+                self.active_hypotheses.push(hyp.clone());
+                self.revision += 1;
+            }
+        }
+        if self.active_hypotheses.len() > MAX_HYPOTHESES {
+            let drop_n = self.active_hypotheses.len() - MAX_HYPOTHESES;
+            self.active_hypotheses.drain(0..drop_n);
+        }
+        for target in &other.working_targets {
+            self.record_working_target(
+                target.path.clone(),
+                target.summary.clone(),
+                target.blake3.clone(),
+            );
+        }
+    }
+
+    pub fn save_locked_merge(&self, path: impl AsRef<Path>) -> Result<TaskState, TaskStateError> {
+        let path = path.as_ref();
+        let mut merged = if path.exists() {
+            Self::load(path).unwrap_or_else(|_| self.clone())
+        } else {
+            self.clone()
+        };
+        if merged.task_id.is_empty() {
+            merged.task_id = self.task_id.clone();
+        }
+        if merged.goal.is_empty() {
+            merged.goal = self.goal.clone();
+        }
+        if !self.latest_instruction.is_empty() {
+            merged.latest_instruction = self.latest_instruction.clone();
+        }
+        if !self.next_action.is_empty() {
+            merged.next_action = self.next_action.clone();
+        }
+        merged.merge_session_state(self);
+        merged.save_atomic(path)?;
+        Ok(merged)
     }
 
     pub fn ingest_instruction(&mut self, text: &str, source: &str) -> Vec<RequirementConflict> {
@@ -385,6 +811,61 @@ impl TaskState {
             out.push_str("verified_results:\n");
             for v in self.verified_results.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
                 out.push_str(&format!("- {v}\n"));
+            }
+        }
+        if !self.verified_facts.is_empty() {
+            out.push_str("verified_facts:\n");
+            for f in self.verified_facts.iter().rev().take(12).collect::<Vec<_>>().into_iter().rev() {
+                let tag = match f.source {
+                    LedgerSource::Harness => "harness",
+                    LedgerSource::Agent => "agent",
+                };
+                let ev = f
+                    .evidence_hash
+                    .as_deref()
+                    .map(|h| format!(" ev:{}", &h[..h.len().min(10)]))
+                    .unwrap_or_default();
+                let cmd = f
+                    .command
+                    .as_deref()
+                    .map(|c| format!(" cmd=`{}`", c.chars().take(64).collect::<String>()))
+                    .unwrap_or_default();
+                out.push_str(&format!("- [{tag}{ev}] {}{cmd}\n", f.text));
+            }
+        }
+        if !self.dead_ends.is_empty() {
+            out.push_str("dead_ends:\n");
+            for d in self.dead_ends.iter().rev().take(8).collect::<Vec<_>>().into_iter().rev() {
+                let reason = d
+                    .reason
+                    .as_deref()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
+                out.push_str(&format!("- {}{reason}\n", d.text));
+            }
+        }
+        let open_hyps: Vec<&ActiveHypothesis> =
+            self.active_hypotheses.iter().filter(|h| h.active).collect();
+        if !open_hyps.is_empty() {
+            out.push_str("active_hypotheses:\n");
+            for h in open_hyps.iter().rev().take(8).collect::<Vec<_>>().into_iter().rev() {
+                out.push_str(&format!("- [{}] {}\n", h.id, h.text));
+            }
+        }
+        if !self.working_targets.is_empty() {
+            out.push_str("working_targets:\n");
+            for t in self.working_targets.iter().rev().take(12).collect::<Vec<_>>().into_iter().rev() {
+                let sum = t
+                    .summary
+                    .as_deref()
+                    .map(|s| format!(" — {s}"))
+                    .unwrap_or_default();
+                let hash = t
+                    .blake3
+                    .as_deref()
+                    .map(|h| format!(" (blake3:{})", &h[..h.len().min(10)]))
+                    .unwrap_or_default();
+                out.push_str(&format!("- {}{hash}{sum}\n", t.path));
             }
         }
         if !self.pending_effects.is_empty() {
@@ -784,5 +1265,52 @@ mod capsule_budget_tests {
         assert!(!full.contains("[truncated to capsule budget]"));
         assert!(tight.contains("[truncated to capsule budget]"));
         assert!(tight.len() < full.len());
+    }
+
+    #[test]
+    fn working_ledger_records_merges_and_filters_unverified_cross_worker_facts() {
+        let mut a = TaskState::new("t-a", "Audit protocol");
+        a.record_verified_fact(
+            "schema roundtrip passes",
+            Some("check-schema".into()),
+            Some("abcdef1234567890".into()),
+            Some("state123456".into()),
+            LedgerSource::Harness,
+        );
+        a.record_verified_fact(
+            "unverified agent hunch",
+            None,
+            None,
+            None,
+            LedgerSource::Agent,
+        );
+        a.record_dead_end(
+            "flag --legacy fails on darwin",
+            Some("exit 2".into()),
+            Some("deadbeef1234".into()),
+            LedgerSource::Harness,
+        );
+        let hyp_id = a.record_hypothesis("parser drops trailing newline", LedgerSource::Agent);
+        a.record_working_target("src/parser.rs", Some("line 40-90".into()), Some("112233445566".into()));
+
+        let capsule = a.render_handoff_capsule(2_000);
+        assert!(capsule.contains("verified_facts:"));
+        assert!(capsule.contains("ev:abcdef1234"));
+        assert!(capsule.contains("dead_ends:"));
+        assert!(capsule.contains("active_hypotheses:"));
+        assert!(capsule.contains(&hyp_id));
+        assert!(capsule.contains("working_targets:"));
+        assert!(capsule.contains("src/parser.rs"));
+
+        assert!(a.resolve_hypothesis(&hyp_id, Some("confirmed fixed".into())));
+        let capsule_after = a.render_handoff_capsule(2_000);
+        assert!(!capsule_after.contains("active_hypotheses:"));
+
+        let mut peer = TaskState::new("t-b", "Peer worker");
+        peer.merge_verified_from(&a);
+        assert_eq!(peer.verified_facts.len(), 1);
+        assert_eq!(peer.verified_facts[0].text, "schema roundtrip passes");
+        assert_eq!(peer.dead_ends.len(), 1);
+        assert_eq!(peer.working_targets.len(), 1);
     }
 }

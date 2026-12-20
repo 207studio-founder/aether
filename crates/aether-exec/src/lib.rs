@@ -39,9 +39,10 @@ pub use sandbox::{
     macos_seatbelt_available, sanitize_sbpl_path, SandboxConfig, SandboxError,
 };
 pub use shell::{
-    probe_host_shell, run_shell, run_shell_cancellable, run_shell_supervised, run_shell_supervised_in_cwd,
-    run_shell_supervised_options, run_shell_supervised_tracked, run_shell_with_options,
-    run_shell_with_vault, HostShellProbe, ShellError, ShellOutcome,
+    probe_host_shell, run_shell, run_shell_cancellable, run_shell_supervised,
+    run_shell_supervised_full, run_shell_supervised_in_cwd, run_shell_supervised_options,
+    run_shell_supervised_tracked, run_shell_with_options, run_shell_with_vault, HostShellProbe,
+    ShellError, ShellOutcome, AETHER_JOB_DIR_ENV, AETHER_LEDGER_PATH_ENV,
 };
 pub use snapshot::WorkspaceSnapshotter;
 pub use status::{

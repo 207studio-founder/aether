@@ -609,3 +609,29 @@ fn run_done_check_blocks_premature_exit_and_fails_nonzero_when_unmet() {
         out_fail.stderr
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn run_exposes_note_cli_on_path_and_persists_working_ledger_across_runs() {
+    let server = MockServer::start(vec![
+        ok(tool_call_completion("note fact 'DISCOVERED_TOKEN_42' --cmd 'probe' && note show")),
+        ok(text_completion("noted")),
+    ]);
+    let h = Harness::new(&server);
+    let ledger = h.home.path().join("data/state/ledgers/custom/ledger.json");
+    let out = h.run_with(
+        true,
+        "record a note",
+        &["--ledger".as_ref(), ledger.as_os_str()],
+    );
+    assert_clean_success(&out);
+    let (bodies, _) = server.snapshot();
+    assert_eq!(bodies.len(), 2);
+    assert!(
+        bodies[1].contains("verified_facts:") && bodies[1].contains("DISCOVERED_TOKEN_42"),
+        "note output missing from tool result: {}",
+        bodies[1]
+    );
+    let saved = std::fs::read_to_string(&ledger).expect("ledger file must persist");
+    assert!(saved.contains("DISCOVERED_TOKEN_42"), "{saved}");
+}

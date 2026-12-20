@@ -1162,8 +1162,10 @@ impl AgentLoop {
 
     fn persist_task_state(&self) {
         if let Some(path) = &self.task_state_path {
-            let st = self.executor.context().task_state.lock().unwrap().clone();
-            let _ = st.save_atomic(path);
+            let mut st = self.executor.context().task_state.lock().unwrap();
+            if let Ok(merged) = st.save_locked_merge(path) {
+                *st = merged;
+            }
         }
     }
 }

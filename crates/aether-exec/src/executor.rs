@@ -2,10 +2,14 @@ use crate::hooks::{HookError, HookRunner};
 use crate::patch::{apply_patch, PatchOp};
 use crate::policy::{is_mutating_shell_cmd, PolicyGate, SandboxPolicy};
 use crate::sandbox::SandboxConfig;
-use crate::shell::{is_cancelled, run_shell_supervised_tracked, wait_cancelled, ShellError};
+use crate::shell::{
+    is_cancelled, run_shell_supervised_full, wait_cancelled, ShellError, AETHER_JOB_DIR_ENV,
+    AETHER_LEDGER_PATH_ENV,
+};
 use crate::supervisor::{CancelScope, SupervisorLauncher};
 use aether_core::{
-    BlobStore, SessionTree, TaskState, ToolCall, ToolReceipt, ToolReceiptLedger, ToolResult,
+    BlobStore, LedgerSource, SessionTree, TaskState, ToolCall, ToolReceipt, ToolReceiptLedger,
+    ToolResult,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -85,6 +89,8 @@ pub struct ExecContext {
     pub default_shell_timeout_s: Mutex<Option<u64>>,
     pub cancel_rx: Mutex<Option<watch::Receiver<bool>>>,
     pub exec_status_dir: Option<PathBuf>,
+    pub ledger_path: Option<PathBuf>,
+    pub job_dir: Option<PathBuf>,
 }
 
 impl ExecContext {
@@ -118,11 +124,23 @@ impl ExecContext {
             default_shell_timeout_s: Mutex::new(Some(60)),
             cancel_rx: Mutex::new(None),
             exec_status_dir: None,
+            ledger_path: None,
+            job_dir: None,
         }
     }
 
     pub fn with_exec_status_dir(mut self, dir: Option<PathBuf>) -> Self {
         self.exec_status_dir = dir;
+        self
+    }
+
+    pub fn with_ledger_path(mut self, path: Option<PathBuf>) -> Self {
+        self.ledger_path = path;
+        self
+    }
+
+    pub fn with_job_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.job_dir = dir;
         self
     }
 
@@ -747,7 +765,28 @@ impl ToolExecutor {
             _ => None,
         };
 
-        match run_shell_supervised_tracked(
+        let mut extra_env = Vec::new();
+        let mut extra_write_dirs = Vec::new();
+        if let Some(lp) = &self.ctx.ledger_path {
+            if let Some(parent) = lp.parent() {
+                let _ = std::fs::create_dir_all(parent);
+                extra_write_dirs.push(parent.to_path_buf());
+            }
+            extra_env.push((
+                AETHER_LEDGER_PATH_ENV.to_string(),
+                lp.to_string_lossy().into_owned(),
+            ));
+        }
+        if let Some(jd) = &self.ctx.job_dir {
+            let _ = std::fs::create_dir_all(jd);
+            extra_write_dirs.push(jd.clone());
+            extra_env.push((
+                AETHER_JOB_DIR_ENV.to_string(),
+                jd.to_string_lossy().into_owned(),
+            ));
+        }
+
+        match run_shell_supervised_full(
             cmd,
             &self.ctx.gate,
             cwd_override.as_deref(),
@@ -758,14 +797,13 @@ impl ToolExecutor {
             &self.ctx.supervisor,
             effective_cancel,
             self.ctx.exec_status_dir.as_deref(),
+            &extra_env,
+            &extra_write_dirs,
         )
         .await
         {
             Ok(outcome) => {
-                if outcome.exit_code == 0 && (cmd.contains("cargo test") || cmd.contains("cargo check")) {
-                    let mut st = self.ctx.task_state.lock().unwrap();
-                    st.record_verification(format!("{cmd}: exit=0 ({}ms)", outcome.elapsed_ms));
-                }
+                self.capture_shell_ledger(cmd, &outcome.output, outcome.exit_code, outcome.elapsed_ms);
                 OneOutcome {
                     result: ToolResult {
                         tool_call_id: call.id.clone(),
@@ -818,6 +856,77 @@ impl ToolExecutor {
         }
     }
 
+    fn capture_shell_ledger(&self, cmd: &str, output: &str, exit_code: i32, elapsed_ms: u64) {
+        let trimmed = cmd.trim();
+        let first_word = trimmed.split_whitespace().next().unwrap_or("");
+        let is_note_cmd = first_word == "note" || first_word == "note.exe";
+        let short_cmd: String = trimmed
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect();
+        let out_hash = blake3::hash(output.as_bytes()).to_hex().to_string();
+
+        let mut st = self.ctx.task_state.lock().unwrap();
+        if !is_note_cmd {
+            if exit_code == 0 {
+                if trimmed.contains("apply_patch") {
+                    for line in output.lines() {
+                        let t = line.trim();
+                        if let Some(rel) = t
+                            .strip_prefix("M ")
+                            .or_else(|| t.strip_prefix("A "))
+                            .or_else(|| t.strip_prefix("D "))
+                        {
+                            let path = rel.trim();
+                            if !path.is_empty() {
+                                let full = self.ctx.gate.workspace().join(path);
+                                let hash = std::fs::read(&full)
+                                    .ok()
+                                    .map(|b| blake3::hash(&b).to_hex().to_string());
+                                if let Some(ref h) = hash {
+                                    st.record_changed_file(path.to_string(), h.clone());
+                                }
+                                st.record_working_target(path.to_string(), None, hash);
+                            }
+                        }
+                    }
+                } else if !is_mutating_shell_cmd(trimmed) && elapsed_ms >= 50 {
+                    st.record_verified_fact(
+                        format!("{short_cmd} -> exit=0 ({elapsed_ms}ms)"),
+                        Some(short_cmd.clone()),
+                        Some(out_hash),
+                        None,
+                        LedgerSource::Harness,
+                    );
+                }
+            } else {
+                let first_err = output
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.starts_with("[exit="))
+                    .map(|l| l.chars().take(160).collect::<String>());
+                let reason = match first_err {
+                    Some(e) => format!("exit={exit_code}: {e}"),
+                    None => format!("exit={exit_code}"),
+                };
+                st.record_dead_end(
+                    short_cmd,
+                    Some(reason),
+                    Some(out_hash),
+                    LedgerSource::Harness,
+                );
+            }
+        }
+        if let Some(lp) = &self.ctx.ledger_path {
+            if let Ok(merged) = st.save_locked_merge(lp) {
+                *st = merged;
+            }
+        }
+    }
+
     fn exec_patch(&self, call: &ToolCall) -> ToolResult {
         let op: PatchOp = match serde_json::from_value(call.arguments.clone()) {
             Ok(op) => op,
@@ -833,11 +942,14 @@ impl ToolExecutor {
         match apply_patch(&self.ctx.gate, &op, &self.ctx.blobs) {
             Ok(outcome) => {
                 if let Some((path, hash)) = outcome.changed_file {
-                    self.ctx
-                        .task_state
-                        .lock()
-                        .unwrap()
-                        .record_changed_file(path, hash);
+                    let mut st = self.ctx.task_state.lock().unwrap();
+                    st.record_changed_file(path.clone(), hash.clone());
+                    st.record_working_target(path, None, Some(hash));
+                    if let Some(lp) = &self.ctx.ledger_path {
+                        if let Ok(merged) = st.save_locked_merge(lp) {
+                            *st = merged;
+                        }
+                    }
                 }
                 ToolResult {
                     tool_call_id: call.id.clone(),
