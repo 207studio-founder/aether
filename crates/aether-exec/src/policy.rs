@@ -12,14 +12,18 @@ pub enum SandboxPolicy {
 
 #[derive(Debug, Error)]
 pub enum PolicyError {
-    #[error("path escapes workspace boundary: {0}")]
+    #[error("workspace escape denied: {0} resolves outside the workspace")]
     PathEscape(String),
     #[error("protected harness/git control path denied: {0}")]
     ProtectedPath(String),
-    #[error("write operation denied under ReadOnly policy: {0}")]
+    #[error("read-only mutation denied: {0}")]
     ReadOnlyViolation(String),
     #[error("blocked destructive shell command: {0}")]
     BlockedCommand(String),
+    #[error("external read root not authorized: {0}")]
+    ReadRootNotAuthorized(String),
+    #[error("write scratch not authorized: {0}")]
+    WriteScratchNotAuthorized(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -27,6 +31,8 @@ pub enum PolicyError {
 pub struct PolicyGate {
     workspace: PathBuf,
     policy: SandboxPolicy,
+    read_roots: Vec<PathBuf>,
+    write_scratch: Option<PathBuf>,
 }
 
 impl PolicyGate {
@@ -36,7 +42,23 @@ impl PolicyGate {
         Self {
             workspace: canonical,
             policy,
+            read_roots: Vec::new(),
+            write_scratch: None,
         }
+    }
+
+    pub fn with_operator_roots(mut self, read_roots: Vec<PathBuf>, write_scratch: Option<PathBuf>) -> Self {
+        self.read_roots = read_roots;
+        self.write_scratch = write_scratch;
+        self
+    }
+
+    pub fn read_roots(&self) -> &[PathBuf] {
+        &self.read_roots
+    }
+
+    pub fn write_scratch(&self) -> Option<&Path> {
+        self.write_scratch.as_deref()
     }
 
     pub fn policy(&self) -> SandboxPolicy {
@@ -63,36 +85,8 @@ impl PolicyGate {
             return Ok(joined);
         }
 
-        let normalized = normalize_lexically(&joined);
-        let resolved = if let Ok(canon_existing) = joined.canonicalize() {
-            if !canon_existing.starts_with(&self.workspace) {
-                return Err(PolicyError::PathEscape(rel_or_abs.to_string()));
-            }
-            canon_existing
-        } else {
-            let mut ancestor = normalized.parent();
-            let mut found = None;
-            while let Some(p) = ancestor {
-                if p.exists() {
-                    let canon_parent = p.canonicalize()?;
-                    if !canon_parent.starts_with(&self.workspace) {
-                        return Err(PolicyError::PathEscape(rel_or_abs.to_string()));
-                    }
-                    let tail = normalized.strip_prefix(p).unwrap_or_else(|_| Path::new(""));
-                    found = Some(canon_parent.join(tail));
-                    break;
-                }
-                ancestor = p.parent();
-            }
-            match found {
-                Some(p) => p,
-                None => {
-                    if !normalized.starts_with(&self.workspace) {
-                        return Err(PolicyError::PathEscape(rel_or_abs.to_string()));
-                    }
-                    normalized
-                }
-            }
+        let Some(resolved) = contain_under(&joined, &self.workspace)? else {
+            return self.resolve_external(&joined, rel_or_abs, is_write);
         };
 
         if is_write {
@@ -104,6 +98,31 @@ impl PolicyGate {
         }
 
         Ok(resolved)
+    }
+
+    fn resolve_external(&self, joined: &Path, raw: &str, is_write: bool) -> Result<PathBuf, PolicyError> {
+        for root in &self.read_roots {
+            if let Some(inside) = contain_under(joined, root)? {
+                if is_write {
+                    return Err(PolicyError::ReadOnlyViolation(format!(
+                        "{raw} is inside read-only external root {}",
+                        root.display()
+                    )));
+                }
+                return Ok(inside);
+            }
+        }
+        if !is_write {
+            if let Some(scratch) = self.write_scratch.as_deref() {
+                if let Some(inside) = contain_under(joined, scratch)? {
+                    return Ok(inside);
+                }
+            }
+            return Err(PolicyError::ReadRootNotAuthorized(format!(
+                "{raw} is outside the workspace and every --read-root"
+            )));
+        }
+        Err(PolicyError::PathEscape(raw.to_string()))
     }
 
     pub fn check_shell(&self, cmd: &str) -> Result<(), PolicyError> {
@@ -144,6 +163,116 @@ impl PolicyGate {
         }
         Ok(())
     }
+}
+
+fn contain_under(joined: &Path, base: &Path) -> Result<Option<PathBuf>, PolicyError> {
+    if let Ok(canon_existing) = joined.canonicalize() {
+        return Ok(canon_existing.starts_with(base).then_some(canon_existing));
+    }
+    let normalized = normalize_lexically(joined);
+    let mut ancestor = normalized.parent();
+    while let Some(p) = ancestor {
+        if p.exists() {
+            let canon_parent = p.canonicalize()?;
+            if !canon_parent.starts_with(base) {
+                return Ok(None);
+            }
+            let tail = normalized.strip_prefix(p).unwrap_or_else(|_| Path::new(""));
+            return Ok(Some(canon_parent.join(tail)));
+        }
+        ancestor = p.parent();
+    }
+    Ok(normalized.starts_with(base).then_some(normalized))
+}
+
+const PROTECTED_CREDENTIAL_PATHS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".netrc",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".config/gcloud",
+    ".config/gh",
+    ".config/aether",
+    ".local/share/aether",
+    "Library/Keychains",
+    "Library/Application Support/aether",
+    ".claude.json",
+    ".claude/.credentials.json",
+    ".codex/auth.json",
+    ".gemini/oauth_creds.json",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperatorRootKind {
+    ReadRoot,
+    WriteScratch,
+}
+
+pub struct OperatorRootGuards<'a> {
+    pub workspace: &'a Path,
+    pub vault_dir: Option<&'a Path>,
+    pub home: Option<&'a Path>,
+    pub disjoint_from: &'a [PathBuf],
+}
+
+pub fn authorize_operator_root(
+    raw: &Path,
+    kind: OperatorRootKind,
+    guards: &OperatorRootGuards<'_>,
+) -> Result<PathBuf, PolicyError> {
+    let deny = |reason: String| match kind {
+        OperatorRootKind::ReadRoot => PolicyError::ReadRootNotAuthorized(reason),
+        OperatorRootKind::WriteScratch => PolicyError::WriteScratchNotAuthorized(reason),
+    };
+    let shown = raw.display().to_string();
+    let canon = raw
+        .canonicalize()
+        .map_err(|e| deny(format!("{shown}: cannot resolve ({e})")))?;
+    if !canon.is_dir() {
+        return Err(deny(format!("{shown}: not a directory")));
+    }
+    if cfg!(target_os = "macos") && crate::sandbox::sanitize_sbpl_path(&canon).is_err() {
+        return Err(deny(format!("{shown}: path contains characters unsafe for Seatbelt rules")));
+    }
+    let overlaps = |other: &Path| canon.starts_with(other) || other.starts_with(&canon);
+    let with_canon = |p: &Path| {
+        let c = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        [p.to_path_buf(), c]
+    };
+    if with_canon(guards.workspace).iter().any(|p| overlaps(p)) {
+        return Err(deny(format!("{shown}: overlaps the workspace")));
+    }
+    if let Some(vault) = guards.vault_dir {
+        if with_canon(vault).iter().any(|p| overlaps(p)) {
+            return Err(deny(format!("{shown}: overlaps the Aether credential vault")));
+        }
+    }
+    if let Some(home) = guards.home {
+        for rel in PROTECTED_CREDENTIAL_PATHS {
+            let protected = home.join(rel);
+            if with_canon(&protected).iter().any(|p| overlaps(p)) {
+                return Err(deny(format!(
+                    "{shown}: overlaps protected credential path {}",
+                    protected.display()
+                )));
+            }
+        }
+    }
+    if let Some(other) = guards.disjoint_from.iter().find(|p| overlaps(p)) {
+        return Err(deny(format!(
+            "{shown}: overlaps another operator root {}",
+            other.display()
+        )));
+    }
+    Ok(canon)
 }
 
 const BARE_MUTATING_COMMANDS: &[&str] = &[
@@ -941,5 +1070,95 @@ mod tests {
         assert!(ro.check_shell("type a.txt").is_ok());
         let ww = PolicyGate::new(dir.path(), SandboxPolicy::WorkspaceWrite);
         assert!(ww.check_shell(r"C:\tools\rm.exe x").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_roots_authorize_reads_only_and_taxonomy_stays_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        let refs = root.join("refs");
+        let scratch = root.join("scratch");
+        let other = root.join("other");
+        for d in [&ws, &refs, &scratch, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(refs.join("a.txt"), "x").unwrap();
+        for policy in [SandboxPolicy::ReadOnly, SandboxPolicy::WorkspaceWrite] {
+            let bare = PolicyGate::new(&ws, policy);
+            assert!(matches!(
+                bare.resolve_path(refs.to_str().unwrap(), false),
+                Err(PolicyError::ReadRootNotAuthorized(_))
+            ));
+            let gate = PolicyGate::new(&ws, policy)
+                .with_operator_roots(vec![refs.clone()], Some(scratch.clone()));
+            assert_eq!(gate.resolve_path(refs.to_str().unwrap(), false).unwrap(), refs);
+            assert_eq!(gate.resolve_path("../refs/a.txt", false).unwrap(), refs.join("a.txt"));
+            assert_eq!(gate.resolve_path(scratch.to_str().unwrap(), false).unwrap(), scratch);
+            let outside = gate.resolve_path(other.to_str().unwrap(), false).unwrap_err();
+            assert!(matches!(outside, PolicyError::ReadRootNotAuthorized(_)), "{outside}");
+            assert!(outside.to_string().starts_with("external read root not authorized:"), "{outside}");
+            let write_ref = gate.resolve_path(refs.join("a.txt").to_str().unwrap(), true).unwrap_err();
+            assert!(matches!(write_ref, PolicyError::ReadOnlyViolation(_)), "{write_ref}");
+            assert!(write_ref.to_string().starts_with("read-only mutation denied:"), "{write_ref}");
+        }
+        let ww = PolicyGate::new(&ws, SandboxPolicy::WorkspaceWrite)
+            .with_operator_roots(vec![refs.clone()], None);
+        let escape = ww.resolve_path(other.join("new.txt").to_str().unwrap(), true).unwrap_err();
+        assert!(matches!(escape, PolicyError::PathEscape(_)), "{escape}");
+        assert!(escape.to_string().starts_with("workspace escape denied:"), "{escape}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operator_roots_reject_workspace_vault_credentials_and_overlaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let ws = home.join("ws");
+        let vault = root.join("vault");
+        let refs = root.join("refs");
+        let ssh = home.join(".ssh");
+        let codex = home.join(".codex");
+        let file = root.join("file.txt");
+        for d in [&ws, &vault, &refs, &ssh, &codex, &ws.join("sub"), &refs.join("nested")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(&file, "x").unwrap();
+        std::fs::write(codex.join("auth.json"), "{}").unwrap();
+        let link = root.join("refs-link");
+        std::os::unix::fs::symlink(&refs, &link).unwrap();
+        let guards = OperatorRootGuards {
+            workspace: &ws,
+            vault_dir: Some(&vault),
+            home: Some(&home),
+            disjoint_from: &[],
+        };
+        let auth = |p: &Path| authorize_operator_root(p, OperatorRootKind::ReadRoot, &guards);
+        assert_eq!(auth(&refs).unwrap(), refs);
+        assert_eq!(auth(&link).unwrap(), refs);
+        for (bad, why) in [
+            (ws.join("sub"), "overlaps the workspace"),
+            (home.clone(), "overlaps the workspace"),
+            (vault.clone(), "credential vault"),
+            (ssh.clone(), "protected credential path"),
+            (codex.clone(), "protected credential path"),
+            (file.clone(), "not a directory"),
+            (root.join("missing"), "cannot resolve"),
+        ] {
+            let err = auth(&bad).unwrap_err();
+            assert!(matches!(err, PolicyError::ReadRootNotAuthorized(_)), "{bad:?}: {err}");
+            assert!(err.to_string().contains(why), "{bad:?}: {err}");
+        }
+        let taken = [refs.clone()];
+        let scratch_guards = OperatorRootGuards {
+            disjoint_from: &taken,
+            ..guards
+        };
+        let err = authorize_operator_root(&refs.join("nested"), OperatorRootKind::WriteScratch, &scratch_guards)
+            .unwrap_err();
+        assert!(matches!(err, PolicyError::WriteScratchNotAuthorized(_)), "{err}");
+        assert!(err.to_string().starts_with("write scratch not authorized:"), "{err}");
     }
 }

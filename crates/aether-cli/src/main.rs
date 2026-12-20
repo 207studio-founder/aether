@@ -180,6 +180,18 @@ enum Commands {
         critic: Option<String>,
         #[arg(long = "attach")]
         attach: Vec<PathBuf>,
+        #[arg(
+            long = "read-root",
+            value_name = "PATH",
+            help = "Authorize read-only access to an external directory (repeatable; canonicalized; Seatbelt denies writes there; credential/vault paths are refused)"
+        )]
+        read_root: Vec<PathBuf>,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Opt-in writable scratch directory outside the workspace (exported as AETHER_WRITE_SCRATCH; writable under Seatbelt even with read-only policy)"
+        )]
+        write_scratch: Option<PathBuf>,
     },
     ApplyPatch {
         #[arg(long, default_value = ".")]
@@ -249,6 +261,18 @@ enum Commands {
         trust_hooks: bool,
         #[arg(long, default_value = "0")]
         sh_timeout: limits::LimitU64,
+        #[arg(
+            long = "read-root",
+            value_name = "PATH",
+            help = "Authorize read-only access to an external directory (repeatable; canonicalized; Seatbelt denies writes there; credential/vault paths are refused)"
+        )]
+        read_root: Vec<PathBuf>,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Opt-in writable scratch directory outside the workspace (exported as AETHER_WRITE_SCRATCH; writable under Seatbelt even with read-only policy)"
+        )]
+        write_scratch: Option<PathBuf>,
     },
     WrapClaude {
         #[arg(
@@ -283,6 +307,18 @@ enum Commands {
             help = "Resume an existing claude session id instead of starting a non-persistent one"
         )]
         resume: Option<String>,
+        #[arg(
+            long = "read-root",
+            value_name = "PATH",
+            help = "Authorize read-only access to an external directory (repeatable; canonicalized; Seatbelt denies writes there; credential/vault paths are refused)"
+        )]
+        read_root: Vec<PathBuf>,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Opt-in writable scratch directory outside the workspace (exported as AETHER_WRITE_SCRATCH; writable under Seatbelt even with read-only policy)"
+        )]
+        write_scratch: Option<PathBuf>,
         #[arg(
             last = true,
             help = "Extra arguments passed through to claude after `--` (permission-bypass flags are always dropped)"
@@ -430,6 +466,73 @@ fn resolve_stdin_prompt(arg: Option<String>) -> Result<String, String> {
     resolve_prompt(arg, stdin.lock(), is_tty)
 }
 
+fn authorize_operator_roots(
+    workspace: &std::path::Path,
+    vault_dir: &std::path::Path,
+    read_roots: &[PathBuf],
+    write_scratch: Option<&std::path::Path>,
+) -> Result<(Vec<PathBuf>, Option<PathBuf>), String> {
+    let home = dirs::home_dir();
+    let ws = workspace
+        .canonicalize()
+        .map_err(|e| format!("resolve workspace {}: {e}", workspace.display()))?;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for raw in read_roots {
+        let root = aether_exec::authorize_operator_root(
+            raw,
+            aether_exec::OperatorRootKind::ReadRoot,
+            &aether_exec::OperatorRootGuards {
+                workspace: &ws,
+                vault_dir: Some(vault_dir),
+                home: home.as_deref(),
+                disjoint_from: &roots,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        roots.push(root);
+    }
+    let scratch = match write_scratch {
+        Some(raw) => Some(
+            aether_exec::authorize_operator_root(
+                raw,
+                aether_exec::OperatorRootKind::WriteScratch,
+                &aether_exec::OperatorRootGuards {
+                    workspace: &ws,
+                    vault_dir: Some(vault_dir),
+                    home: home.as_deref(),
+                    disjoint_from: &roots,
+                },
+            )
+            .map_err(|e| e.to_string())?,
+        ),
+        None => None,
+    };
+    Ok((roots, scratch))
+}
+
+fn capability_line(
+    policy: SandboxPolicy,
+    sandbox: aether_exec::SandboxConfig,
+    read_roots: &[PathBuf],
+    write_scratch: Option<&std::path::Path>,
+) -> String {
+    let available = sandbox != SandboxConfig::None && aether_exec::macos_seatbelt_available();
+    aether_exec::effective_capability_line(policy, sandbox, available, read_roots.len(), write_scratch)
+}
+
+fn operator_root_args(read_roots: &[PathBuf], write_scratch: Option<&std::path::Path>) -> Vec<String> {
+    let mut args = Vec::new();
+    for root in read_roots {
+        args.push("--read-root".to_string());
+        args.push(root.to_string_lossy().into_owned());
+    }
+    if let Some(dir) = write_scratch {
+        args.push("--write-scratch".to_string());
+        args.push(dir.to_string_lossy().into_owned());
+    }
+    args
+}
+
 fn run_apply_patch_cli_from_env() -> i32 {
     let mut input = String::new();
     if let Err(e) = std::io::stdin().read_to_string(&mut input) {
@@ -552,7 +655,20 @@ async fn real_main() -> Result<(), String> {
             sandbox_policy,
             trust_hooks,
             sh_timeout,
+            read_root,
+            write_scratch,
         } => {
+            let (read_roots, write_scratch) = authorize_operator_roots(
+                &workspace,
+                &paths.vault_dir,
+                &read_root,
+                write_scratch.as_deref(),
+            )?;
+            let sandbox_cfg: SandboxConfig = sandbox.into();
+            eprintln!(
+                "[aether] sandbox: {}",
+                capability_line(sandbox_policy.into(), sandbox_cfg, &read_roots, write_scratch.as_deref())
+            );
             let sid = format!("mcp-{}", &Uuid::new_v4().simple().to_string()[..12]);
             let blobs = BlobStore::new(&paths.blobs_dir).map_err(|e| e.to_string())?;
             let tree = SessionTree::open_or_create(&paths.sessions_dir, &sid)
@@ -580,6 +696,7 @@ async fn real_main() -> Result<(), String> {
                     identity.attempt_id.clone(),
                 )
                 .with_vault_dir(paths.vault_dir.clone())
+                .with_operator_roots(read_roots, write_scratch)
                 .with_supervisor(default_cli_supervisor()),
             );
             ctx.set_default_shell_timeout(sh_timeout.0);
@@ -600,10 +717,25 @@ async fn real_main() -> Result<(), String> {
             sh_timeout,
             events,
             resume,
+            read_root,
+            write_scratch,
             claude_args,
         } => {
             let sandbox_name = sandbox.cli_name();
             let sandbox_policy_name = sandbox_policy.cli_name();
+            let (read_roots, write_scratch) = authorize_operator_roots(
+                &workspace,
+                &paths.vault_dir,
+                &read_root,
+                write_scratch.as_deref(),
+            )?;
+            let capability = capability_line(
+                sandbox_policy.into(),
+                sandbox.into(),
+                &read_roots,
+                write_scratch.as_deref(),
+            );
+            let operator_args = operator_root_args(&read_roots, write_scratch.as_deref());
             if is_positional_prompt(&prompt) {
                 eprintln!("{POSITIONAL_PROMPT_WARNING}");
             }
@@ -620,6 +752,8 @@ async fn real_main() -> Result<(), String> {
                 events_path: events.as_deref(),
                 resume: resume.as_deref(),
                 claude_args: &claude_args,
+                capability: &capability,
+                operator_args: &operator_args,
             })
             .await;
         }
@@ -925,6 +1059,8 @@ async fn real_main() -> Result<(), String> {
             stream_idle_timeout,
             connect_timeout: _,
             attach,
+            read_root,
+            write_scratch,
         } => {
             let parsed_critic = match critic.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(spec_str) => {
@@ -962,6 +1098,17 @@ async fn real_main() -> Result<(), String> {
             let task_state_path = paths.state_dir.join(format!("{sid}.task.json"));
             let state = TaskState::load_or_create(&task_state_path, &sid, &prompt)
                 .map_err(|e| e.to_string())?;
+            let (read_roots, write_scratch) = authorize_operator_roots(
+                &workspace,
+                &paths.vault_dir,
+                &read_root,
+                write_scratch.as_deref(),
+            )?;
+            let sandbox_cfg: SandboxConfig = sandbox.into();
+            eprintln!(
+                "[aether] sandbox: {}",
+                capability_line(sandbox_policy.into(), sandbox_cfg, &read_roots, write_scratch.as_deref())
+            );
             let hooks =
                 HookRunner::load_from_workspace(&workspace, trust_hooks).map_err(|e| e.to_string())?;
             let identity = AttemptIdentity::new(&sid, "run_1", "turn_1");
@@ -978,6 +1125,7 @@ async fn real_main() -> Result<(), String> {
                     identity.attempt_id.clone(),
                 )
                 .with_vault_dir(paths.vault_dir.clone())
+                .with_operator_roots(read_roots, write_scratch)
                 .with_supervisor(default_cli_supervisor()),
             );
             ctx.set_default_shell_timeout(sh_timeout.0);
@@ -3370,6 +3518,65 @@ mod tests {
         }
         let names: Vec<String> = variants.iter().map(|v| v.cli_name()).collect();
         assert_eq!(names, vec!["read-only", "workspace-write", "full-access"]);
+    }
+
+    #[test]
+    fn operator_root_flags_parse_on_run_mcp_tools_and_wrap_claude() {
+        for sub in ["run", "mcp-tools", "wrap-claude"] {
+            let cli = Cli::try_parse_from([
+                "aether",
+                sub,
+                "--read-root",
+                "/a",
+                "--read-root",
+                "/b",
+                "--write-scratch",
+                "/s",
+            ])
+            .unwrap_or_else(|e| panic!("{sub}: {e}"));
+            let (roots, scratch) = match cli.cmd {
+                Commands::Run { read_root, write_scratch, .. }
+                | Commands::McpTools { read_root, write_scratch, .. }
+                | Commands::WrapClaude { read_root, write_scratch, .. } => (read_root, write_scratch),
+                _ => panic!("{sub}: unexpected subcommand"),
+            };
+            assert_eq!(roots, vec![PathBuf::from("/a"), PathBuf::from("/b")], "{sub}");
+            assert_eq!(scratch, Some(PathBuf::from("/s")), "{sub}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operator_roots_are_canonicalized_disjoint_and_forwarded_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        let vault = root.join("vault");
+        let refs = root.join("refs");
+        let scratch = root.join("scratch");
+        for d in [&ws, &vault, &refs, &scratch] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let dotted = refs.join("..").join("refs");
+        let (roots, scratch_ok) =
+            authorize_operator_roots(&ws, &vault, &[dotted], Some(&scratch)).unwrap();
+        assert_eq!(roots, vec![refs.clone()]);
+        assert_eq!(scratch_ok, Some(scratch.clone()));
+        assert_eq!(
+            operator_root_args(&roots, scratch_ok.as_deref()),
+            vec![
+                "--read-root".to_string(),
+                refs.display().to_string(),
+                "--write-scratch".to_string(),
+                scratch.display().to_string()
+            ]
+        );
+        let dup = authorize_operator_roots(&ws, &vault, &[refs.clone(), refs.clone()], None).unwrap_err();
+        assert!(dup.contains("external read root not authorized"), "{dup}");
+        let bad_scratch = authorize_operator_roots(&ws, &vault, std::slice::from_ref(&refs), Some(&refs)).unwrap_err();
+        assert!(bad_scratch.starts_with("write scratch not authorized"), "{bad_scratch}");
+        let vault_root = authorize_operator_roots(&ws, &vault, std::slice::from_ref(&vault), None).unwrap_err();
+        assert!(vault_root.contains("credential vault"), "{vault_root}");
     }
 
     #[test]

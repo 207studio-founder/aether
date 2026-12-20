@@ -472,22 +472,25 @@ fn build_mcp_config(
     sandbox_name: &str,
     sandbox_policy_name: &str,
     sh_timeout: u64,
+    operator_args: &[String],
 ) -> Value {
+    let mut server_args = vec![
+        "mcp-tools".to_string(),
+        "--workspace".to_string(),
+        workspace.to_string(),
+        "--sandbox".to_string(),
+        sandbox_name.to_string(),
+        "--sandbox-policy".to_string(),
+        sandbox_policy_name.to_string(),
+        "--sh-timeout".to_string(),
+        sh_timeout.to_string(),
+    ];
+    server_args.extend(operator_args.iter().cloned());
     json!({
         "mcpServers": {
             "aether": {
                 "command": exe,
-                "args": [
-                    "mcp-tools",
-                    "--workspace",
-                    workspace,
-                    "--sandbox",
-                    sandbox_name,
-                    "--sandbox-policy",
-                    sandbox_policy_name,
-                    "--sh-timeout",
-                    sh_timeout.to_string()
-                ],
+                "args": server_args,
                 "alwaysLoad": true,
                 "env": {
                     "AETHER_FOLD_MAX_LINES": resolve_fold_env(
@@ -1605,14 +1608,12 @@ pub struct WrapClaudeOptions<'a> {
     pub events_path: Option<&'a Path>,
     pub resume: Option<&'a str>,
     pub claude_args: &'a [String],
+    pub capability: &'a str,
+    pub operator_args: &'a [String],
 }
 
 pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> {
-    if opts.sandbox_name == "none" && opts.sandbox_policy_name == "read-only" {
-        eprintln!(
-            "[aether wrap-claude] warning: --sandbox none with --sandbox-policy read-only enforces read-only only through best-effort shell command filtering, not OS-level isolation"
-        );
-    }
+    eprintln!("[aether wrap-claude] sandbox: {}", opts.capability);
     let exe = std::env::current_exe().map_err(|e| format!("resolve current_exe: {e}"))?;
     let ws_abs = if opts.workspace.is_absolute() {
         opts.workspace.to_path_buf()
@@ -1627,6 +1628,7 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
         opts.sandbox_name,
         opts.sandbox_policy_name,
         opts.sh_timeout,
+        opts.operator_args,
     );
     let mcp_cfg_str = serde_json::to_string(&mcp_config).map_err(|e| e.to_string())?;
     let passthrough = filter_claude_passthrough(opts.claude_args);
@@ -2004,7 +2006,7 @@ mod tests {
 
     #[test]
     fn mcp_config_always_loads_and_sets_fold_env() {
-        let cfg = build_mcp_config("/bin/aether", "/ws", "auto", "workspace-write", 0);
+        let cfg = build_mcp_config("/bin/aether", "/ws", "auto", "workspace-write", 0, &[]);
         let server = &cfg["mcpServers"]["aether"];
         assert_eq!(server["command"], "/bin/aether");
         assert_eq!(server["alwaysLoad"], true);
@@ -2030,9 +2032,23 @@ mod tests {
                 "0"
             ]
         );
-        let cfg = build_mcp_config("/bin/aether", "/ws", "none", "read-only", 90);
+        let cfg = build_mcp_config("/bin/aether", "/ws", "none", "read-only", 90, &[]);
         let args = cfg["mcpServers"]["aether"]["args"].as_array().unwrap();
         assert_eq!(args[args.len() - 1], "90");
+        let operator = [
+            "--read-root".to_string(),
+            "/refs".to_string(),
+            "--write-scratch".to_string(),
+            "/scratch".to_string(),
+        ];
+        let cfg = build_mcp_config("/bin/aether", "/ws", "auto", "read-only", 0, &operator);
+        let args: Vec<&str> = cfg["mcpServers"]["aether"]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(args[args.len() - 4..], ["--read-root", "/refs", "--write-scratch", "/scratch"]);
     }
 
     #[test]

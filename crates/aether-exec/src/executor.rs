@@ -124,6 +124,12 @@ impl ExecContext {
         self
     }
 
+    pub fn with_operator_roots(mut self, read_roots: Vec<PathBuf>, write_scratch: Option<PathBuf>) -> Self {
+        self.gate = PolicyGate::new(self.gate.workspace(), self.gate.policy())
+            .with_operator_roots(read_roots, write_scratch);
+        self
+    }
+
     pub fn with_approver(mut self, approver: ApprovalFn) -> Self {
         self.approver = Some(approver);
         self

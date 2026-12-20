@@ -29,10 +29,13 @@ pub use hooks::{HookError, HookRunner, HooksConfig};
 #[cfg(windows)]
 pub use job::{wrap_child_in_kill_on_close_job, WindowsJobGuard};
 pub use patch::{apply_patch, line_hash2, read_hashlines, PatchError, PatchOp, PatchOutcome};
-pub use policy::{is_mutating_shell_cmd, PolicyError, PolicyGate, SandboxPolicy};
+pub use policy::{
+    authorize_operator_root, is_mutating_shell_cmd, OperatorRootGuards, OperatorRootKind,
+    PolicyError, PolicyGate, SandboxPolicy,
+};
 pub use sandbox::{
-    build_macos_sbpl, build_macos_sbpl_with_vault, macos_seatbelt_available, sanitize_sbpl_path,
-    SandboxConfig, SandboxError,
+    build_macos_sbpl, build_macos_sbpl_with_vault, effective_capability_line,
+    macos_seatbelt_available, sanitize_sbpl_path, SandboxConfig, SandboxError,
 };
 pub use shell::{
     probe_host_shell, run_shell, run_shell_cancellable, run_shell_supervised, run_shell_supervised_in_cwd,
@@ -211,7 +214,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let ro = PolicyGate::new(dir.path(), SandboxPolicy::ReadOnly);
         assert!(matches!(ro.resolve_path("a.txt", true), Err(PolicyError::ReadOnlyViolation(_))));
-        assert!(matches!(ro.resolve_path("../../etc/passwd", false), Err(PolicyError::PathEscape(_))));
+        assert!(matches!(
+            ro.resolve_path("../../etc/passwd", false),
+            Err(PolicyError::ReadRootNotAuthorized(_))
+        ));
         assert!(matches!(ro.check_shell("rm -rf /"), Err(PolicyError::BlockedCommand(_))));
         assert!(matches!(
             ro.resolve_path(".aether/hooks.toml", true),
@@ -2032,7 +2038,7 @@ sys.exit(0)
             })
             .await;
         assert!(escaped.is_error);
-        assert!(escaped.output.contains("escapes workspace"));
+        assert!(escaped.output.contains("external read root not authorized"), "{}", escaped.output);
     }
 
     #[test]
@@ -2071,6 +2077,87 @@ sys.exit(0)
             build_macos_sbpl_with_vault(ws, SandboxPolicy::ReadOnly, Some(vault)).unwrap(),
             sandbox::build_macos_sbpl_scoped(ws, SandboxPolicy::ReadOnly, Some(vault), None).unwrap()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operator_roots_add_scratch_allow_and_trailing_read_root_denies() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        let vault = root.join("vault");
+        let refs = root.join("refs");
+        let scratch = root.join("build-scratch");
+        for d in [&ws, &vault, &refs, &scratch] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let deny_refs = format!("(deny file-write* (subpath \"{}\"))\n", refs.display());
+        let allow_scratch = format!("(subpath \"{}\")", scratch.display());
+        for policy in [SandboxPolicy::ReadOnly, SandboxPolicy::WorkspaceWrite, SandboxPolicy::FullAccess] {
+            let base = build_macos_sbpl_with_vault(&ws, policy, Some(&vault)).unwrap();
+            let with_roots = sandbox::build_macos_sbpl_operator(
+                &ws,
+                policy,
+                Some(&vault),
+                None,
+                std::slice::from_ref(&refs),
+                Some(&scratch),
+            )
+            .unwrap();
+            assert!(with_roots.ends_with(&deny_refs), "{policy:?}: {with_roots}");
+            assert_eq!(
+                with_roots.contains(&allow_scratch),
+                policy != SandboxPolicy::FullAccess,
+                "{policy:?}: {with_roots}"
+            );
+            assert!(!base.contains(refs.to_str().unwrap()), "{policy:?}");
+            let none = sandbox::build_macos_sbpl_operator(&ws, policy, Some(&vault), None, &[], None).unwrap();
+            assert_eq!(none, base, "{policy:?}");
+        }
+        let ro = sandbox::build_macos_sbpl_operator(
+            &ws,
+            SandboxPolicy::ReadOnly,
+            Some(&vault),
+            None,
+            &[],
+            Some(&scratch),
+        )
+        .unwrap();
+        assert!(
+            ro.ends_with(&format!("(deny file-write*)\n(allow file-write* (literal \"/dev/null\") {allow_scratch})\n")),
+            "{ro}"
+        );
+    }
+
+    #[test]
+    fn capability_line_is_honest_about_enforcement() {
+        let line = |policy, sandbox, available| effective_capability_line(policy, sandbox, available, 0, None);
+        let seatbelt = if cfg!(target_os = "macos") { "Seatbelt enforced" } else { "command filtering only · no OS isolation" };
+        assert_eq!(line(SandboxPolicy::ReadOnly, SandboxConfig::Auto, true), format!("read-only · {seatbelt}"));
+        assert_eq!(
+            line(SandboxPolicy::ReadOnly, SandboxConfig::None, true),
+            "read-only · command filtering only · no OS isolation"
+        );
+        assert_eq!(
+            line(SandboxPolicy::ReadOnly, SandboxConfig::Auto, false),
+            "read-only · command filtering only · no OS isolation"
+        );
+        assert_eq!(
+            line(SandboxPolicy::WorkspaceWrite, SandboxConfig::MacOsSeatbelt, false),
+            "workspace-write · Seatbelt unavailable · strict mode refuses exec"
+        );
+        assert_eq!(line(SandboxPolicy::FullAccess, SandboxConfig::None, false), "full-access · no OS isolation");
+        assert_eq!(
+            effective_capability_line(
+                SandboxPolicy::ReadOnly,
+                SandboxConfig::None,
+                false,
+                2,
+                Some(std::path::Path::new("/scratch")),
+            ),
+            "read-only · command filtering only · no OS isolation · read-roots=2 · write-scratch=/scratch"
+        );
+        assert_eq!(line(SandboxPolicy::ReadOnly, SandboxConfig::Auto, true).lines().count(), 1);
     }
 
     #[cfg(unix)]

@@ -78,11 +78,31 @@ pub(crate) fn build_macos_sbpl_scoped(
     vault_dir: Option<&Path>,
     scratch: Option<&Path>,
 ) -> Result<String, SandboxError> {
+    build_macos_sbpl_operator(workspace, policy, vault_dir, scratch, &[], None)
+}
+
+pub(crate) fn build_macos_sbpl_operator(
+    workspace: &Path,
+    policy: SandboxPolicy,
+    vault_dir: Option<&Path>,
+    scratch: Option<&Path>,
+    read_roots: &[PathBuf],
+    write_scratch: Option<&Path>,
+) -> Result<String, SandboxError> {
     let ws = sanitize_sbpl_path(workspace)?;
     let ws_canon_path = workspace
         .canonicalize()
         .unwrap_or_else(|_| workspace.to_path_buf());
     let ws_canon = sanitize_sbpl_path(&ws_canon_path)?;
+    let operator_allow = match write_scratch {
+        Some(dir) => format!(" (subpath \"{}\")", sanitize_sbpl_path(dir)?),
+        None => String::new(),
+    };
+    let mut read_root_denies = String::new();
+    for root in read_roots {
+        let r = sanitize_sbpl_path(root)?;
+        read_root_denies.push_str(&format!("(deny file-write* (subpath \"{r}\"))\n"));
+    }
     let mut profile = String::from("(version 1)\n(allow default)\n");
 
     if let Some(vault) = vault_dir {
@@ -102,6 +122,7 @@ pub(crate) fn build_macos_sbpl_scoped(
     match policy {
         SandboxPolicy::FullAccess => {
             profile.push_str("(allow process-exec (with no-sandbox) (literal \"/bin/ps\"))\n");
+            profile.push_str(&read_root_denies);
             Ok(profile)
         }
         SandboxPolicy::ReadOnly => {
@@ -112,10 +133,12 @@ pub(crate) fn build_macos_sbpl_scoped(
                 allow.push_str(&format!(" (subpath \"{raw}\")"));
                 pin = Some(raw);
             }
+            allow.push_str(&operator_allow);
             profile.push_str(&format!("(deny file-write*)\n(allow file-write* {allow})\n"));
             if let Some(raw) = pin {
                 profile.push_str(&format!("(deny file-write* (literal \"{raw}\"))\n"));
             }
+            profile.push_str(&read_root_denies);
             Ok(profile)
         }
         SandboxPolicy::WorkspaceWrite => {
@@ -123,6 +146,7 @@ pub(crate) fn build_macos_sbpl_scoped(
             if ws_canon != ws {
                 allow_ws.push_str(&format!(" (subpath \"{ws_canon}\")"));
             }
+            allow_ws.push_str(&operator_allow);
             profile.push_str(&format!(
                 "(deny file-write*)\n(allow file-write* {allow_ws} (subpath \"/tmp\") (subpath \"/private/tmp\") (literal \"/dev/null\"))\n"
             ));
@@ -141,9 +165,49 @@ pub(crate) fn build_macos_sbpl_scoped(
                     profile.push_str(&format!("(deny file-write* (literal \"{git_config}\"))\n"));
                 }
             }
+            profile.push_str(&read_root_denies);
             Ok(profile)
         }
     }
+}
+
+pub fn effective_capability_line(
+    policy: SandboxPolicy,
+    sandbox: SandboxConfig,
+    seatbelt_available: bool,
+    read_roots: usize,
+    write_scratch: Option<&Path>,
+) -> String {
+    let policy_name = match policy {
+        SandboxPolicy::ReadOnly => "read-only",
+        SandboxPolicy::WorkspaceWrite => "workspace-write",
+        SandboxPolicy::FullAccess => "full-access",
+    };
+    let seatbelt_on = cfg!(target_os = "macos")
+        && seatbelt_available
+        && matches!(sandbox, SandboxConfig::Auto | SandboxConfig::MacOsSeatbelt);
+    let enforcement = if seatbelt_on {
+        match policy {
+            SandboxPolicy::FullAccess => "Seatbelt vault guard only",
+            _ => "Seatbelt enforced",
+        }
+    } else if sandbox == SandboxConfig::MacOsSeatbelt {
+        "Seatbelt unavailable · strict mode refuses exec"
+    } else {
+        match policy {
+            SandboxPolicy::ReadOnly => "command filtering only · no OS isolation",
+            SandboxPolicy::WorkspaceWrite => "path checks + destructive-command filter only · no OS isolation",
+            SandboxPolicy::FullAccess => "no OS isolation",
+        }
+    };
+    let mut line = format!("{policy_name} · {enforcement}");
+    if read_roots > 0 {
+        line.push_str(&format!(" · read-roots={read_roots}"));
+    }
+    if let Some(dir) = write_scratch {
+        line.push_str(&format!(" · write-scratch={}", dir.display()));
+    }
+    line
 }
 
 pub fn macos_seatbelt_available() -> bool {

@@ -1,7 +1,7 @@
 use crate::compact::compact_shell_output;
 use crate::policy::{PolicyError, PolicyGate, SandboxPolicy};
 use crate::sandbox::{
-    build_macos_sbpl_scoped, macos_seatbelt_available, readonly_scratch_is_isolated, SandboxConfig,
+    build_macos_sbpl_operator, macos_seatbelt_available, readonly_scratch_is_isolated, SandboxConfig,
     SandboxError,
 };
 use crate::supervisor::{
@@ -127,7 +127,7 @@ pub enum ShellError {
     Policy(#[from] PolicyError),
     #[error("sandbox error: {0}")]
     Sandbox(#[from] SandboxError),
-    #[error("sandbox unavailable on host for strict MacOsSeatbelt mode")]
+    #[error("sandbox unavailable: --sandbox strict requires macOS Seatbelt, which is not usable on this host; refusing to run unsandboxed")]
     SandboxUnavailable,
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
@@ -414,11 +414,13 @@ pub async fn run_shell_supervised_in_cwd(
     let mut shell_note: Option<&'static str> = None;
     let mut shell_env: Vec<(String, String)> = Vec::new();
     let (program, args) = if seatbelt_on {
-        let profile = build_macos_sbpl_scoped(
+        let profile = build_macos_sbpl_operator(
             gate.workspace(),
             gate.policy(),
             vault_dir,
             ro_scratch.as_deref(),
+            gate.read_roots(),
+            gate.write_scratch(),
         )?;
         (
             "/usr/bin/sandbox-exec".to_string(),
@@ -448,7 +450,7 @@ pub async fn run_shell_supervised_in_cwd(
     }
     if let Ok(extra) = std::env::var(ENV_PASSTHROUGH_VAR) {
         for name in extra.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-            if matches!(name, "AETHER_WORKSPACE" | "AETHER_SANDBOX_POLICY")
+            if matches!(name, "AETHER_WORKSPACE" | "AETHER_SANDBOX_POLICY" | "AETHER_WRITE_SCRATCH")
                 || env.iter().any(|(k, _)| k == name)
             {
                 continue;
@@ -493,6 +495,9 @@ pub async fn run_shell_supervised_in_cwd(
         SandboxPolicy::FullAccess => "full_access",
     };
     env.push(("AETHER_SANDBOX_POLICY".into(), policy_str.to_string()));
+    if let Some(dir) = gate.write_scratch() {
+        env.push(("AETHER_WRITE_SCRATCH".into(), native_path_string(dir)));
+    }
 
     let spec = SpawnSpec {
         program,

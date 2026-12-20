@@ -284,6 +284,10 @@ impl Harness {
     }
 
     fn run(&self, json: bool, prompt: &str) -> RunOutcome {
+        self.run_with(json, prompt, &[])
+    }
+
+    fn run_with(&self, json: bool, prompt: &str, extra: &[&std::ffi::OsStr]) -> RunOutcome {
         let mut cmd = base_command(self.home.path());
         cmd.arg("run")
             .arg(prompt)
@@ -297,6 +301,7 @@ impl Harness {
         if json {
             cmd.arg("--json");
         }
+        cmd.args(extra);
         run_bounded(cmd)
     }
 }
@@ -462,4 +467,49 @@ fn run_tool_execution_then_completion_closes_held_stream_and_exits_in_both_modes
             "json={json} completed provider stream was not closed before the next request"
         );
     }
+}
+
+#[test]
+fn run_prints_one_capability_line_on_stderr_and_never_sends_it_to_the_model() {
+    let server = MockServer::start(vec![ok(text_completion("cap-ok"))]);
+    let h = Harness::new(&server);
+    let refs = tempfile::tempdir().unwrap();
+    let out = h.run_with(
+        true,
+        "say ok",
+        &["--sandbox-policy".as_ref(), "read-only".as_ref(), "--read-root".as_ref(), refs.path().as_os_str()],
+    );
+    assert_clean_success(&out);
+    let caps: Vec<&str> = out
+        .stderr
+        .lines()
+        .filter(|l| l.starts_with("[aether] sandbox: "))
+        .collect();
+    assert_eq!(caps.len(), 1, "{}", out.stderr);
+    let capability = caps[0].trim_start_matches("[aether] sandbox: ");
+    assert!(capability.starts_with("read-only · "), "{capability}");
+    assert!(capability.ends_with("read-roots=1"), "{capability}");
+    assert!(!out.stdout.contains("sandbox:"), "{}", out.stdout);
+    let (bodies, _) = server.snapshot();
+    assert_eq!(bodies.len(), 1);
+    assert!(!bodies[0].contains(capability), "capability line leaked into model context");
+}
+
+#[test]
+fn run_rejects_unauthorized_read_root_before_contacting_provider() {
+    let server = MockServer::start(Vec::new());
+    let h = Harness::new(&server);
+    let vault = h.home.path().join("data").join("vault");
+    assert!(vault.is_dir());
+    for root in [vault.as_os_str(), h.workspace.path().as_os_str()] {
+        let out = h.run_with(true, "say ok", &["--read-root".as_ref(), root]);
+        assert_eq!(out.code, Some(1), "stderr:\n{}", out.stderr);
+        assert!(
+            out.stderr.contains("external read root not authorized"),
+            "{}",
+            out.stderr
+        );
+    }
+    let (bodies, _) = server.snapshot();
+    assert!(bodies.is_empty(), "provider must not be contacted");
 }
