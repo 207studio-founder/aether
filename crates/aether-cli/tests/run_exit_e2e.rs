@@ -435,7 +435,7 @@ fn run_terminal_event_with_socket_held_open_exits_promptly_in_both_modes() {
 
 #[cfg(unix)]
 #[test]
-fn run_tool_execution_then_completion_exits_in_both_modes() {
+fn run_tool_execution_then_completion_closes_held_stream_and_exits_in_both_modes() {
     for json in [false, true] {
         let server = MockServer::start(vec![
             held(tool_call_completion("printf tool-e2e-ok")),
@@ -449,12 +449,17 @@ fn run_tool_execution_then_completion_exits_in_both_modes() {
         } else {
             assert!(out.stdout.contains("tool-flow-finished"), "{}", out.stdout);
         }
-        let (bodies, _) = server.snapshot();
+        let (bodies, closed_before_next) = server.snapshot();
         assert_eq!(bodies.len(), 2, "json={json} expected two provider requests");
         assert!(
             bodies[1].contains("tool-e2e-ok"),
             "json={json} tool output missing from follow-up request: {}",
             bodies[1]
+        );
+        assert_eq!(
+            closed_before_next,
+            vec![true],
+            "json={json} completed provider stream was not closed before the next request"
         );
     }
 }

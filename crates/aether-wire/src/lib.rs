@@ -596,6 +596,14 @@ mod tests {
         addr: std::net::SocketAddr,
         timeouts: WireTimeouts,
     ) -> (tempfile::TempDir, WireClient) {
+        setup_wire_client_for(addr, timeouts, aether_auth::WireKind::OpenAiChat).await
+    }
+
+    async fn setup_wire_client_for(
+        addr: std::net::SocketAddr,
+        timeouts: WireTimeouts,
+        wire: aether_auth::WireKind,
+    ) -> (tempfile::TempDir, WireClient) {
         let dir = tempdir().unwrap();
         let vault = CredentialVault::new(dir.path());
         vault
@@ -618,7 +626,7 @@ mod tests {
             .unwrap();
         let mut specs = ProviderAuthSpec::builtin_registry();
         let oai = specs.get_mut("openai").unwrap();
-        oai.wire = aether_auth::WireKind::OpenAiChat;
+        oai.wire = wire;
         oai.base_url = format!("http://{addr}/v1");
 
         let http = reqwest::Client::new();
@@ -1112,5 +1120,138 @@ mod tests {
             WireError::ApiStatus { status, .. } => assert_eq!(status, 400),
             other => panic!("expected ApiStatus 400, got {other:?}"),
         }
+    }
+
+    async fn serve_sse_then_hold(
+        frames: Vec<(String, u64)>,
+    ) -> (std::net::SocketAddr, tokio::sync::oneshot::Receiver<std::time::Duration>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65_536];
+            let _ = sock.read(&mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            sock.write_all(head.as_bytes()).await.unwrap();
+            for (frame, delay_ms) in frames {
+                if delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+                sock.write_all(frame.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+            let held_at = std::time::Instant::now();
+            let mut sink = [0u8; 256];
+            loop {
+                match tokio::time::timeout(std::time::Duration::from_secs(30), sock.read(&mut sink)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                    Ok(Ok(_)) => continue,
+                }
+            }
+            let _ = closed_tx.send(held_at.elapsed());
+        });
+        (addr, closed_rx)
+    }
+
+    async fn drain_until_closed(
+        rx: &mut tokio::sync::mpsc::Receiver<Result<StreamEvent, WireError>>,
+    ) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        let deadline = std::time::Duration::from_secs(5);
+        loop {
+            let next = tokio::time::timeout(deadline, rx.recv())
+                .await
+                .expect("stream task must close the channel promptly after the terminal event");
+            match next {
+                Some(Ok(ev)) => events.push(ev),
+                Some(Err(e)) => panic!("unexpected stream error after terminal event: {e}"),
+                None => return events,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_streams_close_promptly_while_server_holds_socket_open() {
+        let chat = vec![
+            ("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n".to_string(), 0),
+            ("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n".to_string(), 0),
+            ("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}\n\n".to_string(), 300),
+            ("data: [DONE]\n\n".to_string(), 0),
+        ];
+        let anthropic = vec![
+            ("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9}}}\n\n".to_string(), 0),
+            ("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n".to_string(), 0),
+            ("event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n\n".to_string(), 0),
+            ("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(), 0),
+        ];
+        let responses = vec![
+            ("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n".to_string(), 0),
+            ("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":3}}}\n\n".to_string(), 0),
+        ];
+        let cases = [
+            (aether_auth::WireKind::OpenAiChat, chat, Usage { input_tokens: 7, output_tokens: 2, cache_read_tokens: 0, cache_write_tokens: 0 }),
+            (aether_auth::WireKind::AnthropicMessages, anthropic, Usage { input_tokens: 9, output_tokens: 4, cache_read_tokens: 0, cache_write_tokens: 0 }),
+            (aether_auth::WireKind::OpenAiResponses, responses, Usage { input_tokens: 5, output_tokens: 3, cache_read_tokens: 0, cache_write_tokens: 0 }),
+        ];
+        for (wire, frames, usage) in cases {
+            let (addr, closed_rx) = serve_sse_then_hold(frames).await;
+            let (_dir, client) = setup_wire_client_for(
+                addr,
+                WireTimeouts {
+                    stream_idle_timeout: Some(std::time::Duration::from_secs(120)),
+                },
+                wire,
+            )
+            .await;
+            let mut rx = client.stream_completion("openai", test_req(None)).await.unwrap();
+            let events = drain_until_closed(&mut rx).await;
+            assert_eq!(
+                events,
+                vec![
+                    StreamEvent::TextDelta("hi".into()),
+                    StreamEvent::Usage(usage),
+                    StreamEvent::Done
+                ],
+                "{wire:?}"
+            );
+            let held_for = tokio::time::timeout(std::time::Duration::from_secs(5), closed_rx)
+                .await
+                .unwrap_or_else(|_| panic!("{wire:?}: client never closed the completed stream"))
+                .unwrap();
+            assert!(held_for < std::time::Duration::from_secs(5), "{wire:?}: {held_for:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_stream_without_done_still_fails_closed_after_finish_reason() {
+        let frames = vec![
+            ("data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"exec\",\"arguments\":\"{}\"}}]}}]}\n\n".to_string(), 0),
+            ("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n".to_string(), 0),
+        ];
+        let (addr, _closed_rx) = serve_sse_then_hold(frames).await;
+        let (_dir, client) = setup_wire_client_for(
+            addr,
+            WireTimeouts {
+                stream_idle_timeout: Some(std::time::Duration::from_secs(1)),
+            },
+            aether_auth::WireKind::OpenAiChat,
+        )
+        .await;
+        let mut rx = client.stream_completion("openai", test_req(None)).await.unwrap();
+        let mut saw_done = false;
+        let mut terminal_err = None;
+        while let Some(item) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("idle timeout must end a stream that never sent [DONE]")
+        {
+            match item {
+                Ok(StreamEvent::Done) => saw_done = true,
+                Ok(_) => {}
+                Err(e) => terminal_err = Some(e),
+            }
+        }
+        assert!(!saw_done);
+        assert!(matches!(terminal_err, Some(WireError::StreamIdleTimeout(_))), "{terminal_err:?}");
     }
 }

@@ -299,6 +299,9 @@ impl WireClient {
                                             return;
                                         }
                                     }
+                                    if decoder.is_complete() {
+                                        return;
+                                    }
                                 }
                                 Err(e) => {
                                     let _ = tx.send(Err(e)).await;
