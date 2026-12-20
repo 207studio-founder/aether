@@ -1,12 +1,19 @@
 use crate::status::unix_ms_now;
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
+#[cfg(unix)]
 use tokio::sync::{broadcast, Mutex};
 use uuid::Uuid;
 
@@ -93,6 +100,7 @@ impl FileReceiptCache {
     }
 }
 
+#[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum ServiceReq {
@@ -103,6 +111,7 @@ enum ServiceReq {
     Store { receipt: CachedReceipt },
 }
 
+#[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum ServiceResp {
@@ -268,13 +277,17 @@ pub async fn serve_auto_idle_receipt_daemon(
 #[derive(Debug, Clone)]
 pub struct ReceiptCacheClient {
     cache: FileReceiptCache,
+    #[cfg(unix)]
     socket_path: Option<PathBuf>,
 }
 
 impl ReceiptCacheClient {
     pub fn new(cache_dir: impl Into<PathBuf>, socket_path: Option<PathBuf>) -> Self {
+        #[cfg(not(unix))]
+        let _ = socket_path;
         Self {
             cache: FileReceiptCache::new(cache_dir, DEFAULT_RECEIPT_TTL_MS),
+            #[cfg(unix)]
             socket_path,
         }
     }
