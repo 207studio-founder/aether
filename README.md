@@ -6,7 +6,7 @@
   <a href="https://github.com/207studio-founder/aether/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/207studio-founder/aether/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"/></a>
   <img src="https://img.shields.io/badge/Rust-2021-orange?style=flat-square" alt="Rust 2021"/>
   <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-0ea5e9?style=flat-square" alt="macOS, Linux, Windows"/>
-  <img src="https://img.shields.io/badge/Tests-357%20macOS%20Pass-10b981?style=flat-square" alt="357 macOS Tests Pass"/>
+  <img src="https://img.shields.io/badge/Tests-379%20macOS%20Pass-10b981?style=flat-square" alt="379 macOS Tests Pass"/>
   <img src="https://img.shields.io/badge/Binary-5.96%20MiB-06b6d4?style=flat-square" alt="5.96 MiB Binary"/>
   <img src="https://img.shields.io/badge/Turn--0-225%20Tokens-a855f7?style=flat-square" alt="225 Turn-0 Tokens"/>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-3b82f6?style=flat-square" alt="MIT License"/></a>
@@ -148,9 +148,34 @@ aether mcp-tools --workspace /path/to/repo
 | Vault (AES-256-GCM) | file mode `0600` | file mode `0600` | user-profile ACL (`%LOCALAPPDATA%\aether\vault`), no POSIX mode bits |
 | Shell tool | `/bin/sh` | `/bin/sh` | POSIX `sh.exe` (Git for Windows, or `AETHER_SHELL`); falls back to `cmd.exe` with a one-time note, where `ReadOnly` is refused; `aether doctor` reports the resolved shell |
 | Browser OAuth launch | `open` | `xdg-open` | `rundll32 url.dll,FileProtocolHandler` |
-| Local test evidence | **357 tests passing** (macOS arm64) | **342 tests passing** (Linux aarch64, Docker) | CI |
+| Local test evidence | **379 tests passing** (macOS arm64) | **342 tests passing** (Linux aarch64, Docker) | CI |
 
 PolicyGate is a best-effort command filter, not an isolation boundary: on Linux and Windows there is no OS-level sandbox, so use `--sandbox-policy read-only` as a guard rail rather than a security guarantee.
+
+### Native `aether run` vs `aether wrap-claude` (honest)
+
+| | `aether run` (native) | `aether wrap-claude` |
+| --- | --- | --- |
+| Loop & auth | Aether's Rust loop; OAuth / BYOK from the Aether vault | Official `claude` CLI with its own login; Aether only serves the `exec` MCP tool (no credential scraping) |
+| Context | Native compaction at **80k** tokens | Runs **outside** Aether's 80k compaction loop; the stderr meter shows `ctx=` (latest-turn context) next to cumulative `in=`, plus one zero-LLM handoff advisory when `ctx` reaches 180k (stderr only, never in the prompt) |
+| Tool execution | Aether `exec` (PolicyGate + Seatbelt) | Same `exec` via `mcp-tools`; calls past 30 s report `exec running\|draining\|reaping Ns (last output Ms ago)` from supervisor state |
+| Exit | Deterministic exit + stdout/stderr EOF in text and `--json` modes | Exits when `claude` exits |
+
+**Sandbox enforcement.** One capability line is printed to stderr at startup and never sent to the model:
+
+| Capability line | Meaning |
+| --- | --- |
+| `read-only · Seatbelt enforced` | Seatbelt denies all writes except `/dev/null` and the private per-session scratch |
+| `workspace-write · Seatbelt enforced` | Writes limited to the workspace and `/tmp`; `.aether`, `.git/hooks`, `.git/config` stay denied |
+| `full-access · Seatbelt vault guard only` | Only the Aether vault is denied |
+| `read-only · command filtering only · no OS isolation` | `--sandbox none`, Linux, or Windows: best-effort PolicyGate filter, not a boundary |
+| `<policy> · Seatbelt unavailable · strict mode refuses exec` | `--sandbox strict` fails closed and never falls back to unsandboxed execution |
+
+- `--read-root <PATH>` (repeatable; `run`, `mcp-tools`, `wrap-claude`) grants opt-in read access to an external directory, for example as an `exec` `cwd`. The path is canonicalized and refused if it overlaps the workspace, the Aether vault, or credential paths under `$HOME` (`.ssh`, `.aws`, `.codex/auth.json`, …). Seatbelt denies writes there under every policy. Without Seatbelt it is not OS-enforced.
+- `--write-scratch <PATH>` adds an opt-in writable directory outside the workspace, exported as `AETHER_WRITE_SCRATCH` (e.g. `CARGO_TARGET_DIR=$AETHER_WRITE_SCRATCH/target`), so read-only audits can validate builds. Nothing outside it becomes writable.
+- Denials name the boundary they hit: `workspace escape denied`, `read-only mutation denied`, `sandbox unavailable`, `external read root not authorized`.
+
+**Exit/EOF guarantee.** `aether run` exits and reaches stdout/stderr EOF within a bounded deadline in both text and `--json` modes. This covers success, provider errors, and tool use. It also covers a provider that keeps the SSE socket open after its terminal event: completed streams are closed at once, while truncated streams still fail closed. Regression tests: [`crates/aether-cli/tests/run_exit_e2e.rs`](./crates/aether-cli/tests/run_exit_e2e.rs) (5 s deadline per run) and `completed_streams_close_promptly_while_server_holds_socket_open` in [`crates/aether-wire/src/lib.rs`](./crates/aether-wire/src/lib.rs).
 
 Prior to release, two independent read-only security & edge-case audits covered all 5 crates: [`audits/astra-audit.md`](./audits/astra-audit.md) and [`audits/claude-audit.md`](./audits/claude-audit.md). See [`SECURITY.md`](./SECURITY.md) and [`ARCHITECTURE.md`](./ARCHITECTURE.md) for details.
 
