@@ -2483,6 +2483,8 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
             ts_ms: substrate::now_ms(),
         });
     }
+    let program_status =
+        substrate::ProgramStatusGuard::start("wrap-claude", substrate_events.clone());
     let heartbeat = effective_wrap_heartbeat();
     let mut stall_guard = StallGuard::default();
     stall_guard.seed(progress_fingerprint(&ws_abs, opts.ledger_path, &BatonNotes::default()).await);
@@ -2542,6 +2544,7 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
                         pool.report_failure(&prev_dir, failure);
                         if let Some(next_dir) = pool.pick_next_healthy() {
                             failovers += 1;
+                            program_status.waiting_auth(failure.reason());
                             let label = match failure {
                                 substrate::ClaudeAccountFailure::RateLimit => {
                                     "account rate-limited"
@@ -2567,6 +2570,7 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
                                 });
                             }
                             active_account = Some(next_dir);
+                            program_status.working();
                             if let Some(feedback) = pending_done_check_feedback.as_deref() {
                                 prompt = build_done_check_fresh_prompt(
                                     feedback,
@@ -2705,6 +2709,14 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
                 }
             }
             let outcome = report_wrap_result(&run, opts.model, opts.json_output);
+            if outcome.is_err()
+                && substrate::is_claude_auth_failure(
+                    run.progress.final_result.as_ref(),
+                    &run.stderr,
+                )
+            {
+                program_status.waiting_auth("auth_failure");
+            }
             if let Some(sink) = &substrate_events {
                 sink.emit(&substrate::SubstrateEvent::SessionEnd {
                     engine: "wrap-claude".into(),
@@ -2724,6 +2736,7 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
                     spent.output
                 );
             }
+            program_status.finish(outcome.is_ok(), outcome.as_ref().err().map(String::as_str));
             return outcome;
         };
         let fp = progress_fingerprint(&ws_abs, opts.ledger_path, &run.progress.notes).await;
