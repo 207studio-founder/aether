@@ -1,0 +1,21 @@
+[package]
+name = "aether-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aether-agent.workspace = true
+aether-core.workspace = true
+aether-exec.workspace = true
+aether-supervisor.workspace = true
+blake3.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

@@ -175,8 +175,12 @@ impl ClaudeAccountPool {
         self.dirs.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.dirs.is_empty()
+    }
+
     pub fn pick_next(&mut self) -> Option<PathBuf> {
-        if self.dirs.is_empty() {
+        if self.is_empty() {
             return None;
         }
         let now = now_epoch_s();

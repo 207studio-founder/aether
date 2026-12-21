@@ -1,5 +1,5 @@
 use crate::patch::atomic_write_text;
-use crate::policy::{PolicyGate, SandboxPolicy};
+use aether_policy::{PolicyGate, SandboxPolicy};
 use std::fs;
 use std::path::Path;
 

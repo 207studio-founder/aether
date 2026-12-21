@@ -1,17 +1,18 @@
+use crate::exit_hook::{ExitHook, ExitHookOutcome};
+use crate::gearshift::{EffortMode, GearshiftController, ModelRoute, StepFeedback};
 use aether_auth::BillingPolicy;
 use aether_core::{
     auto_compact_conversation, build_prepared_compaction, build_prepared_compaction_with_handoff,
     builtin_tools, AttemptIdentity, CompactionPolicy, CompactionSnapshot, ContentBlock,
-    ContextAssembler, Message, Meter, ModelPricing, PreparedCompaction, Role, ToolCall,
-    ToolResult, Usage, SYSTEM_PROMPT,
+    ContextAssembler, Message, Meter, ModelPricing, PreparedCompaction, Role, ToolCall, ToolResult,
+    Usage, SYSTEM_PROMPT,
 };
 use aether_exec::{
-    collect_newly_completed_jobs, format_job_completion, is_mutating_shell_cmd, CancelScope,
-    ExecContext, SandboxPolicy, ToolExecutor, WorkspaceSnapshotter,
+    format_job_completion, is_mutating_shell_cmd, CancelScope, ExecContext, SandboxPolicy,
+    ToolExecutor, WorkspaceSnapshotter,
 };
+use aether_supervisor::collect_newly_completed_jobs;
 use aether_wire::{CompletionRequest, StreamEvent, WireClient, WireError};
-use crate::exit_hook::{ExitHook, ExitHookOutcome};
-use crate::gearshift::{EffortMode, GearshiftController, ModelRoute, StepFeedback};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -349,7 +350,7 @@ impl AgentLoop {
             .job_dir
             .as_deref()
             .map(|dir| {
-                aether_exec::list_jobs(dir)
+                aether_supervisor::list_jobs(dir)
                     .into_iter()
                     .filter(|j| j.state.is_terminal())
                     .map(|j| j.id)

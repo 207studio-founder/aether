@@ -408,8 +408,9 @@ impl SubprocessDriver {
                 match step {
                     Step::Cancel => {
                         stdin_task.abort();
-                        let _ = drain_mode_tx.send(true);
-                        break finish_driver_cancel_wait(&mut sup, &mut out_drain, &mut err_drain).await;
+                        break finish_driver_cancel_wait(
+                            &mut sup, &drain_mode_tx, &mut out_drain, &mut err_drain,
+                        ).await;
                     }
                     Step::Event(Ok(Some(SupervisorEvent::Spawned))) => continue,
                     Step::Event(Ok(Some(SupervisorEvent::ChildExited))) => {
@@ -510,7 +511,9 @@ impl SubprocessDriver {
                                     "driver child reaped during cancellation with incomplete process-group cleanup".into(),
                                 );
                             }
-                            break finish_driver_cancel_wait(&mut sup, &mut out_drain, &mut err_drain).await;
+                            break finish_driver_cancel_wait(
+                                &mut sup, &drain_mode_tx, &mut out_drain, &mut err_drain,
+                            ).await;
                         }
                         let exit_code = if let Some((code, signaled)) = pre_reaped {
                             sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
@@ -831,6 +834,7 @@ async fn await_driver_reaped(sup: &mut SupervisedProcess) -> Result<(i32, bool),
 
 async fn finish_driver_cancel_wait(
     sup: &mut SupervisedProcess,
+    drain_mode_tx: &watch::Sender<bool>,
     out_drain: &mut AbortOnDrop<Result<(), String>>,
     err_drain: &mut AbortOnDrop<Result<(), String>>,
 ) -> DriverTerminal {
@@ -862,6 +866,7 @@ async fn finish_driver_cancel_wait(
                 scope,
                 ..
             }))) => {
+                let _ = drain_mode_tx.send(true);
                 let eof_ok = verify_stdio_eof_and_abort(out_drain, err_drain).await;
                 sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
                 if eof_ok {
@@ -875,6 +880,7 @@ async fn finish_driver_cancel_wait(
                 pgid_signaled: true,
                 ..
             }))) => {
+                let _ = drain_mode_tx.send(true);
                 let eof_ok = verify_stdio_eof_and_abort(out_drain, err_drain).await;
                 sup.wait_helper_exit(DRIVER_HELPER_WAIT).await;
                 if eof_ok {

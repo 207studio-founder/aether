@@ -1,41 +1,84 @@
+use aether_policy::{SandboxConfig, SandboxPolicy};
 use std::path::PathBuf;
 
-#[derive(Debug, Clone)]
-pub struct AppPaths {
-    pub providers_toml: PathBuf,
-    pub vault_dir: PathBuf,
-    pub blobs_dir: PathBuf,
-    pub sessions_dir: PathBuf,
-    pub state_dir: PathBuf,
+pub(super) fn authorize_operator_roots(
+    workspace: &std::path::Path,
+    vault_dir: &std::path::Path,
+    read_roots: &[PathBuf],
+    write_scratch: Option<&std::path::Path>,
+) -> Result<(Vec<PathBuf>, Option<PathBuf>), String> {
+    let home = dirs::home_dir();
+    let ws = workspace
+        .canonicalize()
+        .map_err(|e| format!("resolve workspace {}: {e}", workspace.display()))?;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for raw in read_roots {
+        let root = aether_policy::authorize_operator_root(
+            raw,
+            aether_policy::OperatorRootKind::ReadRoot,
+            &aether_policy::OperatorRootGuards {
+                workspace: &ws,
+                vault_dir: Some(vault_dir),
+                home: home.as_deref(),
+                disjoint_from: &roots,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        roots.push(root);
+    }
+    let scratch = match write_scratch {
+        Some(raw) => Some(
+            aether_policy::authorize_operator_root(
+                raw,
+                aether_policy::OperatorRootKind::WriteScratch,
+                &aether_policy::OperatorRootGuards {
+                    workspace: &ws,
+                    vault_dir: Some(vault_dir),
+                    home: home.as_deref(),
+                    disjoint_from: &roots,
+                },
+            )
+            .map_err(|e| e.to_string())?,
+        ),
+        None => None,
+    };
+    Ok((roots, scratch))
 }
 
-impl AppPaths {
-    pub fn resolve() -> Self {
-        if let Ok(home) = std::env::var("AETHER_HOME") {
-            let root = PathBuf::from(home);
-            return Self::from_roots(root.join("config"), root.join("data"));
-        }
-        let cfg = dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("aether");
-        let data = dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("aether");
-        Self::from_roots(cfg, data)
-    }
+pub(super) fn capability_line(
+    policy: SandboxPolicy,
+    sandbox: SandboxConfig,
+    read_roots: &[PathBuf],
+    write_scratch: Option<&std::path::Path>,
+) -> String {
+    let available = sandbox != SandboxConfig::None && aether_policy::macos_seatbelt_available();
+    aether_policy::effective_capability_line(
+        policy,
+        sandbox,
+        available,
+        read_roots.len(),
+        write_scratch,
+    )
+}
 
-    pub fn from_roots(config_dir: PathBuf, data_dir: PathBuf) -> Self {
-        let providers_toml = config_dir.join("providers.toml");
-        let vault_dir = data_dir.join("vault");
-        let blobs_dir = data_dir.join("blobs");
-        let sessions_dir = data_dir.join("sessions");
-        let state_dir = data_dir.join("state");
-        Self {
-            providers_toml,
-            vault_dir,
-            blobs_dir,
-            sessions_dir,
-            state_dir,
-        }
+pub(super) fn exec_status_dir_from_env() -> Option<PathBuf> {
+    std::env::var_os(aether_supervisor::EXEC_STATUS_DIR_ENV)
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute() && dir.is_dir())
+}
+
+pub(super) fn operator_root_args(
+    read_roots: &[PathBuf],
+    write_scratch: Option<&std::path::Path>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    for root in read_roots {
+        args.push("--read-root".to_string());
+        args.push(root.to_string_lossy().into_owned());
     }
+    if let Some(dir) = write_scratch {
+        args.push("--write-scratch".to_string());
+        args.push(dir.to_string_lossy().into_owned());
+    }
+    args
 }

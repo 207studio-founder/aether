@@ -35,7 +35,7 @@ fn mcp_tools_publishes_exec_status_records_for_wrap_claude_heartbeat() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut seen = None;
     while Instant::now() < deadline && seen.is_none() {
-        seen = aether_exec::read_exec_statuses(status.path())
+        seen = aether_supervisor::read_exec_statuses(status.path())
             .into_iter()
             .find(|r| r.last_output_unix_ms.is_some());
         std::thread::sleep(Duration::from_millis(50));
@@ -60,5 +60,5 @@ fn mcp_tools_publishes_exec_status_records_for_wrap_claude_heartbeat() {
     drop(stdin);
     let status_code = child.wait().unwrap();
     assert!(status_code.success());
-    assert!(aether_exec::read_exec_statuses(status.path()).is_empty());
+    assert!(aether_supervisor::read_exec_statuses(status.path()).is_empty());
 }

@@ -38,6 +38,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "aether-agent"
+version = "0.1.0"
+dependencies = [
+ "aether-auth",
+ "aether-core",
+ "aether-exec",
+ "aether-supervisor",
+ "aether-wire",
+ "base64 0.22.1",
+ "blake3",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "aether-auth"
 version = "0.1.0"
 dependencies = [
@@ -61,20 +80,21 @@ dependencies = [
 name = "aether-cli"
 version = "0.1.0"
 dependencies = [
+ "aether-agent",
  "aether-auth",
  "aether-core",
  "aether-exec",
+ "aether-mcp",
+ "aether-policy",
+ "aether-rpc",
+ "aether-supervisor",
  "aether-wire",
- "base64 0.22.1",
- "blake3",
  "clap",
  "dirs",
  "reqwest",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
- "toml",
  "uuid",
 ]
 
@@ -96,9 +116,8 @@ dependencies = [
 name = "aether-exec"
 version = "0.1.0"
 dependencies = [
- "aether-auth",
  "aether-core",
- "aether-wire",
+ "aether-policy",
  "blake3",
  "hex",
  "libc",
@@ -108,6 +127,71 @@ dependencies = [
  "thiserror",
  "tokio",
  "toml",
+ "uuid",
+]
+
+[[package]]
+name = "aether-mcp"
+version = "0.1.0"
+dependencies = [
+ "aether-agent",
+ "aether-core",
+ "aether-exec",
+ "aether-supervisor",
+ "blake3",
+ "clap",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "aether-policy"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tempfile",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "aether-rpc"
+version = "0.1.0"
+dependencies = [
+ "aether-agent",
+ "aether-auth",
+ "aether-core",
+ "aether-exec",
+ "aether-supervisor",
+ "aether-wire",
+ "base64 0.22.1",
+ "blake3",
+ "dirs",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "aether-supervisor"
+version = "0.1.0"
+dependencies = [
+ "aether-core",
+ "aether-exec",
+ "aether-policy",
+ "blake3",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
  "uuid",
 ]
 

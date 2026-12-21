@@ -1,4 +1,4 @@
-use crate::status::unix_ms_now;
+use aether_exec::unix_ms_now;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::collections::HashMap;

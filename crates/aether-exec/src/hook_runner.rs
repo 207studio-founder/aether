@@ -5,11 +5,9 @@ use crate::shell::{
 use crate::supervisor::{
     CancelScope, ControlCmd, SpawnSpec, SupervisedProcess, SupervisorEvent, SupervisorLauncher,
 };
-use serde::{Deserialize, Serialize};
-use std::fs;
+use aether_policy::{HookError, HooksConfig};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
@@ -17,28 +15,6 @@ const HOOK_TIMEOUT_SECS: u64 = 10;
 const HOOK_CANCEL_WAIT: Duration = Duration::from_secs(3);
 const HOOK_HELPER_WAIT: Duration = Duration::from_millis(2_500);
 const HOOK_MAX_STDERR_BYTES: usize = 256 * 1024;
-
-#[derive(Debug, Error)]
-pub enum HookError {
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("toml error: {0}")]
-    Toml(#[from] toml::de::Error),
-    #[error("hook blocked execution: {0}")]
-    Blocked(String),
-    #[error("hook cancelled ({0})")]
-    Cancelled(CancelScope),
-    #[error("hook cancellation unconfirmed: {0}")]
-    CancelUnconfirmed(String),
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct HooksConfig {
-    #[serde(default)]
-    pub pre_tool: Vec<String>,
-    #[serde(default)]
-    pub post_tool: Vec<String>,
-}
 
 pub struct HookRunner {
     config: HooksConfig,
@@ -56,15 +32,9 @@ impl HookRunner {
     }
 
     pub fn load_from_workspace(workspace: &Path, trust_workspace_hooks: bool) -> Result<Self, HookError> {
-        if !trust_workspace_hooks {
+        let Some(config) = HooksConfig::load_from_workspace(workspace, trust_workspace_hooks)? else {
             return Ok(Self::disabled());
-        }
-        let path = workspace.join(".aether").join("hooks.toml");
-        if !path.exists() {
-            return Ok(Self::disabled());
-        }
-        let raw = fs::read_to_string(path)?;
-        let config: HooksConfig = toml::from_str(&raw)?;
+        };
         Ok(Self {
             config,
             workspace: Some(workspace.to_path_buf()),

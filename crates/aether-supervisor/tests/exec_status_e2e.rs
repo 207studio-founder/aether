@@ -2,9 +2,10 @@
 
 use aether_core::BlobStore;
 use aether_exec::{
-    exec_cmd_key, read_exec_statuses, run_shell_supervised_tracked, ExecPhase, PolicyGate,
+    exec_cmd_key, run_shell_supervised_tracked, ExecPhase, PolicyGate,
     SandboxConfig, SandboxPolicy, SupervisorLauncher,
 };
+use aether_supervisor::read_exec_statuses;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;

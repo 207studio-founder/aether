@@ -4,7 +4,12 @@ members = [
     "crates/aether-core",
     "crates/aether-auth",
     "crates/aether-wire",
+    "crates/aether-policy",
     "crates/aether-exec",
+    "crates/aether-supervisor",
+    "crates/aether-agent",
+    "crates/aether-mcp",
+    "crates/aether-rpc",
     "crates/aether-cli",
 ]
 
@@ -19,6 +24,15 @@ keywords = ["ai", "agent", "oauth", "cli", "llm"]
 categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
+aether-agent = { path = "crates/aether-agent" }
+aether-auth = { path = "crates/aether-auth" }
+aether-core = { path = "crates/aether-core" }
+aether-exec = { path = "crates/aether-exec" }
+aether-mcp = { path = "crates/aether-mcp" }
+aether-policy = { path = "crates/aether-policy" }
+aether-rpc = { path = "crates/aether-rpc" }
+aether-supervisor = { path = "crates/aether-supervisor" }
+aether-wire = { path = "crates/aether-wire" }
 aes-gcm = "0.10.3"
 base64 = "0.22.1"
 blake3 = "1.8.9"

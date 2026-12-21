@@ -5,8 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-aether-core = { path = "../aether-core" }
-aether-auth = { path = "../aether-auth" }
+aether-core.workspace = true
+aether-auth.workspace = true
 bytes.workspace = true
 futures.workspace = true
 reqwest.workspace = true

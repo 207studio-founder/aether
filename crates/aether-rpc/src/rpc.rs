@@ -1,9 +1,9 @@
-use crate::agent::{
-    AgentConfig, AgentEvent, AgentLoop, TURN_CANCELLED_ERR, TURN_CANCEL_UNCONFIRMED_PREFIX,
-};
 use crate::config::AppPaths;
-use crate::gearshift::EffortMode;
-use crate::limits::{parse_json_u32_limit, parse_json_u64_limit};
+use aether_agent::limits::{parse_json_u32_limit, parse_json_u64_limit};
+use aether_agent::{
+    load_media_attachments, AgentConfig, AgentEvent, AgentLoop, EffortMode, TURN_CANCELLED_ERR,
+    TURN_CANCEL_UNCONFIRMED_PREFIX,
+};
 use aether_auth::{AccountPool, AccountRecord, AuthMethod, BillingPolicy, TokenSet};
 use aether_core::{
     turn_zero_overhead_tokens, validate_session_id, AttemptIdentity, BlobStore, CompactionPolicy,
@@ -11,7 +11,7 @@ use aether_core::{
 };
 use aether_exec::{
     builtin_manifests, ApprovalDecision, ApprovalFn, CancelScope, ExecContext, HookRunner,
-    SandboxConfig, SandboxPolicy,
+    SandboxConfig, SandboxPolicy, SupervisorLauncher,
 };
 use aether_wire::WireClient;
 use base64::Engine as _;
@@ -24,6 +24,17 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use uuid::Uuid;
+
+fn default_cli_supervisor() -> SupervisorLauncher {
+    #[cfg(test)]
+    {
+        SupervisorLauncher::resolve_default()
+    }
+    #[cfg(not(test))]
+    {
+        SupervisorLauncher::resolve_for_cli_binary()
+    }
+}
 
 const MAX_RPC_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MEDIA_BYTES: usize = 4 * 1024 * 1024;
@@ -1346,7 +1357,7 @@ fn build_agent_loop(
         identity.attempt_id.clone(),
     )
     .with_vault_dir(paths.vault_dir.clone())
-    .with_supervisor(crate::default_cli_supervisor());
+    .with_supervisor(default_cli_supervisor());
     ctx.set_default_shell_timeout(limits.default_shell_timeout_s);
     if let Some(approver) = approver {
         ctx = ctx.with_approver(approver);
@@ -1588,7 +1599,7 @@ fn parse_turn_media(
                 .ok_or_else(|| "attachment path must be a non-empty string".to_string())?;
             paths.push(PathBuf::from(p));
         }
-        let loaded = crate::load_media_attachments(&paths, provider)?;
+        let loaded = load_media_attachments(&paths, provider)?;
         blocks.extend(loaded.blocks);
         notes.extend(loaded.notes);
     }

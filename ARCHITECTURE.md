@@ -24,11 +24,14 @@ crates/
 ├── aether-wire/   # Bounded O(n) SseDecoder + strict UTF-8, OpenAI Chat, OpenAI Responses,
 │                  # Anthropic Messages (ephemeral cache breakpoints), Google GenAI (thoughts tokens),
 │                  # truncated-stream fail-closed WireClient
-├── aether-exec/   # PolicyGate (blocks .aether/.git/hooks), macOS Seatbelt SBPL (fail-closed strict),
-│                  # untrusted-safe Hooks, Read/Cargo/Diff/rg compactors, CRLF-safe hash_replace Patch,
-│                  # PG-killed sanitized Shell, 5-transport EngineDriver, JoinSet parallel batch
-└── aether-cli/    # AgentLoop (queue-pair), bounded UTF-8-safe NDJSON-RPC 2.0 (`aether serve`),
-                   # CLI (`--json`, `--key-stdin`, `--no-browser`), `aether bench`
+├── aether-policy/     # PolicyGate, macOS Seatbelt SBPL, workspace hook trust and configuration
+├── aether-exec/       # Shell and hook execution, patch, compactors, drivers, snapshots, tool batches,
+│                      # supervisor and job clients, Windows Job Objects, status writer
+├── aether-supervisor/ # aether-supervisor helper, detached job runner, receipt service, status reader
+├── aether-agent/      # AgentLoop, loop guard, routing, limits, media, exit checks and substrate events
+├── aether-mcp/        # MCP tools server, wrap-claude, HTTP MCP bridge
+├── aether-rpc/        # NDJSON-RPC 2.0 (aether serve), bg and note commands, application paths
+└── aether-cli/        # aether binary, flags, configuration, UI and benchmarks
 ```
 
 ## 3. Universal Authentication & Commercial TOS Boundary

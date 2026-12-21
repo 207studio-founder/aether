@@ -14,18 +14,19 @@ name = "aether"
 path = "src/main.rs"
 
 [dependencies]
-aether-core = { path = "../aether-core" }
-aether-auth = { path = "../aether-auth" }
-aether-wire = { path = "../aether-wire" }
-aether-exec = { path = "../aether-exec" }
-base64.workspace = true
-blake3.workspace = true
+aether-agent.workspace = true
+aether-auth.workspace = true
+aether-core.workspace = true
+aether-exec.workspace = true
+aether-mcp.workspace = true
+aether-policy.workspace = true
+aether-rpc.workspace = true
+aether-supervisor.workspace = true
+aether-wire.workspace = true
 clap.workspace = true
 dirs.workspace = true
 reqwest.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
-toml.workspace = true
 uuid.workspace = true

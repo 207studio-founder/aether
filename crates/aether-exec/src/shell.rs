@@ -1,14 +1,14 @@
 use crate::compact::compact_shell_output;
-use crate::policy::{PolicyError, PolicyGate, SandboxPolicy};
-use crate::sandbox::{
-    build_macos_sbpl_with_extras, macos_seatbelt_available, readonly_scratch_is_isolated,
-    SandboxConfig, SandboxError,
-};
 use crate::status::{mark_phase, unix_ms_now, ExecPhase, ExecStatusFile};
 use crate::supervisor::{
     CancelScope, ControlCmd, SpawnSpec, SupervisedProcess, SupervisorEvent, SupervisorLauncher,
 };
 use aether_core::BlobStore;
+use aether_policy::sandbox::{
+    build_macos_sbpl_with_extras, macos_seatbelt_available, readonly_scratch_is_isolated,
+    SandboxConfig, SandboxError,
+};
+use aether_policy::{PolicyError, PolicyGate, SandboxPolicy};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1364,7 +1364,7 @@ pub(crate) fn strip_verbatim_prefix(raw: &str) -> String {
     raw.to_string()
 }
 
-pub(crate) fn native_path_string(path: &Path) -> String {
+pub fn native_path_string(path: &Path) -> String {
     let text = path.display().to_string();
     if cfg!(windows) {
         strip_verbatim_prefix(&text)

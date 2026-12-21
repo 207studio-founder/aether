@@ -1,5 +1,5 @@
-use crate::policy::{PolicyError, PolicyGate};
 use aether_core::{BlobError, BlobStore};
+use aether_policy::{PolicyError, PolicyGate};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;

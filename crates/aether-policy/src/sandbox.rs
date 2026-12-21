@@ -48,7 +48,7 @@ fn canonical_or_self(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-pub(crate) fn readonly_scratch_is_isolated(
+pub fn readonly_scratch_is_isolated(
     workspace: &Path,
     vault_dir: Option<&Path>,
     scratch: &Path,
@@ -100,7 +100,7 @@ pub(crate) fn build_macos_sbpl_operator(
     )
 }
 
-pub(crate) fn build_macos_sbpl_with_extras(
+pub fn build_macos_sbpl_with_extras(
     workspace: &Path,
     policy: SandboxPolicy,
     vault_dir: Option<&Path>,
@@ -238,6 +238,9 @@ pub fn effective_capability_line(
     line
 }
 
+#[cfg(unix)]
+pub static SPAWN_FD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn macos_seatbelt_available() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -246,7 +249,7 @@ pub fn macos_seatbelt_available() -> bool {
             return false;
         }
         let child = {
-            let _lock = crate::supervisor::SPAWN_FD_LOCK.lock().ok();
+            let _lock = SPAWN_FD_LOCK.lock().ok();
             Command::new(seatbelt_bin)
                 .args(["-p", "(version 1)(allow default)", "/bin/sh", "-c", "true"])
                 .stdin(std::process::Stdio::null())
