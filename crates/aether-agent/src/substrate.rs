@@ -10,6 +10,188 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const AETHER_CLAUDE_ACCOUNT_DIRS_ENV: &str = "AETHER_CLAUDE_ACCOUNT_DIRS";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgramState {
+    Idle,
+    Working,
+    Waiting,
+    Finished,
+    Failed,
+}
+
+impl ProgramState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Working => "working",
+            Self::Waiting => "waiting",
+            Self::Finished => "finished",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        [Self::Idle, Self::Working, Self::Waiting, Self::Finished, Self::Failed]
+            .into_iter()
+            .find(|s| s.as_str() == name)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitingReason {
+    Permission,
+    Auth,
+    Question,
+}
+
+impl WaitingReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Permission => "permission",
+            Self::Auth => "auth",
+            Self::Question => "question",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        [Self::Permission, Self::Auth, Self::Question]
+            .into_iter()
+            .find(|r| r.as_str() == name)
+    }
+}
+
+const OSC_7501_PREFIX: &str = "\x1b]7501;";
+const OSC_DETAIL_MAX_CHARS: usize = 120;
+
+pub fn format_osc_7501(
+    state: ProgramState,
+    reason: Option<WaitingReason>,
+    detail: Option<&str>,
+) -> String {
+    let mut out = format!("{OSC_7501_PREFIX}state={}", state.as_str());
+    if let (ProgramState::Waiting, Some(reason)) = (state, reason) {
+        out.push_str(";reason=");
+        out.push_str(reason.as_str());
+    }
+    let detail: String = detail
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control() && *c != ';')
+        .take(OSC_DETAIL_MAX_CHARS)
+        .collect();
+    if !detail.is_empty() {
+        out.push_str(";detail=");
+        out.push_str(&detail);
+    }
+    out.push('\x07');
+    out
+}
+
+pub fn parse_osc_7501(raw: &str) -> Option<(ProgramState, Option<WaitingReason>, Option<String>)> {
+    let body = raw.strip_prefix(OSC_7501_PREFIX)?;
+    let body = body
+        .strip_suffix('\x07')
+        .or_else(|| body.strip_suffix("\x1b\\"))?;
+    if body.chars().any(char::is_control) {
+        return None;
+    }
+    let (mut state, mut reason, mut detail) = (None, None, None);
+    for field in body.split(';') {
+        let (key, value) = field.split_once('=')?;
+        match key {
+            "state" => state = Some(ProgramState::from_name(value)?),
+            "reason" => reason = Some(WaitingReason::from_name(value)?),
+            "detail" => detail = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    Some((state?, reason, detail))
+}
+
+fn osc_status_enabled_from(aether_env: Option<&str>, rex_env: Option<&str>) -> bool {
+    match aether_env {
+        Some("1" | "true" | "yes") => true,
+        Some("0") => false,
+        _ => rex_env.is_some_and(|v| !v.is_empty()),
+    }
+}
+
+pub fn osc_status_enabled() -> bool {
+    let aether = std::env::var_os("AETHER_OSC_STATUS").map(|v| v.to_string_lossy().into_owned());
+    let rex = std::env::var_os("REX_SESSION").map(|v| v.to_string_lossy().into_owned());
+    osc_status_enabled_from(aether.as_deref(), rex.as_deref())
+}
+
+pub fn maybe_emit_osc_7501(
+    state: ProgramState,
+    reason: Option<WaitingReason>,
+    detail: Option<&str>,
+) {
+    if osc_status_enabled() {
+        let seq = format_osc_7501(state, reason, detail);
+        let _ = std::io::stderr().lock().write_all(seq.as_bytes());
+    }
+}
+
+pub struct ProgramStatusGuard {
+    engine: &'static str,
+    sink: Option<EventSink>,
+    finished: bool,
+}
+
+impl ProgramStatusGuard {
+    pub fn start(engine: &'static str, sink: Option<EventSink>) -> Self {
+        let guard = Self {
+            engine,
+            sink,
+            finished: false,
+        };
+        guard.working();
+        guard
+    }
+
+    pub fn working(&self) {
+        self.report(ProgramState::Working, None, None);
+    }
+
+    pub fn waiting_auth(&self, detail: &str) {
+        self.report(ProgramState::Waiting, Some(WaitingReason::Auth), Some(detail));
+    }
+
+    pub fn finish(mut self, ok: bool, detail: Option<&str>) {
+        self.finished = true;
+        let state = if ok {
+            ProgramState::Finished
+        } else {
+            ProgramState::Failed
+        };
+        self.report(state, None, detail);
+    }
+
+    fn report(&self, state: ProgramState, reason: Option<WaitingReason>, detail: Option<&str>) {
+        match &self.sink {
+            Some(sink) => sink.emit(&SubstrateEvent::ProgramStatus {
+                engine: self.engine.into(),
+                state,
+                reason,
+                detail: detail.map(str::to_string),
+                ts_ms: now_ms(),
+            }),
+            None => maybe_emit_osc_7501(state, reason, detail),
+        }
+    }
+}
+
+impl Drop for ProgramStatusGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.report(ProgramState::Failed, None, None);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum SubstrateEvent {
@@ -87,6 +269,15 @@ pub enum SubstrateEvent {
         error: Option<String>,
         ts_ms: u64,
     },
+    ProgramStatus {
+        engine: String,
+        state: ProgramState,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<WaitingReason>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        ts_ms: u64,
+    },
 }
 
 #[derive(Clone)]
@@ -113,6 +304,15 @@ impl EventSink {
     }
 
     pub fn emit(&self, event: &SubstrateEvent) {
+        if let SubstrateEvent::ProgramStatus {
+            state,
+            reason,
+            detail,
+            ..
+        } = event
+        {
+            maybe_emit_osc_7501(*state, *reason, detail.as_deref());
+        }
         let Ok(line) = serde_json::to_string(event) else {
             return;
         };
@@ -291,35 +491,18 @@ pub fn classify_claude_account_failure(
     result: Option<&Value>,
     stderr: &str,
 ) -> Option<ClaudeAccountFailure> {
-    let mut haystack = stderr.to_ascii_lowercase();
-    if let Some(r) = result {
-        if let Some(status) = r.get("api_error_status").and_then(parse_status_code) {
-            if matches!(status, 429 | 529) {
-                return Some(ClaudeAccountFailure::RateLimit);
-            }
-            if matches!(status, 401 | 403) {
-                return Some(ClaudeAccountFailure::AuthOrBilling);
-            }
+    if let Some(status) = result
+        .and_then(|r| r.get("api_error_status"))
+        .and_then(parse_status_code)
+    {
+        if matches!(status, 429 | 529) {
+            return Some(ClaudeAccountFailure::RateLimit);
         }
-        if let Some(sub) = r.get("subtype").and_then(|v| v.as_str()) {
-            haystack.push(' ');
-            haystack.push_str(&sub.to_ascii_lowercase());
-        }
-        if let Some(txt) = r.get("result").and_then(|v| v.as_str()) {
-            haystack.push(' ');
-            haystack.push_str(&txt.to_ascii_lowercase());
-        }
-        if let Some(err) = r.get("error") {
-            haystack.push(' ');
-            haystack.push_str(&err.to_string().to_ascii_lowercase());
-        }
-        if let Some(errors) = r.get("errors").and_then(|v| v.as_array()) {
-            for e in errors {
-                haystack.push(' ');
-                haystack.push_str(&e.to_string().to_ascii_lowercase());
-            }
+        if matches!(status, 401 | 403) {
+            return Some(ClaudeAccountFailure::AuthOrBilling);
         }
     }
+    let haystack = claude_failure_text(result, stderr);
     let auth_or_billing_keywords = [
         "plan has ended",
         "past due",
@@ -361,6 +544,53 @@ pub fn classify_claude_account_failure(
         return Some(ClaudeAccountFailure::RateLimit);
     }
     None
+}
+
+pub fn is_claude_auth_failure(result: Option<&Value>, stderr: &str) -> bool {
+    classify_claude_account_failure(result, stderr) == Some(ClaudeAccountFailure::AuthOrBilling)
+        || is_auth_failure_text(&claude_failure_text(result, stderr))
+}
+
+pub fn is_auth_failure_text(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    [
+        "auth error:",
+        "http 401",
+        "http 403",
+        "authentication_error",
+        "invalid api key",
+        "invalid x-api-key",
+        "oauth token has expired",
+        "please run /login",
+        "rate limited across all accounts",
+    ]
+    .iter()
+    .any(|kw| text.contains(kw))
+}
+
+fn claude_failure_text(result: Option<&Value>, stderr: &str) -> String {
+    let mut haystack = stderr.to_ascii_lowercase();
+    if let Some(r) = result {
+        if let Some(sub) = r.get("subtype").and_then(|v| v.as_str()) {
+            haystack.push(' ');
+            haystack.push_str(&sub.to_ascii_lowercase());
+        }
+        if let Some(txt) = r.get("result").and_then(|v| v.as_str()) {
+            haystack.push(' ');
+            haystack.push_str(&txt.to_ascii_lowercase());
+        }
+        if let Some(err) = r.get("error") {
+            haystack.push(' ');
+            haystack.push_str(&err.to_string().to_ascii_lowercase());
+        }
+        if let Some(errors) = r.get("errors").and_then(|v| v.as_array()) {
+            for e in errors {
+                haystack.push(' ');
+                haystack.push_str(&e.to_string().to_ascii_lowercase());
+            }
+        }
+    }
+    haystack
 }
 
 fn account_key(dir: &Path) -> String {
@@ -522,5 +752,132 @@ mod tests {
         assert!(pool.pick_next_healthy().is_none());
         let fallback = pool.pick_next().unwrap();
         assert_eq!(fallback, second);
+    }
+
+    #[test]
+    fn program_status_serializes_snake_case_and_omits_empty_fields() {
+        let waiting = SubstrateEvent::ProgramStatus {
+            engine: "run".into(),
+            state: ProgramState::Waiting,
+            reason: Some(WaitingReason::Auth),
+            detail: Some("rate_limit".into()),
+            ts_ms: 7,
+        };
+        assert_eq!(
+            serde_json::to_value(&waiting).unwrap(),
+            serde_json::json!({
+                "event": "program_status",
+                "engine": "run",
+                "state": "waiting",
+                "reason": "auth",
+                "detail": "rate_limit",
+                "ts_ms": 7
+            })
+        );
+        let idle = SubstrateEvent::ProgramStatus {
+            engine: "run".into(),
+            state: ProgramState::Idle,
+            reason: None,
+            detail: None,
+            ts_ms: 8,
+        };
+        assert_eq!(
+            serde_json::to_value(&idle).unwrap(),
+            serde_json::json!({"event": "program_status", "engine": "run", "state": "idle", "ts_ms": 8})
+        );
+    }
+
+    #[test]
+    fn osc_7501_roundtrips_every_state_reason_and_terminator() {
+        let states = [
+            ProgramState::Idle,
+            ProgramState::Working,
+            ProgramState::Waiting,
+            ProgramState::Finished,
+            ProgramState::Failed,
+        ];
+        let reasons = [
+            None,
+            Some(WaitingReason::Permission),
+            Some(WaitingReason::Auth),
+            Some(WaitingReason::Question),
+        ];
+        for state in states {
+            for reason in reasons {
+                let bel = format_osc_7501(state, reason, Some("a b=c"));
+                let st = format!("{}\x1b\\", bel.strip_suffix('\x07').unwrap());
+                let kept = reason.filter(|_| state == ProgramState::Waiting);
+                let expected = Some((state, kept, Some("a b=c".to_string())));
+                assert_eq!(parse_osc_7501(&bel), expected);
+                assert_eq!(parse_osc_7501(&st), expected);
+            }
+        }
+        assert_eq!(
+            format_osc_7501(ProgramState::Waiting, Some(WaitingReason::Auth), None),
+            "\x1b]7501;state=waiting;reason=auth\x07"
+        );
+        assert_eq!(parse_osc_7501("\x1b]7501;state=working"), None);
+        assert_eq!(parse_osc_7501("\x1b]7501;state=bogus\x07"), None);
+    }
+
+    #[test]
+    fn osc_7501_detail_cannot_escape_or_forge_parameters() {
+        let hostile = "x\x1b]0;t\x07\n;state=failed;reason=auth\x1b\\\x7f\u{9c}y";
+        let seq = format_osc_7501(ProgramState::Working, None, Some(hostile));
+        assert_eq!(seq.matches('\x1b').count(), 1);
+        assert_eq!(seq.matches('\x07').count(), 1);
+        assert_eq!(seq.matches(';').count(), 2);
+        assert!(!seq.contains(['\n', '\x7f', '\u{9c}']));
+        let (state, reason, detail) = parse_osc_7501(&seq).unwrap();
+        assert_eq!((state, reason), (ProgramState::Working, None));
+        assert_eq!(detail.unwrap(), "x]0tstate=failedreason=auth\\y");
+
+        let long = "é".repeat(500);
+        let seq = format_osc_7501(ProgramState::Failed, None, Some(&long));
+        assert_eq!(parse_osc_7501(&seq).unwrap().2.unwrap().chars().count(), 120);
+        assert_eq!(
+            format_osc_7501(ProgramState::Failed, None, Some("\x1b;\n")),
+            "\x1b]7501;state=failed\x07"
+        );
+    }
+
+    #[test]
+    fn osc_status_enabled_respects_override_and_rex_session() {
+        for on in ["1", "true", "yes"] {
+            assert!(osc_status_enabled_from(Some(on), None));
+        }
+        assert!(osc_status_enabled_from(None, Some("s1")));
+        assert!(!osc_status_enabled_from(None, Some("")));
+        assert!(!osc_status_enabled_from(None, None));
+        assert!(!osc_status_enabled_from(Some("0"), Some("s1")));
+    }
+
+    #[test]
+    fn status_guard_records_lifecycle_and_fails_when_dropped() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("status.jsonl");
+        let sink = EventSink::open(&path).unwrap();
+        let guard = ProgramStatusGuard::start("run", Some(sink.clone()));
+        guard.waiting_auth("rate_limit");
+        guard.working();
+        guard.finish(true, None);
+        drop(ProgramStatusGuard::start("run", Some(sink)));
+        let states: Vec<Value> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["state"].clone())
+            .collect();
+        assert_eq!(
+            states,
+            ["working", "waiting", "working", "finished", "working", "failed"]
+        );
+    }
+
+    #[test]
+    fn auth_failures_are_distinguished_from_other_errors() {
+        let denied = serde_json::json!({"api_error_status": 401});
+        assert!(is_claude_auth_failure(Some(&denied), ""));
+        assert!(is_auth_failure_text("provider returned HTTP 403: denied"));
+        assert!(!is_auth_failure_text("max turns reached after 401 steps"));
     }
 }
