@@ -6,86 +6,86 @@
   
   <g transform="translate(44,110)">
     <rect x="0" y="0" width="1112" height="126" rx="14" fill="#0B1324" stroke="#1E293B"/>
-    <text x="20" y="34" fill="#F8FAFC" font-family="system-ui,sans-serif" font-size="16" font-weight="700">Stock Claude Code (2.1.346)</text>
-    <text x="20" y="60" fill="#CBD5E1" font-family="ui-monospace,monospace" font-size="13" font-weight="700">12/12 PASS · 171.2s</text>
-    <text x="20" y="84" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="12">raw_in: 80 tok</text>
+    <text x="20" y="34" fill="#F8FAFC" font-family="system-ui,sans-serif" font-size="16" font-weight="700">Stock Claude Code (2.1.353)</text>
+    <text x="20" y="60" fill="#CBD5E1" font-family="ui-monospace,monospace" font-size="13" font-weight="700">12/12 PASS · 173.0s</text>
+    <text x="20" y="84" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="12">raw_in: 82 tok</text>
 
     <g transform="translate(275,24)">
       <text x="0" y="12" fill="#94A3B8" font-family="system-ui,sans-serif" font-size="12" font-weight="600">TOTAL INPUT TOKENS</text>
       <rect x="0" y="28" width="300" height="22" rx="5" fill="#475569"/>
-      <text x="310" y="44" fill="#CBD5E1" font-family="ui-monospace,monospace" font-size="13" font-weight="700">846,338</text>
-      <text x="0" y="72" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="11">uncached: 123,753</text>
+      <text x="310" y="44" fill="#CBD5E1" font-family="ui-monospace,monospace" font-size="13" font-weight="700">907,583</text>
+      <text x="0" y="72" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="11">uncached: 129,344</text>
     </g>
 
     <g transform="translate(650,24)">
       <text x="0" y="12" fill="#94A3B8" font-family="system-ui,sans-serif" font-size="12" font-weight="600">EST. API-EQUIV COST ($3/$3.75/$0.3/$15 LIST RATE)</text>
       <rect x="0" y="28" width="230" height="22" rx="5" fill="#475569"/>
-      <text x="240" y="44" fill="#CBD5E1" font-family="ui-monospace,monospace" font-size="13" font-weight="700">$0.9599</text>
-      <text x="0" y="72" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="11">output: 18,608 tok</text>
+      <text x="240" y="44" fill="#CBD5E1" font-family="ui-monospace,monospace" font-size="13" font-weight="700">$0.9905</text>
+      <text x="0" y="72" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="11">output: 18,139 tok</text>
     </g>
 
     <g transform="translate(955,24)">
       <text x="0" y="12" fill="#94A3B8" font-family="system-ui,sans-serif" font-size="12" font-weight="600">AVG PEAK RSS</text>
-      <rect x="0" y="28" width="116" height="22" rx="5" fill="#475569"/>
-      <text x="0" y="72" fill="#CBD5E1" font-family="ui-monospace,monospace" font-size="14" font-weight="700">206.1 MB</text>
+      <rect x="0" y="28" width="112" height="22" rx="5" fill="#475569"/>
+      <text x="0" y="72" fill="#CBD5E1" font-family="ui-monospace,monospace" font-size="14" font-weight="700">158.5 MB</text>
     </g>
   </g>
   <g transform="translate(44,255)">
     <rect x="0" y="0" width="1112" height="126" rx="14" fill="#0B1324" stroke="#1E293B"/>
-    <text x="20" y="34" fill="#F8FAFC" font-family="system-ui,sans-serif" font-size="16" font-weight="700">Aether Wrapper (wrap-claude)</text>
-    <text x="20" y="60" fill="#67E8F9" font-family="ui-monospace,monospace" font-size="13" font-weight="700">12/12 PASS · 202.9s</text>
-    <text x="20" y="84" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="12">raw_in: 80 tok</text>
+    <text x="20" y="34" fill="#F8FAFC" font-family="system-ui,sans-serif" font-size="16" font-weight="700">Aether Wrapper (wrap-claude 311bfa9)</text>
+    <text x="20" y="60" fill="#67E8F9" font-family="ui-monospace,monospace" font-size="13" font-weight="700">12/12 PASS · 148.2s</text>
+    <text x="20" y="84" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="12">raw_in: 78 tok</text>
 
     <g transform="translate(275,24)">
       <text x="0" y="12" fill="#94A3B8" font-family="system-ui,sans-serif" font-size="12" font-weight="600">TOTAL INPUT TOKENS</text>
-      <rect x="0" y="28" width="56" height="22" rx="5" fill="#22D3EE"/>
-      <text x="66" y="44" fill="#67E8F9" font-family="ui-monospace,monospace" font-size="13" font-weight="700">158,414</text>
-      <text x="0" y="72" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="11">uncached: 44,929</text>
+      <rect x="0" y="28" width="42" height="22" rx="5" fill="#22D3EE"/>
+      <text x="52" y="44" fill="#67E8F9" font-family="ui-monospace,monospace" font-size="13" font-weight="700">127,911</text>
+      <text x="0" y="72" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="11">uncached: 44,916</text>
     </g>
 
     <g transform="translate(650,24)">
       <text x="0" y="12" fill="#94A3B8" font-family="system-ui,sans-serif" font-size="12" font-weight="600">EST. API-EQUIV COST ($3/$3.75/$0.3/$15 LIST RATE)</text>
-      <rect x="0" y="28" width="110" height="22" rx="5" fill="#22D3EE"/>
-      <text x="120" y="44" fill="#67E8F9" font-family="ui-monospace,monospace" font-size="13" font-weight="700">$0.4616</text>
-      <text x="0" y="72" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="11">output: 17,278 tok</text>
+      <rect x="0" y="28" width="102" height="22" rx="5" fill="#22D3EE"/>
+      <text x="112" y="44" fill="#67E8F9" font-family="ui-monospace,monospace" font-size="13" font-weight="700">$0.4397</text>
+      <text x="0" y="72" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="11">output: 16,427 tok</text>
     </g>
 
     <g transform="translate(955,24)">
       <text x="0" y="12" fill="#94A3B8" font-family="system-ui,sans-serif" font-size="12" font-weight="600">AVG PEAK RSS</text>
-      <rect x="0" y="28" width="107" height="22" rx="5" fill="#22D3EE"/>
-      <text x="0" y="72" fill="#67E8F9" font-family="ui-monospace,monospace" font-size="14" font-weight="700">192.0 MB</text>
+      <rect x="0" y="28" width="116" height="22" rx="5" fill="#22D3EE"/>
+      <text x="0" y="72" fill="#67E8F9" font-family="ui-monospace,monospace" font-size="14" font-weight="700">163.9 MB</text>
     </g>
   </g>
   <g transform="translate(44,400)">
     <rect x="0" y="0" width="1112" height="126" rx="14" fill="#0B1324" stroke="#1E293B"/>
-    <text x="20" y="34" fill="#F8FAFC" font-family="system-ui,sans-serif" font-size="16" font-weight="700">Aether Native Rust (direct API)</text>
-    <text x="20" y="60" fill="#6EE7B7" font-family="ui-monospace,monospace" font-size="13" font-weight="700">12/12 PASS · 249.7s</text>
-    <text x="20" y="84" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="12">raw_in: 126 tok</text>
+    <text x="20" y="34" fill="#F8FAFC" font-family="system-ui,sans-serif" font-size="16" font-weight="700">Aether Native Rust (aether run 311bfa9)</text>
+    <text x="20" y="60" fill="#6EE7B7" font-family="ui-monospace,monospace" font-size="13" font-weight="700">12/12 PASS · 173.4s</text>
+    <text x="20" y="84" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="12">raw_in: 112 tok</text>
 
     <g transform="translate(275,24)">
       <text x="0" y="12" fill="#94A3B8" font-family="system-ui,sans-serif" font-size="12" font-weight="600">TOTAL INPUT TOKENS</text>
-      <rect x="0" y="28" width="71" height="22" rx="5" fill="#34D399"/>
-      <text x="81" y="44" fill="#6EE7B7" font-family="ui-monospace,monospace" font-size="13" font-weight="700">202,926</text>
-      <text x="0" y="72" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="11">uncached: 52,949</text>
+      <rect x="0" y="28" width="48" height="22" rx="5" fill="#34D399"/>
+      <text x="58" y="44" fill="#6EE7B7" font-family="ui-monospace,monospace" font-size="13" font-weight="700">147,589</text>
+      <text x="0" y="72" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="11">uncached: 52,254</text>
     </g>
 
     <g transform="translate(650,24)">
       <text x="0" y="12" fill="#94A3B8" font-family="system-ui,sans-serif" font-size="12" font-weight="600">EST. API-EQUIV COST ($3/$3.75/$0.3/$15 LIST RATE)</text>
-      <rect x="0" y="28" width="136" height="22" rx="5" fill="#34D399"/>
-      <text x="146" y="44" fill="#6EE7B7" font-family="ui-monospace,monospace" font-size="13" font-weight="700">$0.5685</text>
-      <text x="0" y="72" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="11">output: 21,671 tok</text>
+      <rect x="0" y="28" width="123" height="22" rx="5" fill="#34D399"/>
+      <text x="133" y="44" fill="#6EE7B7" font-family="ui-monospace,monospace" font-size="13" font-weight="700">$0.5300</text>
+      <text x="0" y="72" fill="#94A3B8" font-family="ui-monospace,monospace" font-size="11">output: 20,366 tok</text>
     </g>
 
     <g transform="translate(955,24)">
       <text x="0" y="12" fill="#94A3B8" font-family="system-ui,sans-serif" font-size="12" font-weight="600">AVG PEAK RSS</text>
-      <rect x="0" y="28" width="45" height="22" rx="5" fill="#34D399"/>
-      <text x="0" y="72" fill="#6EE7B7" font-family="ui-monospace,monospace" font-size="14" font-weight="700">80.7 MB</text>
+      <rect x="0" y="28" width="57" height="22" rx="5" fill="#34D399"/>
+      <text x="0" y="72" fill="#6EE7B7" font-family="ui-monospace,monospace" font-size="14" font-weight="700">81.7 MB</text>
     </g>
   </g>
   <g transform="translate(44,548)">
     <rect x="0" y="0" width="1112" height="48" rx="10" fill="#0F172A" stroke="#1E293B"/>
     <text x="20" y="30" fill="#34D399" font-family="ui-monospace,monospace" font-size="14" font-weight="700">ALL 36/36 PASS ·</text>
-    <text x="175" y="30" fill="#22D3EE" font-family="ui-monospace,monospace" font-size="14" font-weight="800">Wrapper: 5.34x fewer input tokens · 2.08x est. cost↓ (-51.9%)</text>
-    <text x="805" y="30" fill="#6EE7B7" font-family="ui-monospace,monospace" font-size="14" font-weight="800">Native Rust: 2.55x lower RSS (21 MB Py)</text>
+    <text x="175" y="30" fill="#22D3EE" font-family="ui-monospace,monospace" font-size="14" font-weight="800">Wrapper: 7.10x fewer input tokens · 2.25x est. cost↓ (-55.6%)</text>
+    <text x="805" y="30" fill="#6EE7B7" font-family="ui-monospace,monospace" font-size="14" font-weight="800">Native Rust: 1.94x lower RSS (21 MB Py)</text>
   </g>
 </svg>

@@ -204,9 +204,9 @@ def render_claude_chart(trio: dict) -> str:
     w = trio["aether"]
     n = trio["aether-native"]
     entries = [
-        ("Stock Claude Code (2.1.346)", s, "#475569", "#CBD5E1"),
-        ("Aether Wrapper (wrap-claude)", w, "#22D3EE", "#67E8F9"),
-        ("Aether Native Rust (direct API)", n, "#34D399", "#6EE7B7"),
+        ("Stock Claude Code (2.1.353)", s, "#475569", "#CBD5E1"),
+        ("Aether Wrapper (wrap-claude 311bfa9)", w, "#22D3EE", "#67E8F9"),
+        ("Aether Native Rust (aether run 311bfa9)", n, "#34D399", "#6EE7B7"),
     ]
     max_tin = max(e[1]["tin"] for e in entries)
     max_cost = max(e[1]["std_cost"] for e in entries)
@@ -248,6 +248,7 @@ def render_claude_chart(trio: dict) -> str:
 
     tok_x = s["tin"] / max(1, w["tin"])
     cost_x = s["std_cost"] / max(0.01, w["std_cost"])
+    cost_cut_pct = (1.0 - w["std_cost"] / max(0.0001, s["std_cost"])) * 100.0
     rss_x = s["rss"] / max(0.1, n["rss"])
     return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" width="1200" height="620" role="img" aria-label="Claude Sonnet-5-5 3-Way Polyglot Benchmark">
   <rect width="1200" height="620" rx="18" fill="#070B14"/>
@@ -258,7 +259,7 @@ def render_claude_chart(trio: dict) -> str:
   <g transform="translate(44,548)">
     <rect x="0" y="0" width="1112" height="48" rx="10" fill="#0F172A" stroke="#1E293B"/>
     <text x="20" y="30" fill="#34D399" font-family="ui-monospace,monospace" font-size="14" font-weight="700">ALL 36/36 PASS ·</text>
-    <text x="175" y="30" fill="#22D3EE" font-family="ui-monospace,monospace" font-size="14" font-weight="800">Wrapper: {tok_x:.2f}x fewer input tokens · {cost_x:.2f}x est. cost↓ (-51.9%)</text>
+    <text x="175" y="30" fill="#22D3EE" font-family="ui-monospace,monospace" font-size="14" font-weight="800">Wrapper: {tok_x:.2f}x fewer input tokens · {cost_x:.2f}x est. cost↓ (-{cost_cut_pct:.1f}%)</text>
     <text x="805" y="30" fill="#6EE7B7" font-family="ui-monospace,monospace" font-size="14" font-weight="800">Native Rust: {rss_x:.2f}x lower RSS (21 MB Py)</text>
   </g>
 </svg>

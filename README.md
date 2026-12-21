@@ -14,7 +14,7 @@
 </p>
 
 > **Aether (`aether`) is a tiny, hardened, Rust-native OAuth, BYOK & CLI-wrapper coding agent harness.**  
-> In direct `"Reply with exactly OK."` probes with personal MCPs and user settings stripped, **Codex CLI (`17,952`–`19,509` tok)** and **Claude Code (`18,986` tok)** burn ~18,000–19,500 input tokens on Turn-0 (`21,743`–`33,406` tok with default config). Aether compiles to a **6.09 MiB Rust binary** (macOS arm64), boots in **~2 ms**, uses a **197-token estimated Turn-0 footprint** (**`202` API-billed tokens** on OpenAI `gpt-6.3-astra` and **`649` API-billed tokens** on Anthropic `claude-sonnet-5-5` with the 1-tool `exec` build), and across **108 controlled runs on a 12-task Aider Polyglot subset** matches **36/36** Codex parity (`34/36` initial + `2` untouched Sol Rust re-grades) using **11.41x fewer input tokens**, **6.08x lower RAM**, and **1.57x faster** wall time—while `aether wrap-claude` cuts Claude Code input tokens by **5.34x** (**2.08x** lower normalized API-equivalent cost estimate).
+> In direct `"Reply with exactly OK."` probes with personal MCPs and user settings stripped, **Codex CLI (`17,952`–`19,509` tok)** and **Claude Code (`18,986`–`20,427` tok)** burn ~18,000–20,400 input tokens on Turn-0 (`21,743`–`33,406` tok with default config). Aether compiles to a **6.09 MiB Rust binary** (macOS arm64), boots in **~2 ms**, uses a **197-token estimated Turn-0 footprint** (**`202` API-billed tokens** on OpenAI `gpt-6.3-astra`, **`649` API-billed tokens** on Anthropic `claude-sonnet-5-5`, and **`1,407` tokens** via `aether wrap-claude` on the 1-tool `exec` build), and across **108 controlled runs on a 12-task Aider Polyglot subset** matches **36/36** Codex parity (`34/36` initial + `2` untouched Sol Rust re-grades) using **11.41x fewer input tokens**, **6.08x lower RAM**, and **1.57x faster** wall time—while `aether wrap-claude` cuts Claude Code (`2.1.353`) input tokens by **7.10x**, runs **1.17x faster**, and reduces normalized API-equivalent cost estimate by **2.25x (-55.6%)**.
 
 **[Interactive Benchmark Explorer + Launch Film ->](https://207studio-founder.github.io/aether/)** · **[Raw Benchmark Records (`bench/results/`) ->](./bench/results/README.md)** · **[Full Methodology ->](./docs/BENCHMARKS.md)** · **[Architecture ->](./ARCHITECTURE.md)** · **[Security Model ->](./SECURITY.md)**
 
@@ -39,6 +39,8 @@ Measured directly with the exact same prompt across stripped (benchmark-parity) 
 | **Codex CLI (`0.177.4`)** | `gpt-6.1-terra` | **19,509 tok** | 21,743 tok |
 | **Codex CLI (`0.179.0`)** | `gpt-6.3-astra` | **17,952 tok** | — |
 | **Claude Code (`2.1.346`)** | `sonnet` | **18,986 tok** | 33,406 tok |
+| **Claude Code (`2.1.353`)** | `sonnet` | **20,427 tok** | — |
+| **Aether (`0.1.0` `311bfa9`, `wrap-claude` 1-tool)** | `sonnet` | **1,407 tok** (`2` + `1,405` cache write) | **1,407 tok** |
 | **Aether (`0.1.0` `311bfa9`, OpenAI OAuth)** | `gpt-6.3-astra` | **202 tok** (`1-tool exec`) | **202 tok** |
 | **Aether (`0.1.0` `311bfa9`, Anthropic BYOK)** | `claude-sonnet-5-5` | **649 tok** (`4` + `645` cache write) | **649 tok** |
 | **Aether (`v0.1.0` 3-tool, OpenAI OAuth)** | `gpt-6.1-terra` | **476 tok** (`538` est.) | **476 tok** |
@@ -71,20 +73,20 @@ Evaluated across **12 exercises** (**4 Rust, 4 Go, 4 Python**) from [`Aider-AI/p
 
 ## 2. Anthropic `claude-sonnet-5-5`: Stock vs Wrapper vs Native (`36 Controlled Runs`)
 
-Evaluated across the same **12 Polyglot tasks** on **`claude-sonnet-5-5`** comparing Stock Claude Code (`2.1.346`), **Aether Official Wrapper** (`aether wrap-claude` — launches official `claude` with `--tools ""` + Aether's `mcp-tools` server, zero credential scraping), and **Aether Native Rust** (`aether run --provider anthropic`):
+Evaluated across the same **12 Polyglot tasks** on **`claude-sonnet-5-5`** comparing Stock Claude Code (`2.1.353`), **Aether Official Wrapper** (`aether wrap-claude` `311bfa9` — launches official `claude` with `--tools ""` + 1-tool `mcp__aether__exec` server, zero credential scraping, interleaved AB/BA on identical accounts), and **Aether Native Rust** (`aether run --provider anthropic`, `311bfa9`):
 
 <p align="center">
   <img src="./assets/bench-claude.svg" alt="Claude Sonnet-5-5 3-Way Polyglot Benchmark" width="100%"/>
 </p>
 
-| Engine (12-Task Subset) | Pass | Avg Peak RSS | Total Input | Uncached Input (`raw+cc`) | Output | Est. API-Equiv Cost (`$3/$3.75/$0.30/$15`) |
-| :--- | :---: | ---: | ---: | ---: | ---: | ---: |
-| Stock Claude Code (`2.1.346`) | **12/12** | 206.12 MB | 846,338 | 123,753 | 18,608 | `$0.9599` (CLI est. `$0.7532`) |
-| **Aether Wrapper (`aether wrap-claude`)** | **12/12** | 191.95 MB | **158,414 (5.34x↓)** | **44,929 (2.75x↓)** | **17,278** | **`$0.4616` (2.08x↓, -51.9%; CLI est. `$0.3637`)** |
-| **Aether Native Rust (`aether run`)** | **12/12** | **80.72 MB (2.55x↓)** | 202,926 (4.17x↓) | 52,949 (2.34x↓) | 21,671 | `$0.5685` (1.69x↓, -40.8%) |
+| Engine (12-Task Subset) | Pass | Wall Time | Avg Peak RSS | Total Input | Uncached Input (`raw+cc`) | Output | Est. API-Equiv Cost (`$3/$3.75/$0.30/$15`) |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock Claude Code (`2.1.353`) | **12/12** | 172.98s | 158.50 MB | 907,583 | 129,344 | 18,139 | `$0.9905` (CLI est. `$0.7764`) |
+| **Aether Wrapper (`aether wrap-claude`)** | **12/12** | **148.17s (1.17x↑)** | 163.93 MB | **127,911 (7.10x↓)** | **44,916 (2.88x↓)** | **16,427** | **`$0.4397` (2.25x↓, -55.6%; CLI est. `$0.3521`)** |
+| **Aether Native Rust (`aether run`)** | **12/12** | 173.41s | **81.67 MB (1.94x↓)** | **147,589 (6.15x↓)** | **52,254 (2.48x↓)** | 20,366 | **`$0.5300` (1.87x↓, -46.5%)** |
 
-- Using `aether wrap-claude` preserves full Claude Max / Pro CLI authentication cleanly while cutting Turn-0 `"OK"` input overhead from `18,986` stripped tokens (`33,406` with user settings) down to `~3.1k`, reducing normalized input-token API estimate by **70.3%** (`$0.6808 -> $0.2025`) and total normalized estimate by **51.9%** *(subscription runs had $0 per-token invoice; CLI-reported internal estimates were `$0.7532 -> $0.3637`, -51.7%)*.
-- Using native `aether run --provider anthropic` drops Python exercise peak RAM to **`21.0–21.4 MB`** (`~9.5x` lower than Stock Claude Code).
+- Using `aether wrap-claude` (`311bfa9`) preserves full Claude Max / Pro CLI authentication cleanly while cutting Turn-0 `"OK"` input overhead from `20,427` stripped tokens (`33,406` with user settings) down to **`1,407` tokens** (`14.5x` reduction), winning **10/12** tasks on wall time (`148.17s` vs `172.98s`), and reducing normalized input-token API estimate by **73.1%** (`$0.7185 -> $0.1933`) and total normalized estimate by **55.6%** *(subscription runs had $0 per-token invoice; CLI-reported internal estimates were `$0.7764 -> $0.3521`, -54.7%)*.
+- Using native `aether run --provider anthropic` (`311bfa9`) matches Stock Claude Code wall time (`173.41s` vs `172.98s`) while cutting input tokens **6.15x** (`147,589` vs `907,583`) and dropping Python exercise peak RAM to **`21.3–21.5 MB`** (`7.24x` lower than Stock Claude Code).
 
 > **Google Gemini CLI (`0.73.0`) note:** Official browser Google OAuth completed cleanly, after which Google's server rejected individual client requests (`This client is no longer supported for Gemini Code Assist for individuals`). Recorded transparently in [`bench/results/polyglot-gemini-cli-status.json`](./bench/results/polyglot-gemini-cli-status.json) with `0` unverified runs. Native `GoogleGenAi` BYOK/GCP streaming + `video/mp4` `inlineData` support remain built and unit-tested.
 

@@ -166,7 +166,7 @@
       <div class="card"><div class="stat-k">Polyglot Subset Pass</div><div class="stat-v" style="color:var(--emerald)">36/36* · 36/36</div><div class="stat-d">34+2 re-graded vs Codex · 12/12×3 Claude</div></div>
       <div class="card"><div class="stat-k">vs Codex Input Tokens</div><div class="stat-v" style="color:var(--cyan)">11.41x fewer</div><div class="stat-d">429,908 vs 4,906,175 (72 runs)</div></div>
       <div class="card"><div class="stat-k">vs Codex Avg RSS / Speed</div><div class="stat-v" style="color:var(--blue)">6.08x ↓ · 1.57x ↑</div><div class="stat-d">81.00 MB vs 492.66 MB · 698.4s</div></div>
-      <div class="card"><div class="stat-k">vs Claude Code Tokens</div><div class="stat-v" style="color:var(--violet)">5.34x fewer</div><div class="stat-d">158,414 vs 846,338 (2.08x est. cost↓)</div></div>
+      <div class="card"><div class="stat-k">vs Claude Code Tokens</div><div class="stat-v" style="color:var(--violet)">7.10x fewer</div><div class="stat-d">127,911 vs 907,583 (2.25x est. cost↓)</div></div>
       <div class="card"><div class="stat-k">Cold Start / Turn-0</div><div class="stat-v" style="color:var(--amber)">2.33 ms</div><div class="stat-d">1-tool exec · 202 Astra OK tok</div></div>
     </section>
 
@@ -214,7 +214,7 @@
     <section id="claude-bench">
       <h2 class="section-title" data-i18n="claude_title">2. Claude `claude-sonnet-5-5`: 3-Way Comparison (36 Runs · 12-Task Subset)</h2>
       <p class="section-sub" data-i18n="claude_sub">
-        Same 12-task Polyglot subset comparing Stock Claude Code (2.1.346), Aether Wrapper (<code>aether wrap-claude</code>, zero credential scraping), and Aether Native Rust (<code>aether run</code>) with fixed rolling prompt-cache checkpoints. Cost is normalized to public list rates ($3/$3.75/$0.30/$15 per 1M) as an API-equivalent estimate, not an invoiced bill.
+        Same 12-task Polyglot subset comparing Stock Claude Code (2.1.353), Aether Wrapper (<code>aether wrap-claude</code> 311bfa9, zero credential scraping, interleaved AB/BA), and Aether Native Rust (<code>aether run</code> 311bfa9) with fixed rolling prompt-cache checkpoints. Cost is normalized to public list rates ($3/$3.75/$0.30/$15 per 1M) as an API-equivalent estimate, not an invoiced bill.
       </p>
       <div class="card" style="margin-bottom:16px">
         <img src="./assets/bench-claude.svg" alt="Claude Sonnet-5-5 3-Way Polyglot Benchmark" style="width:100%;height:auto;border-radius:10px"/>
@@ -228,9 +228,9 @@
             </tr>
           </thead>
           <tbody>
-            <tr><td>Stock Claude Code (2.1.346)</td><td class="badge-ok">12/12</td><td>41</td><td>171.25s</td><td>206.12 MB</td><td>846,338</td><td>123,753</td><td>80</td><td>18,608</td><td>$0.9599 (CLI est. $0.7532)</td></tr>
-            <tr><td style="color:var(--cyan);font-weight:700">Aether Wrapper (wrap-claude)</td><td class="badge-ok">12/12</td><td>40</td><td>202.92s</td><td>191.95 MB</td><td style="color:var(--cyan);font-weight:700">158,414 (5.34x↓)</td><td style="color:var(--cyan);font-weight:700">44,929 (2.75x↓)</td><td>80</td><td>17,278</td><td style="color:var(--emerald);font-weight:700">$0.4616 (2.08x↓, CLI $0.3637)</td></tr>
-            <tr><td style="color:var(--emerald);font-weight:700">Aether Native Rust (aether run)</td><td class="badge-ok">12/12</td><td>51</td><td>249.70s</td><td style="color:var(--blue);font-weight:700">80.72 MB (2.55x↓)</td><td>202,926 (4.17x↓)</td><td>52,949 (2.34x↓)</td><td>126</td><td>21,671</td><td>$0.5685 (1.69x↓)</td></tr>
+            <tr><td>Stock Claude Code (2.1.353)</td><td class="badge-ok">12/12</td><td>41</td><td>172.98s</td><td>158.50 MB</td><td>907,583</td><td>129,344</td><td>82</td><td>18,139</td><td>$0.9905 (CLI est. $0.7764)</td></tr>
+            <tr><td style="color:var(--cyan);font-weight:700">Aether Wrapper (wrap-claude 311bfa9)</td><td class="badge-ok">12/12</td><td>39</td><td style="color:var(--emerald);font-weight:700">148.17s (1.17x↑)</td><td>163.93 MB</td><td style="color:var(--cyan);font-weight:700">127,911 (7.10x↓)</td><td style="color:var(--cyan);font-weight:700">44,916 (2.88x↓)</td><td>78</td><td>16,427</td><td style="color:var(--emerald);font-weight:700">$0.4397 (2.25x↓, CLI $0.3521)</td></tr>
+            <tr><td style="color:var(--emerald);font-weight:700">Aether Native Rust (aether run 311bfa9)</td><td class="badge-ok">12/12</td><td>44</td><td>173.41s</td><td style="color:var(--blue);font-weight:700">81.67 MB (1.94x↓)</td><td>147,589 (6.15x↓)</td><td>52,254 (2.48x↓)</td><td>112</td><td>20,366</td><td>$0.5300 (1.87x↓)</td></tr>
           </tbody>
         </table>
       </div>
@@ -270,13 +270,13 @@
         nav_claude: 'Claude (36 Runs)',
         nav_arch: 'Architecture',
         hero_title: '538 Turn-0 Tokens.<br/>4.8 MB Rust Agent Harness.',
-        hero_sub: 'Codex CLI and Claude Code burn ~18,000–19,500 input tokens just replying "OK" even with personal MCPs & settings stripped (21k–33k default). Across 108 controlled runs on a 12-task Aider Polyglot subset on a 16GB Mac mini, Aether matches Codex CLI pass rate (36/36 vs 36/36; 34/36 initial + 2 untouched re-grades) using 11.41x fewer tokens (6.08x RAM, 1.57x speed; 12.35x fewer on gpt-6.3-astra 311bfa9) and cuts Claude Code input tokens by 5.34x (2.08x lower est. API-equiv cost).',
+        hero_sub: 'Codex CLI and Claude Code burn ~18,000–20,400 input tokens just replying "OK" even with personal MCPs & settings stripped (21k–33k default). Across 108 controlled runs on a 12-task Aider Polyglot subset on a 16GB Mac mini, Aether matches Codex CLI pass rate (36/36 vs 36/36; 34/36 initial + 2 untouched re-grades) using 11.41x fewer tokens (6.08x RAM, 1.57x speed; 12.35x fewer on gpt-6.3-astra 311bfa9) and cuts Claude Code (2.1.353) input tokens by 7.10x (1.17x faster, 2.25x lower est. API-equiv cost).',
         hero_cta: 'Audit Raw Logs',
         video_cap: 'Launch motion graphic designed, rendered & visually self-audited by Aether + gpt-6.3-astra (Skydive mpdecimate delta grid).',
         bench_title: '1. Codex CLI vs Aether (72 Runs · 12-Task Subset)',
         bench_sub: 'Aider Polyglot (rev 7e0611e77b54) across gpt-6.1-terra, gpt-6.2-sol, gpt-6.3-astra. reasoning_effort=medium, priority/fast tier matched, .meta/ removed pre-run, pristine tests restored pre-grade.',
         claude_title: '2. Claude `claude-sonnet-5-5`: 3-Way Comparison (36 Runs · 12-Task Subset)',
-        claude_sub: 'Same 12-task Polyglot subset comparing Stock Claude Code (2.1.346), Aether Wrapper (aether wrap-claude), and Aether Native Rust (aether run). Cost is normalized to public list rates ($3/$3.75/$0.30/$15) as an estimate, not invoiced billing.',
+        claude_sub: 'Same 12-task Polyglot subset comparing Stock Claude Code (2.1.353), Aether Wrapper (aether wrap-claude 311bfa9), and Aether Native Rust (aether run 311bfa9). Cost is normalized to public list rates ($3/$3.75/$0.30/$15) as an estimate, not invoiced billing.',
         arch_title: '3. Architecture, Skydive Video & Hardened Security'
       },
       ko: {
@@ -284,7 +284,7 @@
         nav_claude: 'Claude (36회)',
         nav_arch: '아키텍처',
         hero_title: 'Turn-0 538 토큰.<br/>4.8 MB 러스트 에이전트 하네스.',
-        hero_sub: 'Codex CLI와 Claude Code는 개인 설정/MCP를 꺼도 "OK" 한마디에 약 1.8만~1.95만 토큰을 태웁니다(기본 설정 2.1만~3.3만). 맥미니 16GB 1대 · 12과제 Polyglot 서브셋 108회 실측에서 Aether는 Codex와 동률 통과(36/36 vs 36/36; 초기 34/36+무수정 2건 재채점)로 입력 토큰 11.41배(RAM 6.08배, 속도 1.57배; gpt-6.3-astra 311bfa9 12.35배), Claude 입력 토큰 5.34배(API 단가 환산 추정치 2.08배)를 절감했습니다.',
+        hero_sub: 'Codex CLI와 Claude Code는 개인 설정/MCP를 꺼도 "OK" 한마디에 약 1.8만~2.04만 토큰을 태웁니다(기본 설정 2.1만~3.3만). 맥미니 16GB 1대 · 12과제 Polyglot 서브셋 108회 실측에서 Aether는 Codex와 동률 통과(36/36 vs 36/36; 초기 34/36+무수정 2건 재채점)로 입력 토큰 11.41배(RAM 6.08배, 속도 1.57배; gpt-6.3-astra 311bfa9 12.35배), Claude Code(2.1.353) 입력 토큰 7.10배(속도 1.17배, API 단가 환산 추정치 2.25배)를 절감했습니다.',
         hero_cta: '원본 로그 검증',
         video_cap: 'Aether + gpt-6.3-astra가 직접 제작하고 Skydive mpdecimate 델타 그리드로 자기 눈으로 검수해 완성한 모션 그래픽.',
         bench_title: '1. Codex CLI vs Aether (72회 · 12과제 서브셋)',

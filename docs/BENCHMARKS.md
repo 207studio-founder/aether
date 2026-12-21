@@ -12,7 +12,7 @@ Full raw JSON logs live in [`bench/results/`](../bench/results/README.md).
 2. **Pristine grading restoration**: Upstream test & invalidator files (`files.test`, `files.invalidator`) are restored immediately prior to running `cargo test -- --include-ignored`, `go test ./...`, or `python3 -m unittest`.
 3. **Personal config stripping**:
    - **Codex CLI (`0.177.4` on Terra/Sol; `0.179.0` on Astra)**: `features.memories=false`, `--no-subagents`, `notify=[]`, and all personal MCP servers disabled via `-c`. Reasoning effort locked to `medium` (`--effort-mode fixed` on Aether for Astra); `fast` service tier matched with `--service-tier priority`. Astra runs interleaved AB/BA across the 12 tasks.
-   - **Claude Code (`2.1.346`)**: Both Stock and `aether wrap-claude` run with `--setting-sources "" --strict-mcp-config --no-chrome --no-session-persistence --model sonnet --effort medium`.
+   - **Claude Code (`2.1.353`)**: Both Stock and `aether wrap-claude` (`311bfa9`) run interleaved AB/BA on identical accounts with `--setting-sources "" --strict-mcp-config --no-chrome --no-session-persistence --model sonnet --effort medium`.
 4. **No host build-gate interference**: Rust grading clears `RUSTC_WRAPPER` and explicitly sets `MAC_BUILD_GATE=off BOLT=off` (and resolves direct `rustup` `cargo`/`rustc`) so shared host compile locks never stall the 60s verification step.
 
 ---
@@ -43,6 +43,8 @@ Measured directly via `turn0-reply-ok-probe.json` ([`turn0-reply-ok-probe.json`]
 | Codex CLI (`0.177.4`) | `gpt-6.1-terra` | 19,509 tok | 21,743 tok |
 | Codex CLI (`0.179.0`) | `gpt-6.3-astra` | 17,952 tok | — |
 | Claude Code (`2.1.346`) | `sonnet` | 18,986 tok | 33,406 tok |
+| Claude Code (`2.1.353`) | `sonnet` | 20,427 tok | — |
+| Aether (`0.1.0` `311bfa9`, `wrap-claude` 1-tool) | `sonnet` | **1,407 tok** (`2` + `1,405` cache write) | **1,407 tok** |
 | Aether (`0.1.0` `311bfa9`, OpenAI OAuth) | `gpt-6.3-astra` | **202 tok** (`1-tool exec`) | **202 tok** |
 | Aether (`0.1.0` `311bfa9`, Anthropic BYOK) | `claude-sonnet-5-5` | **649 tok** (`4` + `645` cache write) | **649 tok** |
 | Aether (`v0.1.0` 3-tool, OpenAI OAuth) | `gpt-6.1-terra` | **476 tok** (`538` est.) | **476 tok** |
@@ -54,12 +56,12 @@ Measured directly via `turn0-reply-ok-probe.json` ([`turn0-reply-ok-probe.json`]
 
 | Engine (12 Tasks) | Pass | Turns | Wall Time | Avg Peak RSS | Total Input | Uncached Input (`raw+cc`) | `raw_in` | Output | Est. API-Equiv Cost (`$3/$3.75/$0.30/$15`) | Raw JSON |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| Stock Claude Code (`2.1.346`) | **12/12** | 41 | 171.25s | 206.12 MB | 846,338 | 123,753 | 80 | 18,608 | `$0.9599` (CLI est. `$0.7532`) | [`stock`](../bench/results/polyglot-claude-sonnet-stock.json) |
-| **Aether Wrapper (`wrap-claude`)** | **12/12** | **40** | 202.92s | 191.95 MB | **158,414 (5.34x↓)** | **44,929 (2.75x↓)** | **80** | **17,278** | **`$0.4616` (2.08x↓, CLI est. `$0.3637`)** | [`wrap`](../bench/results/polyglot-claude-sonnet-aether.json) |
-| **Aether Native (`aether run`)** | **12/12** | 51 | 249.70s | **80.72 MB (2.55x↓)** | 202,926 (4.17x↓) | 52,949 (2.34x↓) | 126 | 21,671 | `$0.5685` (1.69x↓) | [`native`](../bench/results/polyglot-claude-sonnet-aether-native.json) |
+| Stock Claude Code (`2.1.353`) | **12/12** | 41 | 172.98s | 158.50 MB | 907,583 | 129,344 | 82 | 18,139 | `$0.9905` (CLI est. `$0.7764`) | [`stock`](../bench/results/polyglot-claude-sonnet-stock.json) |
+| **Aether Wrapper (`wrap-claude`, `311bfa9`)** | **12/12** | **39** | **148.17s (1.17x↑)** | 163.93 MB | **127,911 (7.10x↓)** | **44,916 (2.88x↓)** | **78** | **16,427** | **`$0.4397` (2.25x↓, CLI est. `$0.3521`)** | [`wrap`](../bench/results/polyglot-claude-sonnet-aether.json) |
+| **Aether Native (`aether run`, `311bfa9`)** | **12/12** | 44 | 173.41s | **81.67 MB (1.94x↓)** | **147,589 (6.15x↓)** | **52,254 (2.48x↓)** | 112 | 20,366 | **`$0.5300` (1.87x↓)** | [`native`](../bench/results/polyglot-claude-sonnet-aether-native.json) |
 
 Notice:
-- Claude Code ran under a Claude Max subscription (not direct pay-as-you-go billing), so both Claude Code's reported `cost_usd` (`$0.7532` / `$0.3637`) and the unified public Sonnet API list-rate math (`$3 / $3.75 / $0.30 / $15` per 1M tokens) are **normalized API-equivalent estimates**, not actual invoiced charges. Under the identical list rate, `aether wrap-claude` reduces estimated input cost by **70.3%** (`$0.6808 -> $0.2025`) and estimated total cost by **51.9%**.
+- Claude Code ran under a Claude Max subscription (not direct pay-as-you-go billing), so both Claude Code's reported `cost_usd` (`$0.7764` / `$0.3521`) and the unified public Sonnet API list-rate math (`$3 / $3.75 / $0.30 / $15` per 1M tokens) are **normalized API-equivalent estimates**, not actual invoiced charges. Under the identical list rate, `aether wrap-claude` reduces estimated input cost by **73.1%** (`$0.7185 -> $0.1933`) and estimated total cost by **55.6%**.
 - Output generation cost (`17.3K–21.7K` tokens at `$15/1M` ≈ `$0.26–$0.33`) is model-intrinsic code synthesis that no harness compresses away; the harness drives the **input & system prompt waste** to near zero.
 
 ---
