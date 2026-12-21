@@ -1254,4 +1254,149 @@ mod tests {
         assert!(!saw_done);
         assert!(matches!(terminal_err, Some(WireError::StreamIdleTimeout(_))), "{terminal_err:?}");
     }
+
+    #[test]
+    fn wire_error_parses_retry_after_from_sse_payloads_and_anthropic_error_frames() {
+        let astra_503 = WireError::ApiStatus {
+            status: 503,
+            body: r#"{"type":"error","sequence_number":3550,"error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","param":null,"code":"server_is_overloaded","headers":{"retry-after":"374","retry-after-ms":"374000"}}}"#.into(),
+        };
+        assert_eq!(astra_503.retry_after(), Some(std::time::Duration::from_secs(374)));
+        assert!(astra_503.is_retryable_mid_stream());
+        assert!(astra_503.is_account_overload_or_rate_limit());
+
+        let ms_only = WireError::ApiStatus {
+            status: 503,
+            body: r#"{"response":{"error":{"headers":{"Retry-After-Ms":"250"}}}}"#.into(),
+        };
+        assert_eq!(ms_only.retry_after(), Some(std::time::Duration::from_millis(250)));
+
+        let clamped = WireError::ApiStatus {
+            status: 429,
+            body: r#"{"error":{"retry_after":999999}}"#.into(),
+        };
+        assert_eq!(clamped.retry_after(), Some(std::time::Duration::from_secs(3600)));
+
+        let zero_ignored = WireError::ApiStatus {
+            status: 503,
+            body: r#"{"error":{"headers":{"retry-after":"0","retry-after-ms":"0"}}}"#.into(),
+        };
+        assert_eq!(zero_ignored.retry_after(), None);
+
+        let bad_req = WireError::ApiStatus {
+            status: 400,
+            body: r#"{"error":{"type":"invalid_request_error"}}"#.into(),
+        };
+        assert!(!bad_req.is_retryable_mid_stream());
+
+        let mut ant = anthropic::AnthropicStream::default();
+        let ant_err = ant
+            .decode(&SseFrame {
+                event: Some("error".into()),
+                data: r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#.into(),
+            })
+            .unwrap_err();
+        assert!(matches!(ant_err, WireError::ApiStatus { status: 503, .. }));
+    }
+
+    #[tokio::test]
+    async fn wire_client_cools_down_account_on_mid_stream_503_for_failover() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_auth = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let seen_srv = seen_auth.clone();
+
+        tokio::spawn(async move {
+            let mut idx = 0usize;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let auth_hdr = raw
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                seen_srv.lock().await.push(auth_hdr);
+                let sse = if idx == 0 {
+                    concat!(
+                        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+                        "event: error\ndata: {\"type\":\"error\",\"sequence_number\":3550,\"error\":{\"type\":\"service_unavailable_error\",\"code\":\"server_is_overloaded\",\"headers\":{\"retry-after\":\"374\",\"retry-after-ms\":\"374000\"}}}\n\n"
+                    )
+                } else {
+                    concat!(
+                        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"from-acct-2\"}\n\n",
+                        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n"
+                    )
+                };
+                idx += 1;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                if idx >= 2 {
+                    break;
+                }
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let vault = CredentialVault::new(dir.path());
+        for (id, tok) in [("acc1", "tok1"), ("acc2", "tok2")] {
+            vault
+                .upsert_account(AccountRecord {
+                    id: id.into(),
+                    provider: "openai".into(),
+                    label: id.into(),
+                    method: AuthMethod::ApiKey,
+                    token: Some(TokenSet {
+                        access_token: tok.into(),
+                        refresh_token: None,
+                        expires_at_epoch_s: None,
+                        token_type: None,
+                        scope: None,
+                    }),
+                    external_cmd: None,
+                    model_override: None,
+                    oauth_client_id: None,
+                })
+                .unwrap();
+        }
+        let mut specs = ProviderAuthSpec::builtin_registry();
+        let oai = specs.get_mut("openai").unwrap();
+        oai.wire = aether_auth::WireKind::OpenAiResponses;
+        oai.base_url = format!("http://{addr}/v1");
+
+        let http = reqwest::Client::new();
+        let pool = Arc::new(AccountPool::load(vault, specs, http.clone()).unwrap());
+        let client = WireClient::new(http, pool);
+
+        let mut rx1 = client.stream_completion("openai", test_req(None)).await.unwrap();
+        let mut saw_err = None;
+        while let Some(ev) = rx1.recv().await {
+            if let Err(e) = ev {
+                saw_err = Some(e);
+            }
+        }
+        assert!(matches!(saw_err, Some(WireError::ApiStatus { status: 503, .. })));
+        assert_eq!(
+            client.healthy_account_count_for_billing("openai", aether_auth::BillingPolicy::StrictIsolated),
+            1
+        );
+
+        let mut rx2 = client.stream_completion("openai", test_req(None)).await.unwrap();
+        let mut text = String::new();
+        while let Some(ev) = rx2.recv().await {
+            if let StreamEvent::TextDelta(d) = ev.unwrap() {
+                text.push_str(&d);
+            }
+        }
+        assert_eq!(text, "from-acct-2");
+        let auths = seen_auth.lock().await;
+        assert_eq!(auths.len(), 2);
+        assert_ne!(auths[0], auths[1]);
+    }
 }

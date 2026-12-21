@@ -168,6 +168,12 @@ impl OpenAiChatStream {
         }
 
         let v: Value = serde_json::from_str(&frame.data)?;
+        if v.get("error").is_some_and(|e| !e.is_null()) && v.get("choices").is_none() {
+            return Err(WireError::ApiStatus {
+                status: crate::error::classify_sse_error_status(&v),
+                body: frame.data.clone(),
+            });
+        }
         if let Some(usage) = v.get("usage").filter(|u| !u.is_null()) {
             let prompt = usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
             let completion = usage

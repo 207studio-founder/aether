@@ -257,6 +257,12 @@ impl AnthropicStream {
                     events.push(StreamEvent::Done);
                 }
             }
+            "error" => {
+                return Err(WireError::ApiStatus {
+                    status: crate::error::classify_sse_error_status(&v),
+                    body: frame.data.clone(),
+                });
+            }
             _ => {}
         }
         Ok(events)

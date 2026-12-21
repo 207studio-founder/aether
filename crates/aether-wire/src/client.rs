@@ -1,14 +1,16 @@
 use crate::anthropic::{self, AnthropicStream};
-use crate::error::WireError;
+use crate::error::{parse_retry_after_ms_str, parse_retry_after_secs_str, WireError};
 use crate::google::{self, GoogleStream};
 use crate::openai_chat::{self, CompletionRequest, OpenAiChatStream, StreamEvent};
 use crate::openai_responses::{self, OpenAiResponsesStream};
 use crate::sse::SseDecoder;
-use aether_auth::{AccountPool, ProviderAuthSpec, WireKind};
+use aether_auth::{AccountPool, BillingPolicy, ProviderAuthSpec, WireKind};
 use futures::StreamExt;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
+
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireTimeouts {
@@ -93,6 +95,29 @@ impl WireClient {
 
     pub fn stream_idle_timeout(&self) -> Option<Duration> {
         self.timeouts.stream_idle_timeout
+    }
+
+    pub fn account_count_for_billing(&self, provider: &str, billing: BillingPolicy) -> usize {
+        self.pool
+            .provider_account_count_for_billing(provider, billing)
+    }
+
+    pub fn healthy_account_count_for_billing(
+        &self,
+        provider: &str,
+        billing: BillingPolicy,
+    ) -> usize {
+        self.pool
+            .healthy_account_count_for_billing(provider, billing)
+    }
+
+    pub fn min_cooldown_remaining_for_billing(
+        &self,
+        provider: &str,
+        billing: BillingPolicy,
+    ) -> Option<Duration> {
+        self.pool
+            .min_cooldown_remaining_for_billing(provider, billing)
     }
 
     pub async fn stream_completion(
@@ -208,22 +233,35 @@ impl WireClient {
             }
             if code == 429 {
                 rate_limited = true;
-                let default_wait = if acct_count > 1 { 60 } else { 2 };
-                let retry_after = resp
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|h| h.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .map(|s| Duration::from_secs(s.min(3600)))
-                    .unwrap_or_else(|| Duration::from_secs(default_wait));
+                let header_retry_after = parse_retry_after_headers(resp.headers());
                 if acct_count > 1 {
-                    self.pool.report_rate_limit(&auth.account_id, retry_after);
+                    let cd = header_retry_after.unwrap_or_else(|| Duration::from_secs(60));
+                    self.pool.report_rate_limit(&auth.account_id, cd);
                     if attempt + 1 < max_attempts {
-                        continue;
+                        if self.pool.healthy_account_count_for_billing(provider, billing) > 0 {
+                            continue;
+                        }
+                        if let Some(wait) = self
+                            .pool
+                            .min_cooldown_remaining_for_billing(provider, billing)
+                            .filter(|w| *w <= MAX_RETRY_WAIT)
+                        {
+                            if sleep_or_cancel(
+                                wait.saturating_add(Duration::from_millis(50)),
+                                &mut cancel,
+                            )
+                            .await
+                            {
+                                return Err(WireError::Cancelled);
+                            }
+                            continue;
+                        }
                     }
                 } else if attempt + 1 < max_attempts {
-                    if sleep_or_cancel(retry_after.min(Duration::from_secs(30)), &mut cancel).await
-                    {
+                    let wait = header_retry_after
+                        .unwrap_or_else(|| Duration::from_secs(2))
+                        .min(MAX_RETRY_WAIT);
+                    if sleep_or_cancel(wait, &mut cancel).await {
                         return Err(WireError::Cancelled);
                     }
                     continue;
@@ -231,15 +269,37 @@ impl WireClient {
                 return Err(WireError::RateLimited);
             }
             if is_transient_status(code) && attempt + 1 < max_attempts {
+                let header_retry_after = parse_retry_after_headers(resp.headers());
                 if acct_count > 1 && matches!(code, 503 | 529) {
-                    self.pool
-                        .report_rate_limit(&auth.account_id, Duration::from_secs(15));
+                    let cd = header_retry_after.unwrap_or_else(|| Duration::from_secs(15));
+                    self.pool.report_rate_limit(&auth.account_id, cd);
+                    if self.pool.healthy_account_count_for_billing(provider, billing) > 0 {
+                        continue;
+                    }
+                    if let Some(wait) = self
+                        .pool
+                        .min_cooldown_remaining_for_billing(provider, billing)
+                        .filter(|w| *w <= MAX_RETRY_WAIT)
+                    {
+                        if sleep_or_cancel(
+                            wait.saturating_add(Duration::from_millis(50)),
+                            &mut cancel,
+                        )
+                        .await
+                        {
+                            return Err(WireError::Cancelled);
+                        }
+                        continue;
+                    }
+                } else {
+                    let wait = header_retry_after
+                        .map(|d| d.min(MAX_RETRY_WAIT))
+                        .unwrap_or_else(|| backoff_delay(attempt));
+                    if sleep_or_cancel(wait, &mut cancel).await {
+                        return Err(WireError::Cancelled);
+                    }
                     continue;
                 }
-                if sleep_or_cancel(backoff_delay(attempt), &mut cancel).await {
-                    return Err(WireError::Cancelled);
-                }
-                continue;
             }
             if !status.is_success() {
                 let bytes = await_with_idle_and_cancel(
@@ -253,17 +313,18 @@ impl WireClient {
                 let text = String::from_utf8_lossy(capped).into_owned();
                 return Err(WireError::ApiStatus { status: code, body: text });
             }
-            last_resp = Some(resp);
+            last_resp = Some((resp, auth.account_id));
             break;
         }
 
-        let resp = last_resp.ok_or(if rate_limited {
+        let (resp, account_id) = last_resp.ok_or(if rate_limited {
             WireError::RateLimited
         } else {
             WireError::StreamClosed
         })?;
         let (tx, rx) = mpsc::channel(64);
         let wire = spec.wire;
+        let pool_for_stream = Arc::clone(&self.pool);
 
         tokio::spawn(async move {
             let mut sse = SseDecoder::new();
@@ -309,6 +370,12 @@ impl WireClient {
                                     }
                                 }
                                 Err(e) => {
+                                    record_stream_account_cooldown(
+                                        &pool_for_stream,
+                                        &account_id,
+                                        acct_count,
+                                        &e,
+                                    );
                                     let _ = tx.send(Err(e)).await;
                                     return;
                                 }
@@ -331,6 +398,12 @@ impl WireClient {
                                 }
                             }
                             Err(e) => {
+                                record_stream_account_cooldown(
+                                    &pool_for_stream,
+                                    &account_id,
+                                    acct_count,
+                                    &e,
+                                );
                                 let _ = tx.send(Err(e)).await;
                                 return;
                             }
@@ -377,6 +450,39 @@ pub fn build_endpoint_and_body(spec: &ProviderAuthSpec, req: &CompletionRequest)
             )
         }
     }
+}
+
+fn parse_retry_after_headers(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    if let Some(ms) = headers
+        .get("retry-after-ms")
+        .and_then(|h| h.to_str().ok())
+        .and_then(parse_retry_after_ms_str)
+    {
+        return Some(ms);
+    }
+    headers
+        .get("retry-after")
+        .and_then(|h| h.to_str().ok())
+        .and_then(parse_retry_after_secs_str)
+}
+
+fn record_stream_account_cooldown(
+    pool: &AccountPool,
+    account_id: &str,
+    acct_count: usize,
+    err: &WireError,
+) {
+    if acct_count <= 1 || !err.is_account_overload_or_rate_limit() {
+        return;
+    }
+    let default_cd = match err {
+        WireError::RateLimited | WireError::ApiStatus { status: 429, .. } => {
+            Duration::from_secs(60)
+        }
+        _ => Duration::from_secs(15),
+    };
+    let cd = err.retry_after().unwrap_or(default_cd);
+    pool.report_rate_limit(account_id, cd);
 }
 
 fn is_transient_status(code: u16) -> bool {
