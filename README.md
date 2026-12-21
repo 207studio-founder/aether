@@ -26,7 +26,7 @@
   <a href="https://207studio-founder.github.io/aether/"><img src="./docs/assets/hero-poster.png" alt="Aether Launch Film Poster — Built for agent swarms, not humans." width="100%"/></a>
 </p>
 
-> Editorial motion graphic (`70.5s`, 1920×1080 30fps H.264 BT.709 + 48 kHz AAC) directed, rendered, and visually self-audited by **Claude Mythos 5.2** running inside `aether wrap-claude` (`311bfa9`, Kernel OS Seatbelt + `--done-check`), with studio narration & sound design via ElevenLabs ([`docs/assets/aether-launch.mp4`](./docs/assets/aether-launch.mp4)).
+> Editorial motion graphic (`67.5s`, 1920×1080 30fps H.264 BT.709 + 48 kHz AAC) directed, rendered, and visually self-audited by **Claude Mythos 5.2** running inside `aether wrap-claude` (`311bfa9`, Kernel OS Seatbelt + `--done-check`), with studio narration & sound design via ElevenLabs ([`docs/assets/aether-launch.mp4`](./docs/assets/aether-launch.mp4)).
 
 ---
 

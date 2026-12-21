@@ -1,7 +1,7 @@
 'use strict';
-/* Aether launch film — 1920×1080 · 30 fps · 70.5 s. Deterministic: every frame is a pure function of t. */
+/* Aether launch film — 1920×1080 · 30 fps · 67.5 s. Deterministic: every frame is a pure function of t. */
 (() => {
-const W = 1920, H = 1080, FPS = 30, DUR = 70.5;
+const W = 1920, H = 1080, FPS = 30, DUR = 67.5;
 const g = document.getElementById('c').getContext('2d');
 const SERIF = "'Newsreader','New York',Georgia,serif";
 const SANS = "'Inter',-apple-system,sans-serif";
@@ -12,7 +12,7 @@ const C = {
   stone: '#8E887D', stoneL: '#B5AEA0', bar: '#B0A99B',
   obs: '#171614', cream: '#F4F1EA', dmute: '#A8A297', dhair: '#2C2A26', dcard: '#1E1D1A', dstroke: '#33302A', sageL: '#76B088',
 };
-const ACTS = [0, 10.113, 23.63, 41.089, 64.306, DUR];   // act boundaries, locked to master_audio.m4a
+const ACTS = [0, 9.834, 23.557, 40.107, 61.311, DUR];   // act boundaries, locked to master_audio_sorigyeol.m4a
 const LM = 104, RM = 1816;                                 // x-safe margins
 
 /* ── math & time ─────────────────────────────────────────────────────────── */
@@ -172,29 +172,29 @@ function act1() {
   kicker('01 · THESIS', LM, 160, P(.15, .6));
   const big = { f: SERIF, w: 500, a: 'center' };
   // A · humans at a terminal
-  A(1 - L(3.92, .18), () => {
+  A(1 - L(3.83, .18), () => {
     rise(P(.3, .9), 262, 84, () => T('Most coding CLIs are built', 960, 262, { ...big, s: 84, ls: -2.5 }));
     rise(P(.5, .9), 356, 84, () => T('for humans at a terminal.', 960, 356, { ...big, s: 84, ls: -2.5 }));
   });
-  const tx = 580, ty = 436, tw = 760, th = 376, gone = 1 - L(5.2, .28);
-  A(P(.9, .8) * gone * (1 - .62 * L(4.1, .3)), () => terminal(tx, ty, tw, th));
-  A(P(1.5, .6) * gone, () => T('1 HUMAN · INTERACTIVE CHAT CLI', 960, ty + th + 44, { f: MONO, s: 14, w: 500, ls: 2.5, c: mix(C.meta, C.stoneL, L(4.1, .3)), a: 'center' }));
-  A(gone, () => line(tx - 28, ty + th + 14, tx + tw + 28, ty - 14, C.clay, 2, P(4.1, .5)));
+  const tx = 580, ty = 436, tw = 760, th = 376, gone = 1 - L(5.12, .26);
+  A(P(.9, .8) * gone * (1 - .62 * L(4.01, .3)), () => terminal(tx, ty, tw, th));
+  A(P(1.5, .6) * gone, () => T('1 HUMAN · INTERACTIVE CHAT CLI', 960, ty + th + 44, { f: MONO, s: 14, w: 500, ls: 2.5, c: mix(C.meta, C.stoneL, L(4.01, .3)), a: 'center' }));
+  A(gone, () => line(tx - 28, ty + th + 14, tx + tw + 28, ty - 14, C.clay, 2, P(4.01, .5)));
   // B · "Aether is not."
-  A(gone, () => rise(P(4.1, .55), 320, 148, () => R([['Aether is ', {}], ['not.', { i: true, w: 400, c: C.clay }]], 960, 320, { ...big, s: 148, ls: -3 })));
+  A(gone, () => rise(P(4.01, .55), 320, 148, () => R([['Aether is ', {}], ['not.', { i: true, w: 400, c: C.clay }]], 960, 320, { ...big, s: 148, ls: -3 })));
   // C · pure Rust harness for swarms
-  rise(P(5.5, .8), 262, 76, () => T('A pure Rust execution harness,', 960, 262, { ...big, s: 76, ls: -2.2 }));
-  rise(P(5.68, .8), 350, 76, () => R([['engineered for ', {}], ['agent swarms', { i: true, w: 400, c: C.clay }], ['.', {}]], 960, 350, { ...big, s: 76, ls: -2.2 }));
+  rise(P(5.38, .8), 262, 76, () => T('A pure Rust execution harness,', 960, 262, { ...big, s: 76, ls: -2.2 }));
+  rise(P(5.55, .8), 350, 76, () => R([['engineered for ', {}], ['agent swarms', { i: true, w: 400, c: C.clay }], ['.', {}]], 960, 350, { ...big, s: 76, ls: -2.2 }));
   const cy = 664;
   // orchestrator
-  A(P(5.9, .6), () => {
+  A(P(5.75, .6), () => {
     rr(LM, cy - 52, 292, 104, 8, C.card, C.hair2, 1.25);
     T('SWARM ORCHESTRATOR', LM + 146, cy - 4, { w: 600, s: 15, ls: 2, a: 'center' });
     T('plan · dispatch · verify', LM + 146, cy + 22, { f: MONO, s: 13, c: C.meta, a: 'center' });
   });
-  arrow([[LM + 292, cy], [506, cy]], P(6.3, .5), C.hair2, 1.5);
+  arrow([[LM + 292, cy], [506, cy]], P(6.15, .5), C.hair2, 1.5);
   // Aether harness
-  A(P(6.6, .6), () => {
+  A(P(6.45, .6), () => {
     rr(516, cy - 80, 372, 160, 10, C.card, C.clay, 2);
     prism(566, cy - 18, 1.05, C.ink);
     T('AETHER', 612, cy - 14, { w: 700, s: 30, ls: 4 });
@@ -204,14 +204,14 @@ function act1() {
   });
   // conduits → 4×4 worker lattice
   const gx = 1040, gy = cy - 196, nw = 176, nh = 86, gap = 16, bus = 968;
-  const pc = P(7.0, .7);
+  const pc = P(6.85, .65);
   line(888, cy, bus, cy, C.clay, 1.5, pc);
   const tags = ['exec', 'sandbox', 'ledger'];
   for (let r = 0; r < 4; r++) {
-    const ry = gy + r * (nh + gap) + nh / 2, pr = P(7.35 + r * .08, .6);
+    const ry = gy + r * (nh + gap) + nh / 2, pr = P(7.20 + r * .08, .55);
     if (pr > 0) { line(bus, cy, bus, lerp(cy, ry, pr), C.clay, 1.5); arrow([[bus, ry], [gx - 8, ry]], pr, C.clay, 1.5); }
     for (let c = 0; c < 4; c++) {
-      const i = r * 4 + c, x = gx + c * (nw + gap), y = gy + r * (nh + gap), p = P(7.5 + i * .06, .55);
+      const i = r * 4 + c, x = gx + c * (nw + gap), y = gy + r * (nh + gap), p = P(7.35 + i * .055, .52);
       if (c) line(x - gap, ry, x, ry, C.hair2, 1, p);
       A(p, () => {
         g.translate(0, (1 - p) * 10);
@@ -220,30 +220,30 @@ function act1() {
         A(.16 + .2 * pulse, () => dot(x + 24, y + 28, 9, col)); dot(x + 24, y + 28, 4.5, col);
         T('W' + String(i + 1).padStart(2, '0'), x + 44, y + 34, { f: MONO, s: 15, w: 600 });
         T(tags[i % 3], x + 18, y + 66, { f: MONO, s: 13, c: C.meta });
-        check(x + nw - 26, y + 61, 12, col, 1.75, P(7.9 + i * .06, .4));
+        check(x + nw - 26, y + 61, 12, col, 1.75, P(7.72 + i * .055, .38));
       });
     }
   }
-  A(P(8.7, .6), () => T('16 AUTONOMOUS WORKERS · ONE HARNESS · ZERO HUMANS IN THE LOOP', gx, gy + 4 * (nh + gap) + 22, { f: MONO, s: 13, ls: 1.5, c: C.meta }));
+  A(P(8.45, .6), () => T('16 AUTONOMOUS WORKERS · ONE HARNESS · ZERO HUMANS IN THE LOOP', gx, gy + 4 * (nh + gap) + 22, { f: MONO, s: 13, ls: 1.5, c: C.meta }));
 }
 
 /* ── ACT 2 · why human CLIs break at swarm scale ─────────────────────────── */
 function act2() {
-  kicker('02 · THE SWARM SCALING BOTTLENECK', LM, 160, P(10.3, .6));
-  rise(P(10.4, .8), 232, 60, () => T('What happens when you spawn 16 parallel workers?', LM, 232, { f: SERIF, s: 60, w: 500, ls: -1.6 }));
+  kicker('02 · THE SWARM SCALING BOTTLENECK', LM, 160, P(10.02, .6));
+  rise(P(10.12, .8), 232, 60, () => T('What happens when you spawn 16 parallel workers?', LM, 232, { f: SERIF, s: 60, w: 500, ls: -1.6 }));
   const top = 300, bot = 928;
-  line(960, top, 960, lerp(top, bot, P(10.6, .9)), C.hair);
+  line(960, top, 960, lerp(top, bot, P(10.3, .9)), C.hair);
   // left — human-facing CLI
   const lx = LM, lw = 796;
-  A(P(10.6, .6), () => {
+  A(P(10.3, .6), () => {
     T('HUMAN-FACING CLI', lx, top + 30, { w: 600, s: 14, ls: 2.5, c: C.stone });
     T('Codex CLI · Claude Code', lx + lw, top + 30, { f: MONO, s: 13, c: C.meta, a: 'right' });
-    line(lx, top + 48, lx + lw * P(10.6, .8), top + 48, C.hair2);
+    line(lx, top + 48, lx + lw * P(10.3, .8), top + 48, C.hair2);
     T('TURN-0 CONTEXT WALL', lx, top + 88, { f: MONO, s: 12, ls: 1.5, c: C.meta });
   });
   const layers = ['system prompts', 'tool schemas', 'interactive menus', 'chat history'];
   layers.forEach((name, i) => {              // builds bottom-up
-    const p = P(10.9 + i * .75, .6), y = top + 332 - i * 50;
+    const p = P(10.6 + i * .70, .6), y = top + 332 - i * 50;
     A(p, () => {
       g.translate(0, -(1 - p) * 18);
       rr(lx, y, lw, 44, 4, mix('#E2DCCF', '#BDB6A8', i / 3), mix('#CFC7B6', '#A69F92', i / 3), 1);
@@ -251,22 +251,22 @@ function act2() {
       T(`layer ${i + 1} / 4`, lx + lw - 18, y + 28, { f: MONO, s: 12, c: C.body, a: 'right' });
     });
   });
-  rise(P(13.2, .7), top + 148, 46, () => {
+  rise(P(12.8, .7), top + 148, 46, () => {
     const w = TW('17,952–20,427 tok', { f: MONO, s: 46, w: 600, ls: -1 });
     T('17,952–20,427 tok', lx, top + 148, { f: MONO, s: 46, w: 600, ls: -1 });
     T('just to reply “OK”', lx + w + 22, top + 148, { s: 18, c: C.body });
   });
-  A(P(14.2, .5), () => T('SWARM MEMORY PRESSURE', lx, top + 436, { f: MONO, s: 12, ls: 1.5, c: C.meta }));
-  rise(P(14.4, .7), top + 492, 40, () => T('437 MB × 16 ≈ 7.0 GB RAM', lx, top + 492, { f: MONO, s: 40, w: 600, ls: -1 }));
+  A(P(13.85, .5), () => T('SWARM MEMORY PRESSURE', lx, top + 436, { f: MONO, s: 12, ls: 1.5, c: C.meta }));
+  rise(P(14.05, .7), top + 492, 40, () => T('437 MB × 16 ≈ 7.0 GB RAM', lx, top + 492, { f: MONO, s: 40, w: 600, ls: -1 }));
   const sw = (lw - 15 * 5) / 16;
   for (let i = 0; i < 16; i++) {
-    const x = lx + i * (sw + 5), p = P(14.7 + i * .14, .35);
-    A(P(14.3, .5), () => rr(x, top + 520, sw, 30, 3, null, C.hair2, 1));
+    const x = lx + i * (sw + 5), p = P(14.35 + i * .13, .35);
+    A(P(13.95, .5), () => rr(x, top + 520, sw, 30, 3, null, C.hair2, 1));
     A(p, () => rr(x, top + 520, sw, 30, 3, mix('#C9A77C', '#A5432B', i / 15)));
   }
-  A(P(16.6, .6), () => T('16 workers spawned — before writing a single line of code', lx, top + 588, { s: 16, c: C.body }));
+  A(P(16.05, .6), () => T('16 workers spawned — before writing a single line of code', lx, top + 588, { s: 16, c: C.body }));
   // right — Aether swarm harness
-  const cx = 1020, cw = 796, on = P(17.44, .6), px = cx + 40;
+  const cx = 1020, cw = 796, on = P(16.77, .6), px = cx + 40;
   A(.45 + .55 * on, () => {
     rr(cx, top, cw, bot - top, 8, on > 0 ? `rgba(250,248,243,${on})` : null, C.hair, 1.25);
     if (on > 0) rr(cx, top, cw * on, 3, 1.5, C.clay);
@@ -275,9 +275,9 @@ function act2() {
     T('pure Rust · 1-tool exec', cx + cw - 40, top + 46, { f: MONO, s: 13, c: C.meta, a: 'right' });
   });
   const specs = [
-    [18.43, '2.3 ms', 'Cold start (p50)', 'process boot to ready'],
-    [19.65, '3.94 MB', 'Idle RSS', 'Python tasks peak at 21.5 MB · 19.7× lower'],
-    [21.68, '202 tok', 'Turn-0 “OK”', '88.9× smaller than Codex'],
+    [17.76, '2.3 ms', 'Cold start (p50)', 'process boot to ready'],
+    [19.60, '3.94 MB', 'Idle RSS', 'Python tasks peak at 21.5 MB · 19.7× lower'],
+    [21.39, '202 tok', 'Turn-0 “OK”', '88.9× smaller than Codex'],
   ];
   specs.forEach(([beat, val, title, sub], i) => {
     const y = top + 72 + i * 116, p = P(beat, .55);
@@ -291,7 +291,7 @@ function act2() {
     });
   });
   A(on, () => line(px, top + 420, cx + cw - 40, top + 420, C.hair));
-  const lit = P(22.15, .4), step = (cw - 80 - 78) / 7;
+  const lit = P(21.90, .4), step = (cw - 80 - 78) / 7;
   for (let i = 0; i < 16; i++) {
     const x = px + (i % 8) * step, y = top + 452 + Math.floor(i / 8) * 52;
     A(on, () => {
@@ -300,14 +300,14 @@ function act2() {
       T('w' + String(i + 1).padStart(2, '0'), x + 30, y + 25, { f: MONO, s: 13, w: 500, c: mix(C.stoneL, C.ink, lit) });
     });
   }
-  A(P(22.3, .5), () => T('16 parallel workers · ~63 MB idle · 1-tool exec', px, top + 590, { f: MONO, s: 16, w: 500, c: C.ink }));
+  A(P(22.05, .5), () => T('16 parallel workers · ~63 MB idle · 1-tool exec', px, top + 590, { f: MONO, s: 16, w: 500, c: C.ink }));
 }
 
 /* ── ACT 3 · pure swarm primitives (obsidian) ────────────────────────────── */
-const BEATS3 = [27.24, 29.8, 33.0, 36.84];
+const BEATS3 = [26.77, 29.12, 32.06, 35.93];
 function card3(i, title, tag, accent, draw) {
   const x = LM + (i % 2) * 868, y = 304 + Math.floor(i / 2) * 348, w = 844, h = 324, beat = BEATS3[i];
-  const on = L(beat, .4), hot = on * (1 - .7 * L(BEATS3[i + 1] ?? 99, .6)), intro = P(24.3 + i * .14, .7);
+  const on = L(beat, .4), hot = on * (1 - .7 * L(BEATS3[i + 1] ?? 99, .6)), intro = P(24.2 + i * .14, .7);
   A(intro * lerp(.42, 1, on), () => {
     g.translate(0, (1 - intro) * 16);
     rr(x, y, w, h, 10, C.dcard, mix(C.dstroke, accent, hot), 1.5);
@@ -320,9 +320,9 @@ function card3(i, title, tag, accent, draw) {
   });
 }
 function act3() {
-  kicker('03 · UNIVERSAL SWARM SUBSTRATE', LM, 160, P(23.75, .6));
-  rise(P(23.9, .8), 232, 64, () => R([['Zero domain logic. ', {}], ['Pure swarm primitives.', { i: true, w: 400, c: C.clay }]], LM, 232, { f: SERIF, s: 64, w: 500, ls: -1.8, c: C.cream }));
-  A(P(25.4, .7), () => T('No git heuristics · No cargo special-cases · 10-crate Rust workspace', LM, 272, { f: MONO, s: 15, c: C.dmute }));
+  kicker('03 · UNIVERSAL SWARM SUBSTRATE', LM, 160, P(23.68, .6));
+  rise(P(23.82, .8), 232, 64, () => R([['Zero domain logic. ', {}], ['Pure swarm primitives.', { i: true, w: 400, c: C.clay }]], LM, 232, { f: SERIF, s: 64, w: 500, ls: -1.8, c: C.cream }));
+  A(P(25.15, .7), () => T('No git heuristics · No cargo special-cases · 10-crate Rust workspace', LM, 272, { f: MONO, s: 15, c: C.dmute }));
   const mono = (s, x, y, c = C.dmute, o = {}) => T(s, x, y, { f: MONO, s: 12, c, ...o });
 
   card3(0, 'Isolated Ledgers & Detached Jobs', 'note · bg', C.clay, (x, y, b) => {
@@ -438,22 +438,22 @@ function act3() {
 
 /* ── ACT 4 · measured Polyglot benchmarks ────────────────────────────────── */
 const BENCH = [{
-  t0: 41.38, kick: '04 · MEASURED BENCHMARKS · 1/2', head: 'Aether vs Codex CLI', base: 'Codex CLI', badge: '12/12 vs 12/12 (100%)',
+  t0: 40.38, kick: '04 · MEASURED BENCHMARKS · 1/2', head: 'Aether vs Codex CLI', base: 'Codex CLI', badge: '12/12 vs 12/12 (100%)',
   sub: 'gpt-6.3-astra · 12-task Aider Polyglot (Rust, Go, Python) · interleaved AB/BA · fixed medium · personal MCPs off',
   cols: [
-    { beat: 48.46, label: 'INPUT TOKENS', big: '12.35×', word: 'fewer', a: '1,216,586', b: '98,508', r: 98508 / 1216586, foot: '−91.9% · 3.12× fewer uncached' },
-    { beat: 50.93, label: 'WALL TIME', big: '1.32×', word: 'faster', a: '347.8s', b: '263.0s', r: 263.0 / 347.8, foot: '12/12 task sweep' },
-    { beat: 52.86, label: 'AVG PEAK RAM', big: '4.29×', word: 'lower', a: '437.4 MB', b: '102.0 MB', r: 102.0 / 437.4, foot: '19.7× on Python · 21.5 MB' },
+    { beat: 46.62, label: 'INPUT TOKENS', big: '12.35×', word: 'fewer', a: '1,216,586', b: '98,508', r: 98508 / 1216586, foot: '−91.9% · 3.12× fewer uncached' },
+    { beat: 48.80, label: 'WALL TIME', big: '1.32×', word: 'faster', a: '347.8s', b: '263.0s', r: 263.0 / 347.8, foot: '12/12 task sweep' },
+    { beat: 50.36, label: 'AVG PEAK RAM', big: '4.29×', word: 'lower', a: '437.4 MB', b: '102.0 MB', r: 102.0 / 437.4, foot: '19.7× on Python · 21.5 MB' },
   ],
   note: [['3-Model Combined (72 runs · Terra / Sol / Astra):', { w: 600, c: C.ink }], ['  36/36* pass · 11.41× fewer input tokens (430k vs 4.91M) · 6.08× lower RAM · 1.57× faster', {}]],
   fine: '* Sol: 34/36 initial + 2 untouched re-grades — see bench/results',
 }, {
-  t0: 55.4, kick: '04 · MEASURED BENCHMARKS · 2/2', head: 'Aether vs Claude Code', base: 'Stock Claude Code', badge: '12/12 × 3 (100%)',
+  t0: 52.43, kick: '04 · MEASURED BENCHMARKS · 2/2', head: 'Aether vs Claude Code', base: 'Stock Claude Code', badge: '12/12 × 3 (100%)',
   sub: 'claude-sonnet-5-5 · 36 controlled runs (12-task Polyglot) · Stock vs wrap-claude vs Native Rust',
   cols: [
-    { beat: 58.56, label: 'INPUT TOKENS (wrap-claude)', big: '7.10×', word: 'fewer', a: '907,583', b: '127,911', r: 127911 / 907583, foot: '−85.9% · Turn-0 1,407 vs 20,427' },
-    { beat: 60.08, label: 'WALL TIME (wrap-claude)', big: '1.17×', word: 'faster', a: '173.0s', b: '148.2s', r: 148.2 / 173.0, foot: '10/12 task wins' },
-    { beat: 61.22, label: 'EST. API-EQUIV COST', big: '−55.6%', word: '2.25× lower', a: '$0.99', b: '$0.44', r: 0.44 / 0.99, foot: 'list-rate est. · CLI $0.35 vs $0.78' },
+    { beat: 55.51, label: 'INPUT TOKENS (wrap-claude)', big: '7.10×', word: 'fewer', a: '907,583', b: '127,911', r: 127911 / 907583, foot: '−85.9% · Turn-0 1,407 vs 20,427' },
+    { beat: 57.17, label: 'WALL TIME (wrap-claude)', big: '1.17×', word: 'faster', a: '173.0s', b: '148.2s', r: 148.2 / 173.0, foot: '10/12 task wins' },
+    { beat: 58.33, label: 'EST. API-EQUIV COST', big: '−55.6%', word: '2.25× lower', a: '$0.99', b: '$0.44', r: 0.44 / 0.99, foot: 'list-rate est. · CLI $0.35 vs $0.78' },
   ],
   note: [['Native Rust aether run (BYOK, 12/12):', { w: 600, c: C.ink }], ['  6.15× fewer input tokens (147.6k) · 1.94× lower avg RAM (81.7 vs 158.5 MB · 7.2× on Python)', {}]],
 }];
@@ -503,26 +503,26 @@ function bench(d) {
   });
 }
 function act4() {
-  const out = eio(L(55.19, .21)), inn = P(55.4, .5);
+  const out = eio(L(52.22, .21)), inn = P(52.43, .5);
   A(1 - out, () => { g.translate(-48 * out, 0); bench(BENCH[0]); });
-  A(L(55.4, .21), () => { g.translate(48 * (1 - inn), 0); bench(BENCH[1]); });
+  A(L(52.43, .21), () => { g.translate(48 * (1 - inn), 0); bench(BENCH[1]); });
 }
 
 /* ── ACT 5 · finale & poster ─────────────────────────────────────────────── */
 function act5() {
   const wo = { w: 700, s: 116, ls: 14 }, ww = TW('AETHER', wo), mk = 2.2, mw = 58 * mk, gapx = 40, x0 = 960 - (mw + gapx + ww) / 2;
-  const pm = spring(L(64.45, .9));
-  A(L(64.45, .3), () => prism(x0 + mw / 2, 273 + (1 - pm) * 14, mk * lerp(.9, 1, pm), C.ink));
-  rise(P(64.6, .8), 328, 116, () => T('AETHER', x0 + mw + gapx, 328, wo));
-  rise(P(65.4, .8), 462, 56, () => R([['Built for ', {}], ['agent swarms', { i: true, c: C.clay }], [', not humans.', {}]], 960, 462, { f: SERIF, s: 56, w: 400, ls: -1.2, a: 'center' }));
+  const pm = spring(L(61.45, .9));
+  A(L(61.45, .3), () => prism(x0 + mw / 2, 273 + (1 - pm) * 14, mk * lerp(.9, 1, pm), C.ink));
+  rise(P(61.60, .8), 328, 116, () => T('AETHER', x0 + mw + gapx, 328, wo));
+  rise(P(62.35, .8), 462, 56, () => R([['Built for ', {}], ['agent swarms', { i: true, c: C.clay }], [', not humans.', {}]], 960, 462, { f: SERIF, s: 56, w: 400, ls: -1.2, a: 'center' }));
   const cells = [['202 tok', 'TURN-0 (ASTRA)'], ['2.3 ms', 'COLD START'], ['3.94 MB', 'IDLE RSS'], ['12.35× / 7.10×', 'FEWER TOKENS']];
   cells.forEach(([v, l], i) => {
-    const cx = 360 + i * 400, p = P(66.2 + i * .12, .6);
+    const cx = 360 + i * 400, p = P(63.15 + i * .12, .6);
     if (i) line(cx - 200, 572, cx - 200, 572 + 112 * p, C.hair2);
     rise(p, 624, 40, () => T(v, cx, 624, { f: MONO, s: 40, w: 600, ls: -1, a: 'center' }));
     A(p, () => T(l, cx, 668, { w: 500, s: 13, ls: 2.5, c: C.meta, a: 'center' }));
   });
-  A(P(66.9, .6), () => {
+  A(P(63.80, .6), () => {
     const a = 'github.com/207studio-founder/aether', b = 'MIT · macOS / Linux / Windows', ao = { f: MONO, s: 21, w: 600 }, bo = { w: 500, s: 16, c: C.body };
     const wa = TW(a, ao), wb = TW(b, bo), w = wa + wb + 36 * 2 + 49, x = 960 - w / 2, y = 762;
     rr(x, y, w, 62, 31, C.card, C.hair2, 1.25);
@@ -530,7 +530,7 @@ function act5() {
     line(x + 36 + wa + 24, y + 20, x + 36 + wa + 24, y + 42, C.hair2);
     T(b, x + 36 + wa + 49, y + 32, { ...bo, b: 'middle' });
   });
-  A(P(67.1, .5), () => T('Directed & visually audited by Claude Mythos 5.2 on Aether · Voice & SFX via ElevenLabs · All raw JSON logs in repo', 960, 1004, { f: MONO, s: 13, c: C.meta, a: 'center' }));
+  A(P(64.05, .5), () => T('Directed & visually audited by Claude Mythos 5.2 on Aether · Voice & SFX via ElevenLabs · All raw JSON logs in repo', 960, 1004, { f: MONO, s: 13, c: C.meta, a: 'center' }));
 }
 
 /* ── frame composition ───────────────────────────────────────────────────── */
@@ -554,9 +554,9 @@ const FACES = [`500 40px ${SERIF}`, `400 40px ${SERIF}`, `600 40px ${SERIF}`, `i
   ...[400, 500, 600, 700].map(w => `${w} 20px ${SANS}`), ...[400, 500, 600].map(w => `${w} 20px ${MONO}`)];
 const ready = Promise.all(FACES.map(f => document.fonts.load(f, 'Aether×−≈·“”—0123').catch(() => null))).then(() => document.fonts.ready);
 window.AETHER_MOTION = {
-  width: W, height: H, fps: FPS, durationSec: DUR, posterFrame: 2040,
-  keyframes: [2.6, 4.9, 8.8, 15.6, 22.3, 31.8, 39.6, 53.6, 62.8, 68.2],
+  width: W, height: H, fps: FPS, durationSec: DUR, posterFrame: 1965,
+  keyframes: [2.5, 4.7, 8.6, 15.2, 22.3, 31.2, 39.0, 51.2, 60.0, 65.5],
   ready, renderFrame,
 };
-ready.then(() => renderFrame(2040));
+ready.then(() => renderFrame(1965));
 })();
