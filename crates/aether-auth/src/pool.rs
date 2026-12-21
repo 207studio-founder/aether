@@ -241,29 +241,65 @@ impl AccountPool {
             .iter()
             .filter(|e| e.record.provider == provider)
             .collect();
-        match policy {
-            BillingPolicy::StrictIsolated => {
-                let has_sub = all
-                    .iter()
-                    .any(|e| e.record.method.billing_class() == BillingClass::Subscription);
-                let has_metered = all
-                    .iter()
-                    .any(|e| e.record.method.billing_class() == BillingClass::Metered);
-                if has_sub && has_metered {
-                    0
-                } else {
-                    all.len()
-                }
-            }
-            BillingPolicy::SubscriptionOnly => all
-                .iter()
-                .filter(|e| e.record.method.billing_class() == BillingClass::Subscription)
-                .count(),
-            BillingPolicy::MeteredOnly => all
-                .iter()
-                .filter(|e| e.record.method.billing_class() == BillingClass::Metered)
-                .count(),
+        let Some(target_class) = resolve_billing_class(&all, policy) else {
+            return 0;
+        };
+        all.iter()
+            .filter(|e| e.record.method.billing_class() == target_class)
+            .count()
+    }
+
+    pub fn healthy_account_count_for_billing(
+        &self,
+        provider: &str,
+        policy: BillingPolicy,
+    ) -> usize {
+        self.sync_cooldowns_from_disk();
+        let now = Instant::now();
+        let guard = self.entries.read().unwrap();
+        let all: Vec<&AccountEntry> = guard
+            .iter()
+            .filter(|e| e.record.provider == provider)
+            .collect();
+        let Some(target_class) = resolve_billing_class(&all, policy) else {
+            return 0;
+        };
+        all.iter()
+            .filter(|e| {
+                e.record.method.billing_class() == target_class
+                    && e.cooldown_until.map(|u| u <= now).unwrap_or(true)
+            })
+            .count()
+    }
+
+    pub fn min_cooldown_remaining_for_billing(
+        &self,
+        provider: &str,
+        policy: BillingPolicy,
+    ) -> Option<Duration> {
+        self.sync_cooldowns_from_disk();
+        let now = Instant::now();
+        let guard = self.entries.read().unwrap();
+        let all: Vec<&AccountEntry> = guard
+            .iter()
+            .filter(|e| e.record.provider == provider)
+            .collect();
+        let target_class = resolve_billing_class(&all, policy)?;
+        let mut min_rem: Option<Duration> = None;
+        for entry in all
+            .into_iter()
+            .filter(|e| e.record.method.billing_class() == target_class)
+        {
+            let rem = entry
+                .cooldown_until
+                .and_then(|u| u.checked_duration_since(now))
+                .unwrap_or(Duration::ZERO);
+            min_rem = Some(match min_rem {
+                Some(cur) => cur.min(rem),
+                None => rem,
+            });
         }
+        min_rem
     }
 
     pub fn report_rate_limit(&self, account_id: &str, retry_after: Duration) {
@@ -517,26 +553,8 @@ impl AccountPool {
         if provider_entries.is_empty() {
             return Err(AuthError::NoAccountAvailable(provider.to_string()));
         }
-        let target_class = match policy {
-            BillingPolicy::StrictIsolated => {
-                let has_sub = provider_entries
-                    .iter()
-                    .any(|e| e.record.method.billing_class() == BillingClass::Subscription);
-                let has_metered = provider_entries
-                    .iter()
-                    .any(|e| e.record.method.billing_class() == BillingClass::Metered);
-                if has_sub && has_metered {
-                    return Err(AuthError::MixedBillingPool(provider.to_string()));
-                }
-                if has_sub {
-                    BillingClass::Subscription
-                } else {
-                    BillingClass::Metered
-                }
-            }
-            BillingPolicy::SubscriptionOnly => BillingClass::Subscription,
-            BillingPolicy::MeteredOnly => BillingClass::Metered,
-        };
+        let target_class = resolve_billing_class(&provider_entries, policy)
+            .ok_or_else(|| AuthError::MixedBillingPool(provider.to_string()))?;
         let healthy: Vec<&AccountEntry> = provider_entries
             .into_iter()
             .filter(|e| {
@@ -565,6 +583,32 @@ impl AccountPool {
         let chosen = healthy[*idx % healthy.len()];
         *idx = idx.wrapping_add(1);
         Ok((chosen.record.id.clone(), chosen.refresh_lock.clone()))
+    }
+}
+
+fn resolve_billing_class(
+    entries: &[&AccountEntry],
+    policy: BillingPolicy,
+) -> Option<BillingClass> {
+    match policy {
+        BillingPolicy::StrictIsolated => {
+            let has_sub = entries
+                .iter()
+                .any(|e| e.record.method.billing_class() == BillingClass::Subscription);
+            let has_metered = entries
+                .iter()
+                .any(|e| e.record.method.billing_class() == BillingClass::Metered);
+            if has_sub && has_metered {
+                return None;
+            }
+            if has_sub {
+                Some(BillingClass::Subscription)
+            } else {
+                Some(BillingClass::Metered)
+            }
+        }
+        BillingPolicy::SubscriptionOnly => Some(BillingClass::Subscription),
+        BillingPolicy::MeteredOnly => Some(BillingClass::Metered),
     }
 }
 

@@ -282,11 +282,33 @@ mod tests {
         let pool = AccountPool::load(vault, specs, reqwest::Client::new()).unwrap();
 
         let first = pool.acquire("openai").await.unwrap();
+        assert_eq!(
+            pool.healthy_account_count_for_billing("openai", BillingPolicy::StrictIsolated),
+            2
+        );
+        assert_eq!(
+            pool.min_cooldown_remaining_for_billing("openai", BillingPolicy::StrictIsolated),
+            Some(Duration::ZERO)
+        );
         pool.report_rate_limit(&first.account_id, Duration::from_secs(60));
+        assert_eq!(
+            pool.healthy_account_count_for_billing("openai", BillingPolicy::StrictIsolated),
+            1
+        );
         let second = pool.acquire("openai").await.unwrap();
         assert_ne!(first.account_id, second.account_id);
         let third = pool.acquire("openai").await.unwrap();
         assert_eq!(third.account_id, second.account_id);
+
+        pool.report_rate_limit(&second.account_id, Duration::from_secs(12));
+        assert_eq!(
+            pool.healthy_account_count_for_billing("openai", BillingPolicy::StrictIsolated),
+            0
+        );
+        let min_cd = pool
+            .min_cooldown_remaining_for_billing("openai", BillingPolicy::StrictIsolated)
+            .unwrap();
+        assert!(min_cd > Duration::ZERO && min_cd <= Duration::from_secs(12));
 
         pool.report_rate_limit(&second.account_id, Duration::from_secs(u64::MAX));
         assert!(matches!(
