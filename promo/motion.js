@@ -84,7 +84,7 @@ function arrow(pts, p, c, lw = 1.5, dash) { if (p <= 0) return; const e = poly(p
 function dot(x, y, r, c) { g.beginPath(); g.arc(x, y, r, 0, 7); g.fillStyle = c; g.fill(); }
 function check(x, y, s, c, lw = 2, p = 1) { g.lineCap = 'round'; poly([[x - s * .5, y], [x - s * .12, y + s * .38], [x + s * .55, y - s * .42]], p, c, lw); g.lineCap = 'butt'; }
 function cross(x, y, s, c, lw = 2) { line(x - s, y - s, x + s, y + s, c, lw); line(x - s, y + s, x + s, y - s, c, lw); }
-/* 4-point celestial astroid star (Byeolchae family signature). */
+/* 4-point celestial astroid star. */
 function star4(cx, cy, r, fill) {
   const c = r * .24;
   g.beginPath();
@@ -97,7 +97,7 @@ function star4(cx, cy, r, fill) {
   g.fillStyle = fill;
   g.fill();
 }
-/* Aether cosmic emblem (Byeolchae celestial family), centered around (x, y) at scale k. */
+/* Aether cosmic emblem, centered around (x, y) at scale k. */
 function prism(x, y, k, ink) {
   g.save(); g.translate(x, y + 2 * k); g.scale(k, k);
   // 1. Back half of tilted astronomical orbital ring
@@ -106,7 +106,7 @@ function prism(x, y, k, ink) {
   g.beginPath(); g.ellipse(0, 1.5, 33, 10.8, 0, Math.PI * 1.04, Math.PI * 1.94);
   g.strokeStyle = ink; g.globalAlpha *= .28; g.lineWidth = Math.max(1.5, 1.75 / Math.max(.65, k)); g.stroke();
   g.restore();
-  // 2. Constellation 'A' arch (echoes Byeolchae roof chevron + Aether apex)
+  // 2. Celestial 'A' arch framing the star apex
   g.fillStyle = ink;
   g.fill(new Path2D('M0 -27 L25.5 23 L15.5 23 L0 -8.5 L-15.5 23 L-25.5 23 Z'));
   // 3. Front half of orbital ring sweeping gracefully across the lower legs
@@ -121,7 +121,7 @@ function prism(x, y, k, ink) {
   g.restore();
   // 4. Primary 4-point celestial star nestled inside the A arch
   star4(0, 10.2, 12.8, C.clay);
-  // 5. Companion twin micro-star riding the upper-right orbital perihelion (Byeolchae signature)
+  // 5. Companion twin micro-star riding the upper-right orbital perihelion
   star4(24.2, -16.0, 6.2, C.clay);
   g.restore();
 }
