@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-40 -34 80 68" width="160" height="136" role="img" aria-label="Aether Celestial Mark">
+  <g transform="translate(0,2)">
+    <g transform="rotate(-26.35)">
+      <path d="M -32.74 0.14 A 33 10.8 0 0 1 32.42 -0.52" fill="none" stroke="#191918" stroke-opacity="0.28" stroke-width="1.75" stroke-linecap="round"/>
+    </g>
+    <path d="M 0 -27 L 25.5 23 L 15.5 23 L 0 -8.5 L -15.5 23 L -25.5 23 Z" fill="#191918"/>
+    <g transform="rotate(-26.35)">
+      <path d="M 32.42 3.52 A 33 10.8 0 0 1 -32.74 2.86" fill="none" stroke="#D97757" stroke-opacity="0.72" stroke-width="1.8" stroke-linecap="round"/>
+      <circle cx="-32.99" cy="1.30" r="2.3" fill="#191918"/>
+    </g>
+    <path d="M 0 -2.6 C 0.90 7.13 3.07 9.30 12.8 10.2 C 3.07 11.10 0.90 13.27 0 23.0 C -0.90 13.27 -3.07 11.10 -12.8 10.2 C -3.07 9.30 -0.90 7.13 0 -2.6 Z" fill="#D97757"/>
+    <path d="M 24.2 -22.2 C 24.63 -17.49 25.69 -16.43 30.4 -16.0 C 25.69 -15.57 24.63 -14.51 24.2 -9.8 C 23.77 -14.51 22.71 -15.57 18.0 -16.0 C 22.71 -16.43 23.77 -17.49 24.2 -22.2 Z" fill="#D97757"/>
+  </g>
+</svg>

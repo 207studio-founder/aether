@@ -84,13 +84,45 @@ function arrow(pts, p, c, lw = 1.5, dash) { if (p <= 0) return; const e = poly(p
 function dot(x, y, r, c) { g.beginPath(); g.arc(x, y, r, 0, 7); g.fillStyle = c; g.fill(); }
 function check(x, y, s, c, lw = 2, p = 1) { g.lineCap = 'round'; poly([[x - s * .5, y], [x - s * .12, y + s * .38], [x + s * .55, y - s * .42]], p, c, lw); g.lineCap = 'butt'; }
 function cross(x, y, s, c, lw = 2) { line(x - s, y - s, x + s, y + s, c, lw); line(x - s, y + s, x + s, y - s, c, lw); }
-/* Aether prism emblem, drawn around (x, y) at scale k. */
+/* 4-point celestial astroid star (Byeolchae family signature). */
+function star4(cx, cy, r, fill) {
+  const c = r * .24;
+  g.beginPath();
+  g.moveTo(cx, cy - r);
+  g.bezierCurveTo(cx + r * .07, cy - c, cx + c, cy - r * .07, cx + r, cy);
+  g.bezierCurveTo(cx + c, cy + r * .07, cx + r * .07, cy + c, cx, cy + r);
+  g.bezierCurveTo(cx - r * .07, cy + c, cx - c, cy + r * .07, cx - r, cy);
+  g.bezierCurveTo(cx - c, cy - r * .07, cx - r * .07, cy - c, cx, cy - r);
+  g.closePath();
+  g.fillStyle = fill;
+  g.fill();
+}
+/* Aether cosmic emblem (Byeolchae celestial family), centered around (x, y) at scale k. */
 function prism(x, y, k, ink) {
   g.save(); g.translate(x, y + 2 * k); g.scale(k, k);
-  const f = (d, c) => { g.fillStyle = c; g.fill(new Path2D(d)); };
-  f('M0 -27 L29 23 L15 23 L-7 -15 Z', C.clay);
-  f('M-9 -11 L-2 1 L-15 23 L-29 23 Z', ink);
-  f('M0 6 L10 23 L-10 23 Z', ink);
+  // 1. Back half of tilted astronomical orbital ring
+  g.save();
+  g.rotate(-.46);
+  g.beginPath(); g.ellipse(0, 1.5, 33, 10.8, 0, Math.PI * 1.04, Math.PI * 1.94);
+  g.strokeStyle = ink; g.globalAlpha *= .28; g.lineWidth = Math.max(1.5, 1.75 / Math.max(.65, k)); g.stroke();
+  g.restore();
+  // 2. Constellation 'A' arch (echoes Byeolchae roof chevron + Aether apex)
+  g.fillStyle = ink;
+  g.fill(new Path2D('M0 -27 L25.5 23 L15.5 23 L0 -8.5 L-15.5 23 L-25.5 23 Z'));
+  // 3. Front half of orbital ring sweeping gracefully across the lower legs
+  g.save();
+  g.rotate(-.46);
+  g.beginPath(); g.ellipse(0, 1.5, 33, 10.8, 0, Math.PI * .06, Math.PI * .96);
+  g.strokeStyle = C.clay; g.globalAlpha *= .68; g.lineWidth = Math.max(1.55, 1.8 / Math.max(.65, k)); g.stroke();
+  // tiny satellite dot resting clearly at lower-left orbital aphelion
+  const sx = Math.cos(3.16) * 33, sy = 1.5 + Math.sin(3.16) * 10.8;
+  g.globalAlpha = 1;
+  g.beginPath(); g.arc(sx, sy, 2.3, 0, Math.PI * 2); g.fillStyle = ink; g.fill();
+  g.restore();
+  // 4. Primary 4-point celestial star nestled inside the A arch
+  star4(0, 10.2, 12.8, C.clay);
+  // 5. Companion twin micro-star riding the upper-right orbital perihelion (Byeolchae signature)
+  star4(24.2, -16.0, 6.2, C.clay);
   g.restore();
 }
 function chip(s, x, y, w, h, o = {}) {   // centred label in a hairline box

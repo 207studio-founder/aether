@@ -3,129 +3,194 @@
 <head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width,initial-scale=1"/>
-  <title>AETHER — Tiny, Hardened Rust OAuth &amp; CLI-Wrapper Agent Harness</title>
-  <meta name="description" content="4.8 MB Rust binary, 2.10 ms cold start, 538 Turn-0 tokens (476 API tok on OK vs ~19k stripped on Codex CLI &amp; Claude Code). 11.23x fewer tokens vs Codex CLI and 5.34x fewer input tokens vs Claude Code across a 12-task Polyglot subset."/>
+  <title>AETHER — Pure Rust Execution Harness for Agent Swarms</title>
+  <meta name="description" content="Built for agent swarms, not humans. 202 Turn-0 tokens, 2.33 ms cold start, 3.94 MB idle RSS, Kernel OS Seatbelt, isolated ledgers, --done-check exit gates, and mid-stream failover. 12.35x fewer tokens vs Codex CLI (Astra) and 7.10x fewer vs Claude Code."/>
+  <link rel="icon" type="image/svg+xml" href="./assets/aether-mark.svg"/>
+  <link rel="preconnect" href="https://fonts.googleapis.com"/>
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
+  <link href="https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet"/>
   <style>
     :root {
-      --bg: #070b14;
-      --card: rgba(15, 23, 42, 0.78);
-      --border: rgba(148, 163, 184, 0.16);
-      --text: #e2e8f0;
-      --muted: #94a3b8;
-      --cyan: #22d3ee;
-      --blue: #38bdf8;
-      --emerald: #34d399;
-      --violet: #a78bfa;
-      --amber: #fbbf24;
-      --rose: #f43f5e;
-      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --paper: #F5F2EB;
+      --card: #FAF8F3;
+      --edge: #ECE7DA;
+      --hair: #DDD5C6;
+      --hair2: #C7BDA9;
+      --ink: #191918;
+      --body: #4A4842;
+      --meta: #7A756B;
+      --clay: #D97757;
+      --clay-d: #B85A3A;
+      --sage: #4A7C59;
+      --stone: #B0A99B;
+      --obs: #171614;
+      --obs-card: #1E1D1A;
+      --obs-stroke: #33302A;
+      --cream: #F4F1EA;
+      --dmute: #A8A297;
+      --serif: 'Newsreader', 'New York', Georgia, serif;
+      --sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif;
+      --mono: 'JetBrains Mono', 'SFMono-Regular', ui-monospace, Menlo, monospace;
     }
     * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
     body {
       margin: 0;
-      background:
-        radial-gradient(900px 500px at 15% -10%, rgba(34,211,238,0.12), transparent 60%),
-        radial-gradient(800px 450px at 90% 10%, rgba(129,140,248,0.12), transparent 60%),
-        var(--bg);
-      color: var(--text);
+      background: radial-gradient(1200px 680px at 50% 0%, #FAF8F3 0%, #F5F2EB 55%, #ECE7DA 100%);
+      color: var(--ink);
       font-family: var(--sans);
-      line-height: 1.55;
+      line-height: 1.58;
+      -webkit-font-smoothing: antialiased;
     }
-    a { color: var(--cyan); text-decoration: none; }
+    a { color: var(--clay-d); text-decoration: none; }
     a:hover { text-decoration: underline; }
-    .wrap { max-width: 1140px; margin: 0 auto; padding: 32px 20px 80px; }
+    code {
+      font-family: var(--mono); font-size: 0.9em;
+      background: var(--edge); color: var(--ink);
+      padding: 1px 6px; border-radius: 5px;
+    }
+    .wrap { max-width: 1140px; margin: 0 auto; padding: 28px 24px 88px; }
     nav {
       display: flex; align-items: center; justify-content: space-between;
-      gap: 16px; margin-bottom: 40px; flex-wrap: wrap;
+      gap: 16px; padding-bottom: 20px; margin-bottom: 44px;
+      border-bottom: 1px solid var(--hair); flex-wrap: wrap;
     }
-    .brand { font-weight: 900; letter-spacing: 0.08em; font-size: 18px; color: #f8fafc; display: flex; align-items: center; gap: 10px; }
+    .brand {
+      display: flex; align-items: center; gap: 11px;
+      font-weight: 700; letter-spacing: 0.14em; font-size: 16px; color: var(--ink);
+    }
+    .brand img { width: 32px; height: 27px; display: block; }
     .pill {
-      font-family: var(--mono); font-size: 11px; padding: 3px 9px; border-radius: 999px;
-      background: rgba(34,211,238,0.12); border: 1px solid rgba(34,211,238,0.35); color: #67e8f9;
+      font-family: var(--mono); font-size: 11px; font-weight: 500; letter-spacing: 0.04em;
+      padding: 3px 10px; border-radius: 999px;
+      background: var(--card); border: 1px solid var(--hair2); color: var(--meta);
     }
-    .nav-links { display: flex; gap: 18px; align-items: center; font-size: 14px; color: var(--muted); flex-wrap: wrap; }
+    .nav-links { display: flex; gap: 20px; align-items: center; font-size: 13.5px; font-weight: 500; color: var(--body); flex-wrap: wrap; }
+    .nav-links a { color: var(--body); }
+    .nav-links a:hover { color: var(--ink); }
     .lang-btn {
-      cursor: pointer; background: rgba(30,41,59,0.7); color: var(--text);
-      border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px;
-      font-family: var(--mono); font-size: 12px;
+      cursor: pointer; background: var(--card); color: var(--ink);
+      border: 1px solid var(--hair2); border-radius: 8px; padding: 6px 12px;
+      font-family: var(--mono); font-size: 11.5px; font-weight: 600;
     }
-    .hero { margin-bottom: 36px; }
+    .lang-btn:hover { border-color: var(--clay); color: var(--clay-d); }
+    .kicker {
+      display: inline-flex; align-items: center; gap: 10px;
+      font-family: var(--mono); font-size: 11.5px; font-weight: 600;
+      letter-spacing: 0.16em; text-transform: uppercase; color: var(--clay);
+      margin-bottom: 14px;
+    }
+    .kicker::before { content: ""; width: 24px; height: 2px; background: var(--clay); display: inline-block; }
+    .hero { margin-bottom: 34px; }
     h1 {
-      margin: 0 0 14px; font-size: clamp(32px, 5vw, 56px); line-height: 1.08; font-weight: 900;
-      background: linear-gradient(90deg, #f8fafc 0%, #67e8f9 55%, #a78bfa 100%);
-      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+      margin: 0 0 16px; font-family: var(--serif);
+      font-size: clamp(38px, 5.4vw, 64px); line-height: 1.06; font-weight: 500;
+      letter-spacing: -0.025em; color: var(--ink);
     }
-    .sub { font-size: 18px; color: #cbd5e1; max-width: 820px; margin: 0 0 24px; }
-    .install-row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-bottom: 24px; }
+    h1 em { color: var(--clay); font-style: italic; font-weight: 400; }
+    .sub { font-size: 17px; color: var(--body); max-width: 860px; margin: 0 0 26px; }
+    .install-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 24px; }
     .cmd-box {
-      display: flex; align-items: center; gap: 12px; background: #0b1220;
-      border: 1px solid var(--border); border-radius: 12px; padding: 10px 14px;
-      font-family: var(--mono); font-size: 13px; color: #67e8f9; max-width: 100%; overflow-x: auto;
+      display: flex; align-items: center; gap: 10px; background: var(--card);
+      border: 1px solid var(--hair2); border-radius: 10px; padding: 8px 12px;
+      font-family: var(--mono); font-size: 11.5px; color: var(--ink); max-width: 100%; overflow-x: auto;
     }
     .copy-btn {
-      cursor: pointer; border: 1px solid rgba(34,211,238,0.35); background: rgba(34,211,238,0.14);
-      color: #67e8f9; border-radius: 7px; padding: 4px 10px; font-family: var(--mono); font-size: 12px;
+      cursor: pointer; border: 1px solid var(--hair2); background: var(--paper);
+      color: var(--body); border-radius: 6px; padding: 4px 9px;
+      font-family: var(--mono); font-size: 11.5px; font-weight: 600;
     }
+    .copy-btn:hover { border-color: var(--clay); color: var(--clay-d); }
     .cta {
-      display: inline-block; padding: 11px 18px; border-radius: 10px; font-weight: 700; font-size: 14px;
-      background: linear-gradient(90deg, #06b6d4, #6366f1); color: #050811;
+      display: inline-block; padding: 10px 18px; border-radius: 10px; font-weight: 600; font-size: 13.5px;
+      background: var(--ink); color: var(--cream); border: 1px solid var(--ink);
     }
+    .cta:hover { background: var(--clay-d); border-color: var(--clay-d); text-decoration: none; }
     .hero-video-card {
-      background: var(--card); border: 1px solid rgba(34,211,238,0.28); border-radius: 18px;
-      padding: 14px; margin-bottom: 34px; box-shadow: 0 24px 60px rgba(0,0,0,0.45);
+      background: var(--card); border: 1px solid var(--hair); border-radius: 14px;
+      padding: 12px; margin-bottom: 36px; box-shadow: 0 18px 48px rgba(25, 25, 24, 0.08);
     }
     .hero-video-card video {
-      width: 100%; height: auto; display: block; border-radius: 12px; background: #060913;
+      width: 100%; height: auto; display: block; border-radius: 9px; background: var(--obs);
     }
     .video-caption {
       display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;
-      gap: 8px; padding: 10px 4px 2px; font-size: 12px; font-family: var(--mono); color: var(--muted);
+      gap: 8px; padding: 10px 4px 2px; font-size: 11.5px; font-family: var(--mono); color: var(--meta);
     }
     .stats-grid {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; margin-bottom: 42px;
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 14px; margin-bottom: 48px;
     }
     .card {
-      background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 18px;
-      backdrop-filter: blur(12px);
+      background: var(--card); border: 1px solid var(--hair); border-radius: 12px; padding: 18px 20px;
     }
-    .stat-k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 700; }
-    .stat-v { font-family: var(--mono); font-size: 26px; font-weight: 800; margin-top: 6px; }
-    .stat-d { font-size: 12px; color: var(--muted); margin-top: 4px; }
-    .section-title { font-size: 24px; font-weight: 800; margin: 44px 0 10px; }
-    .section-sub { color: var(--muted); margin: 0 0 18px; font-size: 14px; }
+    .card.accent-top { border-top: 3px solid var(--clay); }
+    .stat-k { font-family: var(--mono); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.12em; color: var(--meta); font-weight: 600; }
+    .stat-v { font-family: var(--mono); font-size: 25px; font-weight: 700; margin-top: 6px; color: var(--ink); white-space: nowrap; letter-spacing: -0.02em; }
+    .stat-d { font-family: var(--mono); font-size: 11.5px; color: var(--meta); margin-top: 4px; }
+    .section-head { margin: 54px 0 18px; }
+    .section-title {
+      font-family: var(--serif); font-size: clamp(26px, 3.2vw, 34px); font-weight: 500;
+      letter-spacing: -0.02em; margin: 0 0 8px; color: var(--ink);
+    }
+    .section-sub { color: var(--body); margin: 0; font-size: 14px; max-width: 880px; }
     .note-box {
-      background: rgba(15, 23, 42, 0.9); border-left: 3px solid var(--cyan); border-radius: 10px;
-      padding: 12px 16px; font-size: 13px; color: #cbd5e1; margin: 16px 0 24px;
+      background: var(--card); border: 1px solid var(--hair); border-left: 3px solid var(--clay);
+      border-radius: 8px; padding: 12px 16px; font-size: 13px; color: var(--body); margin: 18px 0 22px;
     }
     .filters { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 18px; align-items: center; }
-    .filter-group { display: flex; gap: 6px; flex-wrap: wrap; background: #0b1220; padding: 4px; border-radius: 10px; border: 1px solid var(--border); }
-    .fbtn {
-      cursor: pointer; background: transparent; color: var(--muted); border: 0; border-radius: 7px;
-      padding: 6px 12px; font-family: var(--mono); font-size: 12px; font-weight: 600;
+    .filter-group {
+      display: flex; gap: 4px; flex-wrap: wrap; background: var(--edge);
+      padding: 4px; border-radius: 9px; border: 1px solid var(--hair);
     }
-    .fbtn.active { background: rgba(34,211,238,0.18); color: #67e8f9; }
-    .bars-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; margin-bottom: 20px; }
-    .bar-row { margin-top: 10px; }
-    .bar-head { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 12px; margin-bottom: 4px; }
-    .bar-track { height: 10px; border-radius: 999px; background: #1e293b; overflow: hidden; }
-    .bar-fill { height: 100%; border-radius: 999px; transition: width 0.35s ease; }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { padding: 10px 10px; border-bottom: 1px solid var(--border); text-align: left; font-family: var(--mono); }
-    th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+    .fbtn {
+      cursor: pointer; background: transparent; color: var(--body); border: 0; border-radius: 6px;
+      padding: 6px 12px; font-family: var(--mono); font-size: 12px; font-weight: 500;
+    }
+    .fbtn.active { background: var(--card); color: var(--clay-d); font-weight: 700; box-shadow: 0 1px 3px rgba(25,25,24,0.08); }
+    .bars-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 14px; margin-bottom: 20px; }
+    .bar-row { margin-top: 12px; }
+    .bar-head { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 12px; margin-bottom: 5px; color: var(--body); }
+    .bar-track { height: 10px; border-radius: 5px; background: var(--edge); overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: 5px; transition: width 0.35s ease; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { padding: 10px 10px; border-bottom: 1px solid var(--hair); text-align: left; font-family: var(--mono); }
+    th { color: var(--meta); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.08em; }
+    tbody tr:hover { background: var(--paper); }
     .tbl-wrap { overflow-x: auto; }
-    .badge-ok { color: var(--emerald); font-weight: 700; }
-    .badge-fail { color: var(--rose); font-weight: 700; }
-    .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 14px; margin-top: 16px; }
-    .feat-h { font-size: 16px; font-weight: 700; margin: 0 0 6px; color: #f8fafc; }
-    .feat-p { font-size: 13px; color: var(--muted); margin: 0; }
-    footer { margin-top: 56px; padding-top: 22px; border-top: 1px solid var(--border); color: var(--muted); font-size: 13px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+    .badge-ok { color: var(--sage); font-weight: 700; }
+    .badge-fail { color: var(--clay-d); font-weight: 700; }
+    .chart-frame { background: transparent; padding: 0; border: 0; margin-bottom: 18px; }
+    .chart-frame img { width: 100%; height: auto; display: block; border-radius: 14px; }
+    .obsidian-band {
+      background: var(--obs); color: var(--cream); border-radius: 16px;
+      padding: 36px 32px; margin-top: 56px; border: 1px solid var(--obs-stroke);
+    }
+    .obsidian-band .section-title { color: var(--cream); }
+    .obsidian-band .section-sub { color: var(--dmute); }
+    .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; margin-top: 20px; }
+    .feat-card {
+      background: var(--obs-card); border: 1px solid var(--obs-stroke);
+      border-top: 2px solid var(--clay); border-radius: 10px; padding: 18px;
+    }
+    .feat-card.sage-top { border-top-color: #76B088; }
+    .feat-h { font-size: 15px; font-weight: 600; margin: 0 0 8px; color: var(--cream); }
+    .feat-p { font-size: 13px; color: var(--dmute); margin: 0; line-height: 1.55; }
+    .feat-p code { background: #2A2824; color: var(--cream); }
+    footer {
+      margin-top: 56px; padding-top: 22px; border-top: 1px solid var(--hair2);
+      color: var(--meta); font-family: var(--mono); font-size: 12px;
+      display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+    }
   </style>
 </head>
 <body>
   <div class="wrap">
     <nav>
-      <div class="brand">AETHER <span class="pill">v0.1.0 · MIT</span></div>
+      <div class="brand">
+        <img src="./assets/aether-mark.svg" alt="Aether Cosmic Emblem"/>
+        <span>AETHER</span>
+        <span class="pill">v0.1.0 · MIT</span>
+      </div>
       <div class="nav-links">
         <a href="#benchmarks" data-i18n="nav_bench">Codex (72 Runs)</a>
         <a href="#claude-bench" data-i18n="nav_claude">Claude (36 Runs)</a>
@@ -137,9 +202,10 @@
     </nav>
 
     <section class="hero">
-      <h1 data-i18n="hero_title">Built for Agent Swarms.<br/>Not a CLI for Humans.</h1>
+      <div class="kicker">BYEOLCHAE · PURE RUST SWARM SUBSTRATE</div>
+      <h1 data-i18n="hero_title">Built for <em>agent swarms</em>,<br/>not humans.</h1>
       <p class="sub" data-i18n="hero_sub">
-        Codex CLI and Claude Code burn ~18,000–20,400 input tokens just replying "OK" even with personal MCPs &amp; settings stripped (21k–33k default), plus 158–437 MB RAM per worker. Aether is a pure Rust execution harness engineered from the ground up for agent swarms: 202 Turn-0 tokens, 2.3 ms cold start, 3.94 MB idle RSS, Kernel OS Seatbelt sandboxes, isolated ledgers, deterministic <code>--done-check</code> gates, and mid-stream failover. Across 108 controlled Polyglot runs, Aether matches pass rates while cutting input tokens 12.35x vs Codex on Astra (11.41x across 3 models) and 7.10x vs Claude Code (2.25x lower est. cost).
+        Human-facing CLIs burn ~18,000–20,400 Turn-0 tokens just replying “OK” (21k–33k default) and 158–437 MB RAM per worker. Aether is a pure Rust execution harness engineered specifically for autonomous swarms: 202 Turn-0 tokens, 2.33 ms cold start, 3.94 MB idle RSS, Kernel OS Seatbelt sandboxes, per-run isolated ledgers, deterministic <code>--done-check</code> gates, and mid-stream 503 failover.
       </p>
       <div class="install-row">
         <div class="cmd-box">
@@ -157,24 +223,31 @@
     <div class="hero-video-card">
       <video autoplay loop muted playsinline controls poster="./assets/hero-poster.png" src="./assets/aether-launch.mp4"></video>
       <div class="video-caption">
-        <span data-i18n="video_cap">Launch film directed, rendered &amp; visually audited by Claude Mythos 5.2 on Aether (wrap-claude + Seatbelt), with studio voice &amp; SFX via ElevenLabs.</span>
-        <span>1920×1080 · 30fps · H.264 + AAC · 67.5s</span>
+        <span data-i18n="video_cap">Launch film directed, rendered &amp; visually audited by Claude Mythos 5.2 on Aether (wrap-claude + Seatbelt), voiced by Claudia (Sorigyeol A) via ElevenLabs.</span>
+        <span>1920×1080 · 30fps · H.264 BT.709 + AAC · 67.5s</span>
       </div>
     </div>
 
     <section class="stats-grid">
-      <div class="card"><div class="stat-k">Polyglot Subset Pass</div><div class="stat-v" style="color:var(--emerald)">36/36* · 36/36</div><div class="stat-d">34+2 re-graded vs Codex · 12/12×3 Claude</div></div>
-      <div class="card"><div class="stat-k">vs Codex Input Tokens</div><div class="stat-v" style="color:var(--cyan)">11.41x fewer</div><div class="stat-d">429,908 vs 4,906,175 (72 runs)</div></div>
-      <div class="card"><div class="stat-k">vs Codex Avg RSS / Speed</div><div class="stat-v" style="color:var(--blue)">6.08x ↓ · 1.57x ↑</div><div class="stat-d">81.00 MB vs 492.66 MB · 698.4s</div></div>
-      <div class="card"><div class="stat-k">vs Claude Code Tokens</div><div class="stat-v" style="color:var(--violet)">7.10x fewer</div><div class="stat-d">127,911 vs 907,583 (2.25x est. cost↓)</div></div>
-      <div class="card"><div class="stat-k">Cold Start / Turn-0</div><div class="stat-v" style="color:var(--amber)">2.33 ms</div><div class="stat-d">1-tool exec · 202 Astra OK tok</div></div>
+      <div class="card accent-top"><div class="stat-k">Polyglot Pass</div><div class="stat-v" style="color:var(--sage)">100%</div><div class="stat-d">36/36* Codex · 36/36 Claude</div></div>
+      <div class="card accent-top"><div class="stat-k">vs Codex (Astra)</div><div class="stat-v" style="color:var(--clay-d)">12.35×</div><div class="stat-d">fewer tok · 12/12 speed sweep</div></div>
+      <div class="card accent-top"><div class="stat-k">vs Codex (3-Model)</div><div class="stat-v" style="color:var(--ink)">6.08× ↓</div><div class="stat-d">avg RAM · 11.41× fewer tok</div></div>
+      <div class="card accent-top"><div class="stat-k">vs Claude Code</div><div class="stat-v" style="color:var(--clay-d)">7.10×</div><div class="stat-d">fewer tok · −55.6% est. cost</div></div>
+      <div class="card accent-top"><div class="stat-k">Turn-0 / Boot</div><div class="stat-v" style="color:var(--ink)">202 tok</div><div class="stat-d">2.33 ms cold · 3.94 MB idle</div></div>
     </section>
 
     <section id="benchmarks">
-      <h2 class="section-title" data-i18n="bench_title">1. Codex CLI vs Aether (72 Controlled Polyglot Runs)</h2>
-      <p class="section-sub" data-i18n="bench_sub">
-        Aider Polyglot (rev 7e0611e77b54) across gpt-6.1-terra, gpt-6.2-sol, gpt-6.3-astra. reasoning_effort=medium, priority/fast tier matched, .meta/ removed pre-run, pristine tests restored pre-grade.
-      </p>
+      <div class="section-head">
+        <div class="kicker">01 · OPENAI MODELS · 72 RUNS</div>
+        <h2 class="section-title" data-i18n="bench_title">Aether vs Codex CLI (72 Controlled Polyglot Runs)</h2>
+        <p class="section-sub" data-i18n="bench_sub">
+          Aider Polyglot (rev 7e0611e77b54) across gpt-6.1-terra, gpt-6.2-sol, gpt-6.3-astra (311bfa9 vs codex-cli 0.179.0 interleaved AB/BA). reasoning_effort=medium, priority/fast tier matched, .meta/ removed pre-run, pristine tests restored pre-grade.
+        </p>
+      </div>
+
+      <div class="chart-frame">
+        <img src="./assets/bench-polyglot.svg" alt="Aider Polyglot 3-Model Benchmark Comparison"/>
+      </div>
 
       <div class="filters">
         <div class="filter-group" id="modelFilters">
@@ -194,7 +267,7 @@
       <div class="bars-grid" id="summaryBars"></div>
 
       <div class="note-box">
-        <strong>Audit Note (`gpt-6.2-sol`):</strong> Two Sol Rust workspaces originally hit a 60s compile lock in the host's <code>MAC_BUILD_GATE</code> wrapper after the model cleaned <code>.bench-target</code>; re-grading those exact untouched files directly via <code>rustup cargo test -- --include-ignored</code> (<code>MAC_BUILD_GATE=off BOLT=off</code>) passed 10/10 (0.83s) and 20/20 + 2 doc-tests (0.43s). Full <code>regrade_audit</code> objects live in <code>bench/results/polyglot-gpt-6.2-sol-aether.json</code>.
+        <strong>Audit Note (<code>gpt-6.2-sol</code>):</strong> Two Sol Rust workspaces originally hit a 60s compile lock in the host's <code>MAC_BUILD_GATE</code> wrapper after the model cleaned <code>.bench-target</code>; re-grading those exact untouched files directly via <code>rustup cargo test -- --include-ignored</code> (<code>MAC_BUILD_GATE=off BOLT=off</code>) passed 10/10 (0.83s) and 20/20 + 2 doc-tests (0.43s). Full <code>regrade_audit</code> objects live in <code>bench/results/polyglot-gpt-6.2-sol-aether.json</code>.
       </div>
 
       <div class="card tbl-wrap">
@@ -212,12 +285,15 @@
     </section>
 
     <section id="claude-bench">
-      <h2 class="section-title" data-i18n="claude_title">2. Claude `claude-sonnet-5-5`: 3-Way Comparison (36 Runs · 12-Task Subset)</h2>
-      <p class="section-sub" data-i18n="claude_sub">
-        Same 12-task Polyglot subset comparing Stock Claude Code (2.1.353), Aether Wrapper (<code>aether wrap-claude</code> 311bfa9, zero credential scraping, interleaved AB/BA), and Aether Native Rust (<code>aether run</code> 311bfa9) with fixed rolling prompt-cache checkpoints. Cost is normalized to public list rates ($3/$3.75/$0.30/$15 per 1M) as an API-equivalent estimate, not an invoiced bill.
-      </p>
-      <div class="card" style="margin-bottom:16px">
-        <img src="./assets/bench-claude.svg" alt="Claude Sonnet-5-5 3-Way Polyglot Benchmark" style="width:100%;height:auto;border-radius:10px"/>
+      <div class="section-head">
+        <div class="kicker">02 · ANTHROPIC CLAUDE-SONNET-5-5 · 36 RUNS</div>
+        <h2 class="section-title" data-i18n="claude_title">Aether vs Stock Claude Code (3-Way Comparison)</h2>
+        <p class="section-sub" data-i18n="claude_sub">
+          Same 12-task Polyglot subset comparing Stock Claude Code (2.1.353), Aether Wrapper (<code>aether wrap-claude</code> 311bfa9, zero credential scraping, interleaved AB/BA), and Aether Native Rust (<code>aether run</code> 311bfa9) with fixed rolling prompt-cache checkpoints. Cost is normalized to public list rates ($3/$3.75/$0.30/$15 per 1M) as an API-equivalent estimate, not an invoiced bill.
+        </p>
+      </div>
+      <div class="chart-frame">
+        <img src="./assets/bench-claude.svg" alt="Claude Sonnet-5-5 3-Way Polyglot Benchmark"/>
       </div>
       <div class="card tbl-wrap">
         <table>
@@ -229,8 +305,8 @@
           </thead>
           <tbody>
             <tr><td>Stock Claude Code (2.1.353)</td><td class="badge-ok">12/12</td><td>41</td><td>172.98s</td><td>158.50 MB</td><td>907,583</td><td>129,344</td><td>82</td><td>18,139</td><td>$0.9905 (CLI est. $0.7764)</td></tr>
-            <tr><td style="color:var(--cyan);font-weight:700">Aether Wrapper (wrap-claude 311bfa9)</td><td class="badge-ok">12/12</td><td>39</td><td style="color:var(--emerald);font-weight:700">148.17s (1.17x↑)</td><td>163.93 MB</td><td style="color:var(--cyan);font-weight:700">127,911 (7.10x↓)</td><td style="color:var(--cyan);font-weight:700">44,916 (2.88x↓)</td><td>78</td><td>16,427</td><td style="color:var(--emerald);font-weight:700">$0.4397 (2.25x↓, CLI $0.3521)</td></tr>
-            <tr><td style="color:var(--emerald);font-weight:700">Aether Native Rust (aether run 311bfa9)</td><td class="badge-ok">12/12</td><td>44</td><td>173.41s</td><td style="color:var(--blue);font-weight:700">81.67 MB (1.94x↓)</td><td>147,589 (6.15x↓)</td><td>52,254 (2.48x↓)</td><td>112</td><td>20,366</td><td>$0.5300 (1.87x↓)</td></tr>
+            <tr><td style="color:var(--clay-d);font-weight:700">Aether Wrapper (wrap-claude 311bfa9)</td><td class="badge-ok">12/12</td><td>39</td><td style="color:var(--sage);font-weight:700">148.17s (1.17×↑)</td><td>163.93 MB</td><td style="color:var(--clay-d);font-weight:700">127,911 (7.10×↓)</td><td style="color:var(--clay-d);font-weight:700">44,916 (2.88×↓)</td><td>78</td><td>16,427</td><td style="color:var(--sage);font-weight:700">$0.4397 (2.25×↓, CLI $0.3521)</td></tr>
+            <tr><td style="color:var(--sage);font-weight:700">Aether Native Rust (aether run 311bfa9)</td><td class="badge-ok">12/12</td><td>44</td><td>173.41s</td><td style="color:var(--sage);font-weight:700">81.67 MB (1.94×↓)</td><td>147,589 (6.15×↓)</td><td>52,254 (2.48×↓)</td><td>112</td><td>20,366</td><td>$0.5300 (1.87×↓)</td></tr>
           </tbody>
         </table>
       </div>
@@ -239,21 +315,25 @@
       </div>
     </section>
 
-    <section id="architecture">
-      <h2 class="section-title" data-i18n="arch_title">3. Architecture, Skydive Video &amp; Hardened Security</h2>
-      <div class="card" style="margin-bottom:16px">
-        <img src="./assets/bench-architecture.svg" alt="Aether Architecture" style="width:100%;height:auto;border-radius:10px"/>
+    <section id="architecture" class="obsidian-band">
+      <div class="kicker">03 · UNIVERSAL SWARM SUBSTRATE</div>
+      <h2 class="section-title" data-i18n="arch_title">10-Crate Architecture &amp; Swarm Primitives</h2>
+      <p class="section-sub" style="margin-bottom:22px" data-i18n="arch_sub">
+        10-crate Rust workspace with zero git or cargo heuristics — only the OS-level isolation, reliability, and token-diet primitives autonomous swarms actually need.
+      </p>
+      <div class="chart-frame" style="margin-bottom:22px">
+        <img src="./assets/bench-architecture.svg" alt="Aether 10-Crate Swarm Harness Architecture"/>
       </div>
       <div class="features">
-        <div class="card"><div class="feat-h">Official OAuth &amp; Slim CLI Wrapping</div><p class="feat-p">Supports OpenAI "Sign in with ChatGPT" dynamic PKCE, OpenRouter PKCE, Device Flow, --key-stdin AES-256-GCM 0600 vault, and official <code>aether wrap-claude</code> (zero token scraping).</p></div>
-        <div class="card"><div class="feat-h">Skydive Delta Video + 0 Turn-0 Tax</div><p class="feat-p">Turn-0 stays fixed at 538 tokens. Attaching videos (<code>--attach</code>) sends native <code>video/mp4</code> to Google or deduplicates frames via <code>mpdecimate</code> into 1 compact temporal delta grid for OpenAI/Anthropic.</p></div>
-        <div class="card"><div class="feat-h">Sticky KV &amp; Rolling Cache</div><p class="feat-p">Append-only JSONL DAG + <code>prompt_cache_key</code> hit 98.8% KV reads on 10K replay, while rolling Anthropic breakpoints drop raw uncached tokens 278x (35,071 → 126).</p></div>
-        <div class="card"><div class="feat-h">OS Seatbelt + Dual Security Audited</div><p class="feat-p">Deny-first PolicyGate, macOS Seatbelt sandbox-exec, untrusted repo hook isolation, and 41 passing workspace tests verified cleanly with clippy -D warnings.</p></div>
+        <div class="feat-card"><div class="feat-h">Isolated Ledgers &amp; Detached Jobs</div><p class="feat-p">Every run gets its own isolated working ledger (<code>note</code>) and async detached job handles (<code>bg</code>), preventing state collision across concurrent swarm workers.</p></div>
+        <div class="feat-card sage-top"><div class="feat-h">Kernel OS Seatbelt &amp; PolicyGate</div><p class="feat-p">Single 1-tool <code>exec</code> boundary enforced by macOS Seatbelt (<code>read-only</code> / <code>workspace-write</code>) with vault/credential paths walled outside the perimeter and 402 passing workspace tests.</p></div>
+        <div class="feat-card sage-top"><div class="feat-h">Deterministic Exit Gates</div><p class="feat-p">Supervisor <code>--done-check</code> commands verify real tests before a worker may stop, automatically resuming persistent sessions (<code>--resume</code>) until exit 0.</p></div>
+        <div class="feat-card"><div class="feat-h">Mid-Stream Retry &amp; Pool Quarantine</div><p class="feat-p">Recovers from mid-response HTTP 503/429 outages honoring <code>retry-after</code>, while isolating dead <code>401/403</code> accounts for 3600s and failing over instantly to healthy slots.</p></div>
       </div>
     </section>
 
     <footer>
-      <span>Aether v0.1.0 · Built in Rust · MIT License</span>
+      <span>Aether v0.1.0 · Part of Byeolchae · Built in Rust · MIT License</span>
       <span><a href="https://github.com/207studio-founder/aether/tree/main/bench/results">bench/results/</a> · <a href="https://github.com/207studio-founder/aether">github.com/207studio-founder/aether</a></span>
     </footer>
   </div>
@@ -269,29 +349,31 @@
         nav_bench: 'Codex (72 Runs)',
         nav_claude: 'Claude (36 Runs)',
         nav_arch: 'Architecture',
-        hero_title: 'Built for Agent Swarms.<br/>Not a CLI for Humans.',
-        hero_sub: 'Codex CLI and Claude Code burn ~18,000–20,400 input tokens just replying "OK" even with personal MCPs & settings stripped (21k–33k default), plus 158–437 MB RAM per worker. Aether is a pure Rust execution harness engineered for agent swarms: 202 Turn-0 tokens, 2.3 ms cold start, 3.94 MB idle RSS, OS Seatbelt sandboxes, isolated ledgers, deterministic --done-check exit gates, and mid-stream failover. Across 108 controlled Polyglot runs, Aether cuts input tokens 12.35x vs Codex on Astra (11.41x across 3 models) and 7.10x vs Claude Code (2.25x lower est. cost).',
+        hero_title: 'Built for <em>agent swarms</em>,<br/>not humans.',
+        hero_sub: 'Human-facing CLIs burn ~18,000–20,400 Turn-0 tokens just replying “OK” (21k–33k default) and 158–437 MB RAM per worker. Aether is a pure Rust execution harness engineered specifically for autonomous swarms: 202 Turn-0 tokens, 2.33 ms cold start, 3.94 MB idle RSS, Kernel OS Seatbelt sandboxes, per-run isolated ledgers, deterministic <code>--done-check</code> gates, and mid-stream 503 failover.',
         hero_cta: 'Audit Raw Logs',
-        video_cap: 'Launch film directed, rendered & visually audited by Claude Mythos 5.2 on Aether (wrap-claude + Seatbelt), with studio voice & SFX via ElevenLabs.',
-        bench_title: '1. Codex CLI vs Aether (72 Runs · 12-Task Subset)',
-        bench_sub: 'Aider Polyglot (rev 7e0611e77b54) across gpt-6.1-terra, gpt-6.2-sol, gpt-6.3-astra. reasoning_effort=medium, priority/fast tier matched, .meta/ removed pre-run, pristine tests restored pre-grade.',
-        claude_title: '2. Claude `claude-sonnet-5-5`: 3-Way Comparison (36 Runs · 12-Task Subset)',
-        claude_sub: 'Same 12-task Polyglot subset comparing Stock Claude Code (2.1.353), Aether Wrapper (aether wrap-claude 311bfa9), and Aether Native Rust (aether run 311bfa9). Cost is normalized to public list rates ($3/$3.75/$0.30/$15) as an estimate, not invoiced billing.',
-        arch_title: '3. Architecture, Skydive Video & Hardened Security'
+        video_cap: 'Launch film directed, rendered & visually audited by Claude Mythos 5.2 on Aether (wrap-claude + Seatbelt), voiced by Claudia (Sorigyeol A) via ElevenLabs.',
+        bench_title: 'Aether vs Codex CLI (72 Controlled Polyglot Runs)',
+        bench_sub: 'Aider Polyglot (rev 7e0611e77b54) across gpt-6.1-terra, gpt-6.2-sol, gpt-6.3-astra (311bfa9 vs codex-cli 0.179.0 interleaved AB/BA). reasoning_effort=medium, priority/fast tier matched, .meta/ removed pre-run, pristine tests restored pre-grade.',
+        claude_title: 'Aether vs Stock Claude Code (3-Way Comparison)',
+        claude_sub: 'Same 12-task Polyglot subset comparing Stock Claude Code (2.1.353), Aether Wrapper (aether wrap-claude 311bfa9, interleaved AB/BA), and Aether Native Rust (aether run 311bfa9). Cost is normalized to public list rates ($3/$3.75/$0.30/$15) as an estimate, not invoiced billing.',
+        arch_title: '10-Crate Architecture & Swarm Primitives',
+        arch_sub: '10-crate Rust workspace with zero git or cargo heuristics — only the OS-level isolation, reliability, and token-diet primitives autonomous swarms actually need.'
       },
       ko: {
         nav_bench: 'Codex (72회)',
         nav_claude: 'Claude (36회)',
         nav_arch: '아키텍처',
-        hero_title: '사람을 위한 CLI가 아닙니다.<br/>에이전트 스웜 전용 러스트 하네스.',
-        hero_sub: 'Codex CLI와 Claude Code는 개인 설정/MCP를 꺼도 "OK" 한마디에 1.8만~2.04만 토큰, 워커당 158~437 MB RAM을 소모합니다. Aether는 처음부터 자율 에이전트 스웜 개발을 위해 설계된 순수 Rust 실행 하네스입니다(Turn-0 202토큰, 콜드스타트 2.3ms, 유휴 3.94MB, OS Seatbelt, 실행별 레저 격리, --done-check 종료 게이트, 스트리밍 중 503 페일오버). 108회 Polyglot 실측에서 Codex 대비 12.35배(Astra 기준, 3모델 합산 11.41배), Claude Code 대비 7.10배(추정 비용 -55.6%) 입력 토큰을 절감했습니다.',
+        hero_title: '사람을 위한 CLI가 아닙니다.<br/><em>에이전트 스웜</em> 전용 러스트 하네스.',
+        hero_sub: '사람용 코딩 CLI는 "OK" 한마디에도 1.8만~2.04만 토큰(기본 2.1만~3.3만)과 워커당 158~437 MB RAM을 태웁니다. Aether는 처음부터 자율 에이전트 스웜을 위해 설계한 순수 Rust 실행 하네스입니다: Turn-0 202토큰, 콜드 스타트 2.33 ms, 유휴 3.94 MB, 커널 OS Seatbelt, 실행별 격리 레저, 결정론적 <code>--done-check</code> 게이트, 스트리밍 중 503 페일오버.',
         hero_cta: '원본 로그 검증',
-        video_cap: 'Claude Mythos 5.2가 Aether(wrap-claude + Seatbelt)로 직접 연출·렌더링·시각 자가 검수하고 ElevenLabs 스튜디오 오디오를 입힌 공식 런치 필름.',
-        bench_title: '1. Codex CLI vs Aether (72회 · 12과제 서브셋)',
-        bench_sub: 'Aider Polyglot 공식 12과제(rev 7e0611e77b54), 동일 모델 3종, reasoning_effort=medium · priority 티어 일치, 정답(.meta/) 삭제 후 원본 테스트 복원 채점.',
-        claude_title: '2. Claude `claude-sonnet-5-5` 3자 비교 (36회 · 12과제 서브셋)',
-        claude_sub: '동일 12과제에서 Stock Claude Code, Aether 래퍼(wrap-claude), 네이티브 Rust(aether run)를 동일 공개 API 단가($3/$3.75/$0.30/$15) 추정치로 비교(실제 청구서 아님).',
-        arch_title: '3. 아키텍처, Skydive 비디오 압축 & 보안'
+        video_cap: 'Claude Mythos 5.2가 Aether(wrap-claude + Seatbelt)로 직접 연출·렌더링·시각 검수하고 클라우디아(소리결 A) 보이스를 입힌 공식 런치 필름.',
+        bench_title: 'Aether vs Codex CLI (72회 통제 실측)',
+        bench_sub: 'Aider Polyglot 공식 12과제(rev 7e0611e77b54), 동일 모델 3종(Astra는 311bfa9 vs codex 0.179.0 AB/BA 교차), reasoning_effort=medium · priority 티어 일치, 정답(.meta/) 삭제 후 원본 테스트 복원 채점.',
+        claude_title: 'Aether vs Stock Claude Code (3자 비교)',
+        claude_sub: '동일 12과제에서 Stock Claude Code(2.1.353), Aether 래퍼(wrap-claude 311bfa9), 네이티브 Rust(aether run 311bfa9)를 동일 공개 API 단가($3/$3.75/$0.30/$15) 추정치로 비교(실제 청구서 아님).',
+        arch_title: '10크레이트 아키텍처 & 스웜 프리미티브',
+        arch_sub: 'Git·Cargo 휴리스틱 없이 자율 스웜에 꼭 필요한 OS 격리·복구·토큰 절감 프리미티브만 10개 Rust 크레이트로 분리했습니다.'
       }
     };
 
@@ -328,18 +410,18 @@
       const c = agg('codex'), a = agg('aether');
 
       const metrics = [
-        { title: 'Total Input Tokens', cv: fmtNum(c.tin), av: fmtNum(a.tin), cn: c.tin, an: a.tin, note: (c.tin / Math.max(1, a.tin)).toFixed(2) + 'x fewer' },
-        { title: 'Average Peak RSS (MB)', cv: c.rss.toFixed(1) + ' MB', av: a.rss.toFixed(1) + ' MB', cn: c.rss, an: a.rss, note: (c.rss / Math.max(0.1, a.rss)).toFixed(2) + 'x lower' },
-        { title: 'Total Wall Time (s)', cv: c.wall.toFixed(1) + 's', av: a.wall.toFixed(1) + 's', cn: c.wall, an: a.wall, note: (c.wall / Math.max(0.1, a.wall)).toFixed(2) + 'x faster' },
-        { title: 'Pass Rate', cv: c.pass + '/' + c.total, av: a.pass + '/' + a.total, cn: c.pass / Math.max(1, c.total), an: a.pass / Math.max(1, a.total), note: ((a.pass / Math.max(1, a.total)) * 100).toFixed(1) + '%' }
+        { title: 'Total Input Tokens', cv: fmtNum(c.tin), av: fmtNum(a.tin), cn: c.tin, an: a.tin, note: (c.tin / Math.max(1, a.tin)).toFixed(2) + '× fewer', col: 'var(--clay)' },
+        { title: 'Average Peak RSS', cv: c.rss.toFixed(1) + ' MB', av: a.rss.toFixed(1) + ' MB', cn: c.rss, an: a.rss, note: (c.rss / Math.max(0.1, a.rss)).toFixed(2) + '× lower', col: 'var(--clay)' },
+        { title: 'Total Wall Time', cv: c.wall.toFixed(1) + 's', av: a.wall.toFixed(1) + 's', cn: c.wall, an: a.wall, note: (c.wall / Math.max(0.1, a.wall)).toFixed(2) + '× faster', col: 'var(--sage)' },
+        { title: 'Pass Rate', cv: c.pass + '/' + c.total, av: a.pass + '/' + a.total, cn: c.pass / Math.max(1, c.total), an: a.pass / Math.max(1, a.total), note: ((a.pass / Math.max(1, a.total)) * 100).toFixed(0) + '%', col: 'var(--sage)' }
       ];
 
       document.getElementById('summaryBars').innerHTML = metrics.map(m => {
         const mx = Math.max(0.0001, m.cn, m.an);
         return `<div class="card">
-          <div class="stat-k">${m.title} <span style="color:var(--emerald);float:right">${m.note}</span></div>
-          <div class="bar-row"><div class="bar-head"><span>Codex CLI</span><span>${m.cv}</span></div><div class="bar-track"><div class="bar-fill" style="width:${(100*m.cn/mx).toFixed(1)}%;background:#475569"></div></div></div>
-          <div class="bar-row"><div class="bar-head"><span style="color:var(--cyan);font-weight:700">Aether</span><span style="color:var(--cyan);font-weight:700">${m.av}</span></div><div class="bar-track"><div class="bar-fill" style="width:${(100*m.an/mx).toFixed(1)}%;background:linear-gradient(90deg,#22d3ee,#818cf8)"></div></div></div>
+          <div class="stat-k">${m.title} <span style="color:${m.col};float:right">${m.note}</span></div>
+          <div class="bar-row"><div class="bar-head"><span>Codex CLI</span><span>${m.cv}</span></div><div class="bar-track"><div class="bar-fill" style="width:${(100*m.cn/mx).toFixed(1)}%;background:var(--stone)"></div></div></div>
+          <div class="bar-row"><div class="bar-head"><span style="color:var(--ink);font-weight:700">Aether</span><span style="color:var(--clay-d);font-weight:700">${m.av}</span></div><div class="bar-track"><div class="bar-fill" style="width:${(100*m.an/mx).toFixed(1)}%;background:${m.col}"></div></div></div>
         </div>`;
       }).join('');
 
@@ -358,11 +440,11 @@
           <td class="${cx.passed ? 'badge-ok' : 'badge-fail'}">${cx.passed ? 'PASS' : 'FAIL'}</td>
           <td class="${ae.passed ? 'badge-ok' : 'badge-fail'}">${ae.passed ? 'PASS' : 'FAIL'}</td>
           <td>${fmtNum(cx.total_in || 0)}</td>
-          <td style="color:var(--cyan);font-weight:700">${fmtNum(ae.total_in || 0)}</td>
+          <td style="color:var(--clay-d);font-weight:700">${fmtNum(ae.total_in || 0)}</td>
           <td>${(cx.peak_rss_mb || 0).toFixed(1)} MB</td>
-          <td style="color:var(--blue)">${(ae.peak_rss_mb || 0).toFixed(1)} MB</td>
+          <td style="color:var(--ink);font-weight:600">${(ae.peak_rss_mb || 0).toFixed(1)} MB</td>
           <td>${(cx.wall_s || 0).toFixed(1)}s</td>
-          <td style="color:var(--violet);font-weight:700">${(ae.wall_s || 0).toFixed(1)}s</td>
+          <td style="color:var(--sage);font-weight:700">${(ae.wall_s || 0).toFixed(1)}s</td>
         </tr>`;
       }).join('');
     }

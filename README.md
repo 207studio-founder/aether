@@ -128,7 +128,7 @@ aether mcp-tools --workspace /path/to/repo
 ## Architecture, Multimodal & Security
 
 <p align="center">
-  <img src="./assets/bench-architecture.svg" alt="Aether 5-Crate Pipeline Architecture" width="100%"/>
+  <img src="./assets/bench-architecture.svg" alt="Aether 10-Crate Swarm Harness Architecture" width="100%"/>
 </p>
 
 | Host Microbenchmark (`./target/release/aether bench`) | Measured Result |
