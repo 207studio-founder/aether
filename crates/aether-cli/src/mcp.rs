@@ -43,7 +43,6 @@ fn effective_wrap_heartbeat() -> Duration {
         .map(|ms| Duration::from_millis(ms.max(50)))
         .unwrap_or(EXEC_HEARTBEAT)
 }
-const CONTEXT_ADVISORY_TOKENS: u64 = 180_000;
 const CMD_DISPLAY_MAX: usize = 80;
 const FAILURE_REASON_MAX: usize = 300;
 const BATON_GIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -661,7 +660,6 @@ struct StreamProgress {
     running: HashMap<String, (String, Instant)>,
     running_keys: HashMap<String, String>,
     latest_ctx: Option<u64>,
-    context_advised: bool,
     final_result: Option<Value>,
     baton_threshold: Option<u64>,
     stop_reason: Option<String>,
@@ -907,18 +905,7 @@ impl StreamProgress {
             return Vec::new();
         }
         self.latest_ctx = Some(ctx);
-        if self.baton_threshold.is_some() {
-            return Vec::new();
-        }
-        if ctx < CONTEXT_ADVISORY_TOKENS {
-            self.context_advised = false;
-            return Vec::new();
-        }
-        if self.context_advised {
-            return Vec::new();
-        }
-        self.context_advised = true;
-        vec![context_advisory_line(ctx)]
+        Vec::new()
     }
 
     fn message_tally(&self, id: Option<&str>, fallback: UsageTally) -> UsageTally {
@@ -1139,15 +1126,14 @@ impl StreamProgress {
 
     fn baton_due(&self) -> Option<u64> {
         let threshold = self.baton_threshold?;
-        if !self.at_tool_boundary || self.final_result.is_some() {
+        if threshold == 0 || !self.at_tool_boundary || self.final_result.is_some() {
             return None;
         }
         let ctx = self.latest_ctx?;
         if ctx < threshold {
             return None;
         }
-        let hard_ceiling = threshold.saturating_mul(3).max(180_000);
-        if self.consecutive_tool_errors >= 2 && ctx < hard_ceiling {
+        if self.consecutive_tool_errors >= 2 {
             return None;
         }
         Some(ctx)
@@ -1219,12 +1205,6 @@ fn wrap_progress_line(
         tally.total_in(),
         tally.cache_read,
         tally.output
-    )
-}
-
-fn context_advisory_line(ctx: u64) -> String {
-    format!(
-        "[aether wrap-claude] advisory: latest-turn context ctx={ctx} crossed {CONTEXT_ADVISORY_TOKENS} tokens; wrap-claude runs outside Aether's native 80k compaction loop, so consider finishing this step and continuing in a fresh session from a short handoff note (or `aether run`)"
     )
 }
 
@@ -2036,26 +2016,192 @@ pub struct WrapClaudeOptions<'a> {
     pub hook_ctx: Option<Arc<ExecContext>>,
 }
 
-fn baton_armed(threshold: u64, max: Option<u32>, used: u32) -> Option<u64> {
-    if threshold == 0 {
-        return None;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatonReason {
+    ExplicitThreshold(u64),
+    RuntimeLimit { signal: &'static str, ctx: u64 },
+}
+
+impl BatonReason {
+    fn ctx(self) -> u64 {
+        match self {
+            Self::ExplicitThreshold(ctx) | Self::RuntimeLimit { ctx, .. } => ctx,
+        }
     }
-    match max {
-        None => Some(threshold),
-        Some(limit) => (used < limit).then_some(threshold),
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::ExplicitThreshold(_) => "token_threshold",
+            Self::RuntimeLimit { signal, .. } => signal,
+        }
     }
 }
 
-fn baton_trigger(run: &ClaudeRun, threshold: Option<u64>) -> Option<u64> {
-    if run.baton_ctx.is_some() {
-        return run.baton_ctx;
+fn is_claude_context_overflow(result: Option<&Value>, stderr: &str) -> bool {
+    let mut parts = Vec::new();
+    if let Some(res) = result {
+        if let Some(sub) = res.get("subtype").and_then(|v| v.as_str()) {
+            parts.push(sub.to_ascii_lowercase());
+        }
+        if let Some(text) = res.get("result").and_then(|v| v.as_str()) {
+            parts.push(text.to_ascii_lowercase());
+        }
+        if let Some(errs) = res.get("errors").and_then(|v| v.as_array()) {
+            for e in errs {
+                if let Some(s) = e.as_str() {
+                    parts.push(s.to_ascii_lowercase());
+                }
+            }
+        }
     }
-    let threshold = threshold?;
-    let result = run.progress.final_result.as_ref()?;
-    if result.get("subtype").and_then(|v| v.as_str()) != Some("error_max_turns") {
+    if !stderr.is_empty() {
+        parts.push(stderr.to_ascii_lowercase());
+    }
+    parts.iter().any(|s| {
+        s.contains("context_window_exceeded")
+            || s.contains("context_length_exceeded")
+            || s.contains("prompt is too long")
+            || s.contains("maximum context length")
+            || s.contains("too many tokens")
+            || s.contains("token limit")
+    })
+}
+
+fn baton_allowed(max: Option<u32>, used: u32) -> bool {
+    match max {
+        None => true,
+        Some(limit) => used < limit,
+    }
+}
+
+fn baton_armed(threshold: u64, max: Option<u32>, used: u32) -> Option<u64> {
+    if threshold == 0 || !baton_allowed(max, used) {
         return None;
     }
-    run.progress.latest_ctx.filter(|&ctx| ctx >= threshold)
+    Some(threshold)
+}
+
+fn baton_trigger(run: &ClaudeRun, max: Option<u32>, used: u32) -> Option<BatonReason> {
+    if !baton_allowed(max, used) {
+        return None;
+    }
+    if let Some(ctx) = run.baton_ctx {
+        return Some(BatonReason::ExplicitThreshold(ctx));
+    }
+    let ctx = run.progress.latest_ctx.unwrap_or(0);
+    if let Some(result) = run.progress.final_result.as_ref() {
+        if result.get("subtype").and_then(|v| v.as_str()) == Some("error_max_turns") {
+            return Some(BatonReason::RuntimeLimit {
+                signal: "error_max_turns",
+                ctx,
+            });
+        }
+    }
+    let reported_error = run
+        .progress
+        .final_result
+        .as_ref()
+        .and_then(|r| r.get("is_error"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if (!run.status.success() || reported_error)
+        && is_claude_context_overflow(run.progress.final_result.as_ref(), &run.stderr)
+    {
+        return Some(BatonReason::RuntimeLimit {
+            signal: "context_window_exceeded",
+            ctx,
+        });
+    }
+    None
+}
+
+#[derive(Debug, Default)]
+struct StallGuard {
+    last_fingerprint: Option<[u8; 32]>,
+    consecutive_unchanged: u32,
+}
+
+impl StallGuard {
+    fn seed(&mut self, fp: [u8; 32]) {
+        self.last_fingerprint = Some(fp);
+        self.consecutive_unchanged = 0;
+    }
+
+    fn observe(&mut self, fp: [u8; 32]) -> Result<(), String> {
+        if self.last_fingerprint == Some(fp) {
+            self.consecutive_unchanged += 1;
+            if self.consecutive_unchanged >= 2 {
+                return Err(format!(
+                    "wrap_claude_stalled: {} consecutive handoffs produced zero workspace or ledger changes",
+                    self.consecutive_unchanged
+                ));
+            }
+        } else {
+            self.last_fingerprint = Some(fp);
+            self.consecutive_unchanged = 0;
+        }
+        Ok(())
+    }
+}
+
+async fn progress_fingerprint(
+    workspace: &Path,
+    ledger_path: Option<&Path>,
+    notes: &BatonNotes,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    if let Some(status) = git_output(workspace, &["status", "--porcelain"]).await {
+        hasher.update(b"S");
+        hasher.update(status.as_bytes());
+    }
+    if let Some(diff) = git_output(workspace, &["diff", "--stat"]).await {
+        hasher.update(b"D");
+        hasher.update(diff.as_bytes());
+    }
+    if let Some(lp) = ledger_path {
+        if let Ok(raw) = std::fs::read_to_string(lp) {
+            if let Ok(st) = serde_json::from_str::<TaskState>(&raw) {
+                for (path, val) in &st.changed_files {
+                    hasher.update(b"CF");
+                    hasher.update(path.as_bytes());
+                    hasher.update(val.as_bytes());
+                }
+                for f in &st.verified_facts {
+                    hasher.update(b"VF");
+                    hasher.update(f.text.as_bytes());
+                }
+                for d in &st.dead_ends {
+                    hasher.update(b"DE");
+                    hasher.update(d.text.as_bytes());
+                }
+                for h in &st.active_hypotheses {
+                    hasher.update(b"AH");
+                    hasher.update(h.text.as_bytes());
+                    hasher.update(&[u8::from(h.active)]);
+                }
+                for t in &st.working_targets {
+                    hasher.update(b"WT");
+                    hasher.update(t.path.as_bytes());
+                    if let Some(b3) = &t.blake3 {
+                        hasher.update(b3.as_bytes());
+                    }
+                }
+                for d in &st.decisions {
+                    hasher.update(b"DC");
+                    hasher.update(d.as_bytes());
+                }
+                for v in &st.verified_results {
+                    hasher.update(b"VR");
+                    hasher.update(v.as_bytes());
+                }
+            }
+        }
+    }
+    for edited in &notes.edited {
+        hasher.update(b"E");
+        hasher.update(edited.as_bytes());
+    }
+    *hasher.finalize().as_bytes()
 }
 
 fn baton_tag(ordinal: u32, max: Option<u32>) -> String {
@@ -2065,12 +2211,18 @@ fn baton_tag(ordinal: u32, max: Option<u32>) -> String {
     }
 }
 
-fn baton_line(ordinal: u32, max: Option<u32>, ctx: u64) -> String {
+fn baton_line(ordinal: u32, max: Option<u32>, reason: BatonReason) -> String {
     let tag = baton_tag(ordinal, max);
-    format!(
-        "[aether wrap-claude] baton {tag} ctx={}k -> fresh session",
-        ctx / 1000
-    )
+    match reason {
+        BatonReason::ExplicitThreshold(ctx) => format!(
+            "[aether wrap-claude] baton {tag} ctx={}k -> fresh session",
+            ctx / 1000
+        ),
+        BatonReason::RuntimeLimit { signal, ctx } => format!(
+            "[aether wrap-claude] baton {tag} signal={signal} ctx={}k -> fresh session",
+            ctx / 1000
+        ),
+    }
 }
 
 fn session_usage(run: &ClaudeRun) -> UsageTally {
@@ -2275,6 +2427,8 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
         });
     }
     let heartbeat = effective_wrap_heartbeat();
+    let mut stall_guard = StallGuard::default();
+    stall_guard.seed(progress_fingerprint(&ws_abs, opts.ledger_path, &BatonNotes::default()).await);
     loop {
         let threshold = baton_armed(opts.baton_threshold, opts.baton_max, batons);
         let run = stream_claude(
@@ -2311,7 +2465,7 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
                 ts_ms: crate::substrate::now_ms(),
             });
         }
-        let Some(ctx) = baton_trigger(&run, threshold) else {
+        let Some(reason) = baton_trigger(&run, opts.baton_max, batons) else {
             let reported_error = run
                 .progress
                 .final_result
@@ -2487,8 +2641,25 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
             }
             return outcome;
         };
+        let fp = progress_fingerprint(&ws_abs, opts.ledger_path, &run.progress.notes).await;
+        if let Err(stall_err) = stall_guard.observe(fp) {
+            eprintln!("[aether wrap-claude] {stall_err}");
+            if let Some(sink) = &substrate_events {
+                sink.emit(&crate::substrate::SubstrateEvent::SessionEnd {
+                    engine: "wrap-claude".into(),
+                    ok: false,
+                    turns: run.progress.turns(),
+                    wall_s: run_started.elapsed().as_secs_f64(),
+                    error: Some(stall_err.clone()),
+                    ts_ms: crate::substrate::now_ms(),
+                });
+            }
+            return Err(stall_err);
+        }
         batons += 1;
-        eprintln!("{}", baton_line(batons, opts.baton_max, ctx));
+        let ctx = reason.ctx();
+        let _ = reason.label();
+        eprintln!("{}", baton_line(batons, opts.baton_max, reason));
         if let Some(sink) = &substrate_events {
             sink.emit(&crate::substrate::SubstrateEvent::Baton {
                 engine: "wrap-claude".into(),
@@ -3379,29 +3550,23 @@ mod tests {
     }
 
     #[test]
-    fn context_meter_advises_once_per_crossing_without_touching_the_prompt() {
+    fn context_meter_tracks_large_contexts_without_hardcoded_advisory_or_cut() {
         let mut progress = StreamProgress::default();
-        let mut advisories = Vec::new();
         let turns = [
-            ("m1", usage_json(10, 0, 150_000, 1), false),
-            ("m2", usage_json(10, 5_000, 176_000, 1), true),
-            ("m3", usage_json(10, 0, 185_000, 1), false),
-            ("m4", usage_json(10, 0, 60_000, 1), false),
-            ("m5", usage_json(10, 0, 190_000, 1), true),
+            ("m1", usage_json(10, 0, 150_000, 1)),
+            ("m2", usage_json(10, 5_000, 176_000, 1)),
+            ("m3", usage_json(10, 0, 500_000, 1)),
+            ("m4", usage_json(10, 0, 1_200_000, 1)),
         ];
-        for (i, (id, usage, expect_advice)) in turns.iter().enumerate() {
+        for (i, (id, usage)) in turns.iter().enumerate() {
             let mut printed = progress.observe(&ev_message_start(id, usage.clone()), i as f64).unwrap();
             printed.extend(progress.observe(&ev_message_delta(1), i as f64).unwrap());
-            let advice: Vec<&String> = printed.iter().filter(|l| l.contains("advisory:")).collect();
-            assert_eq!(advice.len(), usize::from(*expect_advice), "{id}: {printed:?}");
+            assert!(printed.iter().all(|l| !l.contains("advisory:")), "{id}: {printed:?}");
+            assert_eq!(progress.baton_due(), None);
             let meter = printed.iter().find(|l| l.contains(" turn=")).unwrap();
             let expected_ctx = UsageTally::from_usage(usage).total_in();
             assert_eq!(field(meter, "ctx"), expected_ctx, "{meter}");
-            advisories.extend(advice.into_iter().cloned());
         }
-        assert_eq!(advisories.len(), 2);
-        assert!(advisories[0].contains("ctx=181010 crossed 180000 tokens"), "{}", advisories[0]);
-        assert!(advisories[0].contains("outside Aether's native 80k compaction loop"));
         let last = progress.observe(&ev_message_delta(2), 9.0).unwrap();
         assert!(field(&last[0], "in") > field(&last[0], "ctx"), "{last:?}");
         assert!(!CLAUDE_WRAP_SYSTEM_PROMPT.contains("advisory"));
@@ -4340,7 +4505,7 @@ exit 3
         let mut unarmed = StreamProgress::default();
         let printed = feed(&mut unarmed, &boundary_events());
         assert_eq!(unarmed.baton_due(), None);
-        assert_eq!(printed.iter().filter(|l| l.contains("advisory:")).count(), 1);
+        assert!(printed.iter().all(|l| !l.contains("advisory:")));
 
         let mut high_bar = armed(200_000);
         feed(&mut high_bar, &boundary_events());
@@ -4421,12 +4586,23 @@ exit 3
         assert_eq!(baton_armed(0, None, 0), None);
         assert_eq!(baton_armed(0, Some(2), 0), None);
         assert_eq!(
-            baton_line(1, Some(2), 185_005),
+            baton_line(1, Some(2), BatonReason::ExplicitThreshold(185_005)),
             "[aether wrap-claude] baton 1/2 ctx=185k -> fresh session"
         );
         assert_eq!(
-            baton_line(3, None, 68_000),
+            baton_line(3, None, BatonReason::ExplicitThreshold(68_000)),
             "[aether wrap-claude] baton #3 ctx=68k -> fresh session"
+        );
+        assert_eq!(
+            baton_line(
+                1,
+                None,
+                BatonReason::RuntimeLimit {
+                    signal: "context_window_exceeded",
+                    ctx: 210_000
+                }
+            ),
+            "[aether wrap-claude] baton #1 signal=context_window_exceeded ctx=210k -> fresh session"
         );
         assert_eq!(exit_label("[exit=7, 3ms]\nx", true), "exit=7");
         assert_eq!(exit_label("[unchanged: same]", false), "exit=0");
@@ -4537,7 +4713,10 @@ exit 3
         assert!(started.elapsed() < Duration::from_secs(15));
         assert_eq!(run.baton_ctx, Some(185_005));
         assert!(run.progress.final_result.is_none());
-        assert_eq!(baton_trigger(&run, Some(180_000)), Some(185_005));
+        assert_eq!(
+            baton_trigger(&run, None, 0),
+            Some(BatonReason::ExplicitThreshold(185_005))
+        );
         assert!(emitted.iter().all(|l| !l.contains("advisory:")));
     }
 
@@ -4555,7 +4734,7 @@ exit 3
         let (run, _) = run_fake_baton(&baton_script(&finish), None).await;
         assert_eq!(run.baton_ctx, None);
         assert!(run.progress.final_result.is_some());
-        assert_eq!(baton_trigger(&run, Some(180_000)), None);
+        assert_eq!(baton_trigger(&run, None, 0), None);
         assert!(run.status.success());
 
         let max_turns = json!({
@@ -4567,10 +4746,56 @@ exit 3
         })
         .to_string();
         let script = printf_script("cat > /dev/null\n", &[ev_init(), ev_message_start("m1", usage_json(5, 1_000, 184_000, 1)), max_turns], "exit 1\n");
-        let (run, _) = run_fake_baton(&script, Some(180_000)).await;
+        let (run, _) = run_fake_baton(&script, None).await;
         assert_eq!(run.baton_ctx, None);
-        assert_eq!(baton_trigger(&run, Some(180_000)), Some(185_005));
-        assert_eq!(baton_trigger(&run, Some(190_000)), None);
-        assert_eq!(baton_trigger(&run, None), None);
+        assert_eq!(
+            baton_trigger(&run, None, 0),
+            Some(BatonReason::RuntimeLimit {
+                signal: "error_max_turns",
+                ctx: 185_005
+            })
+        );
+        assert_eq!(baton_trigger(&run, Some(1), 1), None);
+
+        let overflow = json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "result": "API error: context_window_exceeded for model",
+            "num_turns": 1,
+            "usage": usage_json(10, 0, 500_000, 12)
+        })
+        .to_string();
+        let script = printf_script("cat > /dev/null\n", &[ev_init(), ev_message_start("m1", usage_json(10, 0, 500_000, 1)), overflow], "exit 1\n");
+        let (run, _) = run_fake_baton(&script, None).await;
+        assert_eq!(
+            baton_trigger(&run, None, 0),
+            Some(BatonReason::RuntimeLimit {
+                signal: "context_window_exceeded",
+                ctx: 500_010
+            })
+        );
+    }
+
+    #[test]
+    fn stall_guard_aborts_on_repeated_zero_progress_handoffs() {
+        let mut guard = StallGuard::default();
+        let fp_a = [1u8; 32];
+        let fp_b = [2u8; 32];
+        guard.seed(fp_a);
+        assert!(guard.observe(fp_a).is_ok());
+        assert!(guard.observe(fp_a).unwrap_err().contains("wrap_claude_stalled"));
+        assert!(guard.observe(fp_b).is_ok());
+        assert!(guard.observe(fp_b).is_ok());
+        assert!(guard.observe(fp_b).unwrap_err().contains("wrap_claude_stalled"));
+    }
+
+    #[test]
+    fn run_ledger_path_isolates_concurrent_runs() {
+        let dir = Path::new("/tmp/aether-state");
+        let p1 = aether_core::run_ledger_path(dir, "wc-aaa111");
+        let p2 = aether_core::run_ledger_path(dir, "wc-bbb222");
+        assert_ne!(p1, p2);
+        assert!(p1.to_string_lossy().contains("ledgers/runs/wc-aaa111.json"));
     }
 }

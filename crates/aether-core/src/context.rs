@@ -14,8 +14,8 @@ pub struct CompactionPolicy {
 impl Default for CompactionPolicy {
     fn default() -> Self {
         Self {
-            high_water_tokens: 160_000,
-            pre_compact_tokens: 120_000,
+            high_water_tokens: 0,
+            pre_compact_tokens: 0,
             keep_recent_messages: 16,
             min_turns_between_compactions: 4,
         }

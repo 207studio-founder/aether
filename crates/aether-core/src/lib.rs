@@ -27,10 +27,10 @@ pub use session::{
     SessionError, SessionLockBusy, SessionNode, SessionTree,
 };
 pub use task_state::{
-    workspace_ledger_path, ActiveHypothesis, AttemptIdentity, DeadEnd, DeterministicGate,
-    LedgerSource, PersistenceDrift, RequirementConflict, RequirementEntry, RequirementPolarity,
-    TaskState, TaskStateError, ToolReceipt, ToolReceiptLedger, VerifiedFact, WorkingTarget,
-    DEFAULT_CAPSULE_TOKENS,
+    run_ledger_path, workspace_ledger_path, ActiveHypothesis, AttemptIdentity, DeadEnd,
+    DeterministicGate, LedgerSource, PersistenceDrift, RequirementConflict, RequirementEntry,
+    RequirementPolarity, TaskState, TaskStateError, ToolReceipt, ToolReceiptLedger, VerifiedFact,
+    WorkingTarget, DEFAULT_CAPSULE_TOKENS,
 };
 pub use types::{ContentBlock, Message, ReasoningBlock, Role, ToolCall, ToolResult, ToolSpec, Usage};
 
@@ -633,8 +633,8 @@ mod tests {
     #[test]
     fn compaction_policy_defaults_fit_large_context_windows() {
         let p = CompactionPolicy::default();
-        assert_eq!(p.pre_compact_tokens, 120_000);
-        assert_eq!(p.high_water_tokens, 160_000);
+        assert_eq!(p.pre_compact_tokens, 0);
+        assert_eq!(p.high_water_tokens, 0);
         assert_eq!(p.keep_recent_messages, 16);
         assert_eq!(p.min_turns_between_compactions, 4);
     }

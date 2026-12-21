@@ -25,9 +25,9 @@ use aether_auth::{
     PkcePair, ProviderAuthSpec, TokenSet,
 };
 use aether_core::{
-    current_rss_bytes, turn_zero_overhead_tokens, validate_session_id, workspace_ledger_path,
-    AttemptIdentity, BlobStore, CompactionPolicy, SessionTree, TaskState, ToolReceiptLedger,
-    SYSTEM_PROMPT,
+    current_rss_bytes, run_ledger_path, turn_zero_overhead_tokens, validate_session_id,
+    workspace_ledger_path, AttemptIdentity, BlobStore, CompactionPolicy, SessionTree, TaskState,
+    ToolReceiptLedger, SYSTEM_PROMPT,
 };
 use aether_exec::{
     builtin_manifests, ExecContext, HookRunner, ReceiptCacheClient, SandboxConfig, SandboxPolicy,
@@ -230,7 +230,7 @@ struct RunArgs {
     #[arg(
         long,
         value_name = "PATH",
-        help = "Persistent working ledger JSON path (defaults to workspace-scoped ledger under Aether state dir; never wiped on exit)"
+        help = "Persistent working ledger JSON path (defaults to run-scoped ledger under Aether state dir; never wiped on exit)"
     )]
     ledger: Option<PathBuf>,
     #[arg(
@@ -376,8 +376,8 @@ struct WrapClaudeArgs {
     #[arg(
         long,
         value_name = "TOKENS",
-        default_value_t = 65_000,
-        help = "Hand off to a fresh claude session with a persistent-ledger baton capsule once latest-turn context reaches this many tokens at a clean checkpoint (0 disables)"
+        default_value_t = 0,
+        help = "Optional token threshold to force a baton handoff at a clean tool boundary (default 0 = disabled; handoffs only trigger on actual runtime/provider limit signals)"
     )]
     baton_threshold: u64,
     #[arg(
@@ -390,7 +390,7 @@ struct WrapClaudeArgs {
     #[arg(
         long,
         value_name = "PATH",
-        help = "Persistent working ledger JSON path shared across sessions and batons (defaults to workspace-scoped ledger)"
+        help = "Persistent working ledger JSON path shared across sessions and batons (defaults to run-scoped ledger)"
     )]
     ledger: Option<PathBuf>,
     #[arg(
@@ -1122,11 +1122,9 @@ async fn handle_wrap_claude(paths: AppPaths, args: WrapClaudeArgs) -> Result<(),
         write_scratch.as_deref(),
     );
     let operator_args = operator_root_args(&read_roots, write_scratch.as_deref());
-    let ledger_path = ledger.unwrap_or_else(|| workspace_ledger_path(&paths.state_dir, &workspace));
-    let job_dir = paths
-        .state_dir
-        .join("jobs")
-        .join(format!("wc-{}", &Uuid::new_v4().simple().to_string()[..8]));
+    let run_id = format!("wc-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let ledger_path = ledger.unwrap_or_else(|| run_ledger_path(&paths.state_dir, &run_id));
+    let job_dir = paths.state_dir.join("jobs").join(&run_id);
     let receipt_client = receipt_cache.then(|| {
         ReceiptCacheClient::new(
             paths.state_dir.join("receipt-cache"),
@@ -1535,8 +1533,7 @@ async fn handle_run(
         paths.state_dir.join(format!("{sid}.receipts.jsonl")),
     )
     .map_err(|e| e.to_string())?;
-    let task_state_path = ledger
-        .unwrap_or_else(|| workspace_ledger_path(&paths.state_dir, &workspace));
+    let task_state_path = ledger.unwrap_or_else(|| run_ledger_path(&paths.state_dir, &sid));
     let state = TaskState::load_or_create(&task_state_path, &sid, &prompt)
         .map_err(|e| e.to_string())?;
     let (read_roots, write_scratch) = authorize_operator_roots(
@@ -1816,7 +1813,7 @@ async fn handle_run(
         stream_idle_timeout_s: Some(stream_idle_timeout.0),
         system_prompt: None,
         turn_id: None,
-        compaction_threshold_tokens: Some(80_000),
+        compaction_threshold_tokens: None,
         compaction: CompactionPolicy::default(),
     };
     let res = Box::pin(agent.run_turn_with_media(&cfg, &effective_prompt, attachments.blocks, Some(tx))).await;

@@ -184,6 +184,28 @@ pub fn workspace_ledger_path(state_dir: &Path, workspace: &Path) -> PathBuf {
         .join("ledger.json")
 }
 
+pub fn run_ledger_path(state_dir: &Path, run_id: &str) -> PathBuf {
+    let safe: String = run_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let name = if safe.is_empty() {
+        "run".to_string()
+    } else {
+        safe
+    };
+    state_dir
+        .join("ledgers")
+        .join("runs")
+        .join(format!("{name}.json"))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskState {
     pub task_id: String,

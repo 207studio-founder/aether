@@ -996,7 +996,10 @@ impl ToolExecutor {
                             }
                         }
                     }
-                } else if !is_mutating_shell_cmd(trimmed) && elapsed_ms >= 50 {
+                } else if !is_mutating_shell_cmd(trimmed)
+                    && !is_read_only_inspection_cmd(trimmed)
+                    && elapsed_ms >= 50
+                {
                     st.record_verified_fact(
                         format!("{short_cmd} -> exit=0 ({elapsed_ms}ms)"),
                         Some(short_cmd.clone()),
@@ -1299,5 +1302,91 @@ fn parse_optional_usize_arg(
         Some(v) => usize::try_from(v)
             .map(Some)
             .map_err(|_| format!("invalid {field}: value exceeds usize::MAX")),
+    }
+}
+
+pub(crate) fn is_read_only_inspection_cmd(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let mut saw_segment = false;
+    for raw_seg in trimmed.split(&['|', ';', '\n'][..]) {
+        for sub_seg in raw_seg.split("&&") {
+            for seg in sub_seg.split("||") {
+                let mut words = seg
+                    .split_whitespace()
+                    .skip_while(|w| w.contains('=') && !w.starts_with('-') && !w.starts_with('/'));
+                let Some(first) = words.next() else {
+                    continue;
+                };
+                saw_segment = true;
+                let base = first.rsplit('/').next().unwrap_or(first);
+                let base = base.strip_suffix(".exe").unwrap_or(base);
+                let is_reader = match base {
+                    "cat" | "head" | "tail" | "sed" | "awk" | "gawk" | "grep" | "egrep"
+                    | "fgrep" | "rg" | "ag" | "ls" | "ll" | "la" | "dir" | "find" | "fd"
+                    | "wc" | "pwd" | "echo" | "printf" | "stat" | "file" | "which" | "where"
+                    | "type" | "readlink" | "realpath" | "dirname" | "basename" | "tree"
+                    | "cut" | "sort" | "uniq" | "tr" | "diff" | "less" | "more" | "nl" | "od"
+                    | "xxd" | "hexdump" | "strings" | "uname" | "env" | "printenv" | "whoami"
+                    | "id" | "date" | "true" | "false" | "cd" => true,
+                    "git" => {
+                        let sub = words
+                            .skip_while(|w| w.starts_with('-'))
+                            .next()
+                            .unwrap_or("");
+                        matches!(
+                            sub,
+                            "status"
+                                | "diff"
+                                | "log"
+                                | "show"
+                                | "rev-parse"
+                                | "branch"
+                                | "ls-files"
+                                | "ls-tree"
+                                | "cat-file"
+                                | "describe"
+                        )
+                    }
+                    _ => false,
+                };
+                if !is_reader {
+                    return false;
+                }
+            }
+        }
+    }
+    saw_segment
+}
+
+#[cfg(test)]
+mod ledger_filter_tests {
+    use super::is_read_only_inspection_cmd;
+
+    #[test]
+    fn filters_pure_read_inspection_commands_from_verified_facts() {
+        for noisy in [
+            "ls -la src/",
+            "cat Cargo.toml",
+            "sed -n '1,40p' src/main.rs",
+            "grep -rn foo crates/ | head -n 20",
+            "rg -n bar src && wc -l src/lib.rs",
+            "git status --short",
+            "git diff --stat",
+            "cd /tmp && find . -maxdepth 2",
+        ] {
+            assert!(is_read_only_inspection_cmd(noisy), "must filter read noise: {noisy}");
+        }
+        for signal in [
+            "cargo test -p aether-cli",
+            "pytest tests/unit",
+            "npm run build",
+            "node tools/qa/verify.mjs",
+            "python3 scripts/check.py",
+        ] {
+            assert!(!is_read_only_inspection_cmd(signal), "must keep verification command: {signal}");
+        }
     }
 }

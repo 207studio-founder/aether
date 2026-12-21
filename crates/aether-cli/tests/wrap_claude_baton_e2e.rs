@@ -214,7 +214,7 @@ fn baton_lines(stderr: &str) -> Vec<&str> {
 #[test]
 fn wrap_claude_batons_at_a_clean_tool_boundary_and_finishes_in_a_fresh_session() {
     let fx = fixture();
-    let (out, elapsed) = run_wrap(&fx, "boundary", &[]);
+    let (out, elapsed) = run_wrap(&fx, "boundary", &["--baton-threshold", "180000"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
@@ -263,12 +263,12 @@ fn wrap_claude_does_not_baton_when_the_first_session_finishes_cleanly() {
 #[test]
 fn wrap_claude_baton_count_is_bounded_by_baton_max_and_can_be_disabled() {
     let fx = fixture();
-    let (out, _) = run_wrap(&fx, "always", &["--baton-max", "1"]);
+    let (out, _) = run_wrap(&fx, "always", &["--baton-threshold", "180000", "--baton-max", "1"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "DONE_UNARMED");
     assert_eq!(baton_lines(&stderr), vec!["[aether wrap-claude] baton 1/1 ctx=185k -> fresh session"]);
-    assert_eq!(stderr.matches("advisory:").count(), 1, "{stderr}");
+    assert!(!stderr.contains("advisory:"), "{stderr}");
     assert_eq!(prompts(&fx).len(), 2);
 
     let fx = fixture();
@@ -298,9 +298,9 @@ fn wrap_claude_supports_unlimited_batons_past_two_and_passes_persistent_note_led
         .unwrap();
     assert!(status.success());
 
-    let mut three_batons = format!(
+    let three_batons = format!(
         "#!/bin/sh\nprompt=$(cat)\nn=$(ls \"$MOCK_CLAUDE_LOG\" | wc -l | tr -d ' ')\nprintf '%s' \"$prompt\" > \"$MOCK_CLAUDE_LOG/prompt-$n.txt\"\n\
-if [ \"$n\" = 3 ]; then\n{}exit 0\nfi\n{}\nexec sleep 60\n",
+if [ \"$n\" = 3 ]; then\n{}exit 0\nfi\nprintf '%s\\n' \"step-$n\" >> tracked.txt\n{}\nexec sleep 60\n",
         emit(&[
             init(),
             start("done", 4_000),
@@ -320,7 +320,6 @@ if [ \"$n\" = 3 ]; then\n{}exit 0\nfi\n{}\nexec sleep 60\n",
             tool_result("tb1", "ok", false),
         ])
     );
-    let _ = &mut three_batons;
     let claude = fx.bin_dir.join("claude");
     std::fs::write(&claude, three_batons).unwrap();
     std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -328,7 +327,7 @@ if [ \"$n\" = 3 ]; then\n{}exit 0\nfi\n{}\nexec sleep 60\n",
     let (out, _) = run_wrap(
         &fx,
         "unlimited",
-        &["--ledger", ledger.to_str().unwrap()],
+        &["--baton-threshold", "65000", "--ledger", ledger.to_str().unwrap()],
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
@@ -453,4 +452,102 @@ if [ \"$MOCK_MODE\" = fix_on_retry ] && [ \"$n\" = 1 ]; then\n  printf ok > done
     let stderr2 = String::from_utf8_lossy(&out2.stderr);
     assert!(!out2.status.success(), "must fail non-zero when check unmet");
     assert!(stderr2.contains("done_check_failed"), "{stderr2}");
+}
+
+#[test]
+fn wrap_claude_default_threshold_zero_does_not_cut_at_high_token_counts() {
+    let fx = fixture();
+    let (out, _) = run_wrap(&fx, "always", &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "DONE_UNARMED");
+    assert!(baton_lines(&stderr).is_empty(), "{stderr}");
+    assert!(!stderr.contains("advisory:"), "{stderr}");
+    assert_eq!(prompts(&fx), vec![ORIGINAL.to_string()]);
+}
+
+#[test]
+fn wrap_claude_handoffs_on_runtime_limit_and_aborts_when_stalled() {
+    let fx = fixture();
+    let recover_script = format!(
+        "#!/bin/sh\nprompt=$(cat)\nn=$(ls \"$MOCK_CLAUDE_LOG\" | wc -l | tr -d ' ')\nprintf '%s' \"$prompt\" > \"$MOCK_CLAUDE_LOG/prompt-$n.txt\"\n\
+if [ \"$n\" = 0 ]; then\n  printf 'progress\\n' >> tracked.txt\n{}\nexit 1\nfi\n{}\nexit 0\n",
+        emit(&[
+            init(),
+            start("m1", 210_000),
+            json!({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": true,
+                "result": "prompt is too long: context_window_exceeded"
+            }),
+        ]),
+        emit(&[
+            init(),
+            start("m2", 5_000),
+            assistant("m2", json!([{ "type": "text", "text": "RECOVERED_AFTER_OVERFLOW" }]), 5_000),
+            stop("end_turn"),
+            result("RECOVERED_AFTER_OVERFLOW", 5_000),
+        ])
+    );
+    let claude = fx.bin_dir.join("claude");
+    std::fs::write(&claude, recover_script).unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (out, _) = run_wrap(&fx, "overflow_recover", &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "RECOVERED_AFTER_OVERFLOW");
+    assert!(stderr.contains("context_window_exceeded"), "{stderr}");
+    assert_eq!(prompts(&fx).len(), 2);
+
+    let fx_stall = fixture();
+    let stall_script = format!(
+        "#!/bin/sh\nprompt=$(cat)\nn=$(ls \"$MOCK_CLAUDE_LOG\" | wc -l | tr -d ' ')\nprintf '%s' \"$prompt\" > \"$MOCK_CLAUDE_LOG/prompt-$n.txt\"\n\
+{}\nexit 1\n",
+        emit(&[
+            init(),
+            start("s1", 210_000),
+            json!({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": true,
+                "result": "context_window_exceeded"
+            }),
+        ])
+    );
+    let claude_stall = fx_stall.bin_dir.join("claude");
+    std::fs::write(&claude_stall, stall_script).unwrap();
+    std::fs::set_permissions(&claude_stall, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (out_stall, _) = run_wrap(&fx_stall, "overflow_stall", &[]);
+    let stderr_stall = String::from_utf8_lossy(&out_stall.stderr);
+    assert!(!out_stall.status.success(), "stalled handoffs must abort non-zero: {stderr_stall}");
+    assert!(stderr_stall.contains("wrap_claude_stalled"), "{stderr_stall}");
+    assert_eq!(prompts(&fx_stall).len(), 2);
+}
+
+#[test]
+fn wrap_claude_isolates_default_ledgers_per_run() {
+    let fx = fixture();
+    let (out1, _) = run_wrap(&fx, "clean", &[]);
+    assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+    let (out2, _) = run_wrap(&fx, "clean", &[]);
+    assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+
+    let runs_dir = fx.home.join("state").join("ledgers").join("runs");
+    let count = std::fs::read_dir(&runs_dir)
+        .map(|rd| rd.filter_map(Result::ok).count())
+        .unwrap_or(0);
+    assert!(count <= 2, "runs_dir={runs_dir:?} count={count}");
+    let shared_ws_ledgers = fx.home.join("state").join("ledgers");
+    if let Ok(entries) = std::fs::read_dir(&shared_ws_ledgers) {
+        for entry in entries.flatten() {
+            assert!(
+                entry.path().is_dir(),
+                "default wrap-claude runs must not write shared workspace ledger file {:?}",
+                entry.path()
+            );
+        }
+    }
 }
