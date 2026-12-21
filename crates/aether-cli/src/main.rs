@@ -2,7 +2,9 @@ mod bench;
 mod config;
 mod ui;
 
-use aether_agent::substrate::{ClaudeAccountPool, EventSink, SubstrateEvent};
+use aether_agent::substrate::{
+    ClaudeAccountPool, EventSink, ProgramStatusGuard, SubstrateEvent,
+};
 use aether_agent::{
     exit_hook::ExitHook, limits, load_media_attachments, substrate, AgentConfig, AgentEvent,
     AgentLoop, EffortMode, ModelRoute,
@@ -1482,6 +1484,7 @@ async fn handle_run(
             ts_ms: substrate::now_ms(),
         });
     }
+    let program_status = ProgramStatusGuard::start("run", event_sink.clone());
     let exec_status_dir = tempfile::Builder::new()
         .prefix("aether-exec-status-")
         .tempdir()
@@ -1736,6 +1739,9 @@ async fn handle_run(
     let _ = printer_handle.await;
     drop(exec_status_dir);
     let _ = std::io::stdout().flush();
+    if res.as_ref().is_err_and(|e| substrate::is_auth_failure_text(e)) {
+        program_status.waiting_auth("auth_failure");
+    }
     if let Some(sink) = &event_sink {
         sink.emit(&SubstrateEvent::SessionEnd {
             engine: "run".into(),
@@ -1746,6 +1752,7 @@ async fn handle_run(
             ts_ms: substrate::now_ms(),
         });
     }
+    program_status.finish(res.is_ok(), res.as_ref().err().map(String::as_str));
     let final_text = res?;
     if json {
         let m = agent.meter();
