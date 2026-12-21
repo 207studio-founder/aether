@@ -28,7 +28,7 @@ cargo build --release --target-dir target
 
 ## Engineering Rules
 
-1. **Zero code comments (`//`, `/* */`) in Rust files**: Keep names, types, small helper functions, and tests self-documenting.
+1. **Zero inline prose comments in source files**: Keep names, types, small helper functions, and tests self-documenting (keep only directives whose removal fails a check and required legal notices). Put unencoded rationale or external constraints in the commit body (`Why: path::symbol — reason`).
 2. **Atomic persistence**: Persistent state writes must use temp-file + `sync_all` + `rename` with owner-only permissions (`0o600` for vault secrets).
 3. **Commercial AuthBoundary discipline**: Never read or import private credentials from first-party CLIs (`~/.codex/auth.json`, Keychain entries, etc.). Use documented OAuth PKCE / Device flows, user-provided API keys, or explicit subprocess wrappers.
 4. **Tests required**: Include regression tests for every bug fix, parser change, and auth/wire/sandbox edge case.
