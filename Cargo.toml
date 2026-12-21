@@ -50,7 +50,7 @@ sha2 = "0.10.9"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "net", "process", "sync", "time", "fs", "signal"] }
-toml = "0.8.23"
+toml = "1.2.3"
 url = "2.5.9"
 uuid = { version = "1.29.3", features = ["v4"] }
 
