@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 const MAX_RAM_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 const CANCEL_EVENT_WAIT: Duration = Duration::from_secs(3);
 const HELPER_EXIT_WAIT: Duration = Duration::from_millis(2_500);
-const STDIO_EOF_VERIFY_WAIT: Duration = Duration::from_millis(400);
+const STDIO_EOF_VERIFY_WAIT: Duration = Duration::from_millis(800);
 const EXEC_STATUS_TICK: Duration = Duration::from_secs(1);
 const TIMEOUT_EXIT_CODE: i32 = 124;
 const ENV_PASSTHROUGH_VAR: &str = "AETHER_ENV_PASSTHROUGH";

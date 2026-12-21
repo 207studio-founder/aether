@@ -992,7 +992,7 @@ import json, os, subprocess, sys
 r = os.fdopen(3, "r", buffering=1)
 w = os.fdopen(4, "w", buffering=1)
 _ = json.loads(r.readline())
-proc = subprocess.Popen(["sleep", "0.6"])
+proc = subprocess.Popen(["sleep", "1.5"])
 w.write(json.dumps({"kind": "spawned"}) + "\n")
 w.flush()
 for line in r:
@@ -1256,7 +1256,7 @@ import json, os, subprocess, sys
 r = os.fdopen(3, "r", buffering=1)
 w = os.fdopen(4, "w", buffering=1)
 _ = json.loads(r.readline())
-proc = subprocess.Popen(["sleep", "0.6"])
+proc = subprocess.Popen(["sleep", "1.5"])
 w.write(json.dumps({"kind": "spawned"}) + "\n")
 w.flush()
 for line in r:
@@ -1511,7 +1511,7 @@ import json, os, subprocess, sys
 r = os.fdopen(3, "r", buffering=1)
 w = os.fdopen(4, "w", buffering=1)
 _ = json.loads(r.readline())
-proc = subprocess.Popen(["sleep", "0.6"])
+proc = subprocess.Popen(["sleep", "1.5"])
 w.write(json.dumps({"kind": "spawned"}) + "\n")
 w.flush()
 w.write(json.dumps({
