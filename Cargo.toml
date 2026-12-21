@@ -34,7 +34,7 @@ aether-rpc = { path = "crates/aether-rpc" }
 aether-supervisor = { path = "crates/aether-supervisor" }
 aether-wire = { path = "crates/aether-wire" }
 aes-gcm = "0.10.3"
-base64 = "0.22.1"
+base64 = "0.23.1"
 blake3 = "1.8.9"
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }

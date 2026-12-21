@@ -46,7 +46,7 @@ dependencies = [
  "aether-exec",
  "aether-supervisor",
  "aether-wire",
- "base64 0.22.1",
+ "base64 0.23.1",
  "blake3",
  "reqwest",
  "serde",
@@ -61,7 +61,7 @@ name = "aether-auth"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
- "base64 0.22.1",
+ "base64 0.23.1",
  "dirs",
  "rand 0.8.8",
  "reqwest",
@@ -168,7 +168,7 @@ dependencies = [
  "aether-exec",
  "aether-supervisor",
  "aether-wire",
- "base64 0.22.1",
+ "base64 0.23.1",
  "blake3",
  "dirs",
  "reqwest",
