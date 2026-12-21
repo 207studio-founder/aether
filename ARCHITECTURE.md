@@ -57,14 +57,14 @@ crates/
 
 All measurements below were observed directly after the dual Astra + Claude security audit fixes (`cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release --target-dir target`, and `./target/release/aether bench`):
 
-| Metric | Observed Measured Result (`v0.1.0`) |
+| Metric | Observed Measured Result (`v0.1.0` / `311bfa9`) |
 | --- | --- |
-| Workspace Test Suite (`cargo test --workspace`) | **39 passed, 0 failed, 0 warnings** (`core`: 10, `auth`: 10, `wire`: 9, `exec`: 8, `cli`: 2) |
+| Workspace Test Suite (`cargo test --workspace`) | **402 passed, 0 failed, 0 warnings** on macOS arm64 (`342` on Linux aarch64; 10-crate workspace) |
 | Clippy Lint Gate (`cargo clippy --workspace --all-targets -- -D warnings`) | **0 warnings, exit 0** |
-| Release Binary Size (`target/release/aether`) | **4.6 MB** (`lto = "thin"`, `strip = "symbols"`) |
-| Cold Startup Latency (20x `aether --version`) | **min = 1.90 ms**, **p50 = 2.10 ms**, **p95 = 2.69 ms** |
-| Live Process Max RSS (`getrusage`) | **3.41 MB** (idle CLI processes: **0**) |
-| Turn-0 Fixed Token Overhead | **538 tokens** (`v0.1.0` 3-tool build: system prompt 227, tools 311); current 1-tool `exec` build: **225 est.** (`145` + `80`, `aether bench`) |
+| Release Binary Size (`target/release/aether`, macOS arm64) | **6.09 MiB** stripped (`lto = "thin"`, `codegen-units = 1`) |
+| Cold Startup Latency (`aether bench`, `311bfa9`) | **min = 2.02 ms**, **p50 = 2.33 ms** |
+| Live Process Max RSS (`getrusage`, `311bfa9`) | **3.94 MB** idle (Python tasks peak at **21.5 MB**) |
+| Turn-0 Fixed Token Overhead | **197 est.** (**202** API tok on `gpt-6.3-astra`, **649** on `claude-sonnet-5-5`, **1,407** via `wrap-claude`; historical 3-tool `v0.1.0`: `538`) |
 | Native Wrapper Tax (`InjectionMode::Native`) | **0 extra bytes** (`τ = 1.000`) |
 | `Read(66%)+Cargo+Diff` Compaction | **48,367 B -> 7,495 B (84.5% byte cut)**, **12,093 -> 1,875 tokens (84.5% cut)**, `error_preserved = true` |
 | 20-Turn Branch + Spill Session | **473,160 -> 14,911 tokens (31.7x lower)**, **72.6% avg prefix stability** |

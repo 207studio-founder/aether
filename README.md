@@ -3,17 +3,17 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/207studio-founder/aether/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/207studio-founder/aether/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"/></a>
-  <img src="https://img.shields.io/badge/Rust-2021-orange?style=flat-square" alt="Rust 2021"/>
-  <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-0ea5e9?style=flat-square" alt="macOS, Linux, Windows"/>
-  <img src="https://img.shields.io/badge/Tests-402%20macOS%20Pass-10b981?style=flat-square" alt="402 macOS Tests Pass"/>
-  <img src="https://img.shields.io/badge/Binary-6.09%20MiB-06b6d4?style=flat-square" alt="6.09 MiB Binary"/>
-  <img src="https://img.shields.io/badge/Turn--0-225%20Tokens-a855f7?style=flat-square" alt="225 Turn-0 Tokens"/>
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-3b82f6?style=flat-square" alt="MIT License"/></a>
-  <a href="https://207studio-founder.github.io/aether/"><img src="https://img.shields.io/badge/Live%20Dashboard-GitHub%20Pages-22d3ee?style=flat-square" alt="Interactive Dashboard"/></a>
+  <a href="https://github.com/207studio-founder/aether/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/207studio-founder/aether/ci.yml?branch=main&style=flat-square&label=CI&labelColor=191918&color=4A7C59" alt="CI"/></a>
+  <img src="https://img.shields.io/badge/Rust-2021-D97757?style=flat-square&labelColor=191918" alt="Rust 2021"/>
+  <img src="https://img.shields.io/badge/Tests-402%20macOS%20Pass-4A7C59?style=flat-square&labelColor=191918" alt="402 macOS Tests Pass"/>
+  <img src="https://img.shields.io/badge/Turn--0-202%20tok-D97757?style=flat-square&labelColor=191918" alt="202 Turn-0 Tokens"/>
+  <img src="https://img.shields.io/badge/Cold%20Start-2.33%20ms-7A756B?style=flat-square&labelColor=191918" alt="2.33 ms Cold Start"/>
+  <img src="https://img.shields.io/badge/Idle%20RSS-3.94%20MB-7A756B?style=flat-square&labelColor=191918" alt="3.94 MB Idle RSS"/>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-7A756B?style=flat-square&labelColor=191918" alt="MIT License"/></a>
+  <a href="https://207studio-founder.github.io/aether/"><img src="https://img.shields.io/badge/Live%20Explorer-GitHub%20Pages-D97757?style=flat-square&labelColor=191918" alt="Interactive Dashboard"/></a>
 </p>
 
-> **Aether (`aether`) is a tiny, hardened, Rust-native OAuth, BYOK & CLI-wrapper coding agent harness.**  
+> **Aether (`aether`) is not a CLI for humans — it is a pure Rust execution harness built from the ground up for autonomous agent swarms.**  
 > In direct `"Reply with exactly OK."` probes with personal MCPs and user settings stripped, **Codex CLI (`17,952`–`19,509` tok)** and **Claude Code (`18,986`–`20,427` tok)** burn ~18,000–20,400 input tokens on Turn-0 (`21,743`–`33,406` tok with default config). Aether compiles to a **6.09 MiB Rust binary** (macOS arm64), boots in **~2 ms**, uses a **197-token estimated Turn-0 footprint** (**`202` API-billed tokens** on OpenAI `gpt-6.3-astra`, **`649` API-billed tokens** on Anthropic `claude-sonnet-5-5`, and **`1,407` tokens** via `aether wrap-claude` on the 1-tool `exec` build), and across **108 controlled runs on a 12-task Aider Polyglot subset** matches **36/36** Codex parity (`34/36` initial + `2` untouched Sol Rust re-grades) using **11.41x fewer input tokens**, **6.08x lower RAM**, and **1.57x faster** wall time—while `aether wrap-claude` cuts Claude Code (`2.1.353`) input tokens by **7.10x**, runs **1.17x faster**, and reduces normalized API-equivalent cost estimate by **2.25x (-55.6%)**.
 
 **[Interactive Benchmark Explorer + Launch Film ->](https://207studio-founder.github.io/aether/)** · **[Raw Benchmark Records (`bench/results/`) ->](./bench/results/README.md)** · **[Full Methodology ->](./docs/BENCHMARKS.md)** · **[Architecture ->](./ARCHITECTURE.md)** · **[Security Model ->](./SECURITY.md)**
