@@ -1527,6 +1527,24 @@ fn event_to_notification(session_id: &str, ev: &AgentEvent) -> RpcNotification {
                 "summary": summary,
             }),
         },
+        AgentEvent::StreamRetry {
+            attempt,
+            max_retries,
+            wait_ms,
+            failover,
+            reason,
+        } => RpcNotification {
+            jsonrpc: "2.0",
+            method: "turn/stream_retry",
+            params: json!({
+                "session_id": session_id,
+                "attempt": attempt,
+                "max_retries": max_retries,
+                "wait_ms": wait_ms,
+                "failover": failover,
+                "reason": reason,
+            }),
+        },
         AgentEvent::Error(e) => RpcNotification {
             jsonrpc: "2.0",
             method: "turn/error",

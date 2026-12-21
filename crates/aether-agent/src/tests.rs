@@ -845,3 +845,343 @@ async fn usage_jsonl_and_cow_branch_collapse_e2e() {
         .collect();
     assert_eq!(usage_lines.len(), 5);
 }
+
+async fn setup_mock_openai_responses_agent(
+    addr: std::net::SocketAddr,
+    accounts: &[(&str, &str)],
+) -> (tempfile::TempDir, Arc<ExecContext>, AgentLoop) {
+    let dir = tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let mut specs = ProviderAuthSpec::builtin_registry();
+    let oai = specs.get_mut("openai").unwrap();
+    oai.wire = WireKind::OpenAiResponses;
+    oai.base_url = format!("http://{addr}/v1");
+
+    let vault = CredentialVault::new(dir.path().join("vault"));
+    for &(id, tok) in accounts {
+        vault
+            .upsert_account(AccountRecord {
+                id: id.into(),
+                provider: "openai".into(),
+                label: id.into(),
+                method: AuthMethod::ApiKey,
+                token: Some(TokenSet {
+                    access_token: tok.into(),
+                    refresh_token: None,
+                    expires_at_epoch_s: None,
+                    token_type: None,
+                    scope: None,
+                }),
+                external_cmd: None,
+                model_override: None,
+                oauth_client_id: None,
+            })
+            .unwrap();
+    }
+
+    let http = reqwest::Client::new();
+    let pool = Arc::new(AccountPool::load(vault, specs, http.clone()).unwrap());
+    let wire = Arc::new(WireClient::new(http, pool));
+    let blobs = BlobStore::new(dir.path().join("blobs")).unwrap();
+    let tree = SessionTree::open_or_create(dir.path().join("sessions"), "resp").unwrap();
+    let ledger = ToolReceiptLedger::open_or_create(dir.path().join("rec.jsonl")).unwrap();
+    let state = TaskState::new("resp", "responses retry test");
+    let id = AttemptIdentity::new("resp", "r1", "t1");
+    let ctx = Arc::new(ExecContext::new(
+        &ws,
+        SandboxPolicy::WorkspaceWrite,
+        SandboxConfig::None,
+        HookRunner::disabled(),
+        blobs,
+        tree,
+        ledger,
+        state,
+        id.attempt_id.clone(),
+    ));
+    let state_path = dir.path().join("resp.task.json");
+    let agent = AgentLoop::new(wire, ctx.clone(), id, Some(state_path));
+    (dir, ctx, agent)
+}
+
+#[test]
+fn plan_stream_retry_respects_retry_after_caps_and_failover() {
+    use crate::agent::{plan_stream_retry, stream_backoff_delay, MAX_STREAM_RETRY_WAIT};
+    use aether_wire::WireError;
+    use std::time::Duration;
+
+    let err_374 = WireError::ApiStatus {
+        status: 503,
+        body: r#"{"type":"error","sequence_number":3550,"error":{"type":"service_unavailable_error","code":"server_is_overloaded","headers":{"retry-after":"374","retry-after-ms":"374000"}}}"#.into(),
+    };
+    let single = plan_stream_retry(0, &err_374, 1, 1, Some(Duration::ZERO)).unwrap();
+    assert_eq!(single.wait, Duration::from_secs(374));
+    assert!(!single.failover);
+
+    let failover = plan_stream_retry(0, &err_374, 2, 1, Some(Duration::ZERO)).unwrap();
+    assert_eq!(failover.wait, Duration::ZERO);
+    assert!(failover.failover);
+
+    let all_cooled = plan_stream_retry(0, &err_374, 2, 0, Some(Duration::from_secs(10))).unwrap();
+    assert_eq!(all_cooled.wait, Duration::from_millis(10_050));
+    assert!(!all_cooled.failover);
+
+    let all_cooled_too_long = plan_stream_retry(0, &err_374, 2, 0, Some(Duration::from_secs(900)));
+    assert!(all_cooled_too_long.is_none());
+
+    let err_huge = WireError::ApiStatus {
+        status: 503,
+        body: r#"{"error":{"headers":{"retry-after":"3600"}}}"#.into(),
+    };
+    let capped = plan_stream_retry(0, &err_huge, 1, 1, Some(Duration::ZERO)).unwrap();
+    assert_eq!(capped.wait, MAX_STREAM_RETRY_WAIT);
+
+    assert_eq!(stream_backoff_delay(0), Duration::from_millis(1500));
+    assert_eq!(stream_backoff_delay(1), Duration::from_millis(3000));
+    assert_eq!(stream_backoff_delay(2), Duration::from_millis(6000));
+    assert_eq!(stream_backoff_delay(3), Duration::from_millis(12000));
+    assert_eq!(stream_backoff_delay(4), Duration::from_millis(24000));
+    assert_eq!(stream_backoff_delay(5), Duration::from_millis(24000));
+}
+
+#[tokio::test]
+async fn mid_stream_503_after_partial_text_retries_turn_with_retry_after_and_discards_partial() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = calls.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let n = calls_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = vec![0u8; 16384];
+            let _ = sock.read(&mut buf).await;
+            let sse = if n == 0 {
+                concat!(
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"DISCARD_PARTIAL \"}\n\n",
+                    "event: error\ndata: {\"type\":\"error\",\"sequence_number\":3550,\"error\":{\"message\":\"Our servers are currently overloaded.\",\"type\":\"service_unavailable_error\",\"code\":\"server_is_overloaded\",\"headers\":{\"retry-after-ms\":\"180\"}}}\n\n"
+                )
+            } else {
+                concat!(
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"CLEAN_RECOVERED_ANSWER\"}\n\n",
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"input_tokens_details\":{\"cached_tokens\":80}}}}\n\n"
+                )
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            if n >= 1 {
+                break;
+            }
+        }
+    });
+
+    let (_dir, ctx, mut agent) =
+        setup_mock_openai_responses_agent(addr, &[("oai-1", "sk-tok-1")]).await;
+    let (ev_tx, mut ev_rx) = mpsc::channel(32);
+    let started = std::time::Instant::now();
+    let answer = agent
+        .run_turn(
+            &AgentConfig {
+                provider: "openai".into(),
+                model: "gpt-test".into(),
+                billing_policy: BillingPolicy::StrictIsolated,
+                max_turns: Some(4),
+                max_tokens: None,
+                reasoning_effort: None,
+                service_tier: None,
+                stream_idle_timeout_s: None,
+                system_prompt: None,
+                turn_id: None,
+                compaction_threshold_tokens: None,
+                compaction: CompactionPolicy::default(),
+            },
+            "finish final report",
+            Some(ev_tx),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(answer, "CLEAN_RECOVERED_ANSWER");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(started.elapsed() >= std::time::Duration::from_millis(150));
+
+    let mut saw_retry = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let AgentEvent::StreamRetry {
+            attempt: 1,
+            wait_ms,
+            failover: false,
+            ..
+        } = ev
+        {
+            assert_eq!(wait_ms, 180);
+            saw_retry = true;
+        }
+    }
+    assert!(saw_retry);
+
+    let tree = ctx.tree.lock().unwrap();
+    let assembled = aether_core::ContextAssembler::new().assemble_with_system(&tree, "sys");
+    let assistant_texts: Vec<String> = assembled
+        .messages
+        .iter()
+        .filter(|m| m.role == aether_core::Role::Assistant)
+        .map(|m| m.text_content())
+        .collect();
+    assert_eq!(assistant_texts, vec!["CLEAN_RECOVERED_ANSWER".to_string()]);
+}
+
+#[tokio::test]
+async fn mid_stream_503_after_partial_text_fails_over_immediately_across_accounts() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_tokens = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let seen_srv = seen_tokens.clone();
+
+    tokio::spawn(async move {
+        let mut idx = 0usize;
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 16384];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let raw = String::from_utf8_lossy(&buf[..n]);
+            let auth = raw
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            seen_srv.lock().await.push(auth);
+            let sse = if idx == 0 {
+                concat!(
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"HALF_TEXT\"}\n\n",
+                    "event: error\ndata: {\"type\":\"error\",\"sequence_number\":3550,\"error\":{\"type\":\"service_unavailable_error\",\"code\":\"server_is_overloaded\",\"headers\":{\"retry-after\":\"374\",\"retry-after-ms\":\"374000\"}}}\n\n"
+                )
+            } else {
+                concat!(
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"FAILOVER_COMPLETE\"}\n\n",
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":50,\"output_tokens\":10}}}\n\n"
+                )
+            };
+            idx += 1;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            if idx >= 2 {
+                break;
+            }
+        }
+    });
+
+    let (_dir, _ctx, mut agent) = setup_mock_openai_responses_agent(
+        addr,
+        &[("oai-1", "sk-tok-1"), ("oai-2", "sk-tok-2")],
+    )
+    .await;
+    let (ev_tx, mut ev_rx) = mpsc::channel(32);
+    let started = std::time::Instant::now();
+    let answer = agent
+        .run_turn(
+            &AgentConfig {
+                provider: "openai".into(),
+                model: "gpt-test".into(),
+                billing_policy: BillingPolicy::StrictIsolated,
+                max_turns: Some(4),
+                max_tokens: None,
+                reasoning_effort: None,
+                service_tier: None,
+                stream_idle_timeout_s: None,
+                system_prompt: None,
+                turn_id: None,
+                compaction_threshold_tokens: None,
+                compaction: CompactionPolicy::default(),
+            },
+            "finish with failover",
+            Some(ev_tx),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(answer, "FAILOVER_COMPLETE");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "failover must not wait for overloaded account retry-after: {:?}",
+        started.elapsed()
+    );
+    let tokens = seen_tokens.lock().await;
+    assert_eq!(tokens.len(), 2);
+    assert_ne!(tokens[0], tokens[1]);
+
+    let mut saw_failover_event = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let AgentEvent::StreamRetry {
+            failover: true,
+            wait_ms: 0,
+            ..
+        } = ev
+        {
+            saw_failover_event = true;
+        }
+    }
+    assert!(saw_failover_event);
+}
+
+#[tokio::test]
+async fn mid_stream_503_after_tool_call_started_does_not_retry() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = calls.clone();
+
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            calls_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = vec![0u8; 16384];
+            let _ = sock.read(&mut buf).await;
+            let sse = concat!(
+                "event: response.output_item.added\ndata: {\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"exec\"}}\n\n",
+                "event: response.function_call_arguments.done\ndata: {\"item_id\":\"fc_1\",\"arguments\":\"{\\\"cmd\\\":\\\"echo hi\\\"}\"}\n\n",
+                "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"service_unavailable_error\",\"code\":\"server_is_overloaded\",\"headers\":{\"retry-after-ms\":\"50\"}}}\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let (_dir, _ctx, mut agent) =
+        setup_mock_openai_responses_agent(addr, &[("oai-1", "sk-tok-1")]).await;
+    let err = agent
+        .run_turn(
+            &AgentConfig {
+                provider: "openai".into(),
+                model: "gpt-test".into(),
+                billing_policy: BillingPolicy::StrictIsolated,
+                max_turns: Some(4),
+                max_tokens: None,
+                reasoning_effort: None,
+                service_tier: None,
+                stream_idle_timeout_s: None,
+                system_prompt: None,
+                turn_id: None,
+                compaction_threshold_tokens: None,
+                compaction: CompactionPolicy::default(),
+            },
+            "tool then error",
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("503"), "{err}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}

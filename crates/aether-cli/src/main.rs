@@ -1654,6 +1654,12 @@ async fn handle_run(
                             eprintln!("[aether] done-check pass={passed} attempt={attempt} {summary}");
                             last_stderr = std::time::Instant::now();
                         }
+                        AgentEvent::StreamRetry { attempt, max_retries, wait_ms, failover, reason } => {
+                            eprintln!(
+                                "[aether] stream retry {attempt}/{max_retries} wait={wait_ms}ms failover={failover}: {reason}"
+                            );
+                            last_stderr = std::time::Instant::now();
+                        }
                         AgentEvent::Error(e) => {
                             if json {
                                 eprintln!("[aether] error: {e}");

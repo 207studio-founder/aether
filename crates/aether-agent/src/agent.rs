@@ -76,6 +76,13 @@ pub enum AgentEvent {
         attempt: usize,
         summary: String,
     },
+    StreamRetry {
+        attempt: u64,
+        max_retries: u64,
+        wait_ms: u64,
+        failover: bool,
+        reason: String,
+    },
     Error(String),
 }
 
@@ -536,8 +543,13 @@ impl AgentLoop {
             let mut ordered_blocks: Vec<ContentBlock> = Vec::new();
             let mut turn_usage = Usage::default();
             let mut stream_err: Option<String> = None;
+            let acct_count = self
+                .wire
+                .account_count_for_billing(&step_provider, cfg.billing_policy)
+                .max(1);
+            let max_stream_retries = (acct_count as u64).saturating_add(2).clamp(3, 8);
 
-            for stream_try in 0..4u64 {
+            for stream_try in 0..=max_stream_retries {
                 if is_cancelled(&cancel_rx) {
                     self.record_cancelled_note(None);
                     return Err(TURN_CANCELLED_ERR.to_string());
@@ -548,7 +560,7 @@ impl AgentLoop {
                 ordered_blocks.clear();
                 turn_usage = Usage::default();
                 stream_err = None;
-                let mut non_retryable = false;
+                let mut stream_wire_err: Option<WireError> = None;
 
                 let req = CompletionRequest {
                     model: step_model.clone(),
@@ -646,45 +658,61 @@ impl AgentLoop {
                             self.record_cancelled_note(None);
                             return Err(TURN_CANCELLED_ERR.to_string());
                         }
-                        Err(e @ WireError::StreamIdleTimeout(_)) => {
-                            non_retryable = true;
-                            stream_err = Some(e.to_string());
-                            break;
-                        }
                         Err(e) => {
-                            if let WireError::ApiStatus { status, .. } = &e {
-                                if (400..500).contains(status) && *status != 408 && *status != 429 {
-                                    non_retryable = true;
-                                }
-                            }
-                            stream_err = Some(e.to_string());
+                            stream_wire_err = Some(e);
                             break;
                         }
                     }
                 }
 
-                if let Some(ref _msg) = stream_err {
-                    if !non_retryable
+                if let Some(err) = stream_wire_err.take() {
+                    let msg = err.to_string();
+                    if err.is_retryable_mid_stream()
                         && !is_cancelled(&cancel_rx)
                         && tool_calls.is_empty()
-                        && turn_text.is_empty()
-                        && stream_try < 3
+                        && stream_try < max_stream_retries
                     {
-                        self.identity = self.identity.next_attempt();
-                        self.executor
-                            .context()
-                            .set_turn_attempt(&turn_id, &self.identity.attempt_id);
-                        tokio::select! {
-                            _ = wait_cancelled(&mut cancel_rx) => {
-                                self.record_cancelled_note(None);
-                                return Err(TURN_CANCELLED_ERR.to_string());
+                        let healthy_accounts = self
+                            .wire
+                            .healthy_account_count_for_billing(&step_provider, cfg.billing_policy);
+                        let min_cooldown = self
+                            .wire
+                            .min_cooldown_remaining_for_billing(&step_provider, cfg.billing_policy);
+                        if let Some(plan) = plan_stream_retry(
+                            stream_try,
+                            &err,
+                            acct_count,
+                            healthy_accounts,
+                            min_cooldown,
+                        ) {
+                            if let Some(tx) = &events_tx {
+                                let _ = tx
+                                    .send(AgentEvent::StreamRetry {
+                                        attempt: stream_try + 1,
+                                        max_retries: max_stream_retries,
+                                        wait_ms: plan.wait.as_millis() as u64,
+                                        failover: plan.failover,
+                                        reason: truncate_chars(&msg, 240),
+                                    })
+                                    .await;
                             }
-                            _ = tokio::time::sleep(std::time::Duration::from_millis(
-                                (1500 * (stream_try + 1)).min(6000),
-                            )) => {}
+                            self.identity = self.identity.next_attempt();
+                            self.executor
+                                .context()
+                                .set_turn_attempt(&turn_id, &self.identity.attempt_id);
+                            if !plan.wait.is_zero() {
+                                tokio::select! {
+                                    _ = wait_cancelled(&mut cancel_rx) => {
+                                        self.record_cancelled_note(None);
+                                        return Err(TURN_CANCELLED_ERR.to_string());
+                                    }
+                                    _ = tokio::time::sleep(plan.wait) => {}
+                                }
+                            }
+                            continue;
                         }
-                        continue;
                     }
+                    stream_err = Some(msg);
                 }
                 break;
             }
@@ -1556,4 +1584,65 @@ async fn run_critic_check(
     .await
     .ok()??;
     Some(text)
+}
+
+pub(crate) const MAX_STREAM_RETRY_WAIT: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StreamRetryPlan {
+    pub wait: Duration,
+    pub failover: bool,
+}
+
+pub(crate) fn stream_backoff_delay(stream_try: u64) -> Duration {
+    let shift = (stream_try as u32).min(4);
+    Duration::from_millis(1500u64.saturating_mul(1u64 << shift)).min(Duration::from_secs(30))
+}
+
+pub(crate) fn plan_stream_retry(
+    stream_try: u64,
+    err: &WireError,
+    acct_count: usize,
+    healthy_accounts: usize,
+    min_cooldown: Option<Duration>,
+) -> Option<StreamRetryPlan> {
+    if acct_count > 1 && err.is_account_overload_or_rate_limit() {
+        if healthy_accounts > 0 {
+            return Some(StreamRetryPlan {
+                wait: Duration::ZERO,
+                failover: true,
+            });
+        }
+        if let Some(cd) = min_cooldown {
+            if cd > MAX_STREAM_RETRY_WAIT {
+                return None;
+            }
+            let wait = if cd.is_zero() {
+                Duration::ZERO
+            } else {
+                cd.saturating_add(Duration::from_millis(50))
+            };
+            return Some(StreamRetryPlan {
+                wait,
+                failover: false,
+            });
+        }
+    }
+    let wait = err
+        .retry_after()
+        .map(|d| d.min(MAX_STREAM_RETRY_WAIT))
+        .unwrap_or_else(|| stream_backoff_delay(stream_try));
+    Some(StreamRetryPlan {
+        wait,
+        failover: false,
+    })
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    let count = s.chars().count();
+    if count <= max {
+        return s.to_string();
+    }
+    let prefix: String = s.chars().take(max.saturating_sub(3)).collect();
+    format!("{prefix}...")
 }
