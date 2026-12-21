@@ -1333,8 +1333,7 @@ pub(crate) fn is_read_only_inspection_cmd(cmd: &str) -> bool {
                     | "id" | "date" | "true" | "false" | "cd" => true,
                     "git" => {
                         let sub = words
-                            .skip_while(|w| w.starts_with('-'))
-                            .next()
+                            .find(|w| !w.starts_with('-'))
                             .unwrap_or("");
                         matches!(
                             sub,
