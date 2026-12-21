@@ -14,7 +14,7 @@
 </p>
 
 > **Aether (`aether`) is a tiny, hardened, Rust-native OAuth, BYOK & CLI-wrapper coding agent harness.**  
-> In direct `"Reply with exactly OK."` probes with personal MCPs and user settings stripped, **Codex CLI (`19,509` tok)** and **Claude Code (`18,986` tok)** burn ~19,000 input tokens on Turn-0 (`21,743`–`33,406` tok with default config). Aether compiles to a **6.09 MiB Rust binary** (macOS arm64), boots in **~2 ms**, uses a **225-token estimated Turn-0 footprint** (current 1-tool `exec` build; the `v0.1.0` 3-tool build measured `538` est. / **`476` API-billed tokens** on OpenAI `"OK"`), and across **108 controlled runs on a 12-task Aider Polyglot subset** matches **36/36** Codex parity (`34/36` initial + `2` untouched Sol Rust re-grades) using **11.23x fewer input tokens**, **6.89x lower RAM**, and **1.62x faster** wall time—while `aether wrap-claude` cuts Claude Code input tokens by **5.34x** (**2.08x** lower normalized API-equivalent cost estimate).
+> In direct `"Reply with exactly OK."` probes with personal MCPs and user settings stripped, **Codex CLI (`17,952`–`19,509` tok)** and **Claude Code (`18,986` tok)** burn ~18,000–19,500 input tokens on Turn-0 (`21,743`–`33,406` tok with default config). Aether compiles to a **6.09 MiB Rust binary** (macOS arm64), boots in **~2 ms**, uses a **197-token estimated Turn-0 footprint** (**`202` API-billed tokens** on OpenAI `gpt-6.3-astra` and **`649` API-billed tokens** on Anthropic `claude-sonnet-5-5` with the 1-tool `exec` build), and across **108 controlled runs on a 12-task Aider Polyglot subset** matches **36/36** Codex parity (`34/36` initial + `2` untouched Sol Rust re-grades) using **11.41x fewer input tokens**, **6.08x lower RAM**, and **1.57x faster** wall time—while `aether wrap-claude` cuts Claude Code input tokens by **5.34x** (**2.08x** lower normalized API-equivalent cost estimate).
 
 **[Interactive Benchmark Explorer + Launch Film ->](https://207studio-founder.github.io/aether/)** · **[Raw Benchmark Records (`bench/results/`) ->](./bench/results/README.md)** · **[Full Methodology ->](./docs/BENCHMARKS.md)** · **[Architecture ->](./ARCHITECTURE.md)** · **[Security Model ->](./SECURITY.md)**
 
@@ -37,15 +37,18 @@ Measured directly with the exact same prompt across stripped (benchmark-parity) 
 | Harness | Model | Stripped (`MCPs/settings off`) | Default User Config |
 | :--- | :--- | ---: | ---: |
 | **Codex CLI (`0.177.4`)** | `gpt-6.1-terra` | **19,509 tok** | 21,743 tok |
+| **Codex CLI (`0.179.0`)** | `gpt-6.3-astra` | **17,952 tok** | — |
 | **Claude Code (`2.1.346`)** | `sonnet` | **18,986 tok** | 33,406 tok |
-| **Aether (`0.1.0`, OpenAI OAuth)** | `gpt-6.1-terra` | **476 tok** (`538` est., `v0.1.0`) | **476 tok** |
-| **Aether (`0.1.0`, Anthropic BYOK)** | `claude-sonnet-5-5` | **1,271 tok** (`86` + `1,185` cache write) | **1,271 tok** |
+| **Aether (`0.1.0` `311bfa9`, OpenAI OAuth)** | `gpt-6.3-astra` | **202 tok** (`1-tool exec`) | **202 tok** |
+| **Aether (`0.1.0` `311bfa9`, Anthropic BYOK)** | `claude-sonnet-5-5` | **649 tok** (`4` + `645` cache write) | **649 tok** |
+| **Aether (`v0.1.0` 3-tool, OpenAI OAuth)** | `gpt-6.1-terra` | **476 tok** (`538` est.) | **476 tok** |
+| **Aether (`v0.1.0` 3-tool, Anthropic BYOK)** | `claude-sonnet-5-5` | **1,271 tok** (`86` + `1,185` cache write) | **1,271 tok** |
 
 ---
 
-## 1. OpenAI Models: Codex CLI (`0.177.4`) vs Aether (`72 Controlled Runs · 12-Task Subset`)
+## 1. OpenAI Models: Codex CLI (`0.177.4` / `0.179.0`) vs Aether (`72 Controlled Runs · 12-Task Subset`)
 
-Evaluated across **12 exercises** (**4 Rust, 4 Go, 4 Python**) from [`Aider-AI/polyglot-benchmark`](https://github.com/Aider-AI/polyglot-benchmark) (`rev 7e0611e77b54`) on 3 models (`gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.3-astra`) with locked `reasoning_effort = "medium"`, matched `priority/fast` inference tier, `.meta/` deleted pre-run, official tests restored pre-grade, and personal MCPs/memories disabled on Codex CLI.
+Evaluated across **12 exercises** (**4 Rust, 4 Go, 4 Python**) from [`Aider-AI/polyglot-benchmark`](https://github.com/Aider-AI/polyglot-benchmark) (`rev 7e0611e77b54`) on 3 models (`gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.3-astra`) with locked `reasoning_effort = "medium"` (`--effort-mode fixed` on `gpt-6.3-astra`), matched `priority/fast` inference tier, `.meta/` deleted pre-run, official tests restored pre-grade, and personal MCPs/memories disabled on Codex CLI (`gpt-6.3-astra` refreshed on `codex-cli 0.179.0` vs `aether 0.1.0 (311bfa9)` in interleaved AB/BA order).
 
 <p align="center">
   <img src="./assets/bench-polyglot.svg" alt="Aider Polyglot 3-Model Benchmark Comparison" width="100%"/>
@@ -57,10 +60,10 @@ Evaluated across **12 exercises** (**4 Rust, 4 Go, 4 Python**) from [`Aider-AI/p
 | **`gpt-6.1-terra`** | **Aether** | **12/12 (100%)** | **126.38s (1.62x↑)** | **82.67 MB (6.24x↓)** | **126,565 (10.98x↓)** | **112,485 (1.63x↓)** | **11,783** |
 | **`gpt-6.2-sol`** | Codex CLI | 12/12 (100%) | 544.84s | 524.47 MB | 2,300,386 | 212,500 | 23,755 |
 | **`gpt-6.2-sol`** | **Aether** | **12/12*** | **308.96s (1.76x↑)** | **58.35 MB (8.99x↓)** | **204,835 (11.23x↓)** | **171,043 (1.24x↓)** | **14,991** |
-| **`gpt-6.3-astra`** | Codex CLI | 12/12 (100%) | 383.15s | 514.54 MB | 1,392,574 | 163,308 | 14,352 |
-| **`gpt-6.3-astra`** | **Aether** | **12/12 (100%)** | **264.25s (1.45x↑)** | **84.63 MB (6.08x↓)** | **121,008 (11.51x↓)** | **117,296 (1.39x↓)** | **12,495** |
-| **COMBINED (36 Runs)** | Codex CLI | **36/36** | 1,133.25s | 518.37 MB | 5,082,163 | 558,727 | 53,782 |
-| **COMBINED (36 Runs)** | **Aether** | **36/36*** | **699.59s (1.62x↑)** | **75.22 MB (6.89x↓)** | **452,408 (11.23x↓)** | **400,824 (1.39x↓)** | **39,269** |
+| **`gpt-6.3-astra`** | Codex CLI (`0.179.0`) | 12/12 (100%) | 347.75s | 437.42 MB | 1,216,586 | 163,135 | 11,988 |
+| **`gpt-6.3-astra`** | **Aether (`311bfa9`)** | **12/12 (100%)** | **263.03s (1.32x↑)** | **101.98 MB (4.29x↓)** | **98,508 (12.35x↓)** | **52,322 (3.12x↓)** | **11,801** |
+| **COMBINED (36 Runs)** | Codex CLI | **36/36** | 1,097.85s | 492.66 MB | 4,906,175 | 558,554 | 51,418 |
+| **COMBINED (36 Runs)** | **Aether** | **36/36*** | **698.37s (1.57x↑)** | **81.00 MB (6.08x↓)** | **429,908 (11.41x↓)** | **335,850 (1.66x↓)** | **38,575** |
 
 > **\*Sol `gpt-6.2-sol` re-grade note (34/36 initial + 2 untouched re-grades):** An automated run initially marked `rust_parallel_letter_frequency` and `rust_react` as `34/36` because the model ran `rm -rf .bench-target` after passing tests and the host's `MAC_BUILD_GATE` wrapper queued re-compilation past the 60s grading cap. Re-grading the exact untouched files directly via `rustup cargo` (`MAC_BUILD_GATE=off BOLT=off`) passed `10/10` (`0.83s`) and `20/20 + 2 doc-tests` (`0.43s`) immediately. Full `regrade_audit` records are published in [`bench/results/polyglot-gpt-6.2-sol-aether.json`](./bench/results/polyglot-gpt-6.2-sol-aether.json).
 

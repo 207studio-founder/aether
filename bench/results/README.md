@@ -17,16 +17,16 @@ Every raw JSON task log from the **108 controlled runs** reported in Aether's RE
 
 ---
 
-## 1. OpenAI Models: Codex CLI (`0.177.4`) vs Aether Direct OAuth (`72 runs`)
+## 1. OpenAI Models: Codex CLI (`0.177.4` / `0.179.0`) vs Aether Direct OAuth (`72 runs`)
 
 | Model | Codex CLI Raw JSON | Aether Raw JSON | Result Summary |
 |---|---|---|---|
 | `gpt-6.1-terra` | [`polyglot-gpt-6.1-terra-codex.json`](./polyglot-gpt-6.1-terra-codex.json) | [`polyglot-gpt-6.1-terra-aether.json`](./polyglot-gpt-6.1-terra-aether.json) | **12/12 vs 12/12**, `10.98x` fewer input tokens, `6.24x` lower RSS, `1.62x` faster |
 | `gpt-6.2-sol` | [`polyglot-gpt-6.2-sol-codex.json`](./polyglot-gpt-6.2-sol-codex.json) | [`polyglot-gpt-6.2-sol-aether.json`](./polyglot-gpt-6.2-sol-aether.json) | **12/12 vs 12/12*** (`10/12` initial + `2` untouched re-grades), `11.23x` fewer input tokens, `8.99x` lower RSS, `1.76x` faster |
-| `gpt-6.3-astra` | [`polyglot-gpt-6.3-astra-codex.json`](./polyglot-gpt-6.3-astra-codex.json) | [`polyglot-gpt-6.3-astra-aether.json`](./polyglot-gpt-6.3-astra-aether.json) | **12/12 vs 12/12**, `11.51x` fewer input tokens, `6.08x` lower RSS, `1.45x` faster |
+| `gpt-6.3-astra` | [`polyglot-gpt-6.3-astra-codex.json`](./polyglot-gpt-6.3-astra-codex.json) | [`polyglot-gpt-6.3-astra-aether.json`](./polyglot-gpt-6.3-astra-aether.json) | **12/12 vs 12/12** (`codex-cli 0.179.0` vs `aether 0.1.0 (311bfa9)`, interleaved AB/BA), `12.35x` fewer input tokens (`3.12x` fewer uncached), `4.29x` lower RSS (`19.7x` on Python), `1.32x` faster (12/12 task sweep) |
 
 ### Direct Turn-0 `"Reply with exactly OK."` Probe Record
-- [`turn0-reply-ok-probe.json`](./turn0-reply-ok-probe.json): Stripped `Codex CLI` (`19,509` tok) & stripped `Claude Code` (`18,986` tok; `33,406` tok with default user settings) vs `Aether` (`476` API tok OpenAI / `538` est., `1,271` API tok Anthropic).
+- [`turn0-reply-ok-probe.json`](./turn0-reply-ok-probe.json): Stripped `Codex CLI` (`17,952`–`19,509` tok) & stripped `Claude Code` (`18,986` tok; `33,406` tok with default user settings) vs `Aether 311bfa9` (`202` API tok OpenAI `gpt-6.3-astra`, `649` API tok Anthropic `claude-sonnet-5-5`; `v0.1.0` 3-tool build: `476` OpenAI / `1,271` Anthropic).
 
 ### Transparent Audit Note on `gpt-6.2-sol` Rust Re-grade
 In the initial automated run of `polyglot-gpt-6.2-sol-aether.json`, two Rust tasks (`rust_parallel_letter_frequency`, `rust_react`) were initially logged as `GRADE_TIMEOUT after 60s` during `Compiling ...` — not due to model or Aether bugs, but because:

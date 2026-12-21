@@ -72,4 +72,4 @@ All measurements below were observed directly after the dual Astra + Claude secu
 | Deterministic Routine Pre-Gate (100 unchanged ticks) | **0 LLM calls dispatched** (0-token skip) |
 | DAG Throughput (1,100 append/rewind ops) | **1.23 ms total (895,765 ops/s, 1.12 µs/op)** |
 | Parallel Tool Batch (8x 50 ms tasks) | **494.1 ms sequential -> 66.9 ms parallel (7.38x speedup)** |
-| **Aider Polyglot (3 Models × 12 Tasks)** | **Aether 34/36 pass (`699.59s`, `75.22 MB` RSS, `452,408` input tok)** vs **Codex CLI 36/36 pass (`1,133.25s`, `518.37 MB` RSS, `5,082,163` input tok)** -> **11.23x fewer input tokens, 6.89x lower memory, 1.62x faster** |
+| **Aider Polyglot (3 Models × 12 Tasks)** | **Aether 36/36* pass (`698.37s`, `81.00 MB` RSS, `429,908` input tok)** vs **Codex CLI 36/36 pass (`1,097.85s`, `492.66 MB` RSS, `4,906,175` input tok)** -> **11.41x fewer input tokens, 6.08x lower memory, 1.57x faster** (`gpt-6.3-astra` refreshed on `311bfa9` vs `codex 0.179.0`: `98,508` vs `1,216,586`, `12.35x` fewer) |

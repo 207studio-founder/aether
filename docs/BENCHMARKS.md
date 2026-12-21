@@ -11,7 +11,7 @@ Full raw JSON logs live in [`bench/results/`](../bench/results/README.md).
 1. **Zero solution leakage**: `.meta/` (reference `.meta/example.*` solutions) is removed before any harness launches.
 2. **Pristine grading restoration**: Upstream test & invalidator files (`files.test`, `files.invalidator`) are restored immediately prior to running `cargo test -- --include-ignored`, `go test ./...`, or `python3 -m unittest`.
 3. **Personal config stripping**:
-   - **Codex CLI (`0.177.4`)**: `features.memories=false` and personal MCP servers (`node_repl`, `mobile-mcp`, `reasonmachines`, `ttoryeot`) disabled via `-c`. Reasoning effort locked to `medium`; `fast` service tier matched with `--service-tier priority`.
+   - **Codex CLI (`0.177.4` on Terra/Sol; `0.179.0` on Astra)**: `features.memories=false`, `--no-subagents`, `notify=[]`, and all personal MCP servers disabled via `-c`. Reasoning effort locked to `medium` (`--effort-mode fixed` on Aether for Astra); `fast` service tier matched with `--service-tier priority`. Astra runs interleaved AB/BA across the 12 tasks.
    - **Claude Code (`2.1.346`)**: Both Stock and `aether wrap-claude` run with `--setting-sources "" --strict-mcp-config --no-chrome --no-session-persistence --model sonnet --effort medium`.
 4. **No host build-gate interference**: Rust grading clears `RUSTC_WRAPPER` and explicitly sets `MAC_BUILD_GATE=off BOLT=off` (and resolves direct `rustup` `cargo`/`rustc`) so shared host compile locks never stall the 60s verification step.
 
@@ -25,10 +25,10 @@ Full raw JSON logs live in [`bench/results/`](../bench/results/README.md).
 | `gpt-6.1-terra` | **Aether** | **12/12** | **126.38s** | **82.67 MB** | **126,565** | **112,485** | **11,783** | [`aether`](../bench/results/polyglot-gpt-6.1-terra-aether.json) |
 | `gpt-6.2-sol` | Codex CLI | 12/12 | 544.84s | 524.47 MB | 2,300,386 | 212,500 | 23,755 | [`codex`](../bench/results/polyglot-gpt-6.2-sol-codex.json) |
 | `gpt-6.2-sol` | **Aether** | **12/12*** | **308.96s** | **58.35 MB** | **204,835** | **171,043** | **14,991** | [`aether`](../bench/results/polyglot-gpt-6.2-sol-aether.json) |
-| `gpt-6.3-astra` | Codex CLI | 12/12 | 383.15s | 514.54 MB | 1,392,574 | 163,308 | 14,352 | [`codex`](../bench/results/polyglot-gpt-6.3-astra-codex.json) |
-| `gpt-6.3-astra` | **Aether** | **12/12** | **264.25s** | **84.63 MB** | **121,008** | **117,296** | **12,495** | [`aether`](../bench/results/polyglot-gpt-6.3-astra-aether.json) |
-| **Combined (36 each)** | Codex CLI | **36/36** | 1,133.25s | 518.37 MB | 5,082,163 | 558,727 | 53,782 | — |
-| **Combined (36 each)** | **Aether** | **36/36*** | **699.59s (1.62x↑)** | **75.22 MB (6.89x↓)** | **452,408 (11.23x↓)** | **400,824 (1.39x↓)** | **39,269** | — |
+| `gpt-6.3-astra` | Codex CLI (`0.179.0`) | 12/12 | 347.75s | 437.42 MB | 1,216,586 | 163,135 | 11,988 | [`codex`](../bench/results/polyglot-gpt-6.3-astra-codex.json) |
+| `gpt-6.3-astra` | **Aether (`311bfa9`)** | **12/12** | **263.03s** | **101.98 MB** | **98,508** | **52,322** | **11,801** | [`aether`](../bench/results/polyglot-gpt-6.3-astra-aether.json) |
+| **Combined (36 each)** | Codex CLI | **36/36** | 1,097.85s | 492.66 MB | 4,906,175 | 558,554 | 51,418 | — |
+| **Combined (36 each)** | **Aether** | **36/36*** | **698.37s (1.57x↑)** | **81.00 MB (6.08x↓)** | **429,908 (11.41x↓)** | **335,850 (1.66x↓)** | **38,575** | — |
 
 *\*12-task subset verdict (34/36 initial + 2 untouched Sol Rust re-grades):* In the original run, `rust_parallel_letter_frequency` and `rust_react` passed inside Aether, then executed `rm -rf .bench-target Cargo.lock` for clean git hygiene. When the original grader rebuilt from scratch, the host `~/.local/bin/cargo` (`MAC_BUILD_GATE` + `bolt`) stalled past 60s behind an external background compile. Running direct `rustup cargo test -- --include-ignored` (`MAC_BUILD_GATE=off BOLT=off`) against those **untouched** generated directories passed `10/10` (`0.83s`) and `20/20 + 2 doc-tests` (`0.43s`) with official tests unmodified (`regrade_audit` preserved inside the JSON).
 
@@ -41,9 +41,12 @@ Measured directly via `turn0-reply-ok-probe.json` ([`turn0-reply-ok-probe.json`]
 | Harness | Model | Stripped (`MCPs / user settings off`) | Default Config |
 | :--- | :--- | ---: | ---: |
 | Codex CLI (`0.177.4`) | `gpt-6.1-terra` | 19,509 tok | 21,743 tok |
+| Codex CLI (`0.179.0`) | `gpt-6.3-astra` | 17,952 tok | — |
 | Claude Code (`2.1.346`) | `sonnet` | 18,986 tok | 33,406 tok |
-| Aether (`0.1.0`, OpenAI OAuth) | `gpt-6.1-terra` | **476 tok** (`538` est.) | **476 tok** |
-| Aether (`0.1.0`, Anthropic BYOK) | `claude-sonnet-5-5` | **1,271 tok** | **1,271 tok** |
+| Aether (`0.1.0` `311bfa9`, OpenAI OAuth) | `gpt-6.3-astra` | **202 tok** (`1-tool exec`) | **202 tok** |
+| Aether (`0.1.0` `311bfa9`, Anthropic BYOK) | `claude-sonnet-5-5` | **649 tok** (`4` + `645` cache write) | **649 tok** |
+| Aether (`v0.1.0` 3-tool, OpenAI OAuth) | `gpt-6.1-terra` | **476 tok** (`538` est.) | **476 tok** |
+| Aether (`v0.1.0` 3-tool, Anthropic BYOK) | `claude-sonnet-5-5` | **1,271 tok** | **1,271 tok** |
 
 ---
 

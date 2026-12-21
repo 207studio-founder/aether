@@ -30,11 +30,11 @@
 
     <rect x="188" y="0" width="182" height="68" rx="12" fill="#0B1324" stroke="#1E293B"/>
     <text x="204" y="26" fill="#94A3B8" font-family="system-ui,sans-serif" font-size="12" font-weight="600">INPUT TOKENS</text>
-    <text x="204" y="53" fill="#22D3EE" font-family="ui-monospace,monospace" font-size="24" font-weight="800">11.23x fewer</text>
+    <text x="204" y="53" fill="#22D3EE" font-family="ui-monospace,monospace" font-size="24" font-weight="800">11.41x fewer</text>
 
     <rect x="386" y="0" width="178" height="68" rx="12" fill="#0B1324" stroke="#1E293B"/>
     <text x="402" y="26" fill="#94A3B8" font-family="system-ui,sans-serif" font-size="12" font-weight="600">AVG PEAK RSS</text>
-    <text x="402" y="53" fill="#38BDF8" font-family="ui-monospace,monospace" font-size="24" font-weight="800">6.89x lower</text>
+    <text x="402" y="53" fill="#38BDF8" font-family="ui-monospace,monospace" font-size="24" font-weight="800">6.08x lower</text>
 
     <rect x="580" y="0" width="166" height="68" rx="12" fill="#0B1324" stroke="#1E293B"/>
     <text x="596" y="26" fill="#94A3B8" font-family="system-ui,sans-serif" font-size="12" font-weight="600">TURN-0 PROMPT</text>
