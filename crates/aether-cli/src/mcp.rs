@@ -4796,6 +4796,6 @@ exit 3
         let p1 = aether_core::run_ledger_path(dir, "wc-aaa111");
         let p2 = aether_core::run_ledger_path(dir, "wc-bbb222");
         assert_ne!(p1, p2);
-        assert!(p1.to_string_lossy().contains("ledgers/runs/wc-aaa111.json"));
+        assert!(p1.ends_with(Path::new("ledgers").join("runs").join("wc-aaa111.json")));
     }
 }
