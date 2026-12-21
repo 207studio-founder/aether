@@ -137,9 +137,9 @@
     </nav>
 
     <section class="hero">
-      <h1 data-i18n="hero_title">538 Turn-0 Tokens.<br/>4.8 MB Rust Agent Harness.</h1>
+      <h1 data-i18n="hero_title">Built for Agent Swarms.<br/>Not a CLI for Humans.</h1>
       <p class="sub" data-i18n="hero_sub">
-        Codex CLI and Claude Code burn ~19,000 input tokens just replying "OK" even with personal MCPs &amp; settings stripped (21k–33k default). Across 108 controlled runs on a 12-task Aider Polyglot subset on a 16GB Mac mini, Aether matches Codex CLI pass rate (36/36 vs 36/36; 34/36 initial + 2 untouched re-grades) using 11.23x fewer tokens (6.89x RAM, 1.62x speed) and cuts Claude Code input tokens by 5.34x (2.08x lower est. API-equiv cost).
+        Codex CLI and Claude Code burn ~18,000–20,400 input tokens just replying "OK" even with personal MCPs &amp; settings stripped (21k–33k default), plus 158–437 MB RAM per worker. Aether is a pure Rust execution harness engineered from the ground up for agent swarms: 202 Turn-0 tokens, 2.3 ms cold start, 3.94 MB idle RSS, Kernel OS Seatbelt sandboxes, isolated ledgers, deterministic <code>--done-check</code> gates, and mid-stream failover. Across 108 controlled Polyglot runs, Aether matches pass rates while cutting input tokens 12.35x vs Codex on Astra (11.41x across 3 models) and 7.10x vs Claude Code (2.25x lower est. cost).
       </p>
       <div class="install-row">
         <div class="cmd-box">
@@ -157,8 +157,8 @@
     <div class="hero-video-card">
       <video autoplay loop muted playsinline controls poster="./assets/hero-poster.png" src="./assets/aether-launch.mp4"></video>
       <div class="video-caption">
-        <span data-i18n="video_cap">Launch motion graphic designed, rendered &amp; visually self-audited by Aether + gpt-6.3-astra (Skydive mpdecimate delta grid).</span>
-        <span>1920×1080 · 30fps · H.264</span>
+        <span data-i18n="video_cap">Launch film directed, rendered &amp; visually audited by Claude Mythos 5.2 on Aether (wrap-claude + Seatbelt), with studio voice &amp; SFX via ElevenLabs.</span>
+        <span>1920×1080 · 30fps · H.264 + AAC · 70.5s</span>
       </div>
     </div>
 
@@ -269,10 +269,10 @@
         nav_bench: 'Codex (72 Runs)',
         nav_claude: 'Claude (36 Runs)',
         nav_arch: 'Architecture',
-        hero_title: '538 Turn-0 Tokens.<br/>4.8 MB Rust Agent Harness.',
-        hero_sub: 'Codex CLI and Claude Code burn ~18,000–20,400 input tokens just replying "OK" even with personal MCPs & settings stripped (21k–33k default). Across 108 controlled runs on a 12-task Aider Polyglot subset on a 16GB Mac mini, Aether matches Codex CLI pass rate (36/36 vs 36/36; 34/36 initial + 2 untouched re-grades) using 11.41x fewer tokens (6.08x RAM, 1.57x speed; 12.35x fewer on gpt-6.3-astra 311bfa9) and cuts Claude Code (2.1.353) input tokens by 7.10x (1.17x faster, 2.25x lower est. API-equiv cost).',
+        hero_title: 'Built for Agent Swarms.<br/>Not a CLI for Humans.',
+        hero_sub: 'Codex CLI and Claude Code burn ~18,000–20,400 input tokens just replying "OK" even with personal MCPs & settings stripped (21k–33k default), plus 158–437 MB RAM per worker. Aether is a pure Rust execution harness engineered for agent swarms: 202 Turn-0 tokens, 2.3 ms cold start, 3.94 MB idle RSS, OS Seatbelt sandboxes, isolated ledgers, deterministic --done-check exit gates, and mid-stream failover. Across 108 controlled Polyglot runs, Aether cuts input tokens 12.35x vs Codex on Astra (11.41x across 3 models) and 7.10x vs Claude Code (2.25x lower est. cost).',
         hero_cta: 'Audit Raw Logs',
-        video_cap: 'Launch motion graphic designed, rendered & visually self-audited by Aether + gpt-6.3-astra (Skydive mpdecimate delta grid).',
+        video_cap: 'Launch film directed, rendered & visually audited by Claude Mythos 5.2 on Aether (wrap-claude + Seatbelt), with studio voice & SFX via ElevenLabs.',
         bench_title: '1. Codex CLI vs Aether (72 Runs · 12-Task Subset)',
         bench_sub: 'Aider Polyglot (rev 7e0611e77b54) across gpt-6.1-terra, gpt-6.2-sol, gpt-6.3-astra. reasoning_effort=medium, priority/fast tier matched, .meta/ removed pre-run, pristine tests restored pre-grade.',
         claude_title: '2. Claude `claude-sonnet-5-5`: 3-Way Comparison (36 Runs · 12-Task Subset)',
@@ -283,10 +283,10 @@
         nav_bench: 'Codex (72회)',
         nav_claude: 'Claude (36회)',
         nav_arch: '아키텍처',
-        hero_title: 'Turn-0 538 토큰.<br/>4.8 MB 러스트 에이전트 하네스.',
-        hero_sub: 'Codex CLI와 Claude Code는 개인 설정/MCP를 꺼도 "OK" 한마디에 약 1.8만~2.04만 토큰을 태웁니다(기본 설정 2.1만~3.3만). 맥미니 16GB 1대 · 12과제 Polyglot 서브셋 108회 실측에서 Aether는 Codex와 동률 통과(36/36 vs 36/36; 초기 34/36+무수정 2건 재채점)로 입력 토큰 11.41배(RAM 6.08배, 속도 1.57배; gpt-6.3-astra 311bfa9 12.35배), Claude Code(2.1.353) 입력 토큰 7.10배(속도 1.17배, API 단가 환산 추정치 2.25배)를 절감했습니다.',
+        hero_title: '사람을 위한 CLI가 아닙니다.<br/>에이전트 스웜 전용 러스트 하네스.',
+        hero_sub: 'Codex CLI와 Claude Code는 개인 설정/MCP를 꺼도 "OK" 한마디에 1.8만~2.04만 토큰, 워커당 158~437 MB RAM을 소모합니다. Aether는 처음부터 자율 에이전트 스웜 개발을 위해 설계된 순수 Rust 실행 하네스입니다(Turn-0 202토큰, 콜드스타트 2.3ms, 유휴 3.94MB, OS Seatbelt, 실행별 레저 격리, --done-check 종료 게이트, 스트리밍 중 503 페일오버). 108회 Polyglot 실측에서 Codex 대비 12.35배(Astra 기준, 3모델 합산 11.41배), Claude Code 대비 7.10배(추정 비용 -55.6%) 입력 토큰을 절감했습니다.',
         hero_cta: '원본 로그 검증',
-        video_cap: 'Aether + gpt-6.3-astra가 직접 제작하고 Skydive mpdecimate 델타 그리드로 자기 눈으로 검수해 완성한 모션 그래픽.',
+        video_cap: 'Claude Mythos 5.2가 Aether(wrap-claude + Seatbelt)로 직접 연출·렌더링·시각 자가 검수하고 ElevenLabs 스튜디오 오디오를 입힌 공식 런치 필름.',
         bench_title: '1. Codex CLI vs Aether (72회 · 12과제 서브셋)',
         bench_sub: 'Aider Polyglot 공식 12과제(rev 7e0611e77b54), 동일 모델 3종, reasoning_effort=medium · priority 티어 일치, 정답(.meta/) 삭제 후 원본 테스트 복원 채점.',
         claude_title: '2. Claude `claude-sonnet-5-5` 3자 비교 (36회 · 12과제 서브셋)',

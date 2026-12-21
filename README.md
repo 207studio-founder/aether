@@ -20,13 +20,13 @@
 
 ---
 
-## Launch Motion Graphic (Built & Visually Audited by Aether + `gpt-6.3-astra`)
+## Launch Film (Directed & Visually Audited by Claude Mythos 5.2 on Aether)
 
 <p align="center">
-  <a href="https://207studio-founder.github.io/aether/"><img src="./docs/assets/hero-poster.png" alt="Aether Launch Motion Graphic Poster" width="100%"/></a>
+  <a href="https://207studio-founder.github.io/aether/"><img src="./docs/assets/hero-poster.png" alt="Aether Launch Film Poster — Built for agent swarms, not humans." width="100%"/></a>
 </p>
 
-> Rendered deterministically at 1920×1080 30fps and iteratively self-critiqued via Aether's Skydive `mpdecimate` temporal delta-grid `--attach` pipeline (`docs/assets/aether-launch.mp4`).
+> Editorial motion graphic (`70.5s`, 1920×1080 30fps H.264 BT.709 + 48 kHz AAC) directed, rendered, and visually self-audited by **Claude Mythos 5.2** running inside `aether wrap-claude` (`311bfa9`, Kernel OS Seatbelt + `--done-check`), with studio narration & sound design via ElevenLabs ([`docs/assets/aether-launch.mp4`](./docs/assets/aether-launch.mp4)).
 
 ---
 
@@ -115,7 +115,7 @@ aether run "Fix failing tests and verify" --provider openai --reasoning-effort m
 # Multimodal inspection (images + Skydive mpdecimate 3x3 delta-grid video compactor)
 aether run "Review UI animation spacing and timing" --provider openai --model gpt-6.3-astra --attach promo/aether-launch.mp4
 
-# Official Claude Code slim wrapper (zero credential scraping, 5.34x fewer input tokens)
+# Official Claude Code slim wrapper (zero credential scraping, 7.10x fewer input tokens)
 aether wrap-claude "Implement feature and pass all tests" --model sonnet --effort medium
 
 # Embeddable NDJSON-RPC 2.0 daemon or stdio MCP server
@@ -134,8 +134,8 @@ aether mcp-tools --workspace /path/to/repo
 | Host Microbenchmark (`./target/release/aether bench`) | Measured Result |
 | --- | --- |
 | Stripped release binary (`target/release/aether`, macOS arm64) | **6.09 MiB** / `6,387,184 B` (`thin LTO`, `codegen-units = 1`) |
-| Cold startup / process peak RSS | **1.96 ms p50** · **3.75 MB RSS** |
-| Turn-0 fixed overhead (prompt + tools) | **225 tokens** est. (`145` prompt + `80` for the 1-tool `exec` build; `v0.1.0` 3-tool build: `538`), 0 added by multimodal support |
+| Cold startup / process peak RSS (`311bfa9`) | **2.33 ms p50** (`2.02 ms` min) · **3.94 MB RSS** |
+| Turn-0 fixed overhead (prompt + tools) | **197 tokens** est. (`202` API tok on `gpt-6.3-astra`, `649` API tok on `claude-sonnet-5-5`, `1,407` via `wrap-claude`; 0 added by multimodal support) |
 | Skydive-style video `--attach` (`mpdecimate` delta grid) | **Whole MP4 -> 1 adaptive delta-grid JPEG** (`~585` tokens on 2-state test, raw `video/mp4` on Google) |
 | `Read(66%) + Cargo + Diff` compaction | **48,367 B -> 7,609 B (-84.3%)**, `error_preserved = true` |
 | 20-turn branch + spill session (lossless fold) | **~473,160 tok raw vs 11,543 tok (41.0x lower)** |
