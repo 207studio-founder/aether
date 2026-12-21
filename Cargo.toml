@@ -33,7 +33,7 @@ aether-policy = { path = "crates/aether-policy" }
 aether-rpc = { path = "crates/aether-rpc" }
 aether-supervisor = { path = "crates/aether-supervisor" }
 aether-wire = { path = "crates/aether-wire" }
-aes-gcm = "0.10.3"
+aes-gcm = "0.11.1"
 base64 = "0.22.1"
 blake3 = "1.8.9"
 bytes = "1.12.2"
