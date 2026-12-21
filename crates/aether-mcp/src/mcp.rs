@@ -498,13 +498,21 @@ pub fn filter_claude_passthrough(args: &[String]) -> Vec<String> {
     kept
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrapClaudeSessionMode<'a> {
+    Ephemeral,
+    PersistNew,
+    Resume(&'a str),
+}
+
 pub fn build_wrap_claude_args(
     model: &str,
     effort: &str,
     mcp_cfg_str: &str,
-    resume: Option<&str>,
+    session_mode: WrapClaudeSessionMode<'_>,
     passthrough: &[String],
 ) -> Vec<String> {
+    let filtered = filter_claude_passthrough(passthrough);
     let mut args = vec![
         "-p".to_string(),
         "--model".to_string(),
@@ -517,12 +525,17 @@ pub fn build_wrap_claude_args(
         "--disable-slash-commands".to_string(),
         "--no-chrome".to_string(),
     ];
-    match resume {
-        Some(session_id) => {
+    match session_mode {
+        WrapClaudeSessionMode::Resume(session_id) => {
             args.push("--resume".to_string());
             args.push(session_id.to_string());
         }
-        None => args.push("--no-session-persistence".to_string()),
+        WrapClaudeSessionMode::PersistNew => {}
+        WrapClaudeSessionMode::Ephemeral => {
+            if !filtered.iter().any(|a| a == "--no-session-persistence") {
+                args.push("--no-session-persistence".to_string());
+            }
+        }
     }
     args.extend([
         "--tools".to_string(),
@@ -538,7 +551,7 @@ pub fn build_wrap_claude_args(
         "--verbose".to_string(),
         "--include-partial-messages".to_string(),
     ]);
-    args.extend(filter_claude_passthrough(passthrough));
+    args.extend(filtered);
     args
 }
 
@@ -2351,6 +2364,35 @@ fn render_baton_capsule(capsule: &BatonCapsule<'_>) -> String {
     out
 }
 
+async fn build_done_check_fresh_prompt(
+    feedback: &str,
+    original_prompt: &str,
+    ledger_path: Option<&Path>,
+    ws_abs: &Path,
+) -> String {
+    let ledger_capsule = ledger_path.and_then(|lp| {
+        TaskState::load_or_create(lp, "wrap-claude", original_prompt)
+            .ok()
+            .map(|st| st.render_handoff_capsule(2_000))
+    });
+    let git = git_snapshot(ws_abs).await;
+    let mut cont = format!(
+        "{feedback}\n\n## ORIGINAL TASK\n{}\n",
+        original_prompt.trim_end()
+    );
+    if let Some(capsule) = ledger_capsule
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cont.push_str(&format!("\n## WORKING LEDGER (persistent)\n{capsule}\n"));
+    }
+    if let Some(git) = git {
+        cont.push_str(&format!("\n## WORKSPACE (git)\n{git}"));
+    }
+    cont
+}
+
 pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> {
     eprintln!("[aether wrap-claude] sandbox: {}", opts.capability);
     let exe = std::env::current_exe().map_err(|e| format!("resolve current_exe: {e}"))?;
@@ -2384,18 +2426,33 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
             "[aether wrap-claude] warning: ignored permission-bypass flags in passthrough claude args"
         );
     }
-    let args = build_wrap_claude_args(
+    let user_disabled_persistence = passthrough
+        .iter()
+        .any(|a| a == "--no-session-persistence");
+    let done_check_enabled = opts.exit_hook.as_ref().is_some_and(|h| h.is_enabled());
+    let fresh_session_mode = if done_check_enabled && !user_disabled_persistence {
+        WrapClaudeSessionMode::PersistNew
+    } else {
+        WrapClaudeSessionMode::Ephemeral
+    };
+    let initial_mode = match opts.resume {
+        Some(sid) => WrapClaudeSessionMode::Resume(sid),
+        None => fresh_session_mode,
+    };
+    let mut session_persisted =
+        !user_disabled_persistence && !matches!(initial_mode, WrapClaudeSessionMode::Ephemeral);
+    let mut pending_done_check_feedback: Option<String> = None;
+    let mut args = build_wrap_claude_args(
         opts.model,
         opts.effort,
         &mcp_cfg_str,
-        opts.resume,
+        initial_mode,
         &passthrough,
     );
 
     let claude_bin = resolve_claude_bin();
     let mut emit = |message: &str| eprintln!("{message}");
     let mut prompt = opts.prompt.to_string();
-    let mut args = args;
     let mut batons = 0u32;
     let mut spent = UsageTally::default();
     let mut exit_hook = opts.exit_hook;
@@ -2473,43 +2530,63 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
                 .and_then(|r| r.get("is_error"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if (!run.status.success() || reported_error)
-                && substrate::is_claude_rate_limit_failure(
+            if (!run.status.success() || reported_error) && failovers < max_failovers {
+                if let Some(failure) = substrate::classify_claude_account_failure(
                     run.progress.final_result.as_ref(),
                     &run.stderr,
-                )
-                && failovers < max_failovers
-            {
-                if let (Some(pool), Some(prev_dir)) =
-                    (claude_pool.as_mut(), active_account.clone())
-                {
-                    pool.report_rate_limit(&prev_dir, Duration::from_secs(60));
-                    if let Some(next_dir) = pool.pick_next() {
-                        failovers += 1;
-                        eprintln!(
-                            "[aether wrap-claude] account rate-limited ({}) -> failover to {}",
-                            prev_dir.display(),
-                            next_dir.display()
-                        );
-                        if let Some(sink) = &substrate_events {
-                            sink.emit(&substrate::SubstrateEvent::AccountFailover {
-                                engine: "wrap-claude".into(),
-                                provider: "anthropic-claude-cli".into(),
-                                from_account: prev_dir.to_string_lossy().into_owned(),
-                                to_account: next_dir.to_string_lossy().into_owned(),
-                                reason: "rate_limit".into(),
-                                ts_ms: substrate::now_ms(),
-                            });
+                ) {
+                    if let (Some(pool), Some(prev_dir)) =
+                        (claude_pool.as_mut(), active_account.clone())
+                    {
+                        let cooldown = failure.cooldown();
+                        pool.report_failure(&prev_dir, failure);
+                        if let Some(next_dir) = pool.pick_next_healthy() {
+                            failovers += 1;
+                            let label = match failure {
+                                substrate::ClaudeAccountFailure::RateLimit => {
+                                    "account rate-limited"
+                                }
+                                substrate::ClaudeAccountFailure::AuthOrBilling => {
+                                    "account auth/billing failed"
+                                }
+                            };
+                            eprintln!(
+                                "[aether wrap-claude] {label} ({}, cooldown={}s) -> failover to {}",
+                                prev_dir.display(),
+                                cooldown.as_secs(),
+                                next_dir.display()
+                            );
+                            if let Some(sink) = &substrate_events {
+                                sink.emit(&substrate::SubstrateEvent::AccountFailover {
+                                    engine: "wrap-claude".into(),
+                                    provider: "anthropic-claude-cli".into(),
+                                    from_account: prev_dir.to_string_lossy().into_owned(),
+                                    to_account: next_dir.to_string_lossy().into_owned(),
+                                    reason: failure.reason().into(),
+                                    ts_ms: substrate::now_ms(),
+                                });
+                            }
+                            active_account = Some(next_dir);
+                            if let Some(feedback) = pending_done_check_feedback.as_deref() {
+                                prompt = build_done_check_fresh_prompt(
+                                    feedback,
+                                    opts.prompt,
+                                    opts.ledger_path,
+                                    &ws_abs,
+                                )
+                                .await;
+                            }
+                            args = build_wrap_claude_args(
+                                opts.model,
+                                opts.effort,
+                                &mcp_cfg_str,
+                                fresh_session_mode,
+                                &passthrough,
+                            );
+                            session_persisted = !user_disabled_persistence
+                                && !matches!(fresh_session_mode, WrapClaudeSessionMode::Ephemeral);
+                            continue;
                         }
-                        active_account = Some(next_dir);
-                        args = build_wrap_claude_args(
-                            opts.model,
-                            opts.effort,
-                            &mcp_cfg_str,
-                            None,
-                            &passthrough,
-                        );
-                        continue;
                     }
                 }
             }
@@ -2557,40 +2634,48 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
                                         ts_ms: substrate::now_ms(),
                                     });
                                 }
-                                let resume_sid = run
-                                    .progress
-                                    .final_result
-                                    .as_ref()
-                                    .and_then(|r| r.get("session_id"))
-                                    .and_then(|v| v.as_str())
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty());
+                                pending_done_check_feedback = Some(feedback.clone());
+                                let resume_sid = session_persisted
+                                    .then(|| {
+                                        run.progress
+                                            .final_result
+                                            .as_ref()
+                                            .and_then(|r| r.get("session_id"))
+                                            .and_then(|v| v.as_str())
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                    })
+                                    .flatten();
                                 if let Some(sid) = resume_sid {
                                     prompt = feedback;
                                     args = build_wrap_claude_args(
                                         opts.model,
                                         opts.effort,
                                         &mcp_cfg_str,
-                                        Some(sid),
+                                        WrapClaudeSessionMode::Resume(sid),
                                         &passthrough,
                                     );
+                                    session_persisted = !user_disabled_persistence;
                                 } else {
-                                    let git = git_snapshot(&ws_abs).await;
-                                    let mut cont = format!(
-                                        "{feedback}\n\n## ORIGINAL TASK\n{}\n",
-                                        opts.prompt.trim_end()
-                                    );
-                                    if let Some(git) = git {
-                                        cont.push_str(&format!("\n## WORKSPACE (git)\n{git}"));
-                                    }
-                                    prompt = cont;
+                                    prompt = build_done_check_fresh_prompt(
+                                        &feedback,
+                                        opts.prompt,
+                                        opts.ledger_path,
+                                        &ws_abs,
+                                    )
+                                    .await;
                                     args = build_wrap_claude_args(
                                         opts.model,
                                         opts.effort,
                                         &mcp_cfg_str,
-                                        None,
+                                        fresh_session_mode,
                                         &passthrough,
                                     );
+                                    session_persisted = !user_disabled_persistence
+                                        && !matches!(
+                                            fresh_session_mode,
+                                            WrapClaudeSessionMode::Ephemeral
+                                        );
                                 }
                                 continue;
                             }
@@ -2694,7 +2779,16 @@ pub async fn run_wrap_claude(opts: WrapClaudeOptions<'_>) -> Result<(), String> 
             git,
             notes: &run.progress.notes,
         });
-        args = build_wrap_claude_args(opts.model, opts.effort, &mcp_cfg_str, None, &passthrough);
+        pending_done_check_feedback = None;
+        args = build_wrap_claude_args(
+            opts.model,
+            opts.effort,
+            &mcp_cfg_str,
+            fresh_session_mode,
+            &passthrough,
+        );
+        session_persisted = !user_disabled_persistence
+            && !matches!(fresh_session_mode, WrapClaudeSessionMode::Ephemeral);
     }
 }
 
@@ -2931,7 +3025,13 @@ mod tests {
 
     #[test]
     fn wrap_claude_never_emits_permission_bypass_flags() {
-        let args = build_wrap_claude_args("sonnet", "medium", "{}", None, &[]);
+        let args = build_wrap_claude_args(
+            "sonnet",
+            "medium",
+            "{}",
+            WrapClaudeSessionMode::Ephemeral,
+            &[],
+        );
         assert!(args.contains(&"--allowedTools".to_string()));
         assert!(args.contains(&"mcp__aether__exec".to_string()));
         assert!(!args.contains(&"--dangerously-skip-permissions".to_string()));
@@ -2947,7 +3047,13 @@ mod tests {
 
     #[test]
     fn wrap_claude_args_expose_only_exec_tool_and_pipe_prompt_via_stdin() {
-        let args = build_wrap_claude_args("opus", "high", "{\"mcpServers\":{}}", None, &[]);
+        let args = build_wrap_claude_args(
+            "opus",
+            "high",
+            "{\"mcpServers\":{}}",
+            WrapClaudeSessionMode::Ephemeral,
+            &[],
+        );
         assert_eq!(args[0], "-p");
         assert_eq!(args[1], "--model");
         assert_eq!(args.iter().filter(|a| a.as_str() == "-p").count(), 1);
@@ -2970,7 +3076,13 @@ mod tests {
 
     #[test]
     fn wrap_claude_args_use_stream_json_verbose() {
-        let args = build_wrap_claude_args("sonnet", "medium", "{}", None, &[]);
+        let args = build_wrap_claude_args(
+            "sonnet",
+            "medium",
+            "{}",
+            WrapClaudeSessionMode::Ephemeral,
+            &[],
+        );
         assert_eq!(arg_value(&args, "--output-format"), Some("stream-json"));
         assert!(args.contains(&"--verbose".to_string()));
         assert!(args.contains(&"--include-partial-messages".to_string()));
@@ -2978,10 +3090,42 @@ mod tests {
     }
 
     #[test]
-    fn wrap_claude_args_resume_drops_no_session_persistence() {
-        let args = build_wrap_claude_args("sonnet", "medium", "{}", Some("sess-123"), &[]);
+    fn wrap_claude_args_resume_and_persist_new_drop_no_session_persistence() {
+        let args = build_wrap_claude_args(
+            "sonnet",
+            "medium",
+            "{}",
+            WrapClaudeSessionMode::Resume("sess-123"),
+            &[],
+        );
         assert_eq!(arg_value(&args, "--resume"), Some("sess-123"));
         assert!(!args.contains(&"--no-session-persistence".to_string()));
+
+        let persist_args = build_wrap_claude_args(
+            "sonnet",
+            "medium",
+            "{}",
+            WrapClaudeSessionMode::PersistNew,
+            &[],
+        );
+        assert!(!persist_args.contains(&"--resume".to_string()));
+        assert!(!persist_args.contains(&"--no-session-persistence".to_string()));
+
+        let passthrough = vec!["--no-session-persistence".to_string()];
+        let dedup_args = build_wrap_claude_args(
+            "sonnet",
+            "medium",
+            "{}",
+            WrapClaudeSessionMode::Ephemeral,
+            &passthrough,
+        );
+        assert_eq!(
+            dedup_args
+                .iter()
+                .filter(|a| a.as_str() == "--no-session-persistence")
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -3001,7 +3145,13 @@ mod tests {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let args = build_wrap_claude_args("sonnet", "medium", "{}", None, &passthrough);
+        let args = build_wrap_claude_args(
+            "sonnet",
+            "medium",
+            "{}",
+            WrapClaudeSessionMode::Ephemeral,
+            &passthrough,
+        );
         assert!(!args.contains(&"--dangerously-skip-permissions".to_string()));
         assert!(!args.contains(&"--allow-dangerously-skip-permissions".to_string()));
         assert!(!args.contains(&"--permission-mode".to_string()));
@@ -4197,11 +4347,23 @@ exit 3
 
     #[test]
     fn wrap_claude_args_enable_partial_messages_and_never_carry_the_prompt() {
-        let args = build_wrap_claude_args("sonnet", "low", "{}", None, &[]);
+        let args = build_wrap_claude_args(
+            "sonnet",
+            "low",
+            "{}",
+            WrapClaudeSessionMode::Ephemeral,
+            &[],
+        );
         assert!(args.contains(&"--include-partial-messages".to_string()));
         let prompt = "UNIQUE-PROMPT-SENTINEL do the secret thing";
         let passthrough = vec!["--max-budget-usd".to_string(), "5".to_string()];
-        let args = build_wrap_claude_args("sonnet", "low", "{}", Some("sess"), &passthrough);
+        let args = build_wrap_claude_args(
+            "sonnet",
+            "low",
+            "{}",
+            WrapClaudeSessionMode::Resume("sess"),
+            &passthrough,
+        );
         assert!(args.iter().all(|a| !a.contains("UNIQUE-PROMPT-SENTINEL")));
         assert!(!args.iter().any(|a| a == prompt));
         assert_eq!(args.iter().filter(|a| a.as_str() == "-p").count(), 1);

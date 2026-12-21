@@ -179,7 +179,7 @@ impl ClaudeAccountPool {
         self.dirs.is_empty()
     }
 
-    pub fn pick_next(&mut self) -> Option<PathBuf> {
+    pub fn pick_next_healthy(&mut self) -> Option<PathBuf> {
         if self.is_empty() {
             return None;
         }
@@ -195,9 +195,30 @@ impl ClaudeAccountPool {
                 return Some(cand.clone());
             }
         }
-        let idx = self.cursor % n;
-        self.cursor = (idx + 1) % n;
-        Some(self.dirs[idx].clone())
+        None
+    }
+
+    pub fn pick_next(&mut self) -> Option<PathBuf> {
+        if let Some(healthy) = self.pick_next_healthy() {
+            return Some(healthy);
+        }
+        if self.is_empty() {
+            return None;
+        }
+        let cooldowns = read_cooldowns(&self.cooldown_path);
+        let n = self.dirs.len();
+        let best_idx = (0..n)
+            .min_by_key(|&offset| {
+                let idx = (self.cursor + offset) % n;
+                cooldowns
+                    .get(&account_key(&self.dirs[idx]))
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .map(|offset| (self.cursor + offset) % n)
+            .unwrap_or(0);
+        self.cursor = (best_idx + 1) % n;
+        Some(self.dirs[best_idx].clone())
     }
 
     pub fn report_rate_limit(&self, dir: &Path, cooldown: Duration) {
@@ -208,20 +229,89 @@ impl ClaudeAccountPool {
         map.insert(account_key(dir), until);
         write_cooldowns(&self.cooldown_path, &map);
     }
+
+    pub fn report_failure(&self, dir: &Path, failure: ClaudeAccountFailure) {
+        self.report_rate_limit(dir, failure.cooldown());
+    }
 }
 
-pub fn is_claude_rate_limit_failure(result: Option<&Value>, stderr: &str) -> bool {
+pub const CLAUDE_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
+pub const CLAUDE_AUTH_BILLING_COOLDOWN: Duration = Duration::from_secs(3_600);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudeAccountFailure {
+    RateLimit,
+    AuthOrBilling,
+}
+
+impl ClaudeAccountFailure {
+    pub fn cooldown(self) -> Duration {
+        match self {
+            Self::RateLimit => CLAUDE_RATE_LIMIT_COOLDOWN,
+            Self::AuthOrBilling => CLAUDE_AUTH_BILLING_COOLDOWN,
+        }
+    }
+
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::RateLimit => "rate_limit",
+            Self::AuthOrBilling => "auth_or_billing",
+        }
+    }
+}
+
+fn parse_status_code(v: &Value) -> Option<u16> {
+    v.as_u64()
+        .and_then(|n| u16::try_from(n).ok())
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u16>().ok()))
+}
+
+fn contains_status_token(haystack: &str, code: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let needle = code.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(code) {
+        let idx = start + rel;
+        let before_ok = idx == 0
+            || (!bytes[idx - 1].is_ascii_alphanumeric()
+                && bytes[idx - 1] != b'_'
+                && bytes[idx - 1] != b'.');
+        let end = idx + needle.len();
+        let after_ok = end == bytes.len()
+            || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+pub fn classify_claude_account_failure(
+    result: Option<&Value>,
+    stderr: &str,
+) -> Option<ClaudeAccountFailure> {
     let mut haystack = stderr.to_ascii_lowercase();
     if let Some(r) = result {
-        if let Some(status) = r.get("api_error_status") {
-            let s = status.to_string();
-            if s.contains("429") || s.contains("529") {
-                return true;
+        if let Some(status) = r.get("api_error_status").and_then(parse_status_code) {
+            if matches!(status, 429 | 529) {
+                return Some(ClaudeAccountFailure::RateLimit);
             }
+            if matches!(status, 401 | 403) {
+                return Some(ClaudeAccountFailure::AuthOrBilling);
+            }
+        }
+        if let Some(sub) = r.get("subtype").and_then(|v| v.as_str()) {
+            haystack.push(' ');
+            haystack.push_str(&sub.to_ascii_lowercase());
         }
         if let Some(txt) = r.get("result").and_then(|v| v.as_str()) {
             haystack.push(' ');
             haystack.push_str(&txt.to_ascii_lowercase());
+        }
+        if let Some(err) = r.get("error") {
+            haystack.push(' ');
+            haystack.push_str(&err.to_string().to_ascii_lowercase());
         }
         if let Some(errors) = r.get("errors").and_then(|v| v.as_array()) {
             for e in errors {
@@ -230,17 +320,47 @@ pub fn is_claude_rate_limit_failure(result: Option<&Value>, stderr: &str) -> boo
             }
         }
     }
-    [
+    let auth_or_billing_keywords = [
+        "plan has ended",
+        "past due",
+        "past_due",
+        "billing",
+        "invalid_grant",
+        "authentication_error",
+        "permission_error",
+        "oauth token has expired",
+        "token has expired",
+        "token expired",
+        "not logged in",
+        "please run /login",
+        "credit balance",
+        "subscription has ended",
+        "subscription expired",
+        "account disabled",
+        "account suspended",
+    ];
+    if auth_or_billing_keywords
+        .iter()
+        .any(|kw| haystack.contains(kw))
+        || contains_status_token(&haystack, "401")
+        || contains_status_token(&haystack, "403")
+    {
+        return Some(ClaudeAccountFailure::AuthOrBilling);
+    }
+    let rate_limit_keywords = [
         "rate_limit",
         "rate limit",
         "too many requests",
         "overloaded",
-        "429",
-        "529",
         "quota exceeded",
-    ]
-    .iter()
-    .any(|kw| haystack.contains(kw))
+    ];
+    if rate_limit_keywords.iter().any(|kw| haystack.contains(kw))
+        || contains_status_token(&haystack, "429")
+        || contains_status_token(&haystack, "529")
+    {
+        return Some(ClaudeAccountFailure::RateLimit);
+    }
+    None
 }
 
 fn account_key(dir: &Path) -> String {
@@ -328,5 +448,79 @@ mod tests {
         let mut peer = ClaudeAccountPool::from_dirs(vec![a.clone(), b.clone()], cd);
         let picked = peer.pick_next().unwrap();
         assert_ne!(picked, first);
+    }
+
+    #[test]
+    fn classify_claude_account_failure_detects_auth_billing_and_rate_limit() {
+        let billing_403 = serde_json::json!({
+            "type": "result",
+            "is_error": true,
+            "api_error_status": 403,
+            "result": "Your organization's plan has ended"
+        });
+        assert_eq!(
+            classify_claude_account_failure(Some(&billing_403), ""),
+            Some(ClaudeAccountFailure::AuthOrBilling)
+        );
+        assert_eq!(
+            classify_claude_account_failure(None, "API Error: 403 payment is past due"),
+            Some(ClaudeAccountFailure::AuthOrBilling)
+        );
+        assert_eq!(
+            classify_claude_account_failure(None, "OAuth error: invalid_grant token expired"),
+            Some(ClaudeAccountFailure::AuthOrBilling)
+        );
+        let auth_401 = serde_json::json!({
+            "type": "result",
+            "is_error": true,
+            "api_error_status": "401",
+            "result": "authentication_error"
+        });
+        assert_eq!(
+            classify_claude_account_failure(Some(&auth_401), ""),
+            Some(ClaudeAccountFailure::AuthOrBilling)
+        );
+        assert_eq!(
+            classify_claude_account_failure(None, "billing account suspended"),
+            Some(ClaudeAccountFailure::AuthOrBilling)
+        );
+        assert_eq!(
+            classify_claude_account_failure(None, "HTTP 429 rate limit exceeded"),
+            Some(ClaudeAccountFailure::RateLimit)
+        );
+        assert_eq!(
+            classify_claude_account_failure(None, "overloaded 529"),
+            Some(ClaudeAccountFailure::RateLimit)
+        );
+        assert_eq!(
+            classify_claude_account_failure(None, "compile failed at line 1403 in 1.401s"),
+            None
+        );
+        assert!(ClaudeAccountFailure::AuthOrBilling.cooldown() > ClaudeAccountFailure::RateLimit.cooldown());
+    }
+
+    #[test]
+    fn claude_account_pool_quarantines_auth_billing_failures_and_skips_dead_accounts() {
+        let dir = tempdir().unwrap();
+        let cd = dir.path().join("pool-cooldowns.json");
+        let a = dir.path().join("acct-a");
+        let b = dir.path().join("acct-b");
+        let c = dir.path().join("acct-c");
+        let mut pool =
+            ClaudeAccountPool::from_dirs(vec![a.clone(), b.clone(), c.clone()], cd.clone());
+
+        let first = pool.pick_next().unwrap();
+        pool.report_failure(&first, ClaudeAccountFailure::AuthOrBilling);
+        let second = pool.pick_next_healthy().unwrap();
+        assert_ne!(second, first);
+        pool.report_failure(&second, ClaudeAccountFailure::RateLimit);
+        let third = pool.pick_next_healthy().unwrap();
+        assert_ne!(third, first);
+        assert_ne!(third, second);
+        pool.report_failure(&third, ClaudeAccountFailure::AuthOrBilling);
+
+        assert!(pool.pick_next_healthy().is_none());
+        let fallback = pool.pick_next().unwrap();
+        assert_eq!(fallback, second);
     }
 }

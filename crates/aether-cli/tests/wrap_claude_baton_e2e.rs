@@ -551,3 +551,233 @@ fn wrap_claude_isolates_default_ledgers_per_run() {
         }
     }
 }
+
+#[test]
+fn wrap_claude_done_check_persists_session_for_resume_and_respects_explicit_no_persistence() {
+    let fx = fixture();
+    let args_log = fx._root.path().join("args.log");
+    let persisted_file = fx._root.path().join("persisted.sid");
+    let result_with_sid = json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "session_id": "sess-real-1",
+        "result": "WRAP_DONE",
+        "num_turns": 1,
+        "total_cost_usd": 0.01,
+        "usage": usage(2_000)
+    });
+    let script = format!(
+        "#!/bin/sh\nprompt=$(cat)\nn=$(ls \"$MOCK_CLAUDE_LOG\" | wc -l | tr -d ' ')\n\
+printf '%s' \"$prompt\" > \"$MOCK_CLAUDE_LOG/prompt-$n.txt\"\n\
+has_no_persist=0\nresume_sid=''\nprev=''\n\
+for arg in \"$@\"; do\n\
+  if [ \"$arg\" = '--no-session-persistence' ]; then has_no_persist=1; fi\n\
+  if [ \"$prev\" = '--resume' ]; then resume_sid=\"$arg\"; fi\n\
+  prev=\"$arg\"\n\
+done\n\
+printf 'no_persist=%s resume=%s\\n' \"$has_no_persist\" \"$resume_sid\" >> '{}'\n\
+if [ -n \"$resume_sid\" ]; then\n\
+  if [ ! -f '{}' ] || [ \"$(cat '{}')\" != \"$resume_sid\" ]; then\n\
+    echo \"No conversation found with session ID: $resume_sid\" >&2\n\
+    exit 1\n\
+  fi\n\
+elif [ \"$has_no_persist\" = 0 ]; then\n\
+  printf 'sess-real-1' > '{}'\n\
+fi\n\
+if [ \"$n\" = 1 ]; then\n\
+  printf ok > done.marker\n\
+fi\n\
+{}\nexit 0\n",
+        args_log.display(),
+        persisted_file.display(),
+        persisted_file.display(),
+        persisted_file.display(),
+        emit(&[
+            init(),
+            start("r1", 2_000),
+            assistant("r1", json!([{ "type": "text", "text": "WRAP_DONE" }]), 2_000),
+            stop("end_turn"),
+            result_with_sid,
+        ])
+    );
+    let claude = fx.bin_dir.join("claude");
+    std::fs::write(&claude, script).unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (out, _) = run_wrap(
+        &fx,
+        "persist_resume",
+        &["--done-check", "test -f done.marker", "--done-check-max-retries", "2"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let logged = std::fs::read_to_string(&args_log).unwrap();
+    let arg_lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(
+        arg_lines,
+        vec!["no_persist=0 resume=", "no_persist=0 resume=sess-real-1"],
+        "{logged}"
+    );
+
+    let fx_ephem = fixture();
+    let args_log2 = fx_ephem._root.path().join("args2.log");
+    let persisted2 = fx_ephem._root.path().join("persisted2.sid");
+    let ledger = fx_ephem._root.path().join("ephem.ledger.json");
+    let note_ok = Command::new(env!("CARGO_BIN_EXE_aether"))
+        .args([
+            "note",
+            "--ledger",
+            ledger.to_str().unwrap(),
+            "fact",
+            "EPHEM_LEDGER_FACT",
+        ])
+        .status()
+        .unwrap()
+        .success();
+    assert!(note_ok);
+    let script2 = std::fs::read_to_string(&claude)
+        .unwrap()
+        .replace(&args_log.display().to_string(), &args_log2.display().to_string())
+        .replace(
+            &persisted_file.display().to_string(),
+            &persisted2.display().to_string(),
+        );
+    let claude2 = fx_ephem.bin_dir.join("claude");
+    std::fs::write(&claude2, script2).unwrap();
+    std::fs::set_permissions(&claude2, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (out2, _) = run_wrap(
+        &fx_ephem,
+        "ephem_retry",
+        &[
+            "--done-check",
+            "test -f done.marker",
+            "--done-check-max-retries",
+            "2",
+            "--ledger",
+            ledger.to_str().unwrap(),
+            "--",
+            "--no-session-persistence",
+        ],
+    );
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(out2.status.success(), "{stderr2}");
+    let logged2 = std::fs::read_to_string(&args_log2).unwrap();
+    let arg_lines2: Vec<&str> = logged2.lines().collect();
+    assert_eq!(
+        arg_lines2,
+        vec!["no_persist=1 resume=", "no_persist=1 resume="],
+        "{logged2}"
+    );
+    let sent2 = prompts(&fx_ephem);
+    assert_eq!(sent2.len(), 2);
+    assert!(sent2[1].contains("[done-check failed"), "{}", sent2[1]);
+    assert!(sent2[1].contains("EPHEM_LEDGER_FACT"), "{}", sent2[1]);
+    assert!(sent2[1].contains(ORIGINAL), "{}", sent2[1]);
+}
+
+#[test]
+fn wrap_claude_fails_over_on_403_billing_and_401_auth_and_quarantines_dead_accounts() {
+    let fx = fixture();
+    let acct_a = fx._root.path().join("claude-acct-a");
+    let acct_b = fx._root.path().join("claude-acct-b");
+    let acct_c = fx._root.path().join("claude-acct-c");
+    let sub_events = fx._root.path().join("wrap.auth.substrate.jsonl");
+    let seen_dirs = fx._root.path().join("seen_auth_dirs.txt");
+
+    let script = format!(
+        "#!/bin/sh\nprompt=$(cat)\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" >> '{}'\nn=$(wc -l < '{}' | tr -d ' ')\n\
+if [ \"$n\" = 1 ]; then\n{}\necho 'API Error: 403 Your organization plan has ended (past due)' >&2\nexit 1\nfi\n\
+if [ \"$n\" = 2 ]; then\n{}\necho 'API Error: 401 invalid_grant authentication_error' >&2\nexit 1\nfi\n\
+{}\nexit 0\n",
+        seen_dirs.display(),
+        seen_dirs.display(),
+        emit(&[
+            init(),
+            json!({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": true,
+                "api_error_status": 403,
+                "result": "Your organization's plan has ended"
+            }),
+        ]),
+        emit(&[
+            init(),
+            json!({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": true,
+                "api_error_status": 401,
+                "result": "OAuth token invalid_grant"
+            }),
+        ]),
+        emit(&[
+            init(),
+            start("okc", 2_000),
+            assistant("okc", json!([{ "type": "text", "text": "HEALTHY_ACCT_OK" }]), 2_000),
+            stop("end_turn"),
+            result("HEALTHY_ACCT_OK", 2_000),
+        ])
+    );
+    let claude = fx.bin_dir.join("claude");
+    std::fs::write(&claude, script).unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let args = [
+        "--claude-account-dir",
+        acct_a.to_str().unwrap(),
+        "--claude-account-dir",
+        acct_b.to_str().unwrap(),
+        "--claude-account-dir",
+        acct_c.to_str().unwrap(),
+        "--substrate-events",
+        sub_events.to_str().unwrap(),
+    ];
+    let (out, _) = run_wrap(&fx, "auth_billing", &args);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "HEALTHY_ACCT_OK");
+    assert!(stderr.contains("account auth/billing failed"), "{stderr}");
+    assert!(stderr.contains("cooldown=3600s"), "{stderr}");
+
+    let used: Vec<String> = std::fs::read_to_string(&seen_dirs)
+        .unwrap()
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(used.len(), 3, "{used:?}");
+    assert_ne!(used[0], used[1], "{used:?}");
+    assert_ne!(used[1], used[2], "{used:?}");
+    assert_ne!(used[0], used[2], "{used:?}");
+
+    let ev_raw = std::fs::read_to_string(&sub_events).unwrap();
+    let failover_reasons: Vec<String> = ev_raw
+        .lines()
+        .filter_map(|l| {
+            let v: Value = serde_json::from_str(l).ok()?;
+            (v["event"].as_str() == Some("account_failover"))
+                .then(|| v["reason"].as_str().unwrap_or_default().to_string())
+        })
+        .collect();
+    assert_eq!(
+        failover_reasons,
+        vec!["auth_or_billing".to_string(), "auth_or_billing".to_string()],
+        "{ev_raw}"
+    );
+
+    let (out2, _) = run_wrap(&fx, "auth_billing", &args);
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(out2.status.success(), "{stderr2}");
+    let used2: Vec<String> = std::fs::read_to_string(&seen_dirs)
+        .unwrap()
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(used2.len(), 4, "second run must skip quarantined 403/401 accounts: {used2:?}");
+    assert_eq!(
+        used2[3], used[2],
+        "second run must pick the sole remaining healthy account immediately: {used2:?}"
+    );
+}
