@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660" role="img" aria-label="Claude Sonnet-5-5 3-Way Polyglot Benchmark">
+  <defs>
+    <radialGradient id="cBg_dark" cx="50%" cy="40%" r="75%">
+      <stop offset="0%" stop-color="#1C1B18"/>
+      <stop offset="100%" stop-color="#131210"/>
+    </radialGradient>
+  </defs>
+  <rect width="1200" height="660" rx="16" fill="url(#cBg_dark)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="658.5" rx="15.25" fill="none" stroke="#2E2C27" stroke-width="1.5"/>
+  <line x1="16" y1="22" x2="28" y2="22" stroke="#3A3731" stroke-width="1"/>
+  <line x1="22" y1="16" x2="22" y2="28" stroke="#3A3731" stroke-width="1"/>
+  <line x1="1172" y1="22" x2="1184" y2="22" stroke="#3A3731" stroke-width="1"/>
+  <line x1="1178" y1="16" x2="1178" y2="28" stroke="#3A3731" stroke-width="1"/>
+  <line x1="16" y1="638" x2="28" y2="638" stroke="#3A3731" stroke-width="1"/>
+  <line x1="22" y1="632" x2="22" y2="644" stroke="#3A3731" stroke-width="1"/>
+  <line x1="1172" y1="638" x2="1184" y2="638" stroke="#3A3731" stroke-width="1"/>
+  <line x1="1178" y1="632" x2="1178" y2="644" stroke="#3A3731" stroke-width="1"/>
+
+  <line x1="48" y1="44" x2="74" y2="44" stroke="#D97757" stroke-width="2"/>
+  <text x="84" y="48" fill="#D97757" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="600" letter-spacing="2">MEASURED BENCHMARKS · ANTHROPIC CLAUDE-SONNET-5-5 (36 RUNS)</text>
+  <text x="48" y="88" fill="#F4F1EA" font-family="Georgia,'New York','Times New Roman',serif" font-size="34" font-weight="400">Aether vs Stock Claude Code</text>
+  <text x="48" y="112" fill="#A8A297" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="12">12-task Polyglot · Stock (2.1.353) vs wrap-claude (311bfa9, AB/BA) vs Native Rust · list-rate cost estimate ($3/$3.75/$0.30/$15)</text>
+
+  <rect x="954" y="54" width="198" height="34" rx="17" fill="#76B088" fill-opacity="0.14" stroke="#76B088" stroke-width="1.25"/>
+  <text x="1053" y="75" text-anchor="middle" fill="#76B088" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="12.5" font-weight="700">✓ 12/12 × 3 (100%)</text>
+
+  
+  <g transform="translate(48,132)">
+    <rect x="0" y="0" width="1104" height="128" rx="10" fill="#1E1D1A" stroke="#2E2C27" stroke-width="1.25"/>
+    <rect x="0" y="0" width="1104" height="3" rx="1.5" fill="#3D3A34"/>
+
+    <text x="24" y="36" fill="#F4F1EA" font-family="Georgia,'New York','Times New Roman',serif" font-size="21" font-weight="400">Stock Claude Code</text>
+    <text x="24" y="58" fill="#A8A297" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11">2.1.353 · baseline (stripped)</text>
+    <rect x="24" y="76" width="156" height="24" rx="12" fill="#76B088" fill-opacity="0.14" stroke="#76B088" stroke-width="1"/>
+    <text x="102" y="92" text-anchor="middle" fill="#76B088" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="600">✓ 12/12 PASS · 173.0s</text>
+
+    <line x1="296" y1="20" x2="296" y2="108" stroke="#2E2C27" stroke-width="1"/>
+
+    <g transform="translate(318,22)">
+      <text x="0" y="12" fill="#A8A297" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.2">TOTAL INPUT TOKENS</text>
+      <rect x="0" y="28" width="230" height="16" rx="4" fill="#292723"/>
+      <rect x="0" y="28" width="230" height="16" rx="4" fill="#5E5A52"/>
+      <text x="240" y="41" fill="#C7C2B8" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="13" font-weight="700">907,583</text>
+      <text x="0" y="72" fill="#A8A297" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11">uncached: 129,344 · raw_in: 82</text>
+    </g>
+
+    <line x1="636" y1="20" x2="636" y2="108" stroke="#2E2C27" stroke-width="1"/>
+
+    <g transform="translate(658,22)">
+      <text x="0" y="12" fill="#A8A297" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.2">EST. API-EQUIV COST</text>
+      <rect x="0" y="28" width="170" height="16" rx="4" fill="#292723"/>
+      <rect x="0" y="28" width="170" height="16" rx="4" fill="#5E5A52"/>
+      <text x="180" y="41" fill="#C7C2B8" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="13" font-weight="700">$0.9905</text>
+      <text x="0" y="72" fill="#A8A297" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11">output: 18,139 tok</text>
+    </g>
+
+    <line x1="912" y1="20" x2="912" y2="108" stroke="#2E2C27" stroke-width="1"/>
+
+    <g transform="translate(934,22)">
+      <text x="0" y="12" fill="#A8A297" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.2">AVG PEAK RAM</text>
+      <rect x="0" y="28" width="124" height="16" rx="4" fill="#292723"/>
+      <rect x="0" y="28" width="119" height="16" rx="4" fill="#5E5A52"/>
+      <text x="0" y="72" fill="#C7C2B8" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="13.5" font-weight="700">158.5 MB</text>
+    </g>
+  </g>
+  <g transform="translate(48,276)">
+    <rect x="0" y="0" width="1104" height="128" rx="10" fill="#1E1D1A" stroke="#2E2C27" stroke-width="1.25"/>
+    <rect x="0" y="0" width="1104" height="3" rx="1.5" fill="#D97757"/>
+
+    <text x="24" y="36" fill="#F4F1EA" font-family="Georgia,'New York','Times New Roman',serif" font-size="21" font-weight="400">Aether Wrapper</text>
+    <text x="24" y="58" fill="#A8A297" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11">wrap-claude · 311bfa9 · 1-tool</text>
+    <rect x="24" y="76" width="156" height="24" rx="12" fill="#76B088" fill-opacity="0.14" stroke="#76B088" stroke-width="1"/>
+    <text x="102" y="92" text-anchor="middle" fill="#76B088" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="600">✓ 12/12 PASS · 148.2s</text>
+
+    <line x1="296" y1="20" x2="296" y2="108" stroke="#2E2C27" stroke-width="1"/>
+
+    <g transform="translate(318,22)">
+      <text x="0" y="12" fill="#A8A297" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.2">TOTAL INPUT TOKENS</text>
+      <rect x="0" y="28" width="230" height="16" rx="4" fill="#292723"/>
+      <rect x="0" y="28" width="32" height="16" rx="4" fill="#D97757"/>
+      <text x="240" y="41" fill="#E68D6F" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="13" font-weight="700">127,911</text>
+      <text x="0" y="72" fill="#A8A297" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11">uncached: 44,916 · raw_in: 78</text>
+    </g>
+
+    <line x1="636" y1="20" x2="636" y2="108" stroke="#2E2C27" stroke-width="1"/>
+
+    <g transform="translate(658,22)">
+      <text x="0" y="12" fill="#A8A297" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.2">EST. API-EQUIV COST</text>
+      <rect x="0" y="28" width="170" height="16" rx="4" fill="#292723"/>
+      <rect x="0" y="28" width="75" height="16" rx="4" fill="#D97757"/>
+      <text x="180" y="41" fill="#E68D6F" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="13" font-weight="700">$0.4397</text>
+      <text x="0" y="72" fill="#A8A297" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11">output: 16,427 tok</text>
+    </g>
+
+    <line x1="912" y1="20" x2="912" y2="108" stroke="#2E2C27" stroke-width="1"/>
+
+    <g transform="translate(934,22)">
+      <text x="0" y="12" fill="#A8A297" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.2">AVG PEAK RAM</text>
+      <rect x="0" y="28" width="124" height="16" rx="4" fill="#292723"/>
+      <rect x="0" y="28" width="124" height="16" rx="4" fill="#D97757"/>
+      <text x="0" y="72" fill="#E68D6F" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="13.5" font-weight="700">163.9 MB</text>
+    </g>
+  </g>
+  <g transform="translate(48,420)">
+    <rect x="0" y="0" width="1104" height="128" rx="10" fill="#1E1D1A" stroke="#2E2C27" stroke-width="1.25"/>
+    <rect x="0" y="0" width="1104" height="3" rx="1.5" fill="#76B088"/>
+
+    <text x="24" y="36" fill="#F4F1EA" font-family="Georgia,'New York','Times New Roman',serif" font-size="21" font-weight="400">Aether Native Rust</text>
+    <text x="24" y="58" fill="#A8A297" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11">aether run · 311bfa9 · BYOK</text>
+    <rect x="24" y="76" width="156" height="24" rx="12" fill="#76B088" fill-opacity="0.14" stroke="#76B088" stroke-width="1"/>
+    <text x="102" y="92" text-anchor="middle" fill="#76B088" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="600">✓ 12/12 PASS · 173.4s</text>
+
+    <line x1="296" y1="20" x2="296" y2="108" stroke="#2E2C27" stroke-width="1"/>
+
+    <g transform="translate(318,22)">
+      <text x="0" y="12" fill="#A8A297" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.2">TOTAL INPUT TOKENS</text>
+      <rect x="0" y="28" width="230" height="16" rx="4" fill="#292723"/>
+      <rect x="0" y="28" width="37" height="16" rx="4" fill="#76B088"/>
+      <text x="240" y="41" fill="#76B088" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="13" font-weight="700">147,589</text>
+      <text x="0" y="72" fill="#A8A297" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11">uncached: 52,254 · raw_in: 112</text>
+    </g>
+
+    <line x1="636" y1="20" x2="636" y2="108" stroke="#2E2C27" stroke-width="1"/>
+
+    <g transform="translate(658,22)">
+      <text x="0" y="12" fill="#A8A297" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.2">EST. API-EQUIV COST</text>
+      <rect x="0" y="28" width="170" height="16" rx="4" fill="#292723"/>
+      <rect x="0" y="28" width="90" height="16" rx="4" fill="#76B088"/>
+      <text x="180" y="41" fill="#76B088" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="13" font-weight="700">$0.5300</text>
+      <text x="0" y="72" fill="#A8A297" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11">output: 20,366 tok</text>
+    </g>
+
+    <line x1="912" y1="20" x2="912" y2="108" stroke="#2E2C27" stroke-width="1"/>
+
+    <g transform="translate(934,22)">
+      <text x="0" y="12" fill="#A8A297" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.2">AVG PEAK RAM</text>
+      <rect x="0" y="28" width="124" height="16" rx="4" fill="#292723"/>
+      <rect x="0" y="28" width="61" height="16" rx="4" fill="#76B088"/>
+      <text x="0" y="72" fill="#76B088" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="13.5" font-weight="700">81.7 MB</text>
+    </g>
+  </g>
+
+  <line x1="48" y1="576" x2="1152" y2="576" stroke="#3D3A34" stroke-width="1"/>
+  <text x="48" y="606" fill="#E68D6F" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="13.5" font-weight="700">wrap-claude: 7.10× fewer tokens · 1.17× faster (10/12 wins) · 2.25× est. cost↓ (−55.6%)</text>
+  <text x="846" y="606" fill="#76B088" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="13.5" font-weight="700">Native: 1.94× RAM↓ (21.5 MB Py)</text>
+  <text x="48" y="632" fill="#A8A297" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11">Normalized public API list-rate estimate (not invoiced billing); internal CLI cost estimate also dropped 54.7% ($0.7764 → $0.3521).</text>
+</svg>

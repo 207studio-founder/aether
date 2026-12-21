@@ -1,0 +1,26 @@
+name: Feature Request
+description: Propose a universal swarm-harness primitive or provider enhancement
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Swarm problem or bottleneck
+      description: Describe the multi-agent or execution problem this solves without adding domain-specific heuristics.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed universal primitive / interface
+      description: Suggested CLI flag, RPC method, or boundary contract.
+    validations:
+      required: true
+  - type: checkboxes
+    id: principles
+    attributes:
+      label: Universal harness alignment
+      options:
+        - label: Keeps zero domain/git/cargo special-cases in core execution paths
+        - label: Preserves zero credential scraping and OS sandbox boundaries

@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="./assets/hero-banner.svg" alt="AETHER Universal Rust Agent Harness" width="100%"/>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/media/hero-banner-dark.svg"/>
+    <source media="(prefers-color-scheme: light)" srcset="./docs/media/hero-banner-light.svg"/>
+    <img src="./docs/media/hero-banner-light.svg" alt="Aether — Pure Rust Execution Harness Built for Agent Swarms" width="100%"/>
+  </picture>
 </p>
 
 <p align="center">
@@ -13,10 +17,20 @@
   <a href="https://207studio-founder.github.io/aether/"><img src="https://img.shields.io/badge/Live%20Explorer-GitHub%20Pages-D97757?style=flat-square&labelColor=191918" alt="Interactive Dashboard"/></a>
 </p>
 
-> **Aether (`aether`) is not a CLI for humans — it is a pure Rust execution harness built from the ground up for autonomous agent swarms.**  
-> In direct `"Reply with exactly OK."` probes with personal MCPs and user settings stripped, **Codex CLI (`17,952`–`19,509` tok)** and **Claude Code (`18,986`–`20,427` tok)** burn ~18,000–20,400 input tokens on Turn-0 (`21,743`–`33,406` tok with default config). Aether compiles to a **6.09 MiB Rust binary** (macOS arm64), boots in **~2 ms**, uses a **197-token estimated Turn-0 footprint** (**`202` API-billed tokens** on OpenAI `gpt-6.3-astra`, **`649` API-billed tokens** on Anthropic `claude-sonnet-5-5`, and **`1,407` tokens** via `aether wrap-claude` on the 1-tool `exec` build), and across **108 controlled runs on a 12-task Aider Polyglot subset** matches **36/36** Codex parity (`34/36` initial + `2` untouched Sol Rust re-grades) using **11.41x fewer input tokens**, **6.08x lower RAM**, and **1.57x faster** wall time—while `aether wrap-claude` cuts Claude Code (`2.1.353`) input tokens by **7.10x**, runs **1.17x faster**, and reduces normalized API-equivalent cost estimate by **2.25x (-55.6%)**.
+<p align="center">
+  <a href="#launch-film-directed--visually-audited-by-claude-mythos-52-on-aether">Launch Film</a> ·
+  <a href="#why-a-swarm-harness-not-a-human-cli">Why Swarm Harness</a> ·
+  <a href="#1-openai-models-codex-cli-01774--01790-vs-aether-72-controlled-runs--12-task-subset">Codex Benchmarks</a> ·
+  <a href="#2-anthropic-claude-sonnet-5-5-stock-vs-wrapper-vs-native-36-controlled-runs">Claude Benchmarks</a> ·
+  <a href="#quickstart-30-seconds">Quickstart</a> ·
+  <a href="#architecture-multimodal--security">Architecture</a> ·
+  <a href="#documentation">Docs</a>
+</p>
 
-**[Interactive Benchmark Explorer + Launch Film ->](https://207studio-founder.github.io/aether/)** · **[Raw Benchmark Records (`bench/results/`) ->](./bench/results/README.md)** · **[Full Methodology ->](./docs/BENCHMARKS.md)** · **[Architecture ->](./ARCHITECTURE.md)** · **[Security Model ->](./SECURITY.md)**
+> **Aether (`aether`) is not a CLI for humans — it is a pure Rust execution harness built from the ground up for autonomous agent swarms.**  
+> In direct `"Reply with exactly OK."` probes with personal MCPs and user settings stripped, **Codex CLI (`17,952`–`19,509` tok)** and **Claude Code (`18,986`–`20,427` tok)** burn ~18,000–20,400 input tokens on Turn-0 (`21,743`–`33,406` tok with default config). Aether compiles to a **6.09 MiB Rust binary** (macOS arm64), boots in **2.33 ms**, idles at **3.94 MB RSS**, uses a **197-token estimated Turn-0 footprint** (**`202` API-billed tokens** on OpenAI `gpt-6.3-astra`, **`649` API-billed tokens** on Anthropic `claude-sonnet-5-5`, and **`1,407` tokens** via `aether wrap-claude` on the 1-tool `exec` build), and across **108 controlled runs on a 12-task Aider Polyglot subset** matches **36/36** Codex parity (`34/36` initial + `2` untouched Sol Rust re-grades) using **11.41x fewer input tokens** (**12.35x** on fresh `gpt-6.3-astra`), **6.08x lower RAM**, and **1.57x faster** wall time—while `aether wrap-claude` cuts Claude Code (`2.1.353`) input tokens by **7.10x**, runs **1.17x faster**, and reduces normalized API-equivalent cost estimate by **2.25x (-55.6%)**.
+
+**[Interactive Benchmark Explorer + Launch Film ->](https://207studio-founder.github.io/aether/)** · **[CLI & Operator Guide ->](./docs/CLI.md)** · **[Raw Benchmark Records ->](./bench/results/README.md)** · **[Full Methodology ->](./docs/BENCHMARKS.md)** · **[Architecture ->](./ARCHITECTURE.md)** · **[Security Model ->](./SECURITY.md)**
 
 ---
 
@@ -27,6 +41,19 @@
 </p>
 
 > Editorial motion graphic (`67.5s`, 1920×1080 30fps H.264 BT.709 + 48 kHz AAC) directed, rendered, and visually self-audited by **Claude Mythos 5.2** running inside `aether wrap-claude` (`311bfa9`, Kernel OS Seatbelt + `--done-check`), with studio narration & sound design via ElevenLabs ([`docs/assets/aether-launch.mp4`](./docs/assets/aether-launch.mp4)).
+
+---
+
+## Why a Swarm Harness, Not a Human CLI
+
+| Dimension | Human-Facing Coding CLI | **Aether Swarm Harness (`311bfa9`)** |
+| :--- | :--- | :--- |
+| **Turn-0 `"OK"` Overhead** | `17,952`–`20,427` tok stripped (`21k`–`33k` default) | **`202` tok** OpenAI (`88.9×`↓) · **`1,407` tok** `wrap-claude` (`14.5×`↓) |
+| **Process Footprint (16 Workers)** | `158`–`437 MB` RSS each (`~2.5`–`7.0 GB` idle/task) | **`2.33 ms`** boot · **`3.94 MB`** idle (`~63 MB` for 16) · **`21.5 MB`** Python |
+| **Tool Surface & Domain Logic** | 15+ interactive chat/UI tools & repo heuristics | **Single `exec` tool** · **0 lines** of git/cargo domain special-cases |
+| **Isolation & Concurrency** | Shared chat histories & host filesystem exposure | **Per-run isolated ledger (`note`)**, detached **`bg` jobs**, **OS Seatbelt** |
+| **Completion Verification** | Agent self-declares "done" | **Deterministic `--done-check`** supervisor gate + persistent `--resume` |
+| **Outage & Pool Resilience** | Single 503 / expired account aborts long runs | **Mid-stream 503 retry (`retry-after`)** + **401/403 3600s pool quarantine** |
 
 ---
 
@@ -53,7 +80,11 @@ Measured directly with the exact same prompt across stripped (benchmark-parity) 
 Evaluated across **12 exercises** (**4 Rust, 4 Go, 4 Python**) from [`Aider-AI/polyglot-benchmark`](https://github.com/Aider-AI/polyglot-benchmark) (`rev 7e0611e77b54`) on 3 models (`gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.3-astra`) with locked `reasoning_effort = "medium"` (`--effort-mode fixed` on `gpt-6.3-astra`), matched `priority/fast` inference tier, `.meta/` deleted pre-run, official tests restored pre-grade, and personal MCPs/memories disabled on Codex CLI (`gpt-6.3-astra` refreshed on `codex-cli 0.179.0` vs `aether 0.1.0 (311bfa9)` in interleaved AB/BA order).
 
 <p align="center">
-  <img src="./assets/bench-polyglot.svg" alt="Aider Polyglot 3-Model Benchmark Comparison" width="100%"/>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/media/bench-polyglot-dark.svg"/>
+    <source media="(prefers-color-scheme: light)" srcset="./docs/media/bench-polyglot-light.svg"/>
+    <img src="./docs/media/bench-polyglot-light.svg" alt="Aider Polyglot 3-Model Benchmark Comparison" width="100%"/>
+  </picture>
 </p>
 
 | Model (12 Tasks) | Engine | Pass Rate | Wall Time | Avg Peak RSS | Total Input Tokens | Uncached Input | Output Tokens |
@@ -76,7 +107,11 @@ Evaluated across **12 exercises** (**4 Rust, 4 Go, 4 Python**) from [`Aider-AI/p
 Evaluated across the same **12 Polyglot tasks** on **`claude-sonnet-5-5`** comparing Stock Claude Code (`2.1.353`), **Aether Official Wrapper** (`aether wrap-claude` `311bfa9` — launches official `claude` with `--tools ""` + 1-tool `mcp__aether__exec` server, zero credential scraping, interleaved AB/BA on identical accounts), and **Aether Native Rust** (`aether run --provider anthropic`, `311bfa9`):
 
 <p align="center">
-  <img src="./assets/bench-claude.svg" alt="Claude Sonnet-5-5 3-Way Polyglot Benchmark" width="100%"/>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/media/bench-claude-dark.svg"/>
+    <source media="(prefers-color-scheme: light)" srcset="./docs/media/bench-claude-light.svg"/>
+    <img src="./docs/media/bench-claude-light.svg" alt="Claude Sonnet-5-5 3-Way Polyglot Benchmark" width="100%"/>
+  </picture>
 </p>
 
 | Engine (12-Task Subset) | Pass | Wall Time | Avg Peak RSS | Total Input | Uncached Input (`raw+cc`) | Output | Est. API-Equiv Cost (`$3/$3.75/$0.30/$15`) |
@@ -128,7 +163,11 @@ aether mcp-tools --workspace /path/to/repo
 ## Architecture, Multimodal & Security
 
 <p align="center">
-  <img src="./assets/bench-architecture.svg" alt="Aether 10-Crate Swarm Harness Architecture" width="100%"/>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/media/bench-architecture-dark.svg"/>
+    <source media="(prefers-color-scheme: light)" srcset="./docs/media/bench-architecture-light.svg"/>
+    <img src="./docs/media/bench-architecture-dark.svg" alt="Aether 10-Crate Swarm Harness Architecture" width="100%"/>
+  </picture>
 </p>
 
 | Host Microbenchmark (`./target/release/aether bench`) | Measured Result |
@@ -196,6 +235,19 @@ PolicyGate is a best-effort command filter, not an isolation boundary: on Linux 
 **Exit/EOF guarantee.** `aether run` exits and reaches stdout/stderr EOF within a bounded deadline in both text and `--json` modes. This covers success, provider errors, and tool use. It also covers a provider that keeps the SSE socket open after its terminal event: completed streams are closed at once, while truncated streams still fail closed. Regression tests: [`crates/aether-cli/tests/run_exit_e2e.rs`](./crates/aether-cli/tests/run_exit_e2e.rs) (5 s deadline per run) and `completed_streams_close_promptly_while_server_holds_socket_open` in [`crates/aether-wire/src/lib.rs`](./crates/aether-wire/src/lib.rs).
 
 Prior to release, two independent read-only security & edge-case audits covered all 5 crates: [`audits/astra-audit.md`](./audits/astra-audit.md) and [`audits/claude-audit.md`](./audits/claude-audit.md). See [`SECURITY.md`](./SECURITY.md) and [`ARCHITECTURE.md`](./ARCHITECTURE.md) for details.
+
+## Documentation
+
+| Document | Contents |
+| :--- | :--- |
+| [**CLI & Swarm Operator Guide (`docs/CLI.md`)**](./docs/CLI.md) | Complete flag reference for `run`, `wrap-claude`, `note`, `bg`, `serve`, `mcp-tools`, Seatbelt boundaries, `--done-check`, and pool failover |
+| [**Benchmark Methodology (`docs/BENCHMARKS.md`)**](./docs/BENCHMARKS.md) | Reproducible Polyglot evaluation protocol, fairness controls, and cost normalization assumptions |
+| [**Raw Benchmark JSONs (`bench/results/`)**](./bench/results/README.md) | Every individual task record from all 108 controlled runs + transparent re-grade audits |
+| [**Architecture (`ARCHITECTURE.md`)**](./ARCHITECTURE.md) | Crate layout, JSONL DAG session tree, rolling KV cache, and host microbenchmark records |
+| [**Security Model (`SECURITY.md`)**](./SECURITY.md) | Threat model, AES-256-GCM vault, Seatbelt enforcement, AuthBoundary rules, and pre-release audit summary |
+| [**Contributing (`CONTRIBUTING.md`)**](./CONTRIBUTING.md) | Local verification commands, zero-comment policy, and PR workflow |
+| [**Changelog (`CHANGELOG.md`)**](./CHANGELOG.md) | Release history and unreleased swarm reliability enhancements |
+| [**Live Benchmark Explorer**](https://207studio-founder.github.io/aether/) | Interactive filterable dashboard + official Mythos-directed launch film |
 
 ## License
 

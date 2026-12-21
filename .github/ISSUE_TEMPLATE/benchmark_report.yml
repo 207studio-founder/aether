@@ -1,0 +1,33 @@
+name: Benchmark / Evaluation Report
+description: Share reproducible Polyglot, SWE-bench, or swarm scaling measurements
+title: "[bench]: "
+labels: ["benchmark"]
+body:
+  - type: input
+    id: suite
+    attributes:
+      label: Suite & Commit
+      placeholder: "e.g. Aider Polyglot (rev 7e0611e7) · aether 0.1.0 (311bfa9)"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Host Hardware & OS
+      placeholder: "e.g. Apple Mac mini 16 GB · macOS arm64"
+    validations:
+      required: true
+  - type: textarea
+    id: methodology
+    attributes:
+      label: Fairness Controls & Flags
+      description: Model, reasoning effort, interleaved order, baseline stripping flags, and grading command.
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Measured Results (Pass Rate, Tokens, RSS, Wall Time)
+      description: Paste summary table and link or attach raw JSON logs.
+    validations:
+      required: true

@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions (Questions, Swarm Patterns & Ideas)
+    url: https://github.com/207studio-founder/aether/discussions
+    about: Ask operator questions, share multi-agent swarm topologies, or propose roadmap ideas.
+  - name: Security Advisories (Private Vulnerability Reports)
+    url: https://github.com/207studio-founder/aether/security/advisories/new
+    about: Report vault, sandbox, Seatbelt, or credential boundary vulnerabilities privately.
+  - name: CLI & Operator Documentation
+    url: https://github.com/207studio-founder/aether/blob/main/docs/CLI.md
+    about: Read subcommand flags, Seatbelt policies, --done-check gates, and multi-account failover setup.

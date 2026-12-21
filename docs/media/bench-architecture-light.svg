@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 452" width="1200" height="452" role="img" aria-label="Aether 10-Crate Swarm Harness Architecture">
+  <defs>
+    <radialGradient id="archBg_light" cx="50%" cy="42%" r="75%">
+      <stop offset="0%" stop-color="#FAF8F3"/>
+      <stop offset="100%" stop-color="#ECE7DA"/>
+    </radialGradient>
+    <marker id="arr_light" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#D97757"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="452" rx="16" fill="url(#archBg_light)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="450.5" rx="15.25" fill="none" stroke="#DDD5C6" stroke-width="1.5"/>
+  <line x1="16" y1="22" x2="28" y2="22" stroke="#C7BDA9" stroke-width="1"/>
+  <line x1="22" y1="16" x2="22" y2="28" stroke="#C7BDA9" stroke-width="1"/>
+  <line x1="1172" y1="22" x2="1184" y2="22" stroke="#C7BDA9" stroke-width="1"/>
+  <line x1="1178" y1="16" x2="1178" y2="28" stroke="#C7BDA9" stroke-width="1"/>
+  <line x1="16" y1="430" x2="28" y2="430" stroke="#C7BDA9" stroke-width="1"/>
+  <line x1="22" y1="424" x2="22" y2="436" stroke="#C7BDA9" stroke-width="1"/>
+  <line x1="1172" y1="430" x2="1184" y2="430" stroke="#C7BDA9" stroke-width="1"/>
+  <line x1="1178" y1="424" x2="1178" y2="436" stroke="#C7BDA9" stroke-width="1"/>
+
+  <line x1="48" y1="44" x2="74" y2="44" stroke="#D97757" stroke-width="2"/>
+  <text x="84" y="48" fill="#D97757" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="600" letter-spacing="2">UNIVERSAL SWARM SUBSTRATE · 10-CRATE RUST WORKSPACE</text>
+  <text x="48" y="88" fill="#191918" font-family="Georgia,'New York','Times New Roman',serif" font-size="34" font-weight="400">Zero domain logic. <tspan fill="#D97757" font-style="italic">Pure swarm primitives.</tspan></text>
+  <text x="48" y="112" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="12">No git heuristics · No cargo special-cases · One hardened execution kernel from OAuth vault to Seatbelt sandbox</text>
+
+  <g transform="translate(48,140)">
+    <rect x="0" y="0" width="252" height="230" rx="10" fill="#FAF8F3" stroke="#DDD5C6" stroke-width="1.25"/>
+    <rect x="0" y="0" width="252" height="3" rx="1.5" fill="#D97757"/>
+    <text x="20" y="34" fill="#D97757" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="12" font-weight="600">01</text>
+    <text x="44" y="34" fill="#191918" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="15.5" font-weight="600">Auth &amp; Account Pool</text>
+    <line x1="20" y1="50" x2="232" y2="50" stroke="#DDD5C6" stroke-width="1"/>
+    <text x="20" y="78" fill="#4A4842" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="12.5">• Official OAuth PKCE &amp; BYOK</text>
+    <text x="20" y="102" fill="#4A4842" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="12.5">• AES-256-GCM 0600 Vault</text>
+    <text x="20" y="126" fill="#4A4842" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="12.5">• Single-flight token refresh</text>
+    <text x="20" y="150" fill="#4A4842" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="12.5">• 401/403 3600s quarantine</text>
+    <text x="20" y="174" fill="#4A4842" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="12.5">• Instant healthy-slot failover</text>
+    <line x1="20" y1="194" x2="232" y2="194" stroke="#DDD5C6" stroke-width="1"/>
+    <text x="20" y="214" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11">aether-auth</text>
+  </g>
+
+  <line x1="304" y1="255" x2="328" y2="255" stroke="#D97757" stroke-width="1.5" marker-end="url(#arr_light)"/>
+
+  <g transform="translate(332,140)">
+    <rect x="0" y="0" width="252" height="230" rx="10" fill="#FAF8F3" stroke="#DDD5C6" stroke-width="1.25"/>
+    <rect x="0" y="0" width="252" height="3" rx="1.5" fill="#D97757"/>
+    <text x="20" y="34" fill="#D97757" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="12" font-weight="600">02</text>
+    <text x="44" y="34" fill="#191918" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="15.5" font-weight="600">Wire &amp; Resilient Loop</text>
+    <line x1="20" y1="50" x2="232" y2="50" stroke="#DDD5C6" stroke-width="1"/>
+    <text x="20" y="78" fill="#4A4842" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="12.5">• 202-token Turn-0 footprint</text>
+    <text x="20" y="102" fill="#4A4842" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="12.5">• Append-only JSONL DAG</text>
+    <text x="20" y="126" fill="#4A4842" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="12.5">• Sticky KV &amp; rolling cache</text>
+    <text x="20" y="150" fill="#4A4842" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="12.5">• Mid-stream 503 retry-after</text>
+    <text x="20" y="174" fill="#4A4842" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="12.5">• 4 multimodal SSE protocols</text>
+    <line x1="20" y1="194" x2="232" y2="194" stroke="#DDD5C6" stroke-width="1"/>
+    <text x="20" y="214" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11">core · wire · agent</text>
+  </g>
+
+  <line x1="588" y1="255" x2="612" y2="255" stroke="#D97757" stroke-width="1.5" marker-end="url(#arr_light)"/>
+
+  <g transform="translate(616,140)">
+    <rect x="0" y="0" width="252" height="230" rx="10" fill="#FAF8F3" stroke="#DDD5C6" stroke-width="1.25"/>
+    <rect x="0" y="0" width="252" height="3" rx="1.5" fill="#4A7C59"/>
+    <text x="20" y="34" fill="#4A7C59" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="12" font-weight="600">03</text>
+    <text x="44" y="34" fill="#191918" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="15.5" font-weight="600">Sandbox &amp; Primitives</text>
+    <line x1="20" y1="50" x2="232" y2="50" stroke="#DDD5C6" stroke-width="1"/>
+    <text x="20" y="78" fill="#4A4842" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="12.5">• Single 1-tool exec surface</text>
+    <text x="20" y="102" fill="#4A4842" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="12.5">• Kernel OS Seatbelt + Gate</text>
+    <text x="20" y="126" fill="#4A4842" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="12.5">• Per-run isolated ledgers</text>
+    <text x="20" y="150" fill="#4A4842" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="12.5">• Detached async bg jobs</text>
+    <text x="20" y="174" fill="#4A4842" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="12.5">• --done-check exit gates</text>
+    <line x1="20" y1="194" x2="232" y2="194" stroke="#DDD5C6" stroke-width="1"/>
+    <text x="20" y="214" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11">exec · policy · supervisor</text>
+  </g>
+
+  <line x1="872" y1="255" x2="896" y2="255" stroke="#D97757" stroke-width="1.5" marker-end="url(#arr_light)"/>
+
+  <g transform="translate(900,140)">
+    <rect x="0" y="0" width="252" height="230" rx="10" fill="#FAF8F3" stroke="#DDD5C6" stroke-width="1.25"/>
+    <rect x="0" y="0" width="252" height="3" rx="1.5" fill="#4A7C59"/>
+    <text x="20" y="34" fill="#4A7C59" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="12" font-weight="600">04</text>
+    <text x="44" y="34" fill="#191918" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="15.5" font-weight="600">Swarm Interfaces</text>
+    <line x1="20" y1="50" x2="232" y2="50" stroke="#DDD5C6" stroke-width="1"/>
+    <text x="20" y="78" fill="#4A4842" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="12.5">• aether run / setup / doctor</text>
+    <text x="20" y="102" fill="#4A4842" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="12.5">• wrap-claude + --resume</text>
+    <text x="20" y="126" fill="#4A4842" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="12.5">• aether serve (NDJSON-RPC)</text>
+    <text x="20" y="150" fill="#4A4842" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="12.5">• stdio mcp-tools server</text>
+    <text x="20" y="174" fill="#4A4842" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="12.5">• Skydive mpdecimate video</text>
+    <line x1="20" y1="194" x2="232" y2="194" stroke="#DDD5C6" stroke-width="1"/>
+    <text x="20" y="214" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11">cli · mcp · rpc</text>
+  </g>
+
+  <line x1="48" y1="396" x2="1152" y2="396" stroke="#C7BDA9" stroke-width="1"/>
+  <text x="48" y="424" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="12">RUNTIME ENVELOPE (311bfa9):</text>
+  <text x="268" y="424" fill="#191918" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="12" font-weight="600">2.33 ms p50 cold start  ·  3.94 MB idle RSS  ·  21.5 MB Python peak  ·  402 macOS tests passing</text>
+  <text x="1152" y="424" text-anchor="end" fill="#4A7C59" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="12">clippy -D warnings ✓</text>
+</svg>

@@ -1,11 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660" role="img" aria-label="Aider Polyglot 3-Model Benchmark Comparison">
   <defs>
-    <radialGradient id="pBg" cx="50%" cy="40%" r="75%">
+    <radialGradient id="pBg_light" cx="50%" cy="40%" r="75%">
       <stop offset="0%" stop-color="#FAF8F3"/>
       <stop offset="100%" stop-color="#ECE7DA"/>
     </radialGradient>
   </defs>
-  <rect width="1200" height="660" rx="16" fill="url(#pBg)"/>
+  <rect width="1200" height="660" rx="16" fill="url(#pBg_light)"/>
   <rect x="0.75" y="0.75" width="1198.5" height="658.5" rx="15.25" fill="none" stroke="#DDD5C6" stroke-width="1.5"/>
   <line x1="16" y1="22" x2="28" y2="22" stroke="#C7BDA9" stroke-width="1"/>
   <line x1="22" y1="16" x2="22" y2="28" stroke="#C7BDA9" stroke-width="1"/>
@@ -16,13 +16,12 @@
   <line x1="1172" y1="638" x2="1184" y2="638" stroke="#C7BDA9" stroke-width="1"/>
   <line x1="1178" y1="632" x2="1178" y2="644" stroke="#C7BDA9" stroke-width="1"/>
 
-  <!-- Header -->
   <line x1="48" y1="44" x2="74" y2="44" stroke="#D97757" stroke-width="2"/>
   <text x="84" y="48" fill="#D97757" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="600" letter-spacing="2">MEASURED BENCHMARKS · OPENAI MODELS (72 CONTROLLED RUNS)</text>
   <text x="48" y="88" fill="#191918" font-family="Georgia,'New York','Times New Roman',serif" font-size="34" font-weight="400">Aether vs Codex CLI</text>
   <text x="48" y="112" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="12">12-task Aider Polyglot (Rust, Go, Python) · reasoning_effort=medium · priority tier · personal MCPs &amp; memories off</text>
 
-  <rect x="938" y="54" width="214" height="34" rx="17" fill="#4A7C59" fill-opacity="0.10" stroke="#4A7C59" stroke-width="1.25"/>
+  <rect x="938" y="54" width="214" height="34" rx="17" fill="#4A7C59" fill-opacity="0.1" stroke="#4A7C59" stroke-width="1.25"/>
   <text x="1045" y="75" text-anchor="middle" fill="#4A7C59" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="12.5" font-weight="700">✓ 36/36* vs 36/36 PASS</text>
 
   
@@ -30,15 +29,13 @@
     <rect x="0" y="0" width="1104" height="128" rx="10" fill="#FAF8F3" stroke="#DDD5C6" stroke-width="1.25"/>
     <rect x="0" y="0" width="1104" height="3" rx="1.5" fill="#C7BDA9"/>
 
-    <!-- Model identity -->
     <text x="24" y="36" fill="#191918" font-family="Georgia,'New York','Times New Roman',serif" font-size="21" font-weight="400">GPT-6.1 Terra</text>
     <text x="24" y="58" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11">12 tasks · Rust / Go / Python</text>
-    <rect x="24" y="76" width="116" height="24" rx="12" fill="#4A7C59" fill-opacity="0.10" stroke="#4A7C59" stroke-width="1"/>
+    <rect x="24" y="76" width="116" height="24" rx="12" fill="#4A7C59" fill-opacity="0.1" stroke="#4A7C59" stroke-width="1"/>
     <text x="82" y="92" text-anchor="middle" fill="#4A7C59" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="600">✓ 12/12 vs 12/12</text>
 
     <line x1="258" y1="20" x2="258" y2="108" stroke="#DDD5C6" stroke-width="1"/>
 
-    <!-- Input tokens -->
     <g transform="translate(280,22)">
       <text x="0" y="12" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.2">INPUT TOKENS</text>
       <text x="316" y="12" text-anchor="end" fill="#B85A3A" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">10.98× fewer</text>
@@ -56,7 +53,6 @@
 
     <line x1="654" y1="20" x2="654" y2="108" stroke="#DDD5C6" stroke-width="1"/>
 
-    <!-- Avg Peak RSS -->
     <g transform="translate(674,22)">
       <text x="0" y="12" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.2">AVG PEAK RAM</text>
       <text x="234" y="12" text-anchor="end" fill="#B85A3A" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">6.24× lower</text>
@@ -72,7 +68,6 @@
 
     <line x1="924" y1="20" x2="924" y2="108" stroke="#DDD5C6" stroke-width="1"/>
 
-    <!-- Wall Time -->
     <g transform="translate(944,22)">
       <text x="0" y="12" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.2">WALL TIME</text>
       <text x="140" y="12" text-anchor="end" fill="#4A7C59" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">1.62×↑</text>
@@ -90,15 +85,13 @@
     <rect x="0" y="0" width="1104" height="128" rx="10" fill="#FAF8F3" stroke="#DDD5C6" stroke-width="1.25"/>
     <rect x="0" y="0" width="1104" height="3" rx="1.5" fill="#C7BDA9"/>
 
-    <!-- Model identity -->
     <text x="24" y="36" fill="#191918" font-family="Georgia,'New York','Times New Roman',serif" font-size="21" font-weight="400">GPT-6.2 Sol</text>
     <text x="24" y="58" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11">12 tasks · 10+2 re-grades*</text>
-    <rect x="24" y="76" width="116" height="24" rx="12" fill="#4A7C59" fill-opacity="0.10" stroke="#4A7C59" stroke-width="1"/>
+    <rect x="24" y="76" width="116" height="24" rx="12" fill="#4A7C59" fill-opacity="0.1" stroke="#4A7C59" stroke-width="1"/>
     <text x="82" y="92" text-anchor="middle" fill="#4A7C59" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="600">✓ 12/12 vs 12/12</text>
 
     <line x1="258" y1="20" x2="258" y2="108" stroke="#DDD5C6" stroke-width="1"/>
 
-    <!-- Input tokens -->
     <g transform="translate(280,22)">
       <text x="0" y="12" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.2">INPUT TOKENS</text>
       <text x="316" y="12" text-anchor="end" fill="#B85A3A" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">11.23× fewer</text>
@@ -116,7 +109,6 @@
 
     <line x1="654" y1="20" x2="654" y2="108" stroke="#DDD5C6" stroke-width="1"/>
 
-    <!-- Avg Peak RSS -->
     <g transform="translate(674,22)">
       <text x="0" y="12" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.2">AVG PEAK RAM</text>
       <text x="234" y="12" text-anchor="end" fill="#B85A3A" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">9.00× lower</text>
@@ -132,7 +124,6 @@
 
     <line x1="924" y1="20" x2="924" y2="108" stroke="#DDD5C6" stroke-width="1"/>
 
-    <!-- Wall Time -->
     <g transform="translate(944,22)">
       <text x="0" y="12" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.2">WALL TIME</text>
       <text x="140" y="12" text-anchor="end" fill="#4A7C59" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">1.76×↑</text>
@@ -150,15 +141,13 @@
     <rect x="0" y="0" width="1104" height="128" rx="10" fill="#FAF8F3" stroke="#DDD5C6" stroke-width="1.25"/>
     <rect x="0" y="0" width="1104" height="3" rx="1.5" fill="#D97757"/>
 
-    <!-- Model identity -->
     <text x="24" y="36" fill="#191918" font-family="Georgia,'New York','Times New Roman',serif" font-size="21" font-weight="400">GPT-6.3 Astra</text>
     <text x="24" y="58" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11">12 tasks · 311bfa9 · AB/BA</text>
-    <rect x="24" y="76" width="116" height="24" rx="12" fill="#4A7C59" fill-opacity="0.10" stroke="#4A7C59" stroke-width="1"/>
+    <rect x="24" y="76" width="116" height="24" rx="12" fill="#4A7C59" fill-opacity="0.1" stroke="#4A7C59" stroke-width="1"/>
     <text x="82" y="92" text-anchor="middle" fill="#4A7C59" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="600">✓ 12/12 vs 12/12</text>
 
     <line x1="258" y1="20" x2="258" y2="108" stroke="#DDD5C6" stroke-width="1"/>
 
-    <!-- Input tokens -->
     <g transform="translate(280,22)">
       <text x="0" y="12" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.2">INPUT TOKENS</text>
       <text x="316" y="12" text-anchor="end" fill="#B85A3A" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">12.35× fewer</text>
@@ -176,7 +165,6 @@
 
     <line x1="654" y1="20" x2="654" y2="108" stroke="#DDD5C6" stroke-width="1"/>
 
-    <!-- Avg Peak RSS -->
     <g transform="translate(674,22)">
       <text x="0" y="12" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.2">AVG PEAK RAM</text>
       <text x="234" y="12" text-anchor="end" fill="#B85A3A" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">4.29× lower</text>
@@ -192,7 +180,6 @@
 
     <line x1="924" y1="20" x2="924" y2="108" stroke="#DDD5C6" stroke-width="1"/>
 
-    <!-- Wall Time -->
     <g transform="translate(944,22)">
       <text x="0" y="12" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.2">WALL TIME</text>
       <text x="140" y="12" text-anchor="end" fill="#4A7C59" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">1.32×↑</text>
@@ -207,7 +194,6 @@
     </g>
   </g>
 
-  <!-- Combined footer bar -->
   <line x1="48" y1="576" x2="1152" y2="576" stroke="#C7BDA9" stroke-width="1"/>
   <text x="48" y="606" fill="#191918" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="13.5" font-weight="700">COMBINED (36 RUNS EACH):</text>
   <text x="278" y="606" fill="#B85A3A" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="13.5" font-weight="700">11.41× fewer input tokens (430k vs 4.91M)</text>

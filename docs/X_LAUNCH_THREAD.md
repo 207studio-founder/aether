@@ -1,91 +1,82 @@
-# Final X Launch Drafts (`@207_studio`) — Review Before Posting
+# X (Twitter) Launch Drafts (`@207_studio`) — Verified `311bfa9+`
 
-All detailed methodology, fairness controls, Sol re-grade audit notes, Turn-0 `"OK"` probe counts, and Google CLI status live in the public repository (`bench/results/` & `docs/BENCHMARKS.md`), keeping the X timeline accurate, concise, and free of overclaims.
+All benchmark numbers below match committed raw JSON logs in `bench/results/` and the live interactive explorer (`https://207studio-founder.github.io/aether/`).
+
+## Media Assets
+- **Launch Film (`67.5s`, `1920×1080`, `30 fps` H.264 BT.709 + 48 kHz AAC, `11.8 MB`)**: `docs/assets/aether-launch.mp4` (`promo/aether-launch.mp4`)
+  - Directed, rendered, and visually self-audited by **Claude Mythos 5.2** running inside `aether wrap-claude` (`311bfa9`, Kernel OS Seatbelt + `--done-check`), voiced via ElevenLabs.
+- **Poster / Quote Card (`1920×1080`)**: `docs/assets/hero-poster.png` (`promo/poster.png`)
+- **GitHub Social Preview (`1280×640`)**: `docs/media/social-preview.png`
 
 ---
 
-## Post 1 — English Final Launch Post
-- **Media to attach**: `docs/assets/aether-launch.mp4` (built & visually self-audited by Aether + `gpt-6.3-astra`)
+## Post 1 — English Launch Post (attach `docs/assets/aether-launch.mp4`)
 
 ```text
-Codex CLI and Claude Code burn ~19,000 input tokens just replying "OK"—even with personal MCPs and user settings stripped (21k–33k with default config).
+Most coding CLIs are built for humans at a terminal.
+Aether is not.
 
-So we built Aether (v0.1.0, MIT) — a 4.8 MB static Rust agent harness with a 538-token Turn-0 footprint (476 API tokens on "OK"), official OAuth PKCE, official CLI wrapping, and Skydive-style delta video compression.
+It's an open-source Rust execution harness built purely for agent swarms.
 
-108 controlled runs on a 12-task Aider Polyglot subset (Rust / Go / Python, same models):
+Human CLIs ship ~18k–20k tokens of Turn-0 bloat and burn 158–437 MB RAM per worker. Spawn 16 workers and your machine chokes before work begins.
 
-vs Codex CLI (72 runs · Terra, Sol, Astra):
-• Verified pass (12-task subset): 36/36 vs 36/36 (34/36 initial + 2 untouched Sol Rust re-grades after a host build-lock timeout; full audit in repo)
-• Input tokens: 11.23x fewer (5.08M -> 452k)
-• Avg peak RSS: 6.89x lower (518 MB -> 75 MB)
-• Wall time: 1.62x faster (1,133s -> 700s)
+Aether (v0.1.0, MIT):
+• 2.33 ms cold start · 3.94 MB idle RSS · 202 Turn-0 tokens
+• 1-tool `exec` + kernel OS Seatbelt sandboxes
+• Isolated per-run ledgers (`note`) & detached `bg` jobs
+• Deterministic `--done-check` exit gates + persistent `--resume`
+• Mid-stream 503 retry (`retry-after`) & 401/403 account pool quarantine
 
-vs Stock Claude Code (36 runs · claude-sonnet-5-5):
-• Pass (12-task subset): 12/12 vs 12/12
-• Input tokens (`aether wrap-claude`): 5.34x fewer (846k -> 158k)
-• Est. API-equiv cost (public list rate): 2.08x lower ($0.96 -> $0.46, -51.9%; CLI-reported est. $0.75 -> $0.36)
-• Native Rust RSS (`aether run`): 2.55x lower (206 MB -> 81 MB; 21 MB on Python)
+Fresh 12-task Polyglot benchmarks (100% pass):
+• vs Codex CLI (`gpt-6.3-astra`): 12.35× fewer input tokens, 1.32× faster (12/12 sweep), 4.29× lower RAM (19.7× on Python)
+• vs Claude Code (`claude-sonnet-5-5`, `wrap-claude`): 7.10× fewer input tokens, 1.17× faster, −55.6% est. cost
 
-Even this launch motion graphic was designed and visually self-audited by Aether + gpt-6.3-astra.
+This launch film was directed, rendered & visually audited by Claude Mythos 5.2 running inside Aether itself.
 
-Repo: https://github.com/207studio-founder/aether
-Raw logs & audit notes: https://github.com/207studio-founder/aether/tree/main/bench/results
-Dashboard: https://207studio-founder.github.io/aether/
+MIT · Repo & raw logs: https://github.com/207studio-founder/aether
+```
+
+### Self-Reply (English)
+```text
+Interactive benchmark explorer + all 108 raw JSON task logs (personal MCPs & settings stripped on every baseline, interleaved AB/BA):
+https://207studio-founder.github.io/aether/
+
+Zero domain logic. Zero git/cargo heuristics. Just the missing OS-level substrate for autonomous coding swarms.
 ```
 
 ---
 
-## Post 2 — English Witty Quote Repost (Quoting Post 1)
+## Post 2 — Korean Launch Post (attach `docs/assets/aether-launch.mp4`)
 
 ```text
-Honestly, I'm broke so I couldn't run a massive eval suite... 😅
+대부분의 코딩 CLI는 터미널 앞에 앉은 '사람'을 위해 만들어졌습니다.
+Aether는 다릅니다.
 
-108 runs across a 12-task Polyglot subset on a single 16GB Mac mini is everything my wallet allowed.
+처음부터 '자율 에이전트 스웜' 개발만을 위해 설계한 순수 Rust 실행 하네스입니다.
 
-Rich devs with spare API credits — please give Aether a spin on full Polyglot or SWE-bench and roast it with your results! 🙏
-All raw JSON logs, re-grade audits, and pricing assumptions are 100% public in the repo.
+사람용 CLI는 "OK" 한마디에도 1.8만~2만 토큰의 Turn-0 오버헤드와 워커당 158~437 MB RAM을 태웁니다. 스웜 워커 16개만 띄워도 코드 한 줄 쓰기 전에 머신이 버벅입니다.
+
+Aether (v0.1.0, MIT):
+• 콜드 스타트 2.33 ms · 유휴 RSS 3.94 MB · Turn-0 202 토큰
+• 단일 `exec` 도구 + 커널 OS Seatbelt 샌드박스
+• 실행별 격리 레저(`note`) & 분리 백그라운드 작업(`bg`)
+• 결정론적 `--done-check` 종료 게이트 + 세션 `--resume`
+• 스트리밍 중 503 자동 재시도(`retry-after`) & 401/403 계정 풀 격리
+
+신규 12과제 Polyglot 실측 (전원 100% 통과):
+• vs Codex CLI (`gpt-6.3-astra`): 입력 토큰 12.35배↓ · 12/12 전 과제 속도 승(1.32배↑) · 평균 RAM 4.29배↓ (Python 19.7배↓)
+• vs Claude Code (`claude-sonnet-5-5`, `wrap-claude`): 입력 토큰 7.10배↓ · 속도 1.17배↑ · 추정 비용 −55.6%
+
+이 영상 역시 Claude Mythos 5.2가 Aether 위에서 직접 연출·렌더링·시각 검수까지 끝낸 결과물입니다.
+
+MIT · 원본 로그 전체 공개: https://github.com/207studio-founder/aether
 ```
 
----
-
-## Post 3 — Korean Final Launch Post
-- **Media to attach**: `docs/assets/aether-launch.mp4` (built & visually self-audited by Aether + `gpt-6.3-astra`)
-
+### Self-Reply (Korean)
 ```text
-Codex CLI와 Claude Code는 개인 설정과 MCP를 전부 꺼도 "OK" 한마디에 약 19,000토큰을 태웁니다(기본 설정 기준 2.1만~3.3만 토큰).
+108회 전체 실측 원본 JSON 로그와 인터랙티브 벤치마크 대시보드:
+https://207studio-founder.github.io/aether/
 
-그래서 첫 턴 538토큰("OK" 실측 476토큰) · 4.8 MB 정적 Rust 바이너리 오픈소스 하네스 Aether (v0.1.0, MIT)를 만들었습니다. (공식 OAuth PKCE · 공식 CLI 래퍼 · Skydive식 델타 비디오 압축 탑재)
-
-동일 모델 · 동일 조건 Aider Polyglot 12과제 서브셋 108회 실측:
-
-vs Codex CLI (72회 · Terra / Sol / Astra):
-• 12과제 서브셋 검증 통과: 36/36 vs 36/36 (초기 34/36 + 호스트 빌드락 타임아웃 Sol Rust 2건 무수정 원본 재채점 포함, 감사 로그 공개)
-• 입력 토큰: 11.23배 절감 (508만 -> 45.2만)
-• 평균 피크 RAM: 6.89배 절감 (518 MB -> 75 MB)
-• 소요 시간: 1.62배 단축 (1,133s -> 700s)
-
-vs Stock Claude Code (36회 · claude-sonnet-5-5):
-• 12과제 서브셋 통과: 12/12 vs 12/12
-• 입력 토큰(`aether wrap-claude`): 5.34배 절감 (84.6만 -> 15.8만)
-• 공개 API 단가 환산 추정치: 2.08배 절감 ($0.96 -> $0.46, -51.9% · CLI 자체 추정 $0.75 -> $0.36)
-• 네이티브 Rust RAM(`aether run`): 2.55배 절감 (206 MB -> 81 MB · Python 21 MB)
-
-첨부된 런칭 모션 그래픽까지 Aether + gpt-6.3-astra가 직접 만들고 자기 눈으로 검수했습니다.
-
-GitHub: https://github.com/207studio-founder/aether
-원본 로그·재채점 감사 기록: https://github.com/207studio-founder/aether/tree/main/bench/results
-대시보드: https://207studio-founder.github.io/aether/
-```
-
----
-
-## Post 4 — Korean Witty Quote Repost (Quoting Post 3)
-
-```text
-솔직히 거지라서 벤치 많이 못 돌렸슴다... 😅
-
-맥미니 16GB 한 대로 12과제 서브셋 108회 돌린 게 지갑 한계였습니다.
-
-API 크레딧 넉넉하신 부자 개발자분들, Aether 직접 한 번 써보시고 풀 Polyglot / SWE-bench 후기 남겨주시면 감사하겠습니다 🙏
-원본 벤치 로그, 재채점 기록, 비용 산출 근거까지 레포 `bench/results/`에 전부 공개해뒀습니다.
+도메인·Git·Cargo 휴리스틱 0줄.
+에이전트 스웜에 꼭 필요한 OS 레벨 실행 프리미티브만 남겼습니다.
 ```

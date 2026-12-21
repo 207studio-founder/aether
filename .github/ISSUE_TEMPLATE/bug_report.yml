@@ -1,0 +1,32 @@
+name: Bug Report
+description: Report a reproducible bug in Aether's runtime, sandbox, wire decoder, or wrap-claude harness
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear, concise description of the observed vs expected behavior.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Aether version & OS
+      placeholder: "e.g. aether 0.1.0 (311bfa9) · macOS 15 arm64"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Exact command, flags, and sanitized stderr/JSON output (never paste API keys or tokens).
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`aether doctor` output"
+      render: shell

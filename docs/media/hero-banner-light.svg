@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 364" width="1200" height="364" role="img" aria-label="Aether — Pure Rust Execution Harness Built for Agent Swarms">
+  <defs>
+    <radialGradient id="heroBg_light" cx="48%" cy="42%" r="72%">
+      <stop offset="0%" stop-color="#FAF8F3"/>
+      <stop offset="100%" stop-color="#ECE7DA"/>
+    </radialGradient>
+  </defs>
+  <rect width="1200" height="364" rx="16" fill="url(#heroBg_light)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="362.5" rx="15.25" fill="none" stroke="#DDD5C6" stroke-width="1.5"/>
+  <line x1="16" y1="22" x2="28" y2="22" stroke="#C7BDA9" stroke-width="1"/>
+  <line x1="22" y1="16" x2="22" y2="28" stroke="#C7BDA9" stroke-width="1"/>
+  <line x1="1172" y1="22" x2="1184" y2="22" stroke="#C7BDA9" stroke-width="1"/>
+  <line x1="1178" y1="16" x2="1178" y2="28" stroke="#C7BDA9" stroke-width="1"/>
+  <line x1="16" y1="342" x2="28" y2="342" stroke="#C7BDA9" stroke-width="1"/>
+  <line x1="22" y1="336" x2="22" y2="348" stroke="#C7BDA9" stroke-width="1"/>
+  <line x1="1172" y1="342" x2="1184" y2="342" stroke="#C7BDA9" stroke-width="1"/>
+  <line x1="1178" y1="336" x2="1178" y2="348" stroke="#C7BDA9" stroke-width="1"/>
+
+  <g transform="translate(995,126)" opacity="0.92">
+    <ellipse cx="0" cy="0" rx="156" ry="54" transform="rotate(-18)" fill="none" stroke="#C7BDA9" stroke-width="1" stroke-dasharray="3 5"/>
+    <ellipse cx="0" cy="0" rx="108" ry="38" transform="rotate(-18)" fill="none" stroke="#D97757" stroke-opacity="0.38" stroke-width="1.2"/>
+    <circle cx="0" cy="0" r="22" fill="#FAF8F3" stroke="#C7BDA9" stroke-width="1"/>
+    <path d="M 0 -10 C 0.8 -2.2 2.2 -0.8 10 0 C 2.2 0.8 0.8 2.2 0 10 C -0.8 2.2 -2.2 0.8 -10 0 C -2.2 -0.8 -0.8 -2.2 0 -10 Z" fill="#D97757"/>
+    <circle cx="-138" cy="44" r="5" fill="#4A7C59"/>
+    <circle cx="-62" cy="-42" r="4" fill="#D97757"/>
+    <circle cx="96" cy="-46" r="4.5" fill="#4A7C59"/>
+    <circle cx="142" cy="-14" r="3.5" fill="#191918" opacity="0.65"/>
+    <circle cx="72" cy="42" r="4.5" fill="#4A7C59"/>
+    <circle cx="-88" cy="54" r="3.5" fill="#D97757" opacity="0.75"/>
+    <text x="0" y="96" text-anchor="middle" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.8">SWARM EXECUTION SUBSTRATE</text>
+  </g>
+
+  <line x1="56" y1="54" x2="82" y2="54" stroke="#D97757" stroke-width="2"/>
+  <text x="92" y="58" fill="#D97757" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5" font-weight="600" letter-spacing="2">PURE RUST EXECUTION HARNESS · MIT · v0.1.0</text>
+
+  <g transform="translate(86,114) scale(1.04)">
+    <g transform="rotate(-26.35)">
+      <path d="M -32.74 0.14 A 33 10.8 0 0 1 32.42 -0.52" fill="none" stroke="#191918" stroke-opacity="0.28" stroke-width="1.8" stroke-linecap="round"/>
+    </g>
+    <path d="M 0 -27 L 25.5 23 L 15.5 23 L 0 -8.5 L -15.5 23 L -25.5 23 Z" fill="#191918"/>
+    <g transform="rotate(-26.35)">
+      <path d="M 32.42 3.52 A 33 10.8 0 0 1 -32.74 2.86" fill="none" stroke="#D97757" stroke-opacity="0.78" stroke-width="1.85" stroke-linecap="round"/>
+      <circle cx="-32.99" cy="1.30" r="2.35" fill="#191918"/>
+    </g>
+    <path d="M 0 -2.6 C 0.90 7.13 3.07 9.30 12.8 10.2 C 3.07 11.10 0.90 13.27 0 23.0 C -0.90 13.27 -3.07 11.10 -12.8 10.2 C -3.07 9.30 -0.90 7.13 0 -2.6 Z" fill="#D97757"/>
+    <path d="M 24.2 -22.2 C 24.63 -17.49 25.69 -16.43 30.4 -16.0 C 25.69 -15.57 24.63 -14.51 24.2 -9.8 C 23.77 -14.51 22.71 -15.57 18.0 -16.0 C 22.71 -16.43 23.77 -17.49 24.2 -22.2 Z" fill="#D97757"/>
+  </g>
+  <text x="128" y="135" fill="#191918" font-family="-apple-system,BlinkMacSystemFont,'Helvetica Neue',Segoe UI,sans-serif" font-size="54" font-weight="700" letter-spacing="7">AETHER</text>
+
+  <text x="56" y="184" fill="#191918" font-family="Georgia,'New York','Times New Roman',serif" font-size="27" font-weight="400">Built for <tspan fill="#D97757" font-style="italic">agent swarms</tspan>, not humans.</text>
+  <text x="56" y="213" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="12.5">1-tool exec · Kernel OS Seatbelt · isolated ledgers · --done-check · mid-stream 503 failover</text>
+
+  <line x1="56" y1="242" x2="1144" y2="242" stroke="#C7BDA9" stroke-width="1"/>
+  <g transform="translate(56,258)">
+    <g transform="translate(0,0)">
+      <text x="0" y="14" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.5">TURN-0 (ASTRA)</text>
+      <text x="0" y="50" fill="#191918" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="28" font-weight="700">202 tok</text>
+      <text x="0" y="72" fill="#B85A3A" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5">88.9× smaller</text>
+    </g>
+    <line x1="205" y1="6" x2="205" y2="74" stroke="#DDD5C6" stroke-width="1"/>
+
+    <g transform="translate(228,0)">
+      <text x="0" y="14" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.5">COLD START</text>
+      <text x="0" y="50" fill="#191918" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="28" font-weight="700">2.33 ms</text>
+      <text x="0" y="72" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5">p50 · 3.94 MB idle</text>
+    </g>
+    <line x1="428" y1="6" x2="428" y2="74" stroke="#DDD5C6" stroke-width="1"/>
+
+    <g transform="translate(451,0)">
+      <text x="0" y="14" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.5">VS CODEX (ASTRA)</text>
+      <text x="0" y="50" fill="#B85A3A" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="28" font-weight="700">12.35× fewer</text>
+      <text x="0" y="72" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5">12/12 sweep · 4.29× RAM↓</text>
+    </g>
+    <line x1="686" y1="6" x2="686" y2="74" stroke="#DDD5C6" stroke-width="1"/>
+
+    <g transform="translate(709,0)">
+      <text x="0" y="14" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.5">VS CLAUDE CODE</text>
+      <text x="0" y="50" fill="#B85A3A" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="28" font-weight="700">7.10× fewer</text>
+      <text x="0" y="72" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5">−55.6% est. cost · 1.17×↑</text>
+    </g>
+    <line x1="932" y1="6" x2="932" y2="74" stroke="#DDD5C6" stroke-width="1"/>
+
+    <g transform="translate(955,0)">
+      <text x="0" y="14" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="10.5" letter-spacing="1.5">POLYGLOT PASS</text>
+      <text x="0" y="50" fill="#4A7C59" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="28" font-weight="700">100%</text>
+      <text x="0" y="72" fill="#7A756B" font-family="'SFMono-Regular',ui-monospace,Menlo,Consolas,monospace" font-size="11.5">108 controlled runs</text>
+    </g>
+  </g>
+</svg>
