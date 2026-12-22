@@ -6,8 +6,15 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   test-and-lint:
@@ -20,14 +27,17 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: 207studio-oss/houston@v1
         with:
           cache-key: aether-ci
-          cap: 4G
+          cap: 3G
+          max-sessions: "1"
+          min-free-disk: "1G"
+          fast-linker: ${{ runner.os != 'macOS' && 'true' || 'false' }}
           remote-url: ${{ vars.HSTN_REMOTE_URL }}
           remote-token: ${{ secrets.HSTN_REMOTE_TOKEN }}
           remote-write: ${{ github.ref == 'refs/heads/main' && '1' || '0' }}
@@ -63,7 +73,7 @@ jobs:
           cp "target/release/aether$EXT" "dist-nightly/aether-$TARGET$EXT"
       - name: Upload nightly binary artifact
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nightly-${{ matrix.os }}
           path: dist-nightly/
@@ -77,8 +87,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: nightly-*
           merge-multiple: true

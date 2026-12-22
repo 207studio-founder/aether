@@ -26,12 +26,15 @@ jobs:
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: 207studio-oss/houston@v1
         with:
           targets: ${{ matrix.target }}
           cache-key: aether-release-${{ matrix.target }}
-          cap: 4G
+          cap: 3G
+          max-sessions: "1"
+          min-free-disk: "1G"
+          fast-linker: ${{ runner.os != 'macOS' && 'true' || 'false' }}
           remote-url: ${{ vars.HSTN_REMOTE_URL }}
           remote-token: ${{ secrets.HSTN_REMOTE_TOKEN }}
           remote-write: "1"
