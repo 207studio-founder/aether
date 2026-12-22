@@ -24,7 +24,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: 207studio-oss/houston@v0.4.1
+      - uses: 207studio-oss/houston@v1
         with:
           cache-key: aether-ci
           cap: 4G

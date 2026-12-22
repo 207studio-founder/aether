@@ -27,7 +27,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: 207studio-oss/houston@v0.4.1
+      - uses: 207studio-oss/houston@v1
         with:
           targets: ${{ matrix.target }}
           cache-key: aether-release-${{ matrix.target }}
