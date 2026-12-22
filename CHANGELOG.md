@@ -20,6 +20,10 @@ All notable changes to **Aether** are documented in this file.
 - **Stdin prompt support (`aether-cli`)**: prompts can be supplied on stdin instead of `argv`.
 
 ### Fixed
+- **Windows `AppExecutionAlias` Job Object breakout & orphan leak (`aether-exec`, `aether-supervisor`, `aether-mcp`, `aether-cli`)**:
+  - `WindowsJobGuard` now tracks process `(pid, creation_time)` roots from `CREATE_SUSPENDED` spawn, queries `JobObjectBasicProcessIdList`, periodically snapshots `TH32CS_SNAPPROCESS` every `250 ms` during execution, sweeps escaped descendants (such as `Microsoft\WindowsApps\*.exe` Desktop Bridge / MSIX reparse-point breakouts) with `creation_time` PID-reuse verification inside `terminate_all` and `Drop`, and verifies `active_tree_processes() == 0` across both the Job Object and escaped descendants before reporting `full_tree_verified: true`.
+  - Child `PATH` assembly on Windows (`shell`, `bg` runner, and `wrap-claude`) demotes `Microsoft\WindowsApps` alias directories to the tail so native Win32 binaries win when installed and remain trapped inside kernel `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` even on external hard kills; `aether doctor` warns when host `PATH` places `Microsoft\WindowsApps` ahead of native directories.
+  - Windows `bg` jobs (`aether-supervisor/src/async_job.rs`) now spawn inside `WindowsJobGuard` via `wrap_std_child_in_kill_on_close_job` instead of a bare `Command::spawn()`.
 - **Windows `sh.exe` backslash mangling (`aether-exec`)**: the command now reaches Git for Windows `sh.exe` through an `AETHER_SH_CMD` environment value evaluated by a fixed `-c` wrapper that unsets it first, so Cygwin argv parsing can no longer collapse `\\` in `a\\b` or `\\srv\share`.
 - **Snapshot restore symlink traversal (`aether-exec`)**: restore unlinks a symlink (or junction) found where a snapshot file or directory belongs instead of writing or deleting through it, so targets outside the workspace stay untouched.
 - **Windows `ReadOnly` backslash bypass (`aether-exec`)**: `r\m`, `g\it`, `p\ython`, and `c\p` are blocked because the filter now scans both the Windows-path and the POSIX-unescaped reading of a command.

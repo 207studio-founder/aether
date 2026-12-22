@@ -1924,9 +1924,17 @@ fn run_doctor(paths: &AppPaths, pool: &AccountPool) {
             ui.warn_badge()
         );
         println!(
-            "{} Process isolation: Job Object lifetime isolation (kill-on-close; not a sandbox)",
+            "{} Process isolation: Job Object + ancestry sweep (kill-on-close; not a sandbox)",
             ui.ok_badge()
         );
+        if let Ok(path_val) = std::env::var("PATH") {
+            if aether_exec::windows_apps_precedes_native_in_path(&path_val, ';') {
+                println!(
+                    "{} PATH places Microsoft\\WindowsApps ahead of native directories (Aether demotes WindowsApps in child PATH and sweeps escaped descendants, but external hard-kills cannot intercept AppExecutionAlias breakouts)",
+                    ui.warn_badge()
+                );
+            }
+        }
     }
 
     #[cfg(not(windows))]

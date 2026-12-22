@@ -574,6 +574,8 @@ pub async fn run_shell_supervised_full(
         env.retain(|(ek, _)| ek != k);
         env.push((k.clone(), v.clone()));
     }
+    #[cfg(windows)]
+    demote_windows_apps_in_env(&mut env);
 
     let spec = SpawnSpec {
         program,
@@ -1340,6 +1342,59 @@ fn prepend_path_entry_with(env: &mut Vec<(String, String)>, entry: &str, separat
         *path_val = format!("{entry}{separator}{path_val}");
     } else {
         env.push(("PATH".into(), entry.to_string()));
+    }
+}
+
+fn is_windows_apps_path_entry(entry: &str) -> bool {
+    let trimmed = entry.trim().trim_matches('"');
+    let normalized = trimmed
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    normalized.ends_with(r"\microsoft\windowsapps")
+}
+
+pub fn demote_windows_apps_path_entries(path_val: &str, separator: char) -> String {
+    let mut normal = Vec::new();
+    let mut demoted = Vec::new();
+    for segment in path_val.split(separator) {
+        if segment.is_empty() {
+            continue;
+        }
+        if is_windows_apps_path_entry(segment) {
+            demoted.push(segment);
+        } else {
+            normal.push(segment);
+        }
+    }
+    if demoted.is_empty() {
+        return path_val.to_string();
+    }
+    normal.extend(demoted);
+    normal.join(&separator.to_string())
+}
+
+pub fn windows_apps_precedes_native_in_path(path_val: &str, separator: char) -> bool {
+    let mut saw_windows_apps = false;
+    for segment in path_val.split(separator) {
+        if segment.is_empty() {
+            continue;
+        }
+        if is_windows_apps_path_entry(segment) {
+            saw_windows_apps = true;
+        } else if saw_windows_apps {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn demote_windows_apps_in_env(env: &mut [(String, String)]) {
+    for (k, val) in env.iter_mut() {
+        if k.eq_ignore_ascii_case("PATH") {
+            *val = demote_windows_apps_path_entries(val, PATH_LIST_SEPARATOR);
+        }
     }
 }
 
@@ -2834,6 +2889,33 @@ mod tests {
         )
         .await;
         assert!(matches!(res, Err(ShellError::SandboxUnavailable)), "{res:?}");
+    }
+
+    #[test]
+    fn windows_apps_path_demotion_moves_alias_dirs_to_tail() {
+        let raw = r"C:\Users\dev\AppData\Local\Microsoft\WindowsApps;C:\Python312;C:\Program Files\Git\usr\bin";
+        let demoted = demote_windows_apps_path_entries(raw, ';');
+        assert_eq!(
+            demoted,
+            r"C:\Python312;C:\Program Files\Git\usr\bin;C:\Users\dev\AppData\Local\Microsoft\WindowsApps"
+        );
+        assert!(windows_apps_precedes_native_in_path(raw, ';'));
+        assert!(!windows_apps_precedes_native_in_path(&demoted, ';'));
+
+        let quoted_and_slash =
+            r#""C:\Users\dev\AppData\Local\Microsoft\WindowsApps\";/c/Users/dev/AppData/Local/Microsoft/WindowsApps;C:\Tools"#;
+        assert_eq!(
+            demote_windows_apps_path_entries(quoted_and_slash, ';'),
+            r#"C:\Tools;"C:\Users\dev\AppData\Local\Microsoft\WindowsApps\";/c/Users/dev/AppData/Local/Microsoft/WindowsApps"#
+        );
+
+        let only_apps = r"C:\Users\dev\AppData\Local\Microsoft\WindowsApps";
+        assert_eq!(demote_windows_apps_path_entries(only_apps, ';'), only_apps);
+        assert!(!windows_apps_precedes_native_in_path(only_apps, ';'));
+
+        let untouched = "/usr/local/bin:/usr/bin:/bin";
+        assert_eq!(demote_windows_apps_path_entries(untouched, ':'), untouched);
+        assert!(!windows_apps_precedes_native_in_path(untouched, ':'));
     }
 
     #[cfg(unix)]

@@ -107,7 +107,25 @@ pub fn run_bg_runner_main(job_dir: &Path, job_id: &str) -> i32 {
     if let Some(ledger_p) = &spec.ledger_path {
         child_cmd.env(AETHER_LEDGER_PATH_ENV, native_path_string(ledger_p));
     }
+    #[cfg(windows)]
+    if let Ok(path_val) = std::env::var("PATH") {
+        child_cmd.env("PATH", aether_exec::demote_windows_apps_path_entries(&path_val, ';'));
+    }
 
+    #[cfg(windows)]
+    let (mut child, job) = match aether_exec::wrap_std_child_in_kill_on_close_job(&mut child_cmd, 0) {
+        Ok(pair) => pair,
+        Err(e) => {
+            rec.state = AsyncJobState::Failed;
+            rec.exit_code = Some(127);
+            rec.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+            rec.finished_unix_ms = Some(unix_ms_now());
+            rec.folded_summary = format!("spawn failed: {e}");
+            let _ = save_job_record(job_dir, job_id, &rec);
+            return 127;
+        }
+    };
+    #[cfg(not(windows))]
     let mut child = match child_cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -123,13 +141,24 @@ pub fn run_bg_runner_main(job_dir: &Path, job_id: &str) -> i32 {
 
     let timeout = spec.timeout_s.filter(|&s| s > 0).map(Duration::from_secs);
     let mut timed_out = false;
+    #[cfg(windows)]
+    let mut last_track = Instant::now();
     let exit_code = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status.code().unwrap_or(-1),
             Ok(None) => {
+                #[cfg(windows)]
+                if last_track.elapsed() >= Duration::from_millis(250) {
+                    let _ = job.refresh_tracked_processes();
+                    last_track = Instant::now();
+                }
                 if let Some(limit) = timeout {
                     if started.elapsed() >= limit {
                         timed_out = true;
+                        #[cfg(windows)]
+                        {
+                            let _ = job.terminate_all(124);
+                        }
                         let _ = child.kill();
                         let _ = child.wait();
                         break 124;
@@ -140,6 +169,10 @@ pub fn run_bg_runner_main(job_dir: &Path, job_id: &str) -> i32 {
             Err(_) => break -1,
         }
     };
+    #[cfg(windows)]
+    {
+        let _ = job.terminate_all(1);
+    }
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let raw_bytes = fs::read(&lp).unwrap_or_default();

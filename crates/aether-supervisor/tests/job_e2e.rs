@@ -2,9 +2,10 @@
 
 use aether_core::BlobStore;
 use aether_exec::{
-    probe_host_shell, run_shell_supervised, wrap_child_in_kill_on_close_job, CancelScope,
-    ControlCmd, PolicyError, PolicyGate, SandboxConfig, SandboxPolicy, ShellError, SpawnSpec,
-    SupervisedProcess, SupervisorEvent, SupervisorLauncher, WorkspaceSnapshotter,
+    probe_host_shell, run_shell_supervised, run_shell_supervised_full,
+    wrap_child_in_kill_on_close_job, CancelScope, ControlCmd, PolicyError, PolicyGate,
+    SandboxConfig, SandboxPolicy, ShellError, SpawnSpec, SupervisedProcess, SupervisorEvent,
+    SupervisorLauncher, WorkspaceSnapshotter,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -598,4 +599,136 @@ fn snapshot_skips_junctions_and_restore_never_touches_them() {
     for name in ["jlink", "swapped", "extra-junction"] {
         std::fs::remove_dir(ws.join(name)).unwrap();
     }
+}
+
+#[tokio::test]
+async fn escaped_descendant_tree_outside_job_is_terminated_and_verified() {
+    let dir = tempdir().unwrap();
+    let mut job_cmd = tokio::process::Command::new(cmd_exe());
+    job_cmd
+        .args(["/D", "/C", "exit 0"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let (mut job_child, guard) = wrap_child_in_kill_on_close_job(&mut job_cmd, 0).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(10), job_child.wait())
+        .await
+        .expect("in-job child exited")
+        .unwrap();
+
+    let mut escaped = tokio::process::Command::new(cmd_exe());
+    escaped
+        .current_dir(dir.path())
+        .args(["/D", "/S", "/C", &format!("\"{}\"", background_then_wait())])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut escaped_root = escaped.spawn().unwrap();
+    let escaped_pid = escaped_root.id().unwrap();
+    assert!(guard.track_root_pid(escaped_pid));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while guard.active_tree_processes().unwrap() < 2 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(guard.active_processes().unwrap(), 0);
+    assert!(
+        guard.active_tree_processes().unwrap() >= 2,
+        "escaped root and descendant must be tracked"
+    );
+
+    guard.terminate_all(1).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), escaped_root.wait())
+        .await
+        .expect("escaped root must die on terminate_all")
+        .unwrap();
+
+    let zero_deadline = Instant::now() + Duration::from_secs(5);
+    while guard.active_tree_processes().unwrap() > 0 && Instant::now() < zero_deadline {
+        let _ = guard.terminate_escaped_descendants(1);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(guard.active_tree_processes().unwrap(), 0);
+    marker_never_appears(dir.path()).await;
+}
+
+#[tokio::test]
+async fn dropping_job_guard_kills_tracked_escaped_descendants() {
+    let dir = tempdir().unwrap();
+    let mut job_cmd = tokio::process::Command::new(cmd_exe());
+    job_cmd
+        .args(["/D", "/C", "exit 0"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let (mut job_child, guard) = wrap_child_in_kill_on_close_job(&mut job_cmd, 0).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(10), job_child.wait())
+        .await
+        .expect("in-job child exited")
+        .unwrap();
+
+    let mut escaped = tokio::process::Command::new(cmd_exe());
+    escaped
+        .current_dir(dir.path())
+        .args(["/D", "/S", "/C", &format!("\"{}\"", background_then_wait())])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut escaped_root = escaped.spawn().unwrap();
+    let escaped_pid = escaped_root.id().unwrap();
+    assert!(guard.track_root_pid(escaped_pid));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while guard.active_tree_processes().unwrap() < 2 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(guard.active_tree_processes().unwrap() >= 2);
+
+    drop(guard);
+    tokio::time::timeout(Duration::from_secs(10), escaped_root.wait())
+        .await
+        .expect("escaped root must die on guard drop")
+        .unwrap();
+    marker_never_appears(dir.path()).await;
+}
+
+#[tokio::test]
+async fn shell_child_path_demotes_windows_apps_behind_native_dirs() {
+    let dir = tempdir().unwrap();
+    let blobs = blobs_in(dir.path());
+    let gate = PolicyGate::new(dir.path(), SandboxPolicy::WorkspaceWrite);
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let custom_path = format!(
+        r"C:\Users\demo\AppData\Local\Microsoft\WindowsApps;C:\AetherNativeProbe;{base_path}"
+    );
+    let script = portable("echo %PATH%", "printf '%s' \"$PATH\"");
+    let out = run_shell_supervised_full(
+        &script,
+        &gate,
+        None,
+        Some(30),
+        SandboxConfig::None,
+        &blobs,
+        None,
+        &launcher(),
+        None,
+        None,
+        &[("PATH".into(), custom_path)],
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.exit_code, 0, "{}", out.output);
+    let lower = out.output.to_ascii_lowercase();
+    let native_pos = lower
+        .find("aethernativeprobe")
+        .expect("native probe path missing");
+    let apps_pos = lower
+        .find("windowsapps")
+        .expect("windowsapps path missing");
+    assert!(
+        native_pos < apps_pos,
+        "WindowsApps must be demoted behind native dirs: {}",
+        out.output
+    );
 }

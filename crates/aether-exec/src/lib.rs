@@ -6,6 +6,8 @@ mod hook_runner;
 #[cfg(windows)]
 mod job;
 pub mod job_client;
+#[cfg(any(windows, test))]
+pub(crate) mod job_tree;
 pub mod patch;
 pub mod shell;
 pub mod snapshot;
@@ -33,7 +35,9 @@ pub use executor::{
 };
 pub use hook_runner::HookRunner;
 #[cfg(windows)]
-pub use job::{wrap_child_in_kill_on_close_job, WindowsJobGuard};
+pub use job::{
+    wrap_child_in_kill_on_close_job, wrap_std_child_in_kill_on_close_job, WindowsJobGuard,
+};
 pub use job_client::{
     format_job_completion, format_job_ticket, load_job, new_job_id, start_detached_job,
     tail_job_log, validate_job_id, wait_job, AsyncJobRecord, AsyncJobSpec, AsyncJobState,
@@ -41,10 +45,11 @@ pub use job_client::{
 };
 pub use patch::{apply_patch, line_hash2, read_hashlines, PatchError, PatchOp, PatchOutcome};
 pub use shell::{
-    probe_host_shell, run_shell, run_shell_cancellable, run_shell_supervised,
-    run_shell_supervised_full, run_shell_supervised_in_cwd, run_shell_supervised_options,
-    run_shell_supervised_tracked, run_shell_with_options, run_shell_with_vault, HostShellProbe,
-    ShellError, ShellOutcome, AETHER_JOB_DIR_ENV, AETHER_LEDGER_PATH_ENV,
+    demote_windows_apps_path_entries, probe_host_shell, run_shell, run_shell_cancellable,
+    run_shell_supervised, run_shell_supervised_full, run_shell_supervised_in_cwd,
+    run_shell_supervised_options, run_shell_supervised_tracked, run_shell_with_options,
+    run_shell_with_vault, windows_apps_precedes_native_in_path, HostShellProbe, ShellError,
+    ShellOutcome, AETHER_JOB_DIR_ENV, AETHER_LEDGER_PATH_ENV,
 };
 pub use snapshot::WorkspaceSnapshotter;
 pub use status::{exec_cmd_key, unix_ms_now, ExecPhase, ExecStatusRecord};

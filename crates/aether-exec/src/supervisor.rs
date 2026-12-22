@@ -719,6 +719,8 @@ const LINGERING_STABILIZE_MAX: Duration = Duration::from_millis(100);
 const LINGERING_STABILIZE_STEP: Duration = Duration::from_millis(10);
 #[cfg(windows)]
 const JOB_POLL_STEP: Duration = Duration::from_millis(5);
+#[cfg(windows)]
+const JOB_TRACK_POLL: Duration = Duration::from_millis(250);
 
 #[cfg(windows)]
 #[derive(Clone, Copy)]
@@ -751,7 +753,7 @@ struct WinState {
 #[cfg(windows)]
 impl WinState {
     fn terminate_now(&mut self) {
-        if !self.signaled && self.job.terminate(JOB_TERMINATE_EXIT_CODE).is_ok() {
+        if !self.signaled && self.job.terminate_all(JOB_TERMINATE_EXIT_CODE).is_ok() {
             self.signaled = true;
         }
     }
@@ -760,10 +762,10 @@ impl WinState {
         if self.signaled {
             return Ok(());
         }
-        if let Err(e) = self.job.terminate(JOB_TERMINATE_EXIT_CODE) {
+        if let Err(e) = self.job.terminate_all(JOB_TERMINATE_EXIT_CODE) {
             let active = self
                 .job
-                .active_processes()
+                .active_tree_processes()
                 .map_err(|q| format!("TerminateJobObject failed: {e}; job query failed: {q}"))?;
             if active != 0 {
                 return Err(format!("TerminateJobObject failed: {e}"));
@@ -774,7 +776,7 @@ impl WinState {
     }
 
     async fn stable_active_count(&self) -> u32 {
-        let Ok(mut last) = self.job.active_processes() else {
+        let Ok(mut last) = self.job.active_tree_processes() else {
             return 0;
         };
         if last == 0 {
@@ -783,7 +785,7 @@ impl WinState {
         let deadline = tokio::time::Instant::now() + LINGERING_STABILIZE_MAX;
         loop {
             tokio::time::sleep(LINGERING_STABILIZE_STEP).await;
-            let Ok(now) = self.job.active_processes() else {
+            let Ok(now) = self.job.active_tree_processes() else {
                 return last;
             };
             if now == last || tokio::time::Instant::now() >= deadline {
@@ -805,14 +807,15 @@ impl WinState {
         loop {
             let active = self
                 .job
-                .active_processes()
+                .active_tree_processes()
                 .map_err(|e| format!("QueryInformationJobObject failed: {e}"))?;
             if active == 0 {
                 return Ok(());
             }
+            let _ = self.job.terminate_escaped_descendants(JOB_TERMINATE_EXIT_CODE);
             if tokio::time::Instant::now() >= deadline {
                 return Err(format!(
-                    "{active} process(es) still active in job object {}ms after termination",
+                    "{active} process(es) still active in process tree {}ms after termination",
                     self.cancel_grace.as_millis()
                 ));
             }
@@ -927,12 +930,32 @@ impl WinState {
             match self.phase {
                 WinPhase::Finished => return Ok(None),
                 WinPhase::Running => {
-                    let step = match self.deadline {
-                        Some(deadline) => tokio::select! {
-                            status = self.child.wait() => WinStep::Exited(status),
-                            _ = tokio::time::sleep_until(deadline) => WinStep::TimedOut,
-                        },
-                        None => WinStep::Exited(self.child.wait().await),
+                    let step = {
+                        let wait_fut = self.child.wait();
+                        tokio::pin!(wait_fut);
+                        let mut track_tick = tokio::time::interval_at(
+                            tokio::time::Instant::now() + JOB_TRACK_POLL,
+                            JOB_TRACK_POLL,
+                        );
+                        track_tick
+                            .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            match self.deadline {
+                                Some(deadline) => tokio::select! {
+                                    status = &mut wait_fut => break WinStep::Exited(status),
+                                    _ = tokio::time::sleep_until(deadline) => break WinStep::TimedOut,
+                                    _ = track_tick.tick() => {
+                                        let _ = self.job.refresh_tracked_processes();
+                                    }
+                                },
+                                None => tokio::select! {
+                                    status = &mut wait_fut => break WinStep::Exited(status),
+                                    _ = track_tick.tick() => {
+                                        let _ = self.job.refresh_tracked_processes();
+                                    }
+                                },
+                            }
+                        }
                     };
                     match step {
                         WinStep::Exited(Ok(status)) => {

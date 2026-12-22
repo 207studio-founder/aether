@@ -1446,7 +1446,14 @@ async fn stream_claude(
         command.env("CLAUDE_CONFIG_DIR", cfg_dir);
     }
     #[cfg(windows)]
-    let (mut child, _job) = aether_exec::wrap_child_in_kill_on_close_job(&mut command, 0)
+    if let Ok(path_val) = std::env::var("PATH") {
+        command.env(
+            "PATH",
+            aether_exec::demote_windows_apps_path_entries(&path_val, ';'),
+        );
+    }
+    #[cfg(windows)]
+    let (mut child, job) = aether_exec::wrap_child_in_kill_on_close_job(&mut command, 0)
         .map_err(|e| format!("failed to spawn `{bin}`: {e}"))?;
     #[cfg(not(windows))]
     let mut child = command
@@ -1527,6 +1534,10 @@ async fn stream_claude(
                             last_emit = Instant::now();
                         }
                         if let Some(ctx) = progress.baton_due() {
+                            #[cfg(windows)]
+                            {
+                                let _ = job.terminate_all(1);
+                            }
                             let _ = child.kill().await;
                             reader_task.abort();
                             baton_ctx = Some(ctx);
@@ -1534,6 +1545,10 @@ async fn stream_claude(
                         }
                     }
                     Err(e) => {
+                        #[cfg(windows)]
+                        {
+                            let _ = job.terminate_all(1);
+                        }
                         let _ = child.kill().await;
                         stdin_task.abort();
                         reader_task.abort();
@@ -1542,6 +1557,10 @@ async fn stream_claude(
                 }
             }
             _ = ticker.tick() => {
+                #[cfg(windows)]
+                {
+                    let _ = job.refresh_tracked_processes();
+                }
                 let statuses = status_dir.map(read_exec_statuses).unwrap_or_default();
                 let running = progress.running_lines(period, &statuses);
                 if !running.is_empty() {
@@ -1561,6 +1580,10 @@ async fn stream_claude(
                 }
             }
             sig = signals.recv() => {
+                #[cfg(windows)]
+                {
+                    let _ = job.terminate_all(1);
+                }
                 let msg = interrupt_child(&mut child, sig, &progress, t0).await;
                 stdin_task.abort();
                 reader_task.abort();
@@ -1572,6 +1595,10 @@ async fn stream_claude(
     let status = tokio::select! {
         waited = child.wait() => waited.map_err(|e| format!("wait for claude: {e}"))?,
         sig = signals.recv() => {
+            #[cfg(windows)]
+            {
+                let _ = job.terminate_all(1);
+            }
             let msg = interrupt_child(&mut child, sig, &progress, t0).await;
             stdin_task.abort();
             return Err(msg);
