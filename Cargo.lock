@@ -62,7 +62,6 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
- "dirs",
  "rand 0.8.8",
  "reqwest",
  "serde",
@@ -106,7 +105,6 @@ name = "aether-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "hex",
  "libc",
  "serde",
  "serde_json",

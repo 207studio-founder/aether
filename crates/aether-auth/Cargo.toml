@@ -7,7 +7,6 @@ license.workspace = true
 [dependencies]
 aes-gcm.workspace = true
 base64.workspace = true
-dirs.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
