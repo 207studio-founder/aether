@@ -1,9 +1,29 @@
 #!/bin/sh
 set -eu
 
-REPO="207studio-founder/aether"
+REPO="${AETHER_REPO:-207studio-founder/aether}"
 BIN_NAME="aether"
 INSTALL_DIR="${AETHER_INSTALL_DIR:-$HOME/.local/bin}"
+TAG="${AETHER_TAG:-nightly}"
+USE_STABLE=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --nightly) TAG="nightly"; USE_STABLE=0; shift ;;
+    --stable)  USE_STABLE=1; shift ;;
+    --tag)     TAG="$2"; USE_STABLE=0; shift 2 ;;
+    --dir)     INSTALL_DIR="$2"; shift 2 ;;
+    --repo)    REPO="$2"; shift 2 ;;
+    -h|--help)
+      printf 'Usage: install.sh [--nightly | --stable | --tag TAG] [--dir DIR] [--repo OWNER/NAME]\n'
+      exit 0
+      ;;
+    *)
+      printf 'error: unknown option: %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+done
 
 log() {
   printf '%s\n' "$1"
@@ -14,14 +34,28 @@ err() {
   exit 1
 }
 
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    err "neither sha256sum nor shasum found; cannot verify SHA-256 checksum"
+  fi
+}
+
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 
 case "$OS" in
   Darwin) TARGET_OS="apple-darwin" ;;
   Linux)  TARGET_OS="unknown-linux-gnu" ;;
-  MINGW*|MSYS*|CYGWIN*|Windows_NT) err "Windows detected: download aether-x86_64-pc-windows-msvc.zip from https://github.com/$REPO/releases/latest, extract aether.exe onto your PATH, and install Git for Windows for sh.exe" ;;
-  *) err "unsupported OS: $OS (build from source with: cargo install --git https://github.com/$REPO --bin $BIN_NAME --locked)" ;;
+  MINGW*|MSYS*|CYGWIN*|Windows_NT)
+    err "Windows detected: run PowerShell one-liner: irm https://raw.githubusercontent.com/$REPO/main/install.ps1 | iex"
+    ;;
+  *)
+    err "unsupported OS: $OS (build from source with: cargo install --git https://github.com/$REPO --bin $BIN_NAME --locked)"
+    ;;
 esac
 
 case "$ARCH" in
@@ -36,42 +70,74 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 mkdir -p "$INSTALL_DIR"
 
-DOWNLOAD_URL="https://github.com/$REPO/releases/latest/download/${BIN_NAME}-${TARGET}.tar.gz"
-ARCHIVE="$TMP_DIR/${BIN_NAME}.tar.gz"
+if ! command -v curl >/dev/null 2>&1; then
+  err "curl is required to download prebuilt binaries"
+fi
 
-log "Installing Aether ($TARGET) into $INSTALL_DIR..."
+if [ "$USE_STABLE" -eq 1 ]; then
+  LATEST_JSON="$(curl -fsSL -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null || true)"
+  TAG="$(printf '%s' "$LATEST_JSON" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  if [ -z "$TAG" ]; then
+    err "could not resolve latest stable release tag (pass --nightly for rolling main builds)"
+  fi
+fi
 
-if command -v curl >/dev/null 2>&1 && curl -fsSL "$DOWNLOAD_URL" -o "$ARCHIVE" 2>/dev/null; then
-  tar -xzf "$ARCHIVE" -C "$TMP_DIR"
+BASE_URL="https://github.com/$REPO/releases/download/$TAG"
+MANIFEST="$TMP_DIR/manifest.json"
+SUMS="$TMP_DIR/SHA256SUMS.txt"
+ASSET_NAME="${BIN_NAME}-${TARGET}"
+
+log "Installing Aether ($TARGET, tag=$TAG) into $INSTALL_DIR..."
+
+if curl -fsSL "$BASE_URL/SHA256SUMS.txt" -o "$SUMS" 2>/dev/null \
+  && EXPECTED_SHA="$(awk -v name="$ASSET_NAME" '$2 == name {print $1; exit}' "$SUMS")" \
+  && [ -n "$EXPECTED_SHA" ]; then
+  STAGE="$INSTALL_DIR/.aether-install-$$.tmp"
+  trap 'rm -rf "$TMP_DIR" "$STAGE"' EXIT
+  curl -fsSL "$BASE_URL/$ASSET_NAME" -o "$STAGE"
+  ACTUAL_SHA="$(sha256_file "$STAGE")"
+  if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+    err "SHA-256 mismatch for $ASSET_NAME: expected $EXPECTED_SHA, got $ACTUAL_SHA"
+  fi
+  chmod 0755 "$STAGE"
+  VER="$("$STAGE" --version)" || err "staged binary failed --version smoke check"
+  mv -f "$STAGE" "$INSTALL_DIR/$BIN_NAME"
+  log "Verified SHA-256 (${ACTUAL_SHA}) and installed $VER -> $INSTALL_DIR/$BIN_NAME"
+elif curl -fsSL "$BASE_URL/${BIN_NAME}-${TARGET}.tar.gz" -o "$TMP_DIR/archive.tar.gz" 2>/dev/null; then
+  tar -xzf "$TMP_DIR/archive.tar.gz" -C "$TMP_DIR"
   if [ -f "$TMP_DIR/$BIN_NAME" ]; then
-    mv "$TMP_DIR/$BIN_NAME" "$INSTALL_DIR/$BIN_NAME"
-    chmod 0755 "$INSTALL_DIR/$BIN_NAME"
-    log "Installed prebuilt $BIN_NAME -> $INSTALL_DIR/$BIN_NAME"
+    STAGE="$INSTALL_DIR/.aether-install-$$.tmp"
+    trap 'rm -rf "$TMP_DIR" "$STAGE"' EXIT
+    cp "$TMP_DIR/$BIN_NAME" "$STAGE"
+    chmod 0755 "$STAGE"
+    VER="$("$STAGE" --version)" || err "staged binary failed --version smoke check"
+    mv -f "$STAGE" "$INSTALL_DIR/$BIN_NAME"
+    log "Installed $VER -> $INSTALL_DIR/$BIN_NAME"
   else
     err "release archive missing $BIN_NAME binary"
   fi
 elif command -v cargo >/dev/null 2>&1; then
-  log "No prebuilt archive found for $TARGET yet; building from GitHub source with cargo..."
+  log "No prebuilt binary found for $TARGET in tag=$TAG; building from source with cargo..."
   cargo install --git "https://github.com/$REPO" --bin "$BIN_NAME" --locked
   CARGO_BIN="${CARGO_HOME:-$HOME/.cargo}/bin/$BIN_NAME"
   if [ -f "$CARGO_BIN" ]; then
     INSTALL_DIR="$(dirname "$CARGO_BIN")"
   fi
 else
-  err "prebuilt binary not published for $TARGET and 'cargo' was not found. Install Rust from https://rustup.rs and re-run."
+  err "prebuilt binary not published for $TARGET (tag=$TAG) and 'cargo' was not found. Install Rust from https://rustup.rs and re-run."
 fi
 
 case ":$PATH:" in
   *":$INSTALL_DIR:"*) ;;
   *)
     log ""
-    log "Add $INSTALL_DIR to your PATH if needed:"
+    log "Add $INSTALL_DIR to your PATH:"
     log "  export PATH=\"$INSTALL_DIR:\$PATH\""
     ;;
 esac
 
 log ""
 log "Next steps:"
-log "  1. aether setup     # Connect OpenAI Sign in with ChatGPT, OpenRouter, or API key"
-log "  2. aether doctor    # Verify vault encryption, sandbox, and local toolchains"
-log "  3. aether run \"Inspect this repository and summarize\""
+log "  1. aether setup     # Connect OpenAI OAuth, OpenRouter, or API key"
+log "  2. aether doctor    # Verify vault, sandbox, and local toolchains"
+log "  3. aether update    # Atomically pull future verified releases in place"

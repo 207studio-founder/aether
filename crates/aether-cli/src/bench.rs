@@ -442,5 +442,125 @@ pub async fn run_bench_suite() -> Result<(), String> {
         big_ledger.len()
     );
 
+    run_swarm_serve_memory_bench(&exe).await?;
+
+    Ok(())
+}
+
+async fn run_swarm_serve_memory_bench(exe: &std::path::Path) -> Result<(), String> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let home = tempdir().map_err(|e| e.to_string())?;
+    let ws = home.path().join("ws");
+    std::fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
+
+    let mut child = tokio::process::Command::new(exe)
+        .args(["serve", "--cleanup-on-eof", "--sandbox", "none", "--workspace"])
+        .arg(&ws)
+        .env("AETHER_HOME", home.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn aether serve for swarm memory bench: {e}"))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "aether serve stdin unavailable".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "aether serve stdout unavailable".to_string())?;
+    let mut reader = BufReader::new(stdout).lines();
+
+    async fn rpc_call(
+        stdin: &mut tokio::process::ChildStdin,
+        reader: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        req: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let mut line = serde_json::to_string(req).map_err(|e| e.to_string())?;
+        line.push('\n');
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        stdin.flush().await.map_err(|e| e.to_string())?;
+        let resp_line = tokio::time::timeout(std::time::Duration::from_secs(10), reader.next_line())
+            .await
+            .map_err(|_| "timed out waiting for aether serve RPC response".to_string())?
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "aether serve closed stdout unexpectedly".to_string())?;
+        serde_json::from_str(&resp_line).map_err(|e| format!("invalid RPC response JSON: {e}"))
+    }
+
+    let _ = rpc_call(
+        &mut stdin,
+        &mut reader,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+    )
+    .await?;
+
+    let m0 = rpc_call(
+        &mut stdin,
+        &mut reader,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "server/metrics", "params": {}}),
+    )
+    .await?;
+    let rss_0 = m0["result"]["live_rss_bytes"].as_u64().unwrap_or(0);
+
+    let _ = rpc_call(
+        &mut stdin,
+        &mut reader,
+        &json!({"jsonrpc": "2.0", "id": 10, "method": "session/create", "params": {"session_id": "swarm-1"}}),
+    )
+    .await?;
+    let m1 = rpc_call(
+        &mut stdin,
+        &mut reader,
+        &json!({"jsonrpc": "2.0", "id": 11, "method": "server/metrics", "params": {}}),
+    )
+    .await?;
+    let rss_1 = m1["result"]["live_rss_bytes"].as_u64().unwrap_or(0);
+
+    for i in 2..=10u64 {
+        let _ = rpc_call(
+            &mut stdin,
+            &mut reader,
+            &json!({"jsonrpc": "2.0", "id": 10 + i, "method": "session/create", "params": {"session_id": format!("swarm-{i}")}}),
+        )
+        .await?;
+    }
+    let m10 = rpc_call(
+        &mut stdin,
+        &mut reader,
+        &json!({"jsonrpc": "2.0", "id": 30, "method": "server/metrics", "params": {}}),
+    )
+    .await?;
+    let rss_10 = m10["result"]["live_rss_bytes"].as_u64().unwrap_or(0);
+    let sess_count = m10["result"]["sessions"].as_u64().unwrap_or(0);
+
+    drop(stdin);
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+        .await
+        .map_err(|_| "timed out waiting for aether serve EOF exit".to_string())?
+        .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("aether serve exited with {status}"));
+    }
+
+    let archived_dir = home.path().join("data").join("sessions").join("archived");
+    let archived_count = std::fs::read_dir(&archived_dir)
+        .map(|rd| rd.flatten().count())
+        .unwrap_or(0);
+
+    let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+    let per_extra_kib = rss_10.saturating_sub(rss_1) as f64 / (9.0 * 1024.0);
+    println!(
+        "[12] 10-Session Concurrent Serve Memory (live PID): idle={:.2} MB | 1-sess={:.2} MB | {sess_count}-sess={:.2} MB | +{per_extra_kib:.1} KiB/session | eof_archived={archived_count}",
+        mb(rss_0),
+        mb(rss_1),
+        mb(rss_10),
+    );
     Ok(())
 }

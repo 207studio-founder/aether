@@ -1,5 +1,6 @@
 use crate::exit_hook::{ExitHook, ExitHookOutcome};
 use crate::gearshift::{EffortMode, GearshiftController, ModelRoute, StepFeedback};
+use crate::kv_cache::{KvCacheMonitor, PromptShape};
 use aether_auth::BillingPolicy;
 use aether_core::{
     auto_compact_conversation, build_prepared_compaction, build_prepared_compaction_with_handoff,
@@ -83,6 +84,16 @@ pub enum AgentEvent {
         failover: bool,
         reason: String,
     },
+    KvCacheMiss {
+        step: u64,
+        provider: String,
+        model: String,
+        reason: String,
+        expected_cached: u64,
+        actual_cached: u64,
+        missed_tokens: u64,
+        prev_cached: u64,
+    },
     Error(String),
 }
 
@@ -124,6 +135,7 @@ pub struct AgentLoop {
     gearshift_counts: BTreeMap<String, usize>,
     branch_collapses: usize,
     contract_intercepts: usize,
+    kv_cache_monitor: KvCacheMonitor,
 }
 
 impl AgentLoop {
@@ -156,6 +168,7 @@ impl AgentLoop {
             gearshift_counts: BTreeMap::new(),
             branch_collapses: 0,
             contract_intercepts: 0,
+            kv_cache_monitor: KvCacheMonitor::new(),
         }
     }
 
@@ -212,6 +225,14 @@ impl AgentLoop {
 
     pub fn done_check_receipts(&self) -> usize {
         self.done_check_receipts
+    }
+
+    pub fn cache_misses(&self) -> usize {
+        self.kv_cache_monitor.misses()
+    }
+
+    pub fn cache_missed_tokens(&self) -> u64 {
+        self.kv_cache_monitor.missed_tokens()
     }
 
     pub fn executor(&self) -> &Arc<ToolExecutor> {
@@ -422,6 +443,7 @@ impl AgentLoop {
             };
             if let Some(c) = compacted {
                 self.last_compaction_step = step;
+                self.kv_cache_monitor.reset_baseline();
                 if let Some(tx) = &events_tx {
                     let _ = tx
                         .send(AgentEvent::ContextCompacted {
@@ -461,6 +483,7 @@ impl AgentLoop {
                             {
                                 assembled = next_ctx;
                                 self.last_compaction_step = step;
+                                self.kv_cache_monitor.reset_baseline();
                             }
                         }
                     }
@@ -513,6 +536,7 @@ impl AgentLoop {
                             {
                                 assembled = next_ctx;
                                 self.last_compaction_step = step;
+                                self.kv_cache_monitor.reset_baseline();
                                 committed = true;
                             }
                         }
@@ -532,6 +556,7 @@ impl AgentLoop {
                         {
                             assembled = next_ctx;
                             self.last_compaction_step = step;
+                            self.kv_cache_monitor.reset_baseline();
                         }
                     }
                 }
@@ -562,6 +587,18 @@ impl AgentLoop {
                 stream_err = None;
                 let mut stream_wire_err: Option<WireError> = None;
 
+                let cache_key = format!(
+                    "aether:{}:e{}",
+                    self.identity.task_id, assembled.compact_epoch
+                );
+                let req_shape = PromptShape::from_request(
+                    &step_provider,
+                    &step_model,
+                    Some(&cache_key),
+                    &assembled.system_prompt,
+                    &tools,
+                    &assembled.messages,
+                );
                 let req = CompletionRequest {
                     model: step_model.clone(),
                     system_prompt: assembled.system_prompt.clone(),
@@ -571,12 +608,10 @@ impl AgentLoop {
                     cache_breakpoint_index: assembled.cache_breakpoint_index,
                     max_tokens: cfg.max_tokens,
                     reasoning_effort: step_effort.clone(),
-                    prompt_cache_key: Some(format!(
-                        "aether:{}:e{}",
-                        self.identity.task_id, assembled.compact_epoch
-                    )),
+                    prompt_cache_key: Some(cache_key),
                     service_tier: cfg.service_tier.clone(),
                 };
+                self.kv_cache_monitor.begin_request(req_shape);
 
                 let stream_res = self
                     .wire
@@ -608,6 +643,7 @@ impl AgentLoop {
                             {
                                 assembled = next_ctx;
                                 self.last_compaction_step = step;
+                                self.kv_cache_monitor.reset_baseline();
                                 continue;
                             }
                         }
@@ -728,6 +764,22 @@ impl AgentLoop {
             self.meter
                 .record_turn(assembled.estimated_tokens as u64, turn_usage);
             self.last_turn_usage.add_assign(turn_usage);
+            if let Some(miss) = self.kv_cache_monitor.finish_request(step, turn_usage) {
+                if let Some(tx) = &events_tx {
+                    let _ = tx
+                        .send(AgentEvent::KvCacheMiss {
+                            step: miss.step,
+                            provider: miss.provider,
+                            model: miss.model,
+                            reason: miss.reason.as_str().to_string(),
+                            expected_cached: miss.expected_cached,
+                            actual_cached: miss.actual_cached,
+                            missed_tokens: miss.missed_tokens,
+                            prev_cached: miss.prev_cached,
+                        })
+                        .await;
+                }
+            }
             if let Some(ref log_path) = self.usage_log_path {
                 append_usage_jsonl(
                     log_path,
@@ -1138,6 +1190,7 @@ impl AgentLoop {
                                         .is_ok()
                                     {
                                         self.branch_collapses += 1;
+                                        self.kv_cache_monitor.reset_baseline();
                                         mutations_since_checkpoint = false;
                                         collapsed_note = Some(format!(
                                             "[branch collapsed to verified checkpoint `{cp_label}`]"

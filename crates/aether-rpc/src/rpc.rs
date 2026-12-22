@@ -6,8 +6,9 @@ use aether_agent::{
 };
 use aether_auth::{AccountPool, AccountRecord, AuthMethod, BillingPolicy, TokenSet};
 use aether_core::{
-    turn_zero_overhead_tokens, validate_session_id, AttemptIdentity, BlobStore, CompactionPolicy,
-    SessionTree, TaskState, ToolReceiptLedger, Usage, SYSTEM_PROMPT,
+    current_live_rss_bytes, current_rss_bytes, turn_zero_overhead_tokens, validate_session_id,
+    AttemptIdentity, BlobStore, CompactionPolicy, SessionTree, TaskState, ToolReceiptLedger, Usage,
+    SYSTEM_PROMPT,
 };
 use aether_exec::{
     builtin_manifests, ApprovalDecision, ApprovalFn, CancelScope, ExecContext, HookRunner,
@@ -17,7 +18,7 @@ use aether_wire::WireClient;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,6 +50,7 @@ pub struct RpcLimits {
     pub default_shell_timeout_s: Option<u64>,
     pub max_rpc_line_bytes: Option<usize>,
     pub effort_mode: EffortMode,
+    pub cleanup_on_eof: bool,
 }
 
 impl Default for RpcLimits {
@@ -59,6 +61,7 @@ impl Default for RpcLimits {
             default_shell_timeout_s: None,
             max_rpc_line_bytes: Some(MAX_RPC_LINE_BYTES),
             effort_mode: EffortMode::Fixed,
+            cleanup_on_eof: false,
         }
     }
 }
@@ -200,6 +203,7 @@ where
 {
     let mut reader = BufReader::new(reader);
     let mut sessions: HashMap<String, SessionEntry> = HashMap::new();
+    let mut created_sessions: HashSet<String> = HashSet::new();
     let pending_approvals: PendingApprovals = Arc::new(Mutex::new(HashMap::new()));
     let (notif_tx, mut notif_rx) = mpsc::channel::<RpcNotification>(128);
     let (done_tx, mut done_rx) = mpsc::channel::<TurnCompletion>(4);
@@ -220,6 +224,8 @@ where
                         write_json_line(&mut writer, &notif).await?;
                     }
                     active_turn = None;
+                    let outcome_notif = turn_outcome_notification(&done);
+                    write_json_line(&mut writer, &outcome_notif).await?;
                     if !done.is_notification {
                         let resp = turn_completion_response(&done);
                         write_json_line(&mut writer, &resp).await?;
@@ -240,6 +246,10 @@ where
                                 Duration::from_millis(SHUTDOWN_CANCEL_WAIT_MS),
                             )
                             .await;
+                        }
+                        if limits.cleanup_on_eof {
+                            sessions.clear();
+                            archive_temp_sessions(&paths, &created_sessions);
                         }
                         break;
                     }
@@ -341,6 +351,10 @@ where
                             "auth_management": true,
                             "billing_isolation": true,
                             "configurable_limits": true,
+                            "turn_outcome": true,
+                            "kv_cache_monitor": true,
+                            "cleanup_on_eof": limits.cleanup_on_eof,
+                            "server_metrics": true,
                             "transports": ["direct_http", "json_rpc", "stream_json", "acp", "pty"]
                         },
                         "limits": {
@@ -355,6 +369,18 @@ where
                     error: None,
                 }
             }
+            "server/metrics" => RpcResponse {
+                jsonrpc: "2.0",
+                id,
+                result: Some(json!({
+                    "sessions": sessions.len(),
+                    "active_turn": active_turn.is_some(),
+                    "live_rss_bytes": current_live_rss_bytes(),
+                    "peak_rss_bytes": current_rss_bytes(),
+                    "cleanup_on_eof": limits.cleanup_on_eof,
+                })),
+                error: None,
+            },
             "prompt/inspect" => {
                 let (pt, tt, total) = turn_zero_overhead_tokens();
                 RpcResponse {
@@ -549,6 +575,7 @@ where
                                             require_approval,
                                         },
                                     );
+                                    created_sessions.insert(sid.clone());
                                     RpcResponse {
                                         jsonrpc: "2.0",
                                         id,
@@ -709,6 +736,8 @@ where
                     .await?
                     {
                         Some(done) => {
+                            let outcome_notif = turn_outcome_notification(&done);
+                            write_json_line(&mut writer, &outcome_notif).await?;
                             if !done.is_notification {
                                 let resp = turn_completion_response(&done);
                                 write_json_line(&mut writer, &resp).await?;
@@ -959,6 +988,7 @@ where
                                         require_approval,
                                     },
                                 );
+                                created_sessions.insert(sid.to_string());
                             }
                             Err(e) => {
                                 if !is_notification {
@@ -1163,6 +1193,65 @@ pub fn outcome_error_code(err: &str) -> i32 {
     }
 }
 
+fn stop_reason_for_error(err: &str) -> &'static str {
+    if err == TURN_CANCELLED_ERR {
+        "cancelled"
+    } else if err.starts_with(TURN_CANCEL_UNCONFIRMED_PREFIX) {
+        "cancel_unconfirmed"
+    } else if err.contains("exceeded max_turns") {
+        "max_turns"
+    } else {
+        "error"
+    }
+}
+
+fn turn_outcome_notification(done: &TurnCompletion) -> RpcNotification {
+    match &done.outcome {
+        Ok(summary) => RpcNotification {
+            jsonrpc: "2.0",
+            method: "turn/outcome",
+            params: json!({
+                "session_id": done.session_id,
+                "success": true,
+                "stop_reason": "completed",
+                "turns": summary.turns,
+            }),
+        },
+        Err(e) => RpcNotification {
+            jsonrpc: "2.0",
+            method: "turn/outcome",
+            params: json!({
+                "session_id": done.session_id,
+                "success": false,
+                "stop_reason": stop_reason_for_error(e),
+                "error": e,
+            }),
+        },
+    }
+}
+
+fn archive_temp_sessions(paths: &AppPaths, sids: &HashSet<String>) {
+    if sids.is_empty() {
+        return;
+    }
+    let sessions_archive = paths.sessions_dir.join("archived");
+    let state_archive = paths.state_dir.join("archived");
+    let _ = std::fs::create_dir_all(&sessions_archive);
+    let _ = std::fs::create_dir_all(&state_archive);
+    for sid in sids {
+        let sess_src = paths.sessions_dir.join(format!("{sid}.jsonl"));
+        if sess_src.exists() {
+            let _ = std::fs::rename(&sess_src, sessions_archive.join(format!("{sid}.jsonl")));
+        }
+        for suffix in ["task.json", "receipts.jsonl", "usage.jsonl"] {
+            let src = paths.state_dir.join(format!("{sid}.{suffix}"));
+            if src.exists() {
+                let _ = std::fs::rename(&src, state_archive.join(format!("{sid}.{suffix}")));
+            }
+        }
+    }
+}
+
 fn turn_completion_response(done: &TurnCompletion) -> RpcResponse {
     match &done.outcome {
         Ok(summary) => RpcResponse {
@@ -1170,6 +1259,8 @@ fn turn_completion_response(done: &TurnCompletion) -> RpcResponse {
             id: done.req_id.clone(),
             result: Some(json!({
                 "session_id": done.session_id,
+                "success": true,
+                "stop_reason": "completed",
                 "final_text": summary.final_text,
                 "meter": summary.meter,
                 "turns": summary.turns,
@@ -1543,6 +1634,30 @@ fn event_to_notification(session_id: &str, ev: &AgentEvent) -> RpcNotification {
                 "wait_ms": wait_ms,
                 "failover": failover,
                 "reason": reason,
+            }),
+        },
+        AgentEvent::KvCacheMiss {
+            step,
+            provider,
+            model,
+            reason,
+            expected_cached,
+            actual_cached,
+            missed_tokens,
+            prev_cached,
+        } => RpcNotification {
+            jsonrpc: "2.0",
+            method: "cache/miss",
+            params: json!({
+                "session_id": session_id,
+                "step": step,
+                "provider": provider,
+                "model": model,
+                "reason": reason,
+                "expected_cached": expected_cached,
+                "actual_cached": actual_cached,
+                "missed_tokens": missed_tokens,
+                "prev_cached": prev_cached,
             }),
         },
         AgentEvent::Error(e) => RpcNotification {

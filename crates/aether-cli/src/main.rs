@@ -284,6 +284,12 @@ struct ServeArgs {
     max_rpc_line_bytes: limits::LimitUsize,
     #[arg(long, value_enum)]
     effort_mode: Option<EffortModeArg>,
+    #[arg(
+        long,
+        default_value_t = false,
+        help = "Cancel active turns and archive sessions created on this connection when stdin reaches EOF"
+    )]
+    cleanup_on_eof: bool,
 }
 
 #[derive(Args)]
@@ -1336,6 +1342,7 @@ async fn handle_serve(
         sh_timeout,
         max_rpc_line_bytes,
         effort_mode,
+        cleanup_on_eof,
         ..
     } = args;
     let resolved_effort_mode = match effort_mode {
@@ -1362,6 +1369,7 @@ async fn handle_serve(
             default_shell_timeout_s: sh_timeout.0,
             max_rpc_line_bytes: max_rpc_line_bytes.0,
             effort_mode: resolved_effort_mode,
+            cleanup_on_eof,
         },
     ))
     .await
@@ -1670,6 +1678,35 @@ async fn handle_run(
                             );
                             last_stderr = std::time::Instant::now();
                         }
+                        AgentEvent::KvCacheMiss {
+                            step,
+                            provider,
+                            model,
+                            reason,
+                            expected_cached,
+                            actual_cached,
+                            missed_tokens,
+                            prev_cached,
+                        } => {
+                            if let Some(sink) = &sink_for_printer {
+                                sink.emit(&SubstrateEvent::KvCacheMiss {
+                                    engine: "run".into(),
+                                    step,
+                                    provider: provider.clone(),
+                                    model: model.clone(),
+                                    reason: reason.clone(),
+                                    expected_cached,
+                                    actual_cached,
+                                    missed_tokens,
+                                    prev_cached,
+                                    ts_ms: substrate::now_ms(),
+                                });
+                            }
+                            eprintln!(
+                                "[aether] kv-cache miss step={step} reason={reason} provider={provider} expected={expected_cached} actual={actual_cached} missed={missed_tokens}"
+                            );
+                            last_stderr = std::time::Instant::now();
+                        }
                         AgentEvent::Error(e) => {
                             if json {
                                 eprintln!("[aether] error: {e}");
@@ -1774,6 +1811,8 @@ async fn handle_run(
             "branch_collapses": agent.branch_collapses(),
             "contract_intercepts": agent.contract_intercepts(),
             "done_check_receipts": agent.done_check_receipts(),
+            "cache_misses": agent.cache_misses(),
+            "cache_missed_tokens": agent.cache_missed_tokens(),
             "usage": {
                 "input_tokens": u.input_tokens,
                 "output_tokens": u.output_tokens,

@@ -261,6 +261,18 @@ pub enum SubstrateEvent {
         reason: String,
         ts_ms: u64,
     },
+    KvCacheMiss {
+        engine: String,
+        step: u64,
+        provider: String,
+        model: String,
+        reason: String,
+        expected_cached: u64,
+        actual_cached: u64,
+        missed_tokens: u64,
+        prev_cached: u64,
+        ts_ms: u64,
+    },
     SessionEnd {
         engine: String,
         ok: bool,

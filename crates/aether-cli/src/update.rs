@@ -37,6 +37,20 @@ pub struct UpdateArgs {
     pub tag: String,
     #[arg(
         long,
+        default_value_t = false,
+        conflicts_with = "nightly",
+        help = "Pull the latest stable (non-prerelease) GitHub release tag"
+    )]
+    pub stable: bool,
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "stable",
+        help = "Pull the rolling nightly CI prerelease"
+    )]
+    pub nightly: bool,
+    #[arg(
+        long,
         default_value = DEFAULT_UPDATE_REPO,
         help = "GitHub repository in owner/name form"
     )]
@@ -298,6 +312,45 @@ fn replace_executable_atomically(
     Ok(verified_version)
 }
 
+async fn resolve_effective_tag(
+    client: &reqwest::Client,
+    args: &UpdateArgs,
+    base_override: Option<&str>,
+) -> Result<String, String> {
+    if args.nightly {
+        return Ok(DEFAULT_UPDATE_TAG.to_string());
+    }
+    if args.stable && base_override.is_none() {
+        validate_repo(&args.repo)?;
+        let api_url = format!("https://api.github.com/repos/{}/releases/latest", args.repo);
+        let resp = client
+            .get(&api_url)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .map_err(|e| format!("query latest stable release {api_url}: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "latest stable release lookup failed ({}) for {api_url} (use --nightly for rolling main builds)",
+                resp.status()
+            ));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("parse latest release response: {e}"))?;
+        let tag = body
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "latest release response missing tag_name".to_string())?;
+        validate_tag(tag)?;
+        return Ok(tag.to_string());
+    }
+    Ok(args.tag.clone())
+}
+
 async fn run_update_impl(
     args: &UpdateArgs,
     current_version: &str,
@@ -307,13 +360,14 @@ async fn run_update_impl(
     base_override: Option<&str>,
     smoke_verify: bool,
 ) -> Result<serde_json::Value, String> {
-    let base = asset_base_url(&args.repo, &args.tag, base_override)?;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(120))
         .user_agent(format!("aether/{current_version} ({current_hash}; {target})"))
         .build()
         .map_err(|e| format!("build update HTTP client: {e}"))?;
+    let effective_tag = resolve_effective_tag(&client, args, base_override).await?;
+    let base = asset_base_url(&args.repo, &effective_tag, base_override)?;
 
     let manifest_url = format!("{base}/{MANIFEST_FILENAME}");
     let resp = client
@@ -540,6 +594,8 @@ mod tests {
             check: false,
             force: false,
             tag: "nightly".into(),
+            stable: false,
+            nightly: false,
             repo: DEFAULT_UPDATE_REPO.into(),
             json: false,
         }

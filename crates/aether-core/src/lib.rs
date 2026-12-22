@@ -16,7 +16,7 @@ pub use fork::{
     fork_session, sweep_expired_ephemeral_forks, ForkContextMode, ForkRequest, ForkResult,
     SessionWriteLock, DEFAULT_EPHEMERAL_MAX_AGE_SECS, DEFAULT_FORK_MAX_TOKENS,
 };
-pub use meter::{current_rss_bytes, Meter, ModelPricing};
+pub use meter::{current_live_rss_bytes, current_rss_bytes, Meter, ModelPricing};
 pub use prompt::{
     builtin_tools, estimate_tokens, system_prompt_with_external_hint, turn_zero_overhead_tokens,
     EXTERNAL_MCP_HINT, SYSTEM_PROMPT,

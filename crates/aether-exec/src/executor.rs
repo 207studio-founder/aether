@@ -8,6 +8,7 @@ use crate::shell::{
     AETHER_LEDGER_PATH_ENV,
 };
 use crate::supervisor::{CancelScope, SupervisorLauncher};
+use crate::workspace_watch::{format_conflict_advisory, WorkspaceFileWatch};
 use crate::{HookError, HookRunner};
 use aether_core::{
     BlobStore, LedgerSource, SessionTree, TaskState, ToolCall, ToolReceipt, ToolReceiptLedger,
@@ -95,6 +96,7 @@ pub struct ExecContext {
     pub exec_status_dir: Option<PathBuf>,
     pub ledger_path: Option<PathBuf>,
     pub job_dir: Option<PathBuf>,
+    pub file_watch: Mutex<WorkspaceFileWatch>,
 }
 
 impl ExecContext {
@@ -131,6 +133,7 @@ impl ExecContext {
             exec_status_dir: None,
             ledger_path: None,
             job_dir: None,
+            file_watch: Mutex::new(WorkspaceFileWatch::new()),
         }
     }
 
@@ -888,6 +891,25 @@ impl ToolExecutor {
             ));
         }
 
+        let cmd_cwd = cwd_override
+            .as_deref()
+            .unwrap_or_else(|| self.ctx.gate.workspace());
+        let cmd_is_mutating = is_mutating_shell_cmd(cmd) || cmd.contains("apply_patch");
+        let pre_conflicts = {
+            let mut watch = self.ctx.file_watch.lock().unwrap();
+            let raw_conflicts = watch.check_external_conflicts(self.ctx.gate.workspace());
+            if !cmd_is_mutating {
+                let reread: HashSet<String> = watch
+                    .record_files_from_cmd(self.ctx.gate.workspace(), cmd_cwd, cmd)
+                    .into_iter()
+                    .collect();
+                WorkspaceFileWatch::filter_conflicts_excluding(raw_conflicts, &reread)
+            } else {
+                raw_conflicts
+            }
+        };
+        let conflict_advisory = format_conflict_advisory(&pre_conflicts);
+
         match run_shell_supervised_full(
             cmd,
             &self.ctx.gate,
@@ -905,12 +927,21 @@ impl ToolExecutor {
         .await
         {
             Ok(outcome) => {
+                if cmd_is_mutating {
+                    let mut watch = self.ctx.file_watch.lock().unwrap();
+                    watch.refresh_after_self_mutation(self.ctx.gate.workspace());
+                    watch.record_files_from_cmd(self.ctx.gate.workspace(), cmd_cwd, cmd);
+                }
                 self.capture_shell_ledger(cmd, &outcome.output, outcome.exit_code, outcome.elapsed_ms);
+                let final_output = match conflict_advisory {
+                    Some(note) => format!("{note}\n{}", outcome.output),
+                    None => outcome.output,
+                };
                 OneOutcome {
                     result: ToolResult {
                         tool_call_id: call.id.clone(),
                         name: call.name.clone(),
-                        output: outcome.output,
+                        output: final_output,
                         is_error: outcome.exit_code != 0,
                     },
                     cancelled: false,
@@ -1044,8 +1075,35 @@ impl ToolExecutor {
                 };
             }
         };
+        let ws = self.ctx.gate.workspace();
+        let is_read_op = matches!(op, PatchOp::Read { .. });
+        let op_path = match &op {
+            PatchOp::Read { path, .. }
+            | PatchOp::Write { path, .. }
+            | PatchOp::Replace { path, .. }
+            | PatchOp::HashReplace { path, .. } => path.clone(),
+        };
+        let pre_conflicts = {
+            let mut watch = self.ctx.file_watch.lock().unwrap();
+            let raw_conflicts = watch.check_external_conflicts(ws);
+            if is_read_op {
+                let mut reread = HashSet::new();
+                if let Ok(resolved) = self.ctx.gate.resolve_path(&op_path, false) {
+                    if let Some(key) = watch.workspace_key_for(ws, &resolved) {
+                        reread.insert(key);
+                    }
+                }
+                WorkspaceFileWatch::filter_conflicts_excluding(raw_conflicts, &reread)
+            } else {
+                raw_conflicts
+            }
+        };
+        let conflict_advisory = format_conflict_advisory(&pre_conflicts);
         match apply_patch(&self.ctx.gate, &op, &self.ctx.blobs) {
             Ok(outcome) => {
+                if let Ok(resolved) = self.ctx.gate.resolve_path(&op_path, false) {
+                    self.ctx.file_watch.lock().unwrap().record_file(ws, &resolved);
+                }
                 if let Some((path, hash)) = outcome.changed_file {
                     let mut st = self.ctx.task_state.lock().unwrap();
                     st.record_changed_file(path.clone(), hash.clone());
@@ -1056,19 +1114,29 @@ impl ToolExecutor {
                         }
                     }
                 }
+                let final_output = match conflict_advisory {
+                    Some(note) => format!("{note}\n{}", outcome.output),
+                    None => outcome.output,
+                };
                 ToolResult {
                     tool_call_id: call.id.clone(),
                     name: call.name.clone(),
-                    output: outcome.output,
+                    output: final_output,
                     is_error: false,
                 }
             }
-            Err(e) => ToolResult {
-                tool_call_id: call.id.clone(),
-                name: call.name.clone(),
-                output: format!("patch error: {e}"),
-                is_error: true,
-            },
+            Err(e) => {
+                let msg = match conflict_advisory {
+                    Some(note) => format!("{note}\npatch error: {e}"),
+                    None => format!("patch error: {e}"),
+                };
+                ToolResult {
+                    tool_call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    output: msg,
+                    is_error: true,
+                }
+            }
         }
     }
 

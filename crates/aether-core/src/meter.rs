@@ -146,3 +146,60 @@ pub fn current_rss_bytes() -> u64 {
 pub fn current_rss_bytes() -> u64 {
     0
 }
+
+#[cfg(target_os = "linux")]
+pub fn current_live_rss_bytes() -> u64 {
+    if let Ok(raw) = std::fs::read_to_string("/proc/self/smaps_rollup") {
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("Pss:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                    return kb.saturating_mul(1024);
+                }
+            }
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string("/proc/self/status") {
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                    return kb.saturating_mul(1024);
+                }
+            }
+        }
+    }
+    current_rss_bytes()
+}
+
+#[cfg(target_os = "macos")]
+pub fn current_live_rss_bytes() -> u64 {
+    let pid = std::process::id().to_string();
+    if let Ok(out) = std::process::Command::new("/bin/ps")
+        .args(["-o", "rss=", "-p", &pid])
+        .output()
+    {
+        if out.status.success() {
+            if let Ok(kb) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
+                return kb.saturating_mul(1024);
+            }
+        }
+    }
+    current_rss_bytes()
+}
+
+#[cfg(windows)]
+pub fn current_live_rss_bytes() -> u64 {
+    unsafe {
+        let mut counters: ProcessMemoryCounters = std::mem::zeroed();
+        let cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+        counters.cb = cb;
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, cb) != 0 {
+            return counters.working_set_size as u64;
+        }
+    }
+    current_rss_bytes()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub fn current_live_rss_bytes() -> u64 {
+    current_rss_bytes()
+}

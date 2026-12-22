@@ -1367,6 +1367,7 @@ async fn rpc_configurable_limits_omit_forward_reject_invalid_and_enforce_line_ca
                 default_shell_timeout_s: None,
                 max_rpc_line_bytes: Some(256),
                 effort_mode: EffortMode::Fixed,
+                cleanup_on_eof: false,
             },
         )
         .await
@@ -1495,4 +1496,103 @@ async fn rpc_configurable_limits_omit_forward_reject_invalid_and_enforce_line_ca
         .unwrap();
     let _ = unb_lines.next_line().await.unwrap().unwrap();
     unb_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn rpc_cleanup_on_eof_archives_sessions_and_emits_turn_outcome_and_metrics() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let _ = read_http_body(&mut sock).await;
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"DONE\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let (dir, paths, pool, wire) =
+        setup_rpc_test_env(format!("http://{addr}/v1"), WireKind::OpenAiChat);
+
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (srv_r, srv_w) = tokio::io::split(server);
+    let (cli_r, mut cli_w) = tokio::io::split(client);
+    let srv_paths = paths.clone();
+    let srv_ws = dir.path().to_path_buf();
+    let srv_handle = tokio::spawn(async move {
+        rpc::serve_streams_with_limits(
+            srv_r,
+            srv_w,
+            srv_paths,
+            pool,
+            wire,
+            srv_ws,
+            SandboxConfig::None,
+            false,
+            rpc::RpcLimits {
+                cleanup_on_eof: true,
+                ..rpc::RpcLimits::default()
+            },
+        )
+        .await
+    });
+    let mut lines = tokio::io::BufReader::new(cli_r).lines();
+
+    cli_w
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    let init: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(init["result"]["capabilities"]["turn_outcome"], json!(true));
+    assert_eq!(init["result"]["capabilities"]["cleanup_on_eof"], json!(true));
+    assert_eq!(init["result"]["capabilities"]["kv_cache_monitor"], json!(true));
+
+    cli_w
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/create\",\"params\":{\"session_id\":\"eof-s1\"}}\n")
+        .await
+        .unwrap();
+    let _ = lines.next_line().await.unwrap().unwrap();
+
+    cli_w
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"server/metrics\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    let metrics: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(metrics["result"]["sessions"], json!(1));
+    assert!(metrics["result"]["live_rss_bytes"].as_u64().unwrap_or(0) > 0);
+
+    cli_w
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/run\",\"params\":{\"session_id\":\"eof-s1\",\"prompt\":\"hi\",\"provider\":\"openai\"}}\n")
+        .await
+        .unwrap();
+    let mut saw_outcome = None;
+    let mut resp_4 = None;
+    while let Some(line) = lines.next_line().await.unwrap() {
+        let v: Value = serde_json::from_str(&line).unwrap();
+        if v.get("method") == Some(&json!("turn/outcome")) {
+            saw_outcome = Some(v);
+        } else if v.get("id") == Some(&json!(4)) {
+            resp_4 = Some(v);
+            break;
+        }
+    }
+    let outcome = saw_outcome.expect("turn/outcome notification must be emitted");
+    assert_eq!(outcome["params"]["success"], json!(true));
+    assert_eq!(outcome["params"]["stop_reason"], json!("completed"));
+    let r4 = resp_4.unwrap();
+    assert_eq!(r4["result"]["success"], json!(true));
+    assert_eq!(r4["result"]["stop_reason"], json!("completed"));
+
+    assert!(paths.sessions_dir.join("eof-s1.jsonl").exists());
+    cli_w.shutdown().await.unwrap();
+    drop(cli_w);
+    drop(lines);
+    srv_handle.await.unwrap().unwrap();
+    srv.abort();
+
+    assert!(!paths.sessions_dir.join("eof-s1.jsonl").exists());
+    assert!(paths.sessions_dir.join("archived").join("eof-s1.jsonl").exists());
 }

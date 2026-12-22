@@ -13,6 +13,7 @@ pub mod shell;
 pub mod snapshot;
 pub mod status;
 pub mod supervisor;
+pub mod workspace_watch;
 
 pub use aether_policy::{
     authorize_operator_root, build_macos_sbpl, build_macos_sbpl_with_vault,
@@ -56,6 +57,9 @@ pub use status::{exec_cmd_key, unix_ms_now, ExecPhase, ExecStatusRecord};
 pub use supervisor::{
     CancelScope, ControlCmd, LineFramer, SpawnSpec, SupervisedProcess, SupervisorEvent,
     SupervisorLauncher, SUPERVISOR_SUBCOMMAND,
+};
+pub use workspace_watch::{
+    format_conflict_advisory, ExternalConflictKind, ExternalFileConflict, WorkspaceFileWatch,
 };
 
 #[cfg(test)]
@@ -469,6 +473,21 @@ zero_idle_reap = true
             })
             .await;
         assert_eq!(r2.output.trim(), "two");
+
+        std::fs::write(dir.path().join("f.txt"), "three\n").unwrap();
+        let other_cmd = exec
+            .execute_one(ToolCall {
+                id: "c6".into(),
+                name: "sh".into(),
+                arguments: json!({"cmd": "echo checking"}),
+            })
+            .await;
+        assert!(
+            other_cmd.output.contains("[workspace-conflict]")
+                && other_cmd.output.contains("f.txt (modified)"),
+            "{}",
+            other_cmd.output
+        );
     }
 
     #[cfg(unix)]

@@ -130,14 +130,25 @@ Evaluated across the same **12 Polyglot tasks** on **`claude-sonnet-5-5`** compa
 ## Quickstart (30 Seconds)
 
 ### 1. Install
+macOS & Linux (SHA-256 verified rolling `nightly`, pass `--stable` for tagged releases):
 ```sh
 curl -fsSL https://raw.githubusercontent.com/207studio-founder/aether/main/install.sh | sh
+```
+Windows (PowerShell — SHA-256 verified + automatic `PATH` setup):
+```powershell
+irm https://raw.githubusercontent.com/207studio-founder/aether/main/install.ps1 | iex
+```
+Update any installed host atomically in place:
+```sh
+aether update           # pull latest verified nightly binary
+aether update --check   # dry-run manifest check
+aether update --stable  # switch to latest tagged stable release
 ```
 Or build from source:
 ```sh
 cargo install --git https://github.com/207studio-founder/aether --bin aether --locked
 ```
-Windows (x86_64): download `aether-x86_64-pc-windows-msvc.zip` from the [latest release](https://github.com/207studio-founder/aether/releases/latest), extract `aether.exe` onto your `PATH`, and install [Git for Windows](https://git-scm.com/download/win) so the shell tool gets a POSIX `sh.exe` (found on `PATH` outside `System32`, in the default `Program Files\Git\bin` / `usr\bin` install, or via an absolute `AETHER_SHELL` path; `aether doctor` reports which one it resolved). Without `sh.exe` the shell tool falls back to `cmd.exe` and `ReadOnly` commands are refused.
+On Windows, install [Git for Windows](https://git-scm.com/download/win) so the shell tool gets a POSIX `sh.exe` (found on `PATH` outside `System32`, in the default `Program Files\Git\bin` / `usr\bin` install, or via an absolute `AETHER_SHELL` path; `aether doctor` reports which one it resolved). Without `sh.exe` the shell tool falls back to `cmd.exe` and `ReadOnly` commands are refused.
 
 ### 2. Guided Setup, Wrap & Run
 ```sh
