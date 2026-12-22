@@ -5,6 +5,8 @@ use std::time::UNIX_EPOCH;
 
 const MAX_TRACKED_FILES: usize = 256;
 const MAX_HASHED_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const ALWAYS_HASH_UNDER_BYTES: u64 = 256 * 1024;
+const RACY_MTIME_WINDOW_NS: u128 = 2_000_000_000;
 const MAX_CMD_PATH_CANDIDATES: usize = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +34,7 @@ pub struct ExternalFileConflict {
 struct FileFingerprint {
     len: u64,
     modified_ns: Option<u128>,
+    recorded_at_ns: Option<u128>,
     blake3: [u8; 32],
 }
 
@@ -82,11 +85,16 @@ fn fingerprint_file(path: &Path) -> Option<FileFingerprint> {
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos());
+    let recorded_at_ns = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos());
     let bytes = fs::read(path).ok()?;
     let hash = *blake3::hash(&bytes).as_bytes();
     Some(FileFingerprint {
         len: meta.len(),
         modified_ns,
+        recorded_at_ns,
         blake3: hash,
     })
 }
@@ -96,12 +104,21 @@ fn fast_meta_matches(path: &Path, prev: &FileFingerprint) -> Option<bool> {
     if !meta.is_file() {
         return None;
     }
+    if meta.len() <= ALWAYS_HASH_UNDER_BYTES {
+        return Some(false);
+    }
     let modified_ns = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos());
-    Some(meta.len() == prev.len && modified_ns == prev.modified_ns && modified_ns.is_some())
+    let (Some(m_ns), Some(prev_m_ns), Some(rec_ns)) =
+        (modified_ns, prev.modified_ns, prev.recorded_at_ns)
+    else {
+        return Some(false);
+    };
+    let safe_old = rec_ns.saturating_sub(prev_m_ns) >= RACY_MTIME_WINDOW_NS;
+    Some(safe_old && meta.len() == prev.len && m_ns == prev_m_ns)
 }
 
 fn clean_shell_token(raw: &str) -> &str {

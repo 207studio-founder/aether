@@ -549,9 +549,17 @@ async fn run_swarm_serve_memory_bench(exe: &std::path::Path) -> Result<(), Strin
         return Err(format!("aether serve exited with {status}"));
     }
 
-    let archived_dir = home.path().join("data").join("sessions").join("archived");
-    let archived_count = std::fs::read_dir(&archived_dir)
-        .map(|rd| rd.flatten().count())
+    let archived_state_dir = home.path().join("data").join("state").join("archived");
+    let archived_count = std::fs::read_dir(&archived_state_dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .ends_with(".task.json")
+                })
+                .count()
+        })
         .unwrap_or(0);
 
     let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
