@@ -601,6 +601,19 @@ fn snapshot_skips_junctions_and_restore_never_touches_them() {
     }
 }
 
+fn spawn_uncontained_cmd(dir: &Path, script: &str) -> tokio::process::Child {
+    let mut cmd = tokio::process::Command::new(cmd_exe());
+    cmd.current_dir(dir)
+        .raw_arg("/D")
+        .raw_arg("/S")
+        .raw_arg("/C")
+        .raw_arg(format!("\"{script}\""))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd.spawn().unwrap()
+}
+
 #[tokio::test]
 async fn escaped_descendant_tree_outside_job_is_terminated_and_verified() {
     let dir = tempdir().unwrap();
@@ -616,14 +629,7 @@ async fn escaped_descendant_tree_outside_job_is_terminated_and_verified() {
         .expect("in-job child exited")
         .unwrap();
 
-    let mut escaped = tokio::process::Command::new(cmd_exe());
-    escaped
-        .current_dir(dir.path())
-        .args(["/D", "/S", "/C", &format!("\"{}\"", background_then_wait())])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let mut escaped_root = escaped.spawn().unwrap();
+    let mut escaped_root = spawn_uncontained_cmd(dir.path(), &background_then_wait());
     let escaped_pid = escaped_root.id().unwrap();
     assert!(guard.track_root_pid(escaped_pid));
 
@@ -632,9 +638,11 @@ async fn escaped_descendant_tree_outside_job_is_terminated_and_verified() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(guard.active_processes().unwrap(), 0);
+    let active = guard.active_tree_processes().unwrap();
     assert!(
-        guard.active_tree_processes().unwrap() >= 2,
-        "escaped root and descendant must be tracked"
+        active >= 2,
+        "escaped root and descendant must be tracked (active={active}, root_status={:?})",
+        escaped_root.try_wait().unwrap()
     );
 
     guard.terminate_all(1).unwrap();
@@ -643,6 +651,50 @@ async fn escaped_descendant_tree_outside_job_is_terminated_and_verified() {
         .expect("escaped root must die on terminate_all")
         .unwrap();
 
+    let zero_deadline = Instant::now() + Duration::from_secs(5);
+    while guard.active_tree_processes().unwrap() > 0 && Instant::now() < zero_deadline {
+        let _ = guard.terminate_escaped_descendants(1);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(guard.active_tree_processes().unwrap(), 0);
+    marker_never_appears(dir.path()).await;
+}
+
+#[tokio::test]
+async fn escaped_grandchild_surviving_after_root_exits_is_terminated() {
+    let dir = tempdir().unwrap();
+    let mut job_cmd = tokio::process::Command::new(cmd_exe());
+    job_cmd
+        .args(["/D", "/C", "exit 0"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let (mut job_child, guard) = wrap_child_in_kill_on_close_job(&mut job_cmd, 0).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(10), job_child.wait())
+        .await
+        .expect("in-job child exited")
+        .unwrap();
+
+    let mut escaped_root = spawn_uncontained_cmd(dir.path(), &background_then_exit());
+    let escaped_pid = escaped_root.id().unwrap();
+    assert!(guard.track_root_pid(escaped_pid));
+
+    let _ = tokio::time::timeout(Duration::from_secs(10), escaped_root.wait())
+        .await
+        .expect("escaped root exited")
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while guard.active_tree_processes().unwrap() < 1 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(guard.active_processes().unwrap(), 0);
+    assert!(
+        guard.active_tree_processes().unwrap() >= 1,
+        "escaped grandchild must remain tracked after root exits"
+    );
+
+    guard.terminate_all(1).unwrap();
     let zero_deadline = Instant::now() + Duration::from_secs(5);
     while guard.active_tree_processes().unwrap() > 0 && Instant::now() < zero_deadline {
         let _ = guard.terminate_escaped_descendants(1);
@@ -667,14 +719,7 @@ async fn dropping_job_guard_kills_tracked_escaped_descendants() {
         .expect("in-job child exited")
         .unwrap();
 
-    let mut escaped = tokio::process::Command::new(cmd_exe());
-    escaped
-        .current_dir(dir.path())
-        .args(["/D", "/S", "/C", &format!("\"{}\"", background_then_wait())])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let mut escaped_root = escaped.spawn().unwrap();
+    let mut escaped_root = spawn_uncontained_cmd(dir.path(), &background_then_wait());
     let escaped_pid = escaped_root.id().unwrap();
     assert!(guard.track_root_pid(escaped_pid));
 
@@ -682,7 +727,12 @@ async fn dropping_job_guard_kills_tracked_escaped_descendants() {
     while guard.active_tree_processes().unwrap() < 2 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(guard.active_tree_processes().unwrap() >= 2);
+    let active = guard.active_tree_processes().unwrap();
+    assert!(
+        active >= 2,
+        "expected >=2 active escaped processes, got {active} (root_status={:?})",
+        escaped_root.try_wait().unwrap()
+    );
 
     drop(guard);
     tokio::time::timeout(Duration::from_secs(10), escaped_root.wait())
