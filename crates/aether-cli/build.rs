@@ -51,4 +51,6 @@ fn emit_git_rerun_hints() {
 fn main() {
     emit_git_rerun_hints();
     println!("cargo:rustc-env=AETHER_GIT_HASH={}", git_short_hash());
+    let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
+    println!("cargo:rustc-env=AETHER_TARGET={target}");
 }

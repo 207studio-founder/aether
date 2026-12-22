@@ -47,3 +47,83 @@ jobs:
           "./target/release/$EXE" --version
           "./target/release/$EXE" bench
           "./target/release/$EXE" doctor
+      - name: Stage release binary for nightly publish
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          TARGET=$(rustc -vV | awk '/^host:/{print $2}')
+          EXT=""
+          if [ "$RUNNER_OS" = "Windows" ]; then EXT=".exe"; fi
+          mkdir -p dist-nightly
+          cp "target/release/aether$EXT" "dist-nightly/aether-$TARGET$EXT"
+      - name: Upload nightly binary artifact
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-${{ matrix.os }}
+          path: dist-nightly/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish-nightly:
+    needs: [test-and-lint]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: nightly-*
+          merge-multiple: true
+          path: dist
+      - name: Generate SHA256SUMS.txt and manifest.json
+        run: |
+          cd dist
+          sha256sum aether-* > SHA256SUMS.txt
+          VERSION=$(awk -F'"' '/^version =/{print $2; exit}' ../Cargo.toml)
+          GIT_HASH=$(git rev-parse --short=7 HEAD)
+          COMMIT=$(git rev-parse HEAD)
+          PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          python3 - "$VERSION" "$GIT_HASH" "$COMMIT" "$PUBLISHED_AT" <<'PY'
+          import json, sys
+          version, git_hash, commit, published_at = sys.argv[1:5]
+          assets = {}
+          with open("SHA256SUMS.txt", "r", encoding="utf-8") as f:
+              for line in f:
+                  parts = line.strip().split()
+                  if len(parts) != 2:
+                      continue
+                  digest, name = parts
+                  target = name.removeprefix("aether-").removesuffix(".exe")
+                  assets[target] = {"name": name, "sha256": digest}
+          manifest = {
+              "tag": "nightly",
+              "version": version,
+              "git_hash": git_hash,
+              "commit": commit,
+              "published_at": published_at,
+              "assets": assets,
+          }
+          with open("manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2, sort_keys=True)
+              f.write("\n")
+          PY
+          cat manifest.json
+      - name: Publish rolling nightly release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          GIT_HASH=$(git rev-parse --short=7 HEAD)
+          SUBJECT=$(git log -1 --pretty=%s)
+          NOTES=$(printf 'Rolling CI build from `main` commit `%s` — %s\n\nUpdate any host in place:\n```sh\naether update\n```\n' "$GIT_HASH" "$SUBJECT")
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f nightly "${{ github.sha }}"
+          git push -f origin refs/tags/nightly
+          if gh release view nightly >/dev/null 2>&1; then
+            gh release upload nightly dist/* --clobber
+            gh release edit nightly --title "Aether nightly ($GIT_HASH)" --notes "$NOTES" --prerelease
+          else
+            gh release create nightly dist/* --title "Aether nightly ($GIT_HASH)" --notes "$NOTES" --prerelease
+          fi

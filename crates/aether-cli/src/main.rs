@@ -1,6 +1,7 @@
 mod bench;
 mod config;
 mod ui;
+mod update;
 
 use aether_agent::substrate::{
     ClaudeAccountPool, EventSink, ProgramStatusGuard, SubstrateEvent,
@@ -499,6 +500,8 @@ enum Commands {
     InspectPrompt,
     Doctor,
     Setup,
+    #[command(about = "Check or atomically update aether from GitHub release artifacts")]
+    Update(update::UpdateArgs),
     #[command(
         disable_help_flag = true,
         about = "Call tools on an external HTTP MCP server on demand (list|help|call)"
@@ -826,6 +829,9 @@ async fn real_main() -> Result<(), String> {
         Commands::WrapClaude(args) => {
             return Box::pin(handle_wrap_claude(paths, *args)).await;
         }
+        Commands::Update(args) => {
+            return Box::pin(update::run_update(args)).await;
+        }
         _ => {}
     }
 
@@ -910,7 +916,8 @@ async fn real_main() -> Result<(), String> {
         | Commands::ApplyPatch { .. }
         | Commands::Note { .. }
         | Commands::Bg { .. }
-        | Commands::ReceiptService { .. } => {}
+        | Commands::ReceiptService { .. }
+        | Commands::Update(_) => {}
     }
     Ok(())
 }
