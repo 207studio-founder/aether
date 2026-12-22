@@ -24,11 +24,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: 207studio-oss/houston@v0.4.1
+        with:
+          cache-key: aether-ci
+          cap: 4G
+          remote-url: ${{ vars.HSTN_REMOTE_URL }}
+          remote-token: ${{ secrets.HSTN_REMOTE_TOKEN }}
+          remote-write: ${{ github.ref == 'refs/heads/main' && '1' || '0' }}
       - name: Build helper binaries
-        run: cargo build --workspace --bins
+        run: hstn cargo build --workspace --bins
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: hstn cargo test --workspace
       - name: Run clippy with -D warnings
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Verify zero-comment Rust discipline
@@ -41,7 +47,7 @@ jobs:
           fi
       - name: Build release binary & verify microbenchmarks
         run: |
-          cargo build --release --target-dir target
+          hstn cargo build --release --target-dir target
           EXE=aether
           if [ "$RUNNER_OS" = "Windows" ]; then EXE=aether.exe; fi
           "./target/release/$EXE" --version
