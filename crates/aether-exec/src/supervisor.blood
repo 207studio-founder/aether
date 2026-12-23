@@ -1,0 +1,1023 @@
+namespace aether_exec.supervisor
+
+pub const SUPERVISOR_SUBCOMMAND: str = "__supervise-exec"
+pub const MAX_SUPERVISOR_IPC_LINE: u64 = 1048576
+pub const CTRL_FD: i32 = 3
+pub const STATUS_FD: i32 = 4
+const F_SETFL: i32 = 4
+const GROUP_SWEEP_MS: u64 = 500
+const MAX_GROUP_PIDS: u64 = 4096
+const JOB_TRACK_POLL_NS: i64 = 250000000
+const LINGERING_STABILIZE_NS: i64 = 100000000
+
+pub shareable extern service ProcInfo {
+    @target(os: "macos")
+    fn listpgrppids(pgrp: i32, mut buf: [u8]) -> i32 = "proc_listpgrppids";
+    @target(os: "macos")
+    fn pidinfo(pid: i32, flavor: i32, arg: u64, mut buf: [u8]) -> i32 = "proc_pidinfo";
+}
+
+pub shareable extern service Posix {
+    @target(os: "linux", os: "macos")
+    fn geteuid() -> u32 = "geteuid";
+    @target(os: "linux", os: "macos")
+    fn getppid() -> i32 = "getppid";
+    @target(os: "linux", os: "macos")
+    fn getdtablesize() -> i32 = "getdtablesize";
+}
+
+pub struct SupervisorError {
+    pub reason: str
+}
+
+pub enum SupervisorLauncher {
+    SelfSubcommand { exe: str, subcommand: str }
+    HelperBinary(str)
+    InProcess
+    Unavailable
+}
+
+pub fn owned_by_current_user(path: str) -> bool needs { std.os.Libc, Posix, aether_exec.win32.Kernel32 } {
+    if std.os.target() is .Windows {
+        !path.is_empty()
+    } else {
+        path_uid(path) == .Some(Posix.geteuid())
+    }
+}
+
+pub fn path_uid(path: str) -> Option<u32> needs { std.os.Libc, aether_exec.win32.Kernel32 } {
+    if std.os.target() is .Windows { return .None }
+    try {
+        let raw = std.os.Libc.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK, 0u32)?
+        let fd = std.os.from_raw(raw)
+        let owner: Option<u32> = try {
+            .Some(std.sys.stat_uid(fd.fstat()?))
+        } catch {
+            std.os.Errno { .. } => .None,
+        }
+        let _ = std.os.into_raw(move fd)
+        aether_exec.spawn.close_fd(raw)
+        owner
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+priv fn is_trusted_supervisor_bin(path: str) -> Option<str> needs { std.sys.Fs, std.os.Libc, Posix, aether_exec.win32.Kernel32 } {
+    let .Some(canonical) = aether_exec.services.canonical_path(path) else { return .None }
+    if std.os.target() is .Windows { return if is_regular_file(canonical) { .Some(canonical) } else { .None } }
+    let euid = Posix.geteuid()
+    try {
+        let meta = std.sys.Fs.stat(canonical)?
+        if !(meta.kind is .File) { return .None }
+        let mode = meta.mode.to_u32()
+        if (mode & 2) != 0 || (mode & 73) == 0 { return .None }
+        let .Some(uid) = path_uid(canonical) else { return .None }
+        if uid != euid && uid != 0 { return .None }
+        let parent = std.path.parent_in(std.path.host_flavor(), canonical) ?? ""
+        if !parent.is_empty() {
+            let pmeta = std.sys.Fs.stat(parent)?
+            let pmode = pmeta.mode.to_u32()
+            if (pmode & 2) != 0 && (pmode & 512) == 0 { return .None }
+            let .Some(puid) = path_uid(parent) else { return .None }
+            if puid != euid && puid != 0 { return .None }
+        }
+        .Some(canonical)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+pub fn SupervisorLauncher.self_subcommand() -> SupervisorLauncher needs { std.sys.Process } {
+    try {
+        let exe = std.sys.Process.self_path()?
+        .SelfSubcommand { exe, subcommand: SUPERVISOR_SUBCOMMAND.clone() }
+    } catch {
+        std.sys.IoError { .. } => .Unavailable,
+    }
+}
+
+pub fn SupervisorLauncher.helper_binary(path: str) -> SupervisorLauncher {
+    .HelperBinary(path.clone())
+}
+
+pub fn SupervisorLauncher.resolve_for_cli_binary() -> SupervisorLauncher needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, Posix, aether_exec.win32.Kernel32 } {
+    let raw = std.sys.Env.var("AETHER_SUPERVISOR_BIN") ?? ""
+    if !raw.is_empty() {
+        if is_trusted_supervisor_bin(raw) is .Some(trusted) { return .HelperBinary(trusted) }
+    }
+    SupervisorLauncher.self_subcommand()
+}
+
+pub fn SupervisorLauncher.resolve_default() -> SupervisorLauncher needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, Posix, aether_exec.win32.Kernel32 } {
+    let env_val = std.sys.Env.var("AETHER_SUPERVISOR_BIN")
+    let exe: Option<str> = try {
+        .Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    resolve_with(env_val, exe)
+}
+
+priv fn base_name(path: str) -> str {
+    std.path.file_name_in(std.path.host_flavor(), path) ?? path
+}
+
+priv fn parent_of(path: str) -> str {
+    std.path.parent_in(std.path.host_flavor(), path) ?? ""
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(real) = aether_exec.services.canonical_path(path) else { return false }
+    try {
+        let meta = std.sys.Fs.stat(real)?
+        meta.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn resolve_with(env_override: Option<str>, current_exe: Option<str>) -> SupervisorLauncher needs { std.sys.Fs, std.os.Libc, Posix, aether_exec.win32.Kernel32 } {
+    let raw = env_override ?? ""
+    if !raw.is_empty() {
+        if is_trusted_supervisor_bin(raw) is .Some(trusted) { return .HelperBinary(trusted) }
+    }
+    let exe_name = if std.os.windows() { "aether-supervisor.exe" } else { "aether-supervisor" }
+    if current_exe is .Some(exe) {
+        let dir = parent_of(exe)
+        if !dir.is_empty() {
+            let search: Vec<str> = [dir.clone()]
+            let up = parent_of(dir)
+            if !up.is_empty() { search.push(up) }
+            if base_name(dir) == "out" && base_name(parent_of(parent_of(parent_of(dir)))) == "build" {
+                let profile = parent_of(parent_of(parent_of(parent_of(dir))))
+                if !profile.is_empty() { search.push(profile) }
+            }
+            for candidate_dir in search {
+                let candidate = std.path.join_in(std.path.host_flavor(), candidate_dir, exe_name)
+                if is_regular_file(candidate) { return .HelperBinary(candidate) }
+            }
+            let cli_name = if std.os.windows() { "aether.exe" } else { "aether" }
+            for candidate_dir in search {
+                let candidate = std.path.join_in(std.path.host_flavor(), candidate_dir, cli_name)
+                if is_regular_file(candidate) {
+                    return .SelfSubcommand { exe: candidate, subcommand: SUPERVISOR_SUBCOMMAND.clone() }
+                }
+            }
+        }
+        let name = base_name(exe)
+        let stem_end = std.text.rfind(name, ".") catch { std.NotFound { .. } => name.len() }
+        let stem = if stem_end == 0 { name.clone() } else { name[0..stem_end].clone() }
+        if stem == "aether" || stem == "aether-blood" {
+            return .SelfSubcommand { exe: exe.clone(), subcommand: SUPERVISOR_SUBCOMMAND.clone() }
+        }
+    }
+    .Unavailable
+}
+
+@derive(std.Json)
+pub struct SpawnSpec {
+    pub program: str
+    pub args: Vec<str>
+    pub cwd: str
+    pub env: Vec<Vec<str>>
+    pub timeout_ms: u64
+    pub cancel_grace_ms: u64
+    pub drain_grace_ms: u64
+}
+
+@derive(std.Json)
+@std.Json(tag: "cmd", rename_all: "snake_case")
+pub enum ControlCmd {
+    Spawn { spec: SpawnSpec }
+    KillGroup
+    CleanupAndReap
+    Reap
+    Cancel
+}
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum SupervisorEvent {
+    Spawned
+    ChildExited
+    Reaped { exit_code: i32, pgid_signaled: bool, lingering: u32 = 0 }
+    Cancelled { direct_child_reaped: bool, pgid_signaled: bool, full_tree_verified: bool, scope: aether_policy.CancelScope }
+    TimedOut { direct_child_reaped: bool, pgid_signaled: bool, full_tree_verified: bool, scope: aether_policy.CancelScope }
+    Unconfirmed { reason: str }
+}
+
+pub struct LineFramer {
+    priv buf: Vec<u8>
+    priv max_bytes: u64
+}
+
+pub fn LineFramer.new(max_bytes: u64) -> LineFramer {
+    LineFramer { buf: [], max_bytes }
+}
+
+pub fn LineFramer.has_trailing_partial(f: LineFramer) -> bool {
+    f.buf.len() != 0
+}
+
+pub fn LineFramer.push(mut f: LineFramer, chunk: [u8]) -> Vec<str> fails { SupervisorError } {
+    if f.buf.len() + chunk.len() > f.max_bytes {
+        fail SupervisorError { reason: "IPC line exceeded maximum frame size" }
+    }
+    for b in chunk { f.buf.push(b) }
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..f.buf.len() {
+        if f.buf[i] == '\n' {
+            let text = try {
+                std.text.from_utf8_slice(f.buf[start..i])?
+            } catch {
+                std.Malformed { .. } => fail SupervisorError { reason: "invalid UTF-8 in IPC frame" },
+            }
+            let trimmed = text.trim()
+            if !trimmed.is_empty() { lines.push(trimmed.clone()) }
+            start = i + 1
+        }
+    }
+    if start > 0 {
+        let rest: Vec<u8> = []
+        for i in start..f.buf.len() { rest.push(f.buf[i]) }
+        f.buf = rest
+    }
+    lines
+}
+
+pub struct SweepPlan {
+    pub limit: i32
+    pub extra_high: Vec<i32>
+}
+
+pub fn compute_fd_sweep_plan() -> SweepPlan needs { std.sys.Fs, Posix } {
+    if std.os.target() is .Windows { return SweepPlan { limit: 0, extra_high: [] } }
+    let soft = Posix.getdtablesize()
+    let floor: i32 = if soft > 0 { std.num.min(soft, 16384i32) } else { 1024 }
+    let highest: i32 = 0
+    let extra_high: Vec<i32> = []
+    let fd_dir = if std.os.target() is .MacOs { "/dev/fd" } else { "/proc/self/fd" }
+    try {
+        for entry in std.sys.Fs.list(fd_dir)? {
+            let n = std.num.parse_u64(entry.name) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+            if n > 2147483647 { continue }
+            let fd = n.to_i64().to_i32()
+            if fd > highest { highest = fd }
+            if fd >= 65536 { extra_high.push(fd) }
+        }
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+    let limit = std.num.min(std.num.max(floor, if highest > 2147483583 { 2147483647 } else { highest + 64 }), 65536i32)
+    SweepPlan { limit, extra_high }
+}
+
+pub enum Polled {
+    Event(SupervisorEvent)
+    Pending
+    Closed
+}
+
+pub struct SupervisedProcess {
+    priv inline: bool
+    priv pid: i32
+    priv ctrl_w: i32
+    priv status_r: i32
+    pub stdin_fd: i32
+    pub stdout_fd: i32
+    pub stderr_fd: i32
+    priv framer: LineFramer
+    priv queued_lines: Vec<str>
+    priv events: Vec<SupervisorEvent>
+    priv cancel_sent: bool
+    priv started_ns: i64
+    priv timeout_ms: u64
+    priv cancel_grace_ms: u64
+    priv drain_grace_ms: u64
+    priv pgid_signaled: bool
+    priv reaped: bool
+    priv pre_exit_code: Option<i32>
+    priv child_exited: bool
+    priv drain_deadline_ns: i64
+    priv lingering: u32
+    priv finished: bool
+    priv helper_done: bool
+    priv tree: aether_exec.win32.JobTree
+    priv next_track_ns: i64
+}
+
+priv fn now_ns() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns()
+}
+
+priv fn nap(ms: i64) needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(ms))
+}
+
+priv fn blank_process(inline: bool) -> SupervisedProcess {
+    SupervisedProcess { inline, pid: 0, ctrl_w: 0 - 1, status_r: 0 - 1, stdin_fd: 0 - 1, stdout_fd: 0 - 1, stderr_fd: 0 - 1, framer: LineFramer.new(MAX_SUPERVISOR_IPC_LINE), queued_lines: [], events: [], cancel_sent: false, started_ns: 0, timeout_ms: 0, cancel_grace_ms: 100, drain_grace_ms: 50, pgid_signaled: false, reaped: false, pre_exit_code: .None, child_exited: false, drain_deadline_ns: 0, lingering: 0, finished: false, helper_done: false, tree: aether_exec.win32.JobTree.empty(), next_track_ns: 0 }
+}
+
+pub fn set_fd_nonblocking(fd: i32) needs { std.os.Libc } {
+    if std.os.target() is .Windows { return }
+    try {
+        let _ = std.os.Libc.fcntl(fd, F_SETFL, std.os.O_NONBLOCK)?
+    } catch {
+        std.os.Errno { .. } => {},
+    }
+}
+
+priv fn env_strings(env: Vec<Vec<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in env {
+        if pair.len() == 2 { out.push("${pair[0]}=${pair[1]}") }
+    }
+    out
+}
+
+priv fn spawn_piped(program: str, argv: Vec<str>, move env: Vec<str>, cwd: str, pipe_stdin: bool, extra: Vec<aether_exec.spawn.FdMap>, mut p: SupervisedProcess) -> i32 needs { std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } fails { std.sys.IoError } {
+    let out = aether_exec.spawn.open_pipe()?
+    let err = aether_exec.spawn.open_pipe()?
+    let child_in: i32 = 0 - 1
+    if pipe_stdin {
+        let inp = aether_exec.spawn.open_pipe()?
+        child_in = inp.read
+        p.stdin_fd = inp.write
+    } else {
+        child_in = aether_exec.spawn.null_fd(false)?
+    }
+    let fds: Vec<aether_exec.spawn.FdMap> = [
+        aether_exec.spawn.FdMap { parent: child_in, child: 0 },
+        aether_exec.spawn.FdMap { parent: out.write, child: 1 },
+        aether_exec.spawn.FdMap { parent: err.write, child: 2 },
+    ]
+    for map in extra { fds.push(map) }
+    let args: Vec<str> = []
+    for a in argv { args.push(a.clone()) }
+    let request = aether_exec.spawn.SpawnRequest { program: program.clone(), argv: move args, env: move env, cwd: cwd.clone(), fds: move fds, new_group: true }
+    defer aether_exec.spawn.close_fd(child_in)
+    defer aether_exec.spawn.close_fd(out.write)
+    defer aether_exec.spawn.close_fd(err.write)
+    errdefer aether_exec.spawn.close_fd(out.read)
+    errdefer aether_exec.spawn.close_fd(err.read)
+    let pid = aether_exec.spawn.spawn(request)?
+    set_fd_nonblocking(out.read)
+    set_fd_nonblocking(err.read)
+    p.stdout_fd = out.read
+    p.stderr_fd = err.read
+    pid
+}
+
+pub fn SupervisedProcess.spawn(launcher: SupervisorLauncher, move spec: SpawnSpec, pipe_stdin: bool) -> SupervisedProcess needs { std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Clock, ProcInfo, std.sys.Fs, std.sys.Env, aether_exec.win32.Kernel32 } fails { SupervisorError } {
+    if std.os.target() is .Windows {
+        if launcher is .Unavailable { fail SupervisorError { reason: "supervisor helper binary is unavailable" } }
+        return start_job(spec, pipe_stdin)?
+    }
+    match launcher {
+        .Unavailable => fail SupervisorError { reason: "supervisor helper binary is unavailable" },
+        .InProcess => start_inline(spec, pipe_stdin)?,
+        .HelperBinary(path) => start_helper(path, [path.clone()], move spec, pipe_stdin)?,
+        .SelfSubcommand { exe, subcommand } => start_helper(exe, [exe.clone(), subcommand.clone()], move spec, pipe_stdin)?,
+    }
+}
+
+pub fn job_command_line(program: str, args: Vec<str>) -> str {
+    let out = "\"$program\""
+    if aether_exec.shell.windows_raw_args(program, args) is .Some(raw) {
+        for a in raw {
+            out.push(" ")
+            out.push(a)
+        }
+    } else {
+        for a in args {
+            out.push(" ")
+            out.push(std.sys.win_quote_arg(a))
+        }
+    }
+    out
+}
+
+priv fn hosted_env(env: Vec<Vec<str>>) -> Vec<str> needs { aether_exec.win32.Kernel32 } {
+    let name = aether_exec.win32.AETHER_HOST_PROCESS_ENV
+    let out: Vec<str> = []
+    for entry in env_strings(env) {
+        if !entry.starts_with("$name=") { out.push(entry.clone()) }
+    }
+    let identity = aether_exec.win32.host_identity()
+    out.push("$name=$identity")
+    out
+}
+
+priv fn start_job(spec: SpawnSpec, pipe_stdin: bool) -> SupervisedProcess needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock, aether_exec.win32.Kernel32 } fails { SupervisorError } {
+    let p = blank_process(true)
+    try {
+        let out = aether_exec.win32.open_pipe()?
+        p.stdout_fd = out.read
+        defer aether_exec.win32.close_fd(out.write)
+        let err = aether_exec.win32.open_pipe()?
+        p.stderr_fd = err.read
+        defer aether_exec.win32.close_fd(err.write)
+        let child_in: i32 = 0 - 1
+        if pipe_stdin {
+            let inp = aether_exec.win32.open_pipe()?
+            child_in = inp.read
+            p.stdin_fd = inp.write
+            aether_exec.win32.set_nonblocking_writes(inp.write)
+        } else {
+            child_in = aether_exec.win32.open_nul(false)?
+        }
+        defer aether_exec.win32.close_fd(child_in)
+        let started = aether_exec.win32.launch(aether_exec.win32.Launch {
+            program: spec.program.clone(),
+            command_line: job_command_line(spec.program, spec.args),
+            env: hosted_env(spec.env),
+            cwd: spec.cwd.clone(),
+            stdin: child_in,
+            stdout: out.write,
+            stderr: err.write,
+        })?
+        p.tree = aether_exec.win32.JobTree.adopt(started)
+        p.pid = started.pid.to_i32()
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let at = std.text.from_utf8_lossy(path)
+            close_stdio(mut p)
+            fail SupervisorError { reason: "spawn supervised child: ${std.sys.io(kind, at)}" }
+        },
+    }
+    p.started_ns = now_ns()
+    p.next_track_ns = p.started_ns + JOB_TRACK_POLL_NS
+    p.timeout_ms = spec.timeout_ms
+    p.cancel_grace_ms = std.num.max(spec.cancel_grace_ms, 100)
+    p.drain_grace_ms = std.num.max(spec.drain_grace_ms, 50)
+    p
+}
+
+priv fn stable_active_count(mut p: SupervisedProcess) -> u32 needs { std.sys.Clock, aether_exec.win32.Kernel32 } {
+    let last = p.tree.active_tree() ?? 0
+    if last == 0 { return 0 }
+    let deadline = now_ns() + LINGERING_STABILIZE_NS
+    loop {
+        nap(10)
+        let seen = p.tree.active_tree() ?? last
+        if seen == last || now_ns() >= deadline { return seen }
+        last = seen
+    }
+}
+
+priv fn terminate_tree_verified(mut p: SupervisedProcess) -> str needs { std.sys.Clock, aether_exec.win32.Kernel32 } {
+    if !p.pgid_signaled {
+        let failure = p.tree.terminate_all()
+        if !failure.is_empty() {
+            let .Some(active) = p.tree.active_tree() else { return "$failure; job query failed" }
+            if active != 0 { return failure }
+        }
+        p.pgid_signaled = true
+    }
+    let deadline = now_ns() + p.cancel_grace_ms.to_i64() * 1000000
+    loop {
+        let .Some(active) = p.tree.active_tree() else { return "QueryInformationJobObject failed" }
+        if active == 0 { return "" }
+        p.tree.terminate_tracked()
+        if now_ns() >= deadline {
+            return "$active process(es) still active in process tree ${p.cancel_grace_ms}ms after termination"
+        }
+        nap(5)
+    }
+}
+
+priv fn reap_job_child(mut p: SupervisedProcess) -> ReapResult needs { aether_exec.win32.Kernel32 } {
+    if p.pre_exit_code is .Some(code) { return ReapResult { ok: true, code, reason: "" } }
+    let wait_ms = std.num.min(p.cancel_grace_ms, 60000).to_u32()
+    if aether_exec.win32.exit_code(p.tree.process, wait_ms) is .Some(code) {
+        p.pre_exit_code = .Some(code)
+        p.reaped = true
+        return ReapResult { ok: true, code, reason: "" }
+    }
+    ReapResult { ok: false, code: 0, reason: "direct child did not exit within ${p.cancel_grace_ms}ms grace" }
+}
+
+priv fn terminate_job(mut p: SupervisedProcess, is_timeout: bool) needs { std.sys.Clock, aether_exec.win32.Kernel32 } {
+    let failure = terminate_tree_verified(mut p)
+    if failure.is_empty() {
+        let reaped = reap_job_child(mut p)
+        if !reaped.ok { failure = reaped.reason.clone() }
+    }
+    p.finished = true
+    if !failure.is_empty() {
+        p.events.push(.Unconfirmed { reason: failure })
+    } else if is_timeout {
+        p.events.push(.TimedOut { direct_child_reaped: true, pgid_signaled: true, full_tree_verified: true, scope: .ProcessTree })
+    } else {
+        p.events.push(.Cancelled { direct_child_reaped: true, pgid_signaled: true, full_tree_verified: true, scope: .ProcessTree })
+    }
+}
+
+priv fn note_job_stragglers(mut p: SupervisedProcess) needs { std.sys.Clock, aether_exec.win32.Kernel32 } {
+    if p.child_exited && !p.pgid_signaled { p.lingering = stable_active_count(mut p) }
+}
+
+priv fn cleanup_job(mut p: SupervisedProcess) needs { std.sys.Clock, aether_exec.win32.Kernel32 } {
+    note_job_stragglers(mut p)
+    let failure = terminate_tree_verified(mut p)
+    if !failure.is_empty() {
+        p.events.push(.Unconfirmed { reason: failure })
+        p.finished = true
+        return
+    }
+    let reaped = reap_job_child(mut p)
+    push_reaped(mut p, reaped)
+}
+
+priv fn apply_job(mut p: SupervisedProcess, cmd: ControlCmd) needs { std.sys.Clock, aether_exec.win32.Kernel32 } {
+    match cmd {
+        .Cancel => terminate_job(mut p, false),
+        .KillGroup => {
+            note_job_stragglers(mut p)
+            let failure = terminate_tree_verified(mut p)
+            if !failure.is_empty() {
+                p.events.push(.Unconfirmed { reason: failure })
+                p.finished = true
+            }
+        },
+        .CleanupAndReap => cleanup_job(mut p),
+        .Reap => {
+            let reaped = reap_job_child(mut p)
+            push_reaped(mut p, reaped)
+        },
+        .Spawn { .. } => {
+            let _ = terminate_tree_verified(mut p)
+            p.events.push(.Unconfirmed { reason: "unexpected duplicate Spawn command" })
+            p.finished = true
+        },
+    }
+}
+
+priv fn step_job(mut p: SupervisedProcess) needs { std.sys.Clock, aether_exec.win32.Kernel32 } {
+    if p.child_exited {
+        if now_ns() >= p.drain_deadline_ns { cleanup_job(mut p) }
+        return
+    }
+    if aether_exec.win32.exit_code(p.tree.process, 0) is .Some(code) {
+        p.pre_exit_code = .Some(code)
+        p.reaped = true
+        p.child_exited = true
+        p.drain_deadline_ns = now_ns() + p.drain_grace_ms.to_i64() * 1000000
+        p.events.push(.ChildExited)
+        return
+    }
+    if p.timeout_ms > 0 && now_ns() - p.started_ns >= p.timeout_ms.to_i64() * 1000000 {
+        terminate_job(mut p, true)
+        return
+    }
+    if now_ns() >= p.next_track_ns {
+        let _ = p.tree.refresh()
+        p.next_track_ns = now_ns() + JOB_TRACK_POLL_NS
+    }
+}
+
+priv fn close_stdio(mut p: SupervisedProcess) needs { std.os.Libc, aether_exec.win32.Kernel32 } {
+    for fd in [p.stdin_fd, p.stdout_fd, p.stderr_fd] { aether_exec.spawn.close_fd(fd) }
+    p.stdin_fd = 0 - 1
+    p.stdout_fd = 0 - 1
+    p.stderr_fd = 0 - 1
+}
+
+priv fn start_inline(spec: SpawnSpec, pipe_stdin: bool) -> SupervisedProcess needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock, aether_exec.win32.Kernel32 } fails { SupervisorError } {
+    let p = blank_process(true)
+    let argv: Vec<str> = [spec.program.clone()]
+    for a in spec.args { argv.push(a.clone()) }
+    let pid = try {
+        spawn_piped(spec.program, argv, env_strings(spec.env), spec.cwd, pipe_stdin, [], mut p)?
+    } catch {
+        std.sys.IoError { kind, path } => fail SupervisorError { reason: "spawn supervised child: ${std.sys.io(kind, std.text.from_utf8_lossy(path))}" },
+    }
+    p.pid = pid
+    p.started_ns = now_ns()
+    p.timeout_ms = spec.timeout_ms
+    p.cancel_grace_ms = std.num.max(spec.cancel_grace_ms, 100)
+    p.drain_grace_ms = std.num.max(spec.drain_grace_ms, 50)
+    p
+}
+
+priv fn start_helper(program: str, argv: Vec<str>, move spec: SpawnSpec, pipe_stdin: bool) -> SupervisedProcess needs { std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Clock, ProcInfo, std.sys.Fs, std.sys.Env, aether_exec.win32.Kernel32 } fails { SupervisorError } {
+    std.sys.Process.ignore_sigpipe()
+    let p = blank_process(false)
+    try {
+        let ctrl = aether_exec.spawn.open_pipe()?
+        let status = aether_exec.spawn.open_pipe()?
+        let extra: Vec<aether_exec.spawn.FdMap> = [
+            aether_exec.spawn.FdMap { parent: ctrl.read, child: CTRL_FD },
+            aether_exec.spawn.FdMap { parent: status.write, child: STATUS_FD },
+        ]
+        defer aether_exec.spawn.close_fd(ctrl.read)
+        defer aether_exec.spawn.close_fd(status.write)
+        p.ctrl_w = ctrl.write
+        p.status_r = status.read
+        let env = aether_exec.spawn.env_entries([])
+        p.pid = spawn_piped(program, argv, move env, "", pipe_stdin, extra, mut p)?
+        set_fd_nonblocking(status.read)
+    } catch {
+        std.sys.IoError { kind, path } => fail SupervisorError { reason: "spawn supervisor: ${std.sys.io(kind, std.text.from_utf8_lossy(path))}" },
+    }
+    p.send_cmd(ControlCmd.Spawn { spec: move spec })?
+    let reason = match p.next_event(5000)? {
+        .Event(event) => match event {
+            .Spawned => "",
+            .Unconfirmed { reason } => reason.clone(),
+            _ => "unexpected supervisor startup event",
+        },
+        .Pending => "timed out waiting for supervisor Spawned event",
+        .Closed => "supervisor exited before confirming spawn",
+    }
+    if !reason.is_empty() {
+        p.wait_helper_exit(500)
+        p.close()
+        fail SupervisorError { reason }
+    }
+    p
+}
+
+priv fn write_all_fd(fd: i32, data: [u8]) -> bool needs { std.os.Libc, aether_exec.win32.Kernel32 } {
+    let at: u64 = 0
+    while at < data.len() {
+        try {
+            let n = aether_exec.spawn.write_fd(fd, data[at..])?
+            if n <= 0 { return false }
+            at += n.to_u64()
+        } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EINTR { return false }
+            },
+        }
+    }
+    true
+}
+
+pub fn SupervisedProcess.close_ctrl(mut p: SupervisedProcess) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock, ProcInfo, std.sys.Fs, aether_exec.win32.Kernel32 } {
+    if p.inline {
+        if !p.finished {
+            if std.os.target() is .Windows {
+                let _ = terminate_tree_verified(mut p)
+            } else if !p.reaped {
+                let _ = signal_group_once(mut p)
+                sweep_late_forks(p)
+                let _ = reap_with_grace(mut p, p.cancel_grace_ms)
+            }
+            p.finished = true
+        }
+        return
+    }
+    aether_exec.spawn.close_fd(p.ctrl_w)
+    p.ctrl_w = 0 - 1
+}
+
+pub fn SupervisedProcess.send_cmd(mut p: SupervisedProcess, cmd: ControlCmd) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock, ProcInfo, std.sys.Fs, aether_exec.win32.Kernel32 } fails { SupervisorError } {
+    if p.inline {
+        if p.finished { fail SupervisorError { reason: "supervisor control pipe already closed" } }
+        apply_inline(mut p, cmd)
+        return
+    }
+    if p.ctrl_w < 0 { fail SupervisorError { reason: "supervisor control pipe already closed" } }
+    let line = std.json.encode(cmd)
+    line.push("\n")
+    if !write_all_fd(p.ctrl_w, line) { fail SupervisorError { reason: "supervisor control pipe write failed" } }
+}
+
+pub fn SupervisedProcess.send_cancel_once(mut p: SupervisedProcess) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock, ProcInfo, std.sys.Fs, aether_exec.win32.Kernel32 } fails { SupervisorError } {
+    if p.cancel_sent { return }
+    p.cancel_sent = true
+    p.send_cmd(.Cancel)?
+}
+
+priv fn pop_front<T: std.Clone>(mut v: Vec<T>) -> Option<T> {
+    if v.len() == 0 { return .None }
+    let head = v[0].clone()
+    let rest: Vec<T> = []
+    for i in 1..v.len() { rest.push(v[i].clone()) }
+    v = rest
+    .Some(head)
+}
+
+pub fn SupervisedProcess.next_event(mut p: SupervisedProcess, wait_ms: u64) -> Polled needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock, ProcInfo, std.sys.Fs, aether_exec.win32.Kernel32 } fails { SupervisorError } {
+    let deadline = now_ns() + wait_ms.to_i64() * 1000000
+    loop {
+        if p.inline {
+            step_inline(mut p)
+            if pop_front(mut p.events) is .Some(ev) { return .Event(ev) }
+            if p.finished { return .Closed }
+        } else {
+            if pop_front(mut p.queued_lines) is .Some(line) {
+                let event = try {
+                    std.json.decode<SupervisorEvent>(line)?
+                } catch {
+                    std.json.Bad { .. } => fail SupervisorError { reason: "invalid supervisor event JSON: $line" },
+                }
+                return .Event(event)
+            }
+            if p.status_r < 0 {
+                if p.framer.has_trailing_partial() { fail SupervisorError { reason: "truncated supervisor event on EOF" } }
+                return .Closed
+            }
+            let chunk: [u8; 4096] = [0u8; 4096]
+            try {
+                let n = aether_exec.spawn.read_fd(p.status_r, mut chunk)?
+                if n <= 0 {
+                    aether_exec.spawn.close_fd(p.status_r)
+                    p.status_r = 0 - 1
+                } else {
+                    let parsed = p.framer.push(chunk[0..n.to_u64()])?
+                    for l in parsed { p.queued_lines.push(l.clone()) }
+                }
+                continue
+            } catch {
+                std.os.Errno { code } => {
+                    if code != std.os.EAGAIN && code != std.os.EINTR {
+                        fail SupervisorError { reason: "supervisor status read failed (errno $code)" }
+                    }
+                },
+                _ => ?,
+            }
+        }
+        if now_ns() >= deadline { return .Pending }
+        nap(2)
+    }
+}
+
+pub fn SupervisedProcess.wait_helper_exit(mut p: SupervisedProcess, grace_ms: u64) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock, ProcInfo, std.sys.Fs, aether_exec.win32.Kernel32 } {
+    p.close_ctrl()
+    if std.os.target() is .Windows { return }
+    if p.inline || p.helper_done { return }
+    let deadline = now_ns() + grace_ms.to_i64() * 1000000
+    while now_ns() < deadline {
+        if aether_exec.spawn.try_reap(p.pid).is_some() {
+            p.helper_done = true
+            return
+        }
+        nap(5)
+    }
+    let _ = aether_exec.spawn.signal_group(p.pid, 9)
+    let hard = now_ns() + 250000000
+    while now_ns() < hard {
+        if aether_exec.spawn.try_reap(p.pid).is_some() {
+            p.helper_done = true
+            return
+        }
+        nap(5)
+    }
+}
+
+pub fn SupervisedProcess.close(mut p: SupervisedProcess) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock, ProcInfo, std.sys.Fs, aether_exec.win32.Kernel32 } {
+    p.close_ctrl()
+    p.tree.release()
+    close_stdio(mut p)
+    aether_exec.spawn.close_fd(p.status_r)
+    p.status_r = 0 - 1
+}
+
+pub fn count_group_stragglers(pgid: i32, leader: i32) -> u32 needs { ProcInfo, std.sys.Fs } {
+    if std.os.target() is .MacOs {
+        let pids = std.bytes.Bytes.new()
+        for _ in 0..MAX_GROUP_PIDS * 4 { pids.push_byte(0) }
+        let filled = ProcInfo.listpgrppids(pgid, mut pids.slice_mut(0, MAX_GROUP_PIDS * 4))
+        if filled <= 0 { return 0 }
+        let listed = std.num.min(filled.to_i64().to_u64(), MAX_GROUP_PIDS)
+        let raw = pids.view_of()
+        let count: u32 = 0
+        for i in 0..listed {
+            let pid = le_u32(raw, i * 4).to_i32()
+            if pid <= 0 || pid == leader { continue }
+            let info: [u8; 136] = [0u8; 136]
+            let got = ProcInfo.pidinfo(pid, 3, 0, mut info)
+            if got == 136 && le_u32(info, 4) != 5 { count += 1 }
+        }
+        return count
+    }
+    count_proc_stragglers(pgid, leader)
+}
+
+priv fn le_u32(raw: [u8], at: u64) -> u32 {
+    raw[at].to_u64().to_u32() | (raw[at + 1].to_u64().to_u32() << 8) | (raw[at + 2].to_u64().to_u32() << 16) | (raw[at + 3].to_u64().to_u32() << 24)
+}
+
+priv fn count_proc_stragglers(pgid: i32, leader: i32) -> u32 needs { std.sys.Fs } {
+    let count: u32 = 0
+    let entries: Vec<str> = []
+    try {
+        for entry in std.sys.Fs.list("/proc")? { entries.push(entry.name.clone()) }
+    } catch {
+        std.sys.IoError { .. } => return 0,
+    }
+    for name in entries {
+        let pid = std.num.parse_u64(name) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+        if pid.to_i64().to_i32() == leader { continue }
+        let stat = try {
+            std.text.from_utf8_lossy(std.sys.Fs.read("/proc/$name/stat")?)
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        let close = std.text.rfind(stat, ")") catch { std.NotFound { .. } => continue }
+        let fields = std.text.split_whitespace(stat[close + 1..])
+        if fields.len() < 3 { continue }
+        let pgrp = std.num.parse_u64(fields[2]) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+        if fields[0] != "Z" && pgrp.to_i64().to_i32() == pgid { count += 1 }
+    }
+    count
+}
+
+pub fn sweep_group(leader: i32) needs { ProcInfo, std.sys.ProcSys, std.sys.Clock, std.sys.Fs } {
+    if leader <= 1 { return }
+    let deadline = now_ns() + GROUP_SWEEP_MS.to_i64() * 1000000
+    let quiet: u32 = 0
+    loop {
+        let leader_done = try {
+            std.sys.peek_child_exit(leader)?.is_some()
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        if leader_done && count_group_stragglers(leader, leader) == 0 {
+            quiet += 1
+            if quiet == 2 { return }
+            continue
+        }
+        quiet = 0
+        let _ = kill_group(leader)
+        if now_ns() >= deadline { return }
+        nap(2)
+    }
+}
+
+priv fn sweep_late_forks(p: SupervisedProcess) needs { ProcInfo, std.sys.ProcSys, std.sys.Clock, std.sys.Fs } {
+    if p.pgid_signaled && !p.reaped { sweep_group(p.pid) }
+}
+
+priv fn note_stragglers_once(mut p: SupervisedProcess) needs { ProcInfo, std.sys.Fs } {
+    if p.child_exited && !p.pgid_signaled && p.lingering == 0 {
+        p.lingering = count_group_stragglers(p.pid, p.pid)
+    }
+}
+
+priv fn signal_group_once(mut p: SupervisedProcess) -> str needs { std.sys.ProcSys } {
+    if p.reaped || p.pgid_signaled { return "" }
+    let code = kill_group(p.pid)
+    if code == 0 || code == std.os.ESRCH {
+        p.pgid_signaled = true
+        return ""
+    }
+    if code == std.os.EPERM {
+        if aether_exec.spawn.try_reap(p.pid) is .Some(status) {
+            p.reaped = true
+            p.pre_exit_code = .Some(status)
+            let second = kill_group(p.pid)
+            if second == 0 || second == std.os.ESRCH {
+                p.pgid_signaled = true
+                return ""
+            }
+            return "killpg(${p.pid}, SIGKILL) failed after reap: errno $second"
+        }
+    }
+    "killpg(${p.pid}, SIGKILL) failed: errno $code"
+}
+
+priv fn kill_group(pgid: i32) -> i32 needs { std.sys.ProcSys } {
+    if std.os.target() is .Windows { return std.os.ESRCH }
+    if pgid <= 1 { return std.os.EINVAL }
+    try {
+        let _ = std.sys.ProcSys.send_signal(0 - pgid, 9)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+priv struct ReapResult {
+    ok: bool
+    code: i32
+    reason: str
+}
+
+priv fn reap_with_grace(mut p: SupervisedProcess, grace_ms: u64) -> ReapResult needs { std.sys.ProcSys, std.sys.Clock } {
+    if p.reaped {
+        if p.pre_exit_code is .Some(code) {
+            p.pre_exit_code = .None
+            return ReapResult { ok: true, code, reason: "" }
+        }
+        return ReapResult { ok: false, code: 0, reason: "child already reaped" }
+    }
+    let deadline = now_ns() + grace_ms.to_i64() * 1000000
+    loop {
+        if aether_exec.spawn.try_reap(p.pid) is .Some(code) {
+            p.reaped = true
+            return ReapResult { ok: true, code, reason: "" }
+        }
+        if now_ns() >= deadline {
+            return ReapResult { ok: false, code: 0, reason: "direct child ${p.pid} did not exit within ${grace_ms}ms grace (possible kernel D-state)" }
+        }
+        nap(5)
+        continue
+    }
+}
+
+priv fn terminate_child(mut p: SupervisedProcess, is_timeout: bool) needs { std.sys.ProcSys, std.sys.Clock, ProcInfo, std.sys.Fs } {
+    let signal_error = signal_group_once(mut p)
+    sweep_late_forks(p)
+    let reaped = reap_with_grace(mut p, p.cancel_grace_ms)
+    p.finished = true
+    if !signal_error.is_empty() {
+        p.events.push(.Unconfirmed { reason: signal_error })
+        return
+    }
+    if !reaped.ok {
+        p.events.push(.Unconfirmed { reason: reaped.reason.clone() })
+        return
+    }
+    if is_timeout {
+        p.events.push(.TimedOut { direct_child_reaped: true, pgid_signaled: p.pgid_signaled, full_tree_verified: false, scope: .DirectChildAndPinnedPgid })
+    } else {
+        p.events.push(.Cancelled { direct_child_reaped: true, pgid_signaled: p.pgid_signaled, full_tree_verified: false, scope: .DirectChildAndPinnedPgid })
+    }
+}
+
+priv fn push_reaped(mut p: SupervisedProcess, result: ReapResult) {
+    if result.ok {
+        p.events.push(.Reaped { exit_code: result.code, pgid_signaled: p.pgid_signaled, lingering: p.lingering })
+    } else {
+        p.events.push(.Unconfirmed { reason: result.reason.clone() })
+    }
+    p.finished = true
+}
+
+priv fn cleanup_and_reap(mut p: SupervisedProcess) needs { std.sys.ProcSys, std.sys.Clock, ProcInfo, std.sys.Fs } {
+    note_stragglers_once(mut p)
+    let signal_error = signal_group_once(mut p)
+    sweep_late_forks(p)
+    let reaped = reap_with_grace(mut p, p.cancel_grace_ms)
+    if !signal_error.is_empty() {
+        p.events.push(.Unconfirmed { reason: signal_error })
+        p.finished = true
+        return
+    }
+    push_reaped(mut p, reaped)
+}
+
+priv fn apply_inline(mut p: SupervisedProcess, cmd: ControlCmd) needs { std.sys.ProcSys, std.sys.Clock, ProcInfo, std.sys.Fs, aether_exec.win32.Kernel32 } {
+    if std.os.target() is .Windows {
+        apply_job(mut p, cmd)
+        return
+    }
+    match cmd {
+        .Cancel => terminate_child(mut p, false),
+        .KillGroup => {
+            note_stragglers_once(mut p)
+            let reason = signal_group_once(mut p)
+            sweep_late_forks(p)
+            if !reason.is_empty() {
+                let _ = reap_with_grace(mut p, 50)
+                p.events.push(.Unconfirmed { reason })
+                p.finished = true
+            }
+        },
+        .CleanupAndReap => cleanup_and_reap(mut p),
+        .Reap => {
+            let reaped = reap_with_grace(mut p, p.cancel_grace_ms)
+            push_reaped(mut p, reaped)
+        },
+        .Spawn { .. } => {
+            let _ = signal_group_once(mut p)
+            sweep_late_forks(p)
+            let _ = reap_with_grace(mut p, p.cancel_grace_ms)
+            p.events.push(.Unconfirmed { reason: "unexpected duplicate Spawn command" })
+            p.finished = true
+        },
+    }
+}
+
+priv fn step_inline(mut p: SupervisedProcess) needs { std.sys.ProcSys, std.sys.Clock, ProcInfo, std.sys.Fs, aether_exec.win32.Kernel32 } {
+    if p.finished || p.events.len() > 0 { return }
+    if std.os.target() is .Windows {
+        step_job(mut p)
+        return
+    }
+    if !p.child_exited {
+        if p.timeout_ms > 0 && now_ns() - p.started_ns >= p.timeout_ms.to_i64() * 1000000 {
+            terminate_child(mut p, true)
+            return
+        }
+        try {
+            if std.sys.peek_child_exit(p.pid)?.is_some() {
+                p.child_exited = true
+                p.drain_deadline_ns = now_ns() + p.drain_grace_ms.to_i64() * 1000000
+                p.events.push(.ChildExited)
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                p.events.push(.Unconfirmed { reason: "supervisor waitid failed" })
+                p.finished = true
+            },
+        }
+    } else if now_ns() >= p.drain_deadline_ns {
+        cleanup_and_reap(mut p)
+    }
+}

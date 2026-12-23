@@ -1,0 +1,48 @@
+namespace aether_mcp;
+
+pub service ToolHost {
+    fn execute(call: aether_core.ToolCall) -> aether_core.ToolResult;
+    fn read_only() -> bool;
+    fn is_mutating(cmd: str) -> bool;
+    fn diet(cmd: str, output: str) -> str;
+    fn output_log_path(output: str) -> str;
+    fn cancel(call_id: str);
+}
+
+pub service ClaudeAccounts {
+    fn len() -> u64;
+    fn pick_next() -> Option<str>;
+    fn pick_next_healthy() -> Option<str>;
+    fn report_failure(dir: str, failure: aether_agent.substrate.ClaudeAccountFailure);
+}
+
+pub service DoneCheck {
+    fn enabled() -> bool;
+    fn evaluate() -> aether_agent.exit_hook.ExitHookOutcome;
+    fn intercepts() -> u64;
+}
+
+pub struct WorkingTarget {
+    pub path: str,
+    pub blake3: Option<str>,
+}
+
+pub struct DeadEnd {
+    pub text: str,
+    pub evidence_hash: str,
+}
+
+pub struct Handoff {
+    pub goal: str,
+    pub targets: Vec<WorkingTarget>,
+    pub dead_ends: Vec<DeadEnd>,
+}
+
+pub service TaskLedger {
+    fn handoff_capsule(path: str, goal: str) -> Option<str>;
+    fn record_handoff(path: str, handoff: Handoff) -> Option<str>;
+}
+
+pub service Substrate {
+    fn emit(event: aether_agent.substrate.SubstrateEvent);
+}

@@ -1,0 +1,441 @@
+namespace aether_policy
+
+priv fn check_refused(gate: PolicyGate, cmd: str) -> str {
+    try {
+        PolicyGate.check_shell(gate, cmd)?
+        "allowed"
+    } catch {
+        PolicyError.ReadOnlyViolation(d) => "readonly:$d",
+        PolicyError.BlockedCommand(d) => "blocked:$d",
+        PolicyError.PathEscape(d) => "other:$d",
+        PolicyError.ProtectedPath(d) => "other:$d",
+        PolicyError.ReadRootNotAuthorized(d) => "other:$d",
+        PolicyError.WriteScratchNotAuthorized(d) => "other:$d",
+        PolicyError.Io(e) => "other:${e.path}",
+    }
+}
+
+priv fn verdict(gate: PolicyGate, cmd: str, seatbelt: bool) -> str {
+    try {
+        PolicyGate.check_shell_with_seatbelt(gate, cmd, seatbelt)?
+        "allowed"
+    } catch {
+        PolicyError.ReadOnlyViolation(_) => "readonly",
+        PolicyError.BlockedCommand(_) => "blocked",
+        PolicyError.PathEscape(d) => "other:$d",
+        PolicyError.ProtectedPath(d) => "other:$d",
+        PolicyError.ReadRootNotAuthorized(d) => "other:$d",
+        PolicyError.WriteScratchNotAuthorized(d) => "other:$d",
+        PolicyError.Io(e) => "other:${e.path}",
+    }
+}
+
+priv fn resolved(gate: PolicyGate, path: str, is_write: bool) -> str needs { std.sys.Fs } {
+    let outcome = try PolicyGate.resolve_path(gate, path, is_write)
+    match outcome {
+        .Ok(found) => found.clone(),
+        .Err(e) => "$e",
+    }
+}
+
+priv fn token(cmd: str, windows: bool) -> str {
+    first_shell_mutation_token_for(cmd, windows) ?? ""
+}
+
+priv fn destructive_root_delete() -> str {
+    let words: Vec<str> = ["rm", "-rf", "/"]
+    std.text.join(words, " ")
+}
+
+priv fn make_dirs(dirs: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for d in dirs {
+        std.sys.Fs.make_dir_all(d)?
+    }
+}
+
+test "read_only_allows_reads_with_benign_redirects_and_quoted_operators" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let ro = PolicyGate.new(t.path(), SandboxPolicy.ReadOnly)
+        let commands: Vec<str> = [
+            "awk 'NR>=196 {print}' src/main.rs",
+            "echo probe 2>&1",
+            "grep -c \"=>\" src/lib.rs",
+            "rg foo 2>/dev/null",
+            "cat file > /dev/null",
+            "cat file 1>&2",
+            "cargo --version >&2",
+            "ls | head -n 5 2>&1",
+            "grep rm notes.txt",
+            "git log --oneline -n 5",
+            "git status && git diff HEAD~1",
+            "echo 'a > b'",
+            "find . -name '*.rs' -print",
+            "sed -n '1,5p' file",
+            "curl -s -o /dev/null -w '%{http_code}' http://localhost:1",
+            "cat # a > b",
+        ]
+        for cmd in commands {
+            assert check_refused(ro, cmd) == "allowed"
+            assert !is_mutating_shell_cmd(cmd)
+            assert first_shell_mutation_token(cmd).is_none()
+        }
+    }
+}
+
+test "read_only_denies_mutations_and_names_the_matched_token" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let ro = PolicyGate.new(t.path(), SandboxPolicy.ReadOnly)
+        let cases: Vec<(str, str)> = [
+            ("echo x > out.txt", ">"),
+            ("echo x >> out.txt", ">"),
+            ("cat x &> out.log", ">"),
+            ("/bin/rm foo", "rm"),
+            ("git clean -fd", "git clean"),
+            ("git -C sub commit -m x", "git commit"),
+            ("find . -delete", "find -delete"),
+            ("curl -o f url", "curl -o"),
+            ("curl --output=f url", "curl --output"),
+            ("sed -i s/a/b/ file", "sed -i"),
+            ("ls | xargs rm", "rm"),
+            ("cargo build", "cargo build"),
+            ("FOO=1 python3 x.py", "python3"),
+            ("echo $(touch a)", "touch"),
+            ("echo \"$(touch a)\"", "touch"),
+            ("find . -exec mv {} /tmp \\;", "mv"),
+            ("cd sub && tee log", "tee"),
+            ("echo x=>out.txt", ">"),
+            ("cat a =>b", ">"),
+            ("echo x>=out.txt", ">"),
+        ]
+        for (cmd, tok) in cases {
+            let got = check_refused(ro, cmd)
+            assert got == "readonly:blocked token `$tok` in: $cmd"
+            assert is_mutating_shell_cmd(cmd)
+        }
+    }
+}
+
+test "shell_scanner_keeps_quoting_substitution_wrapper_and_redirect_defences" {
+    let cases: Vec<(str, str)> = [
+        ("'r'm x", "rm"),
+        ("\"r\"\"m\" x", "rm"),
+        ("r\\m x", "rm"),
+        ("r\\\nm x", "rm"),
+        ("echo `touch a`", "touch"),
+        ("echo \"`touch a`\"", "touch"),
+        ("echo \"$(echo $(touch a))\"", "touch"),
+        ("echo \"$(echo ')' && rm x)\"", "rm"),
+        ("(rm x)", "rm"),
+        ("true\nrm x", "rm"),
+        ("sudo -n env A=1 timeout 5 rm x", "rm"),
+        ("if true; then rm x; fi", "rm"),
+        ("! rm x", "rm"),
+        ("echo x >| out", ">"),
+        ("echo x >& out", ">"),
+        ("echo x > \"out\"", ">"),
+        ("echo x > /dev/nullx", ">"),
+        ("cat <&0 > out", ">"),
+        ("echo x > '/dev/null'", ""),
+        ("find . -exec -exec -exec -exec -exec -exec ls {} + -execdir rm {} +", "rm"),
+        ("git --git-dir .git push", "git push"),
+        ("cargo +nightly --locked fmt", "cargo fmt"),
+        ("sed --in-place=.bak s/a/b/ f", "sed -i"),
+        ("sed -ni p f", "sed -i"),
+        ("curl -O http://x", "curl -O"),
+        ("curl -ofile http://x", "curl -o"),
+        ("PYTHON3.12 x.py", "python3.12"),
+    ]
+    for (cmd, want) in cases {
+        let got = token(cmd, false)
+        assert got == want
+    }
+}
+
+test "seatbelt_active_skips_read_only_heuristic_but_keeps_blocked_patterns" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let ro = PolicyGate.new(t.path(), SandboxPolicy.ReadOnly)
+        assert verdict(ro, "echo x > out.txt", true) == "allowed"
+        assert verdict(ro, "/bin/rm foo", true) == "allowed"
+        assert verdict(ro, "echo x > out.txt", false) == "readonly"
+        assert check_refused(ro, "echo x > out.txt") != "allowed"
+        let blocked = destructive_root_delete()
+        assert verdict(ro, blocked, true) == "blocked"
+        assert verdict(ro, blocked, false) == "blocked"
+    }
+}
+
+test "write_policies_do_not_apply_the_read_only_heuristic" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        for policy in [SandboxPolicy.WorkspaceWrite, SandboxPolicy.FullAccess] {
+            let gate = PolicyGate.new(t.path(), policy)
+            assert verdict(gate, "echo x > out.txt", false) == "allowed"
+            assert verdict(gate, "git commit -m x", false) == "allowed"
+        }
+    }
+}
+
+test "every_blocked_pattern_is_refused_in_every_policy" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        for policy in [SandboxPolicy.ReadOnly, SandboxPolicy.WorkspaceWrite, SandboxPolicy.FullAccess] {
+            let gate = PolicyGate.new(t.path(), policy)
+            for pattern in blocked_patterns() {
+                let shouted = std.text.ascii_upper_str(pattern.replace(" ", "  \t"))
+                assert verdict(gate, shouted, true) == "blocked"
+            }
+        }
+    }
+}
+
+test "windows_basenames_split_both_separators_and_strip_executable_suffixes" {
+    let cases: Vec<(str, str)> = [
+        (r"C:\tools\rm.exe", "rm"),
+        (r"C:\TOOLS\RM.EXE", "rm"),
+        ("C:/tools/rm.exe", "rm"),
+        (r"mixed/dir\rm.CMD", "rm"),
+        (r"..\bin\rm.bat", "rm"),
+        ("rm.com", "rm"),
+        ("rm", "rm"),
+        ("report.txt", "report.txt"),
+        ("CMD.exe", "cmd"),
+    ]
+    for (word, want) in cases {
+        assert command_basename(word, true) == want
+    }
+    assert command_basename("/usr/bin/RM", false) == "rm"
+    assert command_basename(r"C:\tools\rm.exe", false) == r"c:\tools\rm.exe"
+    assert command_basename("rm.exe", false) == "rm.exe"
+}
+
+test "windows_paths_shells_and_mutators_are_blocked_in_read_only" {
+    let cases: Vec<(str, str)> = [
+        (r"C:\tools\rm.exe x", "rm"),
+        (r#""C:\tools\rm.exe" x"#, "rm"),
+        (r"'C:\Tools\RM.EXE' x", "rm"),
+        (r"C:\tools\rm.cmd x", "rm"),
+        (r"C:/tools/rm.exe x", "rm"),
+        ("cmd.exe /c dir", "cmd"),
+        ("CMD /C echo hi", "cmd"),
+        (r"C:\Windows\System32\cmd.exe /c dir", "cmd"),
+        ("powershell -NoProfile -Command ls", "powershell"),
+        (r#""C:\Program Files\PowerShell\7\pwsh.exe" -c ls"#, "pwsh"),
+        ("del x", "del"),
+        ("ERASE x", "erase"),
+        ("rd /s x", "rd"),
+        ("rmdir x", "rmdir"),
+        ("ren a b", "ren"),
+        ("rename a b", "rename"),
+        ("move a b", "move"),
+        ("xcopy a b", "xcopy"),
+        (r"C:\x\robocopy.exe a b", "robocopy"),
+        ("attrib +h x", "attrib"),
+        ("icacls . /grant x", "icacls"),
+        ("takeown /f x", "takeown"),
+        ("reg add HKCU\\x", "reg"),
+        ("sc stop svc", "sc"),
+        ("net user x", "net"),
+        ("schtasks /create", "schtasks"),
+        ("wmic process list", "wmic"),
+        ("git status && taskkill /f /im x.exe", "taskkill"),
+        ("echo $(del x)", "del"),
+    ]
+    for (cmd, tok) in cases {
+        assert token(cmd, true) == tok
+    }
+}
+
+test "windows_read_only_blocks_posix_backslash_escaped_command_names" {
+    let cases: Vec<(str, str)> = [
+        (r"r\m -rf x", "rm"),
+        (r"g\it commit", "git commit"),
+        (r"p\ython -c 1", "python"),
+        (r"c\p a b", "cp"),
+        (r"C:\tools\rm.exe x", "rm"),
+        (r"echo ok && r\m x", "rm"),
+        (r"echo $(r\m x)", "rm"),
+        (r"sudo r\m x", "rm"),
+        (r"m\v a b", "mv"),
+    ]
+    for (cmd, tok) in cases {
+        assert token(cmd, true) == tok
+    }
+    let posix: Vec<str> = [r"r\m -rf x", r"g\it commit", r"p\ython -c 1", r"c\p a b"]
+    for cmd in posix {
+        assert first_shell_mutation_token_for(cmd, false).is_some()
+    }
+    assert first_shell_mutation_token_for(r"C:\tools\rm.exe x", false).is_none()
+    assert first_shell_mutation_token_for(r"cat C:\repo\rm.txt", true).is_none()
+}
+
+test "protected_components_compare_case_insensitively_only_on_windows" {
+    let variants: Vec<str> = [".AETHER/x", ".Aether", ".GIT/HOOKS/pre-commit", ".Git/Config", ".git/CONFIG", ".GIT/hooks"]
+    for rel in variants {
+        assert is_protected_rel_path_for(rel, true)
+        assert !is_protected_rel_path_for(rel, false)
+    }
+    let exact: Vec<str> = [".aether/x", ".git/hooks/pre-commit", ".git/config"]
+    for rel in exact {
+        assert is_protected_rel_path_for(rel, true)
+        assert is_protected_rel_path_for(rel, false)
+    }
+    let open: Vec<str> = [".git/objects/x", ".github/x", "src/.git/hooks", "aether/x", ".git"]
+    for rel in open {
+        assert !is_protected_rel_path_for(rel, true)
+    }
+}
+
+test "windows_read_only_still_allows_reads_and_unix_rules_are_unchanged" {
+    let reads: Vec<str> = [
+        "dir",
+        "type a.txt",
+        "echo hi 2>&1",
+        "git log --oneline -n 5",
+        r"findstr /s foo C:\repo\src\main.rs",
+        "grep -rn net src",
+        "echo del rd sc net reg",
+        r"cat C:\repo\file.txt",
+        "ls | head -n 5",
+    ]
+    for cmd in reads {
+        assert first_shell_mutation_token_for(cmd, true).is_none()
+    }
+    let windows_only: Vec<str> = ["cmd.exe /c dir", "del x", "net user", "powershell ls"]
+    for cmd in windows_only {
+        assert first_shell_mutation_token_for(cmd, false).is_none()
+    }
+    assert first_shell_mutation_token_for(r"C:\tools\rm.exe x", false).is_none()
+    assert token("/bin/rm x", false) == "rm"
+    assert token("/bin/rm x", true) == "rm"
+    assert token("echo x > out", true) == ">"
+    assert first_shell_mutation_token_for("echo a\\ b", true).is_none()
+}
+
+test "policy_error_messages_match" {
+    assert "${PolicyError.PathEscape("p")}" == "workspace escape denied: p resolves outside the workspace"
+    assert "${PolicyError.ProtectedPath("p")}" == "protected harness/git control path denied: p"
+    assert "${PolicyError.BlockedCommand("p")}" == "blocked destructive shell command: p"
+    assert std.json.encode(SandboxPolicy.WorkspaceWrite) == "\"workspace_write\""
+    assert std.json.encode(SandboxPolicy.FullAccess) == "\"full_access\""
+}
+
+test "read_roots_authorize_reads_only_and_taxonomy_stays_distinct" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let root = std.sys.Fs.resolve(t.path())?
+        let ws = "$root/ws"
+        let refs = "$root/refs"
+        let scratch = "$root/scratch"
+        let other = "$root/other"
+        make_dirs([ws.clone(), refs.clone(), scratch.clone(), other.clone()])?
+        std.sys.write_text("$refs/a.txt", "a")?
+        for policy in [SandboxPolicy.ReadOnly, SandboxPolicy.WorkspaceWrite] {
+            let bare = PolicyGate.new(ws, policy)
+            assert resolved(bare, refs, false).starts_with("external read root not authorized:")
+            let gate = PolicyGate.with_operator_roots(PolicyGate.new(ws, policy), [refs.clone()], .Some(scratch.clone()))
+            assert resolved(gate, refs, false) == refs
+            assert resolved(gate, "../refs/a.txt", false) == "$refs/a.txt"
+            assert resolved(gate, scratch, false) == scratch
+            assert resolved(gate, other, false).starts_with("external read root not authorized:")
+            assert resolved(gate, "$refs/a.txt", true).starts_with("read-only mutation denied:")
+            assert PolicyGate.read_roots(gate).len() == 1
+            assert PolicyGate.write_scratch(gate).is_some()
+        }
+        let ww = PolicyGate.with_operator_roots(PolicyGate.new(ws, SandboxPolicy.WorkspaceWrite), [refs.clone()], .None)
+        assert resolved(ww, "$other/new.txt", true).starts_with("workspace escape denied:")
+    }
+}
+
+test "paths_are_contained_through_dotdot_symlinks_and_missing_leaves" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let root = std.sys.Fs.resolve(t.path())?
+        let ws = "$root/ws"
+        let outside = "$root/outside"
+        make_dirs(["$ws/src", "$outside/sub"])?
+        std.sys.write_text("$ws/file", "x")?
+        std.sys.Fs.symlink(outside, "$ws/out")?
+        std.sys.Fs.symlink("$outside/sub", "$ws/deep")?
+        std.sys.Fs.symlink("$outside/absent", "$ws/dangling")?
+        std.sys.Fs.symlink("loop", "$ws/loop")?
+        let gate = PolicyGate.new(ws, SandboxPolicy.WorkspaceWrite)
+        let escapes: Vec<str> = [
+            "../outside/x",
+            "src/../../outside/x",
+            "new/../../outside/x",
+            "out/x",
+            "out/not/yet/there",
+            "deep/..",
+            "dangling",
+            "dangling/child",
+            "new/../out/x",
+            "$outside/x",
+            "$root/ws-sibling/x",
+        ]
+        for path in escapes {
+            assert resolved(gate, path, true).starts_with("workspace escape denied:")
+        }
+        assert resolved(gate, "loop", true).starts_with("io error:")
+        assert resolved(gate, "src/new/leaf", true) == "$ws/src/new/leaf"
+        assert resolved(gate, "new/../leaf", true) == "$ws/leaf"
+        assert resolved(gate, "file/child", true) == "$ws/file/child"
+        assert resolved(gate, "", false) == ws
+    }
+}
+
+test "control_paths_stay_protected_through_aliases_and_host_case_folding" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let ws = std.sys.Fs.resolve(t.path())?
+        make_dirs(["$ws/.git/hooks", "$ws/real"])?
+        std.sys.Fs.symlink("$ws/.git/hooks", "$ws/alias")?
+        std.sys.Fs.symlink("$ws/real", "$ws/.aether")?
+        std.sys.Fs.symlink("$ws/.git/config", "$ws/cfg")?
+        let gate = PolicyGate.new(ws, SandboxPolicy.WorkspaceWrite)
+        let denied: Vec<str> = [".git/hooks/pre-commit", ".git/config", "alias/pre-commit", "cfg", ".aether/hooks.toml", "src/../.git/config", "$ws/.git/config"]
+        for path in denied {
+            assert resolved(gate, path, true).starts_with("protected harness/git control path denied:")
+        }
+        if std.os.target() == std.os.Os.MacOs {
+            let variants: Vec<str> = [".AETHER/x", ".Git/Config", ".GIT/HOOKS/x", ".git/hook\u{17F}/x", ".git/con\u{FB01}g"]
+            for path in variants {
+                assert resolved(gate, path, true).starts_with("protected harness/git control path denied:")
+            }
+        }
+        assert resolved(gate, ".git/objects/x", true) == "$ws/.git/objects/x"
+        assert resolved(gate, ".git/config", false) == "$ws/.git/config"
+        let full = PolicyGate.new(ws, SandboxPolicy.FullAccess)
+        assert resolved(full, "../anywhere", true) == "$ws/../anywhere"
+    }
+}
+
+test "windows_protected_paths_cover_backslashes_and_ntfs_aliases" {
+    let denied: Vec<str> = [r".git\hooks\pre-commit", r".GIT\Config", r".aether\hooks.toml", ".git./hooks/x", ".git /config", ".git/config::$$DATA", ".aether:stream", r"GIT~1\hooks\x", "AETHER~2/x"]
+    for rel in denied {
+        assert is_protected_rel_path_on(rel, true, true)
+    }
+    let allowed: Vec<str> = [r"src\main.rs", ".gitignore", r".github\hooks\x", r"docs\.git\config", "git~x/hooks", ".git/refs/heads/main"]
+    for rel in allowed {
+        assert !is_protected_rel_path_on(rel, true, true)
+    }
+    assert !is_protected_rel_path_on(r".git\hooks\pre-commit", true, false)
+}
+
+test "windows_containment_compares_whole_components_without_case_or_separator_tricks" {
+    assert parts_start_with_for(r"C:\Repo\src\a.rs", "c:/repo", true, true)
+    assert parts_start_with_for(r"\\?\C:\repo\a", r"C:\repo", true, true)
+    assert parts_start_with_for(r"\\?\UNC\srv\share\a", r"\\srv\share", true, true)
+    assert !parts_start_with_for(r"C:\repo-evil\a", r"C:\repo", true, true)
+    assert !parts_start_with_for(r"D:\repo\a", r"C:\repo", true, true)
+}

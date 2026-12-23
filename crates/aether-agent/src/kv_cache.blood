@@ -1,0 +1,267 @@
+namespace aether_agent.kv_cache
+
+pub const MIN_MISSED_TOKENS: u64 = 1024
+pub const OPENAI_MIN_MISSED_TOKENS: u64 = 2048
+pub const GEMINI_MIN_MISSED_TOKENS: u64 = 3072
+const TAIL_GAP_MIN_SAMPLES: u64 = 4
+const TAIL_GAP_WINDOW: u64 = 32
+
+pub fn provider_caches_implicitly(provider: str) -> bool {
+    let p = std.text.ascii_lower_str(provider.trim())
+    p.starts_with("openai") || p.starts_with("google") || p.starts_with("gemini") || p.starts_with("antigravity")
+}
+
+pub fn min_missed_tokens_for_provider(provider: str) -> u64 {
+    let p = std.text.ascii_lower_str(provider.trim())
+    if p.starts_with("openai") {
+        OPENAI_MIN_MISSED_TOKENS
+    } else if p.starts_with("google") || p.starts_with("gemini") || p.starts_with("antigravity") {
+        GEMINI_MIN_MISSED_TOKENS
+    } else {
+        MIN_MISSED_TOKENS
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum KvCacheMissReason {
+    Regression
+    PrefixChanged
+    ColdOrStalled
+}
+
+pub fn KvCacheMissReason.as_str(r: KvCacheMissReason) -> str {
+    match r {
+        .Regression => "regression",
+        .PrefixChanged => "prefix_changed",
+        .ColdOrStalled => "cold_or_stalled",
+    }
+}
+
+@derive(std.Eq)
+pub struct KvCacheMiss {
+    pub step: u64
+    pub provider: str
+    pub model: str
+    pub reason: KvCacheMissReason
+    pub expected_cached: u64
+    pub actual_cached: u64
+    pub missed_tokens: u64
+    pub prev_cached: u64
+}
+
+@derive(std.Eq)
+pub struct PromptShape {
+    pub provider: str
+    pub model: str
+    pub cache_key: Option<str>
+    pub system_hash: str
+    pub tools_hash: str
+    pub message_hashes: Vec<str>
+}
+
+priv fn digest(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+}
+
+pub fn PromptShape.from_request(provider: str, model: str, cache_key: Option<str>, system_prompt: str, tools: Vec<aether_core.ToolSpec>, messages: Vec<aether_core.Message>) -> PromptShape {
+    let message_hashes: Vec<str> = []
+    for m in messages { message_hashes.push(digest(m.to_json())) }
+    PromptShape {
+        provider: provider.clone(),
+        model: model.clone(),
+        cache_key: cache_key.clone(),
+        system_hash: digest(system_prompt),
+        tools_hash: digest(aether_core.encode_tool_specs(tools)),
+        message_hashes,
+    }
+}
+
+priv fn same_route(a: PromptShape, b: PromptShape) -> bool {
+    a.provider == b.provider && a.model == b.model && a.cache_key == b.cache_key
+}
+
+priv fn is_prefix_extension(next: PromptShape, prev: PromptShape) -> bool {
+    if next.system_hash != prev.system_hash || next.tools_hash != prev.tools_hash { return false }
+    if next.message_hashes.len() < prev.message_hashes.len() { return false }
+    for i in 0..prev.message_hashes.len() {
+        if next.message_hashes[i] != prev.message_hashes[i] { return false }
+    }
+    true
+}
+
+pub struct TailGapModel {
+    priv provider: str = ""
+    priv gaps: Vec<u64> = []
+    priv prev_read: Option<u64> = .None
+}
+
+pub fn TailGapModel.new() -> TailGapModel {
+    TailGapModel {}
+}
+
+pub fn TailGapModel.reset(mut m: TailGapModel) {
+    m.provider = ""
+    m.gaps = []
+    m.prev_read = .None
+}
+
+priv fn same_provider(m: TailGapModel, provider: str) -> bool {
+    !m.provider.is_empty() && std.text.eq_ignore_ascii_case(m.provider, provider)
+}
+
+pub fn TailGapModel.tolerance(m: TailGapModel, provider: str) -> u64 {
+    let prior = min_missed_tokens_for_provider(provider)
+    if !provider_caches_implicitly(provider) || !same_provider(m, provider) || m.gaps.is_empty() { return prior }
+    let max: u64 = 0
+    for gap in m.gaps {
+        if gap > max { max = gap }
+    }
+    if m.gaps.len() >= TAIL_GAP_MIN_SAMPLES {
+        let quarter = max / 4
+        let slack = if quarter > 512 { quarter } else { 512 }
+        std.num.clamp(max + slack, MIN_MISSED_TOKENS, prior * 4)
+    } else {
+        let widened = if max + 512 > prior { max + 512 } else { prior }
+        if widened < prior * 4 { widened } else { prior * 4 }
+    }
+}
+
+pub fn TailGapModel.is_regression(m: TailGapModel, provider: str, read: u64) -> bool {
+    if !same_provider(m, provider) { return false }
+    let .Some(prev) = m.prev_read else { return false }
+    read.saturating_add(MIN_MISSED_TOKENS) <= prev
+}
+
+pub fn TailGapModel.is_miss(m: TailGapModel, provider: str, expected: u64, read: u64) -> bool {
+    let missed = expected.saturating_sub(read)
+    if missed < MIN_MISSED_TOKENS { return false }
+    if !provider_caches_implicitly(provider) { return missed >= min_missed_tokens_for_provider(provider) }
+    if m.is_regression(provider, read) { return true }
+    missed > m.tolerance(provider)
+}
+
+pub fn TailGapModel.observe_clean(mut m: TailGapModel, provider: str, gap: u64, read: u64) {
+    adopt_provider(mut m, provider)
+    if m.gaps.len() >= TAIL_GAP_WINDOW { m.gaps = m.gaps.slice(1, m.gaps.len()) }
+    m.gaps.push(gap)
+    m.prev_read = .Some(read)
+}
+
+pub fn TailGapModel.record_read(mut m: TailGapModel, provider: str, read: u64) {
+    adopt_provider(mut m, provider)
+    m.prev_read = .Some(read)
+}
+
+priv fn adopt_provider(mut m: TailGapModel, provider: str) {
+    if !same_provider(m, provider) {
+        m.reset()
+        m.provider = std.text.ascii_lower_str(provider)
+    }
+}
+
+pub struct KvCacheMonitor {
+    priv tail_gap: TailGapModel
+    priv last_shape: Option<PromptShape> = .None
+    priv last_prompt_tokens: u64 = 0
+    priv last_cached_boundary: u64 = 0
+    priv pending_shape: Option<PromptShape> = .None
+    priv pending_prefix_preserved: bool = false
+    priv pending_has_baseline: bool = false
+    priv total_misses: u64 = 0
+    priv total_missed_tokens: u64 = 0
+}
+
+pub fn KvCacheMonitor.new() -> KvCacheMonitor {
+    KvCacheMonitor { tail_gap: TailGapModel.new() }
+}
+
+pub fn KvCacheMonitor.reset_baseline(mut k: KvCacheMonitor) {
+    k.tail_gap.reset()
+    k.last_shape = .None
+    k.last_prompt_tokens = 0
+    k.last_cached_boundary = 0
+    k.pending_shape = .None
+    k.pending_prefix_preserved = false
+    k.pending_has_baseline = false
+}
+
+pub fn KvCacheMonitor.misses(k: KvCacheMonitor) -> u64 {
+    k.total_misses
+}
+
+pub fn KvCacheMonitor.missed_tokens(k: KvCacheMonitor) -> u64 {
+    k.total_missed_tokens
+}
+
+pub fn KvCacheMonitor.begin_request(mut k: KvCacheMonitor, move shape: PromptShape) {
+    let has_last = k.last_shape.is_some()
+    let routed = false
+    let preserved = true
+    if k.last_shape is .Some(prev) && same_route(shape, prev) {
+        routed = true
+        preserved = is_prefix_extension(shape, prev)
+    }
+    if routed {
+        k.pending_has_baseline = k.last_prompt_tokens > 0
+    } else {
+        if has_last {
+            k.tail_gap.reset()
+            k.last_prompt_tokens = 0
+            k.last_cached_boundary = 0
+        }
+        k.pending_has_baseline = false
+    }
+    k.pending_prefix_preserved = preserved
+    k.pending_shape = .Some(shape)
+}
+
+pub fn KvCacheMonitor.finish_request(mut k: KvCacheMonitor, step: u64, usage: aether_core.Usage) -> Option<KvCacheMiss> {
+    let .Some(shape) = std.mem.replace(mut k.pending_shape, Option<PromptShape>.None) else { return .None }
+    let total_prompt = usage.input_tokens.saturating_add(usage.cache_read_tokens).saturating_add(usage.cache_write_tokens)
+    if total_prompt == 0 { return .None }
+    let read = usage.cache_read_tokens
+    let prev_read = k.tail_gap.prev_read ?? 0
+    let expected = if !provider_caches_implicitly(shape.provider) && k.last_cached_boundary > 0 { k.last_cached_boundary } else { k.last_prompt_tokens }
+
+    let miss: Option<KvCacheMiss> = .None
+    if k.pending_has_baseline && expected >= MIN_MISSED_TOKENS {
+        let gap = expected.saturating_sub(read)
+        if !k.pending_prefix_preserved && gap >= MIN_MISSED_TOKENS {
+            miss = .Some(cache_miss(step, shape, .PrefixChanged, expected, read, prev_read))
+            k.tail_gap.reset()
+            k.tail_gap.record_read(shape.provider, read)
+        } else if k.tail_gap.is_miss(shape.provider, expected, read) {
+            let reason: KvCacheMissReason = if k.tail_gap.is_regression(shape.provider, read) { .Regression } else { .ColdOrStalled }
+            miss = .Some(cache_miss(step, shape, reason, expected, read, prev_read))
+            k.tail_gap.record_read(shape.provider, read)
+        } else {
+            k.tail_gap.observe_clean(shape.provider, gap, read)
+        }
+    } else {
+        k.tail_gap.record_read(shape.provider, read)
+    }
+
+    if miss is .Some(found) {
+        k.total_misses += 1
+        k.total_missed_tokens = k.total_missed_tokens.saturating_add(found.missed_tokens)
+    }
+    k.last_prompt_tokens = total_prompt
+    k.last_cached_boundary = usage.cache_read_tokens.saturating_add(usage.cache_write_tokens)
+    k.last_shape = .Some(shape)
+    k.pending_has_baseline = false
+    miss
+}
+
+priv fn cache_miss(step: u64, shape: PromptShape, reason: KvCacheMissReason, expected: u64, read: u64, prev_read: u64) -> KvCacheMiss {
+    KvCacheMiss {
+        step,
+        provider: shape.provider.clone(),
+        model: shape.model.clone(),
+        reason,
+        expected_cached: expected,
+        actual_cached: read,
+        missed_tokens: expected.saturating_sub(read),
+        prev_cached: prev_read,
+    }
+}

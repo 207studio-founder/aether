@@ -1,0 +1,12 @@
+namespace aether_core
+
+test "message json matches the serde shape and sorts argument keys" {
+    let text: str = "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"a\\nb\\u0001\"},{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"exec\",\"arguments\":{\"cmd\":\"ls\",\"b\":[1,true,null]}},{\"type\":\"tool_result\",\"tool_call_id\":\"c1\",\"name\":\"exec\",\"output\":\"é/\",\"is_error\":false},{\"type\":\"media\",\"mime_type\":\"image/png\",\"data_base64\":\"AAAA\"},{\"type\":\"reasoning\",\"summary\":[{\"z\":1,\"a\":2}],\"model\":\"m\"}]}"
+    let message: Message = Message.from_json(text)?
+    assert message.to_json() == "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"a\\nb\\u0001\"},{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"exec\",\"arguments\":{\"b\":[1,true,null],\"cmd\":\"ls\"}},{\"type\":\"tool_result\",\"tool_call_id\":\"c1\",\"name\":\"exec\",\"output\":\"é/\",\"is_error\":false},{\"type\":\"media\",\"mime_type\":\"image/png\",\"data_base64\":\"AAAA\"},{\"type\":\"reasoning\",\"summary\":[{\"a\":2,\"z\":1}],\"model\":\"m\"}]}"
+    assert Message.from_json(message.to_json())?.to_json() == message.to_json()
+}
+
+test "value encoding keeps the last duplicate key" {
+    assert encode_value(parse_value("{\"b\":1,\"a\":2,\"b\":3}")?) == "{\"a\":2,\"b\":3}"
+}

@@ -1,0 +1,220 @@
+namespace aether_agent.live
+
+const WIRE_WORKERS: u64 = 3
+const POLL_MS: u64 = 5
+const IDLE_MS: u64 = 10
+
+enum WireMessage {
+    Opened
+    Event { event: aether_wire.StreamEvent }
+    Failed { error: aether_wire.WireError }
+    End
+}
+
+struct WireJob {
+    id: u64
+    provider: str
+    request: aether_wire.CompletionRequest
+    billing: aether_auth.BillingPolicy
+    idle: Option<Option<std.time.Duration>>
+}
+
+struct StreamSlot {
+    queue: std.VecDeque<WireMessage>
+    ended: bool
+}
+
+pub struct WireHub {
+    priv jobs: std.VecDeque<WireJob>
+    priv streams: Map<u64, StreamSlot>
+    priv next_id: u64
+    priv shutdown: bool
+}
+
+pub fn WireHub.new() -> std.sync.Shared<std.sync.Mutex<WireHub>> {
+    std.sync.Shared.new_mutex<WireHub>(WireHub { jobs: std.VecDeque.new(), streams: Map.new(), next_id: 1, shutdown: false })
+}
+
+pub fn shutdown_wire(hub: std.sync.Shared<std.sync.Mutex<WireHub>>) {
+    std.sync.Shared.with_mutex(hub, { mut h => h.shutdown = true })
+}
+
+priv fn pause(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+}
+
+priv fn push(mut h: WireHub, id: u64, move message: WireMessage, ends: bool) {
+    let .Some(slot) = h.streams.remove(id) else { return }
+    let next = slot
+    next.queue.push_back(move message)
+    next.ended = next.ended || ends
+    h.streams.insert(id, move next)
+}
+
+priv fn publish(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, id: u64, move message: WireMessage, ends: bool) {
+    std.sync.Shared.with_mutex(hub, { mut h => push(mut h, id, message.clone(), ends) })
+}
+
+priv fn take_job(mut h: WireHub) -> (Option<WireJob>, bool) {
+    if h.shutdown { return (.None, true) }
+    if h.jobs.pop_front() is .Some(job) { return (.Some(job.clone()), false) }
+    (.None, false)
+}
+
+priv fn dropped(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, id: u64) -> bool {
+    std.sync.Shared.with_mutex(hub, { mut h => h.shutdown || !h.streams.contains(id) })
+}
+
+priv fn pump_stream(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, client: aether_wire.WireClient, job: WireJob) needs { http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    try {
+        let stream = client.open_stream(job.provider, job.request, job.billing, job.idle)?
+        defer aether_wire.EventStream.close(move stream)
+        publish(hub, job.id, .Opened, false)
+        while stream.next()? is .Some(event) {
+            publish(hub, job.id, .Event { event: event.clone() }, false)
+        }
+        publish(hub, job.id, .End, true)
+    } catch {
+        error => publish(hub, job.id, .Failed { error: error.clone() }, true),
+    }
+}
+
+priv fn watch_stream(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, id: u64) needs { std.sys.Clock } {
+    while !dropped(hub, id) { pause(IDLE_MS) }
+}
+
+priv fn serve_wire(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, client: aether_wire.WireClient) needs { http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    loop (running: bool = true) {
+        if !running { break () }
+        let (job, stop) = std.sync.Shared.with_mutex(hub, { mut h => take_job(mut h) })
+        if job is .Some(next) {
+            race {
+                pump_stream(hub, client, next),
+                watch_stream(hub, next.id),
+            }
+        } else if !stop {
+            pause(IDLE_MS)
+        }
+        continue(!stop)
+    }
+}
+
+pub fn run_wire_workers(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, client: aether_wire.WireClient) needs { http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    spawn_workers(hub, client, WIRE_WORKERS)
+}
+
+priv fn spawn_workers(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, client: aether_wire.WireClient, count: u64) needs { http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    if count <= 1 {
+        serve_wire(hub, client)
+        return
+    }
+    scope {
+        let other = fork { serve_wire(hub, client) }
+        spawn_workers(hub, client, count - 1)
+        std.tasks.Task.join_ok(move other)
+    }
+}
+
+priv fn enqueue(mut h: WireHub, provider: str, move request: aether_wire.CompletionRequest, billing: aether_auth.BillingPolicy, idle: Option<Option<std.time.Duration>>) -> u64 {
+    let id = h.next_id
+    h.next_id += 1
+    h.streams.insert(id, StreamSlot { queue: std.VecDeque.new(), ended: false })
+    h.jobs.push_back(WireJob { id, provider: provider.clone(), request, billing, idle })
+    id
+}
+
+priv fn pop_message(mut h: WireHub, id: u64) -> (Option<WireMessage>, bool) {
+    let .Some(slot) = h.streams.remove(id) else { return (.None, false) }
+    let next = slot
+    let message: Option<WireMessage> = .None
+    if next.queue.pop_front() is .Some(found) { message = .Some(found.clone()) }
+    h.streams.insert(id, move next)
+    (message, true)
+}
+
+priv fn forget(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, id: u64) {
+    std.sync.Shared.with_mutex(hub, { mut h => remove_stream(mut h, id) })
+}
+
+priv fn remove_stream(mut h: WireHub, id: u64) {
+    let _ = h.streams.remove(id)
+}
+
+priv fn await_message(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, id: u64) -> Option<WireMessage> needs { aether_agent.Frontend, std.sys.Clock } fails { aether_wire.WireError } {
+    loop (waiting: bool = true) {
+        if aether_agent.Frontend.is_cancelled() {
+            forget(hub, id)
+            fail aether_wire.WireError.Cancelled
+        }
+        let (message, known) = std.sync.Shared.with_mutex(hub, { mut h => pop_message(mut h, id) })
+        if message is .Some(found) { return .Some(found.clone()) }
+        if !known { return .None }
+        pause(POLL_MS)
+        continue(waiting)
+    }
+}
+
+priv fn stream_ended(mut h: WireHub, id: u64) -> bool {
+    let .Some(slot) = h.streams.get_view(id) else { return true }
+    slot.ended
+}
+
+priv fn idle_duration(idle: Option<Option<u64>>) -> Option<Option<std.time.Duration>> {
+    let .Some(inner) = idle else { return .None }
+    let out: Option<std.time.Duration> = .None
+    if inner is .Some(secs) { out = .Some(std.time.seconds(std.num.max(secs, 1).to_i64())) }
+    .Some(out)
+}
+
+priv fn duration_ms(span: std.time.Duration, base: std.time.Timestamp) -> u64 {
+    let later = try std.time.add(base, span)
+    match later {
+        .Ok(end) => ((end.ns - base.ns) / 1000000).to_u64(),
+        .Err(_) => std.u64.MAX,
+    }
+}
+
+pub layer Wire.Live(move hub: std.sync.Shared<std.sync.Mutex<WireHub>>, client: aether_wire.WireClient): aether_agent.Wire needs { aether_agent.Frontend, aether_wire.AccountPool, std.sys.Clock } {
+    fn open(provider: str, move request: aether_wire.CompletionRequest, billing: aether_auth.BillingPolicy, idle_timeout_s: Option<Option<u64>>) -> u64 fails { aether_wire.WireError } {
+        let idle = idle_duration(idle_timeout_s)
+        let id = std.sync.Shared.with_mutex(hub, { mut h => enqueue(mut h, provider, request.clone(), billing, idle) })
+        let first = await_message(hub, id)?
+        if first is .Some(.Failed { error }) {
+            forget(hub, id)
+            fail error.clone()
+        }
+        id
+    }
+    fn next_event(stream: u64) -> Option<aether_wire.StreamEvent> fails { aether_wire.WireError } {
+        let message = await_message(hub, stream)?
+        let .Some(found) = message else { return .None }
+        match found {
+            .Event { event } => .Some(event.clone()),
+            .Failed { error } => {
+                forget(hub, stream)
+                fail error.clone()
+            }
+            .Opened => .None,
+            .End => {
+                forget(hub, stream)
+                .None
+            }
+        }
+    }
+    fn finished(stream: u64) -> bool {
+        std.sync.Shared.with_mutex(hub, { mut h => stream_ended(mut h, stream) })
+    }
+    fn close(stream: u64) {
+        forget(hub, stream)
+    }
+    fn account_count(provider: str, billing: aether_auth.BillingPolicy) -> u64 {
+        client.account_count_for_billing(provider, billing)
+    }
+    fn healthy_account_count(provider: str, billing: aether_auth.BillingPolicy) -> u64 {
+        client.healthy_account_count_for_billing(provider, billing)
+    }
+    fn min_cooldown_remaining_ms(provider: str, billing: aether_auth.BillingPolicy) -> Option<u64> {
+        let .Some(wait) = client.min_cooldown_remaining_for_billing(provider, billing) else { return .None }
+        .Some(duration_ms(wait, std.sys.Clock.wall()))
+    }
+}

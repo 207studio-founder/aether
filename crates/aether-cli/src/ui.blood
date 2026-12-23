@@ -1,0 +1,70 @@
+namespace aether_cli
+
+@derive(std.Eq, std.Show, Copy)
+pub struct Ui {
+    pub color: bool,
+}
+
+pub fn Ui.detect() -> Ui needs { std.sys.Env, std.sys.Stdio } {
+    let no_color: bool = std.sys.Env.var_bytes("NO_COLOR").is_some()
+    let tty: bool = std.sys.Stdio.is_tty(2) || std.sys.Stdio.is_tty(1)
+    Ui { color: tty && !no_color }
+}
+
+pub fn Ui.ok_badge(ui: Ui) -> str {
+    if ui.color { "\x1b[32m[OK]\x1b[0m" } else { "[OK]" }
+}
+
+pub fn Ui.warn_badge(ui: Ui) -> str {
+    if ui.color { "\x1b[33m[WARN]\x1b[0m" } else { "[WARN]" }
+}
+
+pub fn Ui.fail_badge(ui: Ui) -> str {
+    if ui.color { "\x1b[31m[FAIL]\x1b[0m" } else { "[FAIL]" }
+}
+
+pub fn Ui.print_banner(ui: Ui, version: str, provider: str, model: str) needs { std.sys.Stdio } {
+    if ui.color {
+        std.sys.Stdio.eprintln("\x1b[1;36mAETHER\x1b[0m v$version \x1b[2m|\x1b[0m \x1b[33m$provider\x1b[0m \x1b[2m/\x1b[0m $model")
+    } else {
+        std.sys.Stdio.eprintln("AETHER v$version | $provider / $model")
+    }
+}
+
+pub fn Ui.print_tool_start(ui: Ui, name: str, id: str) needs { std.sys.Stdio } {
+    if ui.color {
+        std.sys.Stdio.eprintln("\n\x1b[36m->\x1b[0m \x1b[1m$name\x1b[0m \x1b[2m($id)\x1b[0m")
+    } else {
+        std.sys.Stdio.eprintln("\n[tool start $name $id]")
+    }
+}
+
+pub fn Ui.print_tool_end(ui: Ui, name: str, is_error: bool) needs { std.sys.Stdio } {
+    if is_error {
+        if ui.color {
+            std.sys.Stdio.eprintln("\x1b[31m[err]\x1b[0m $name")
+        } else {
+            std.sys.Stdio.eprintln("[tool end $name err=true]")
+        }
+    } else if ui.color {
+        std.sys.Stdio.eprintln("\x1b[32m[ok]\x1b[0m $name")
+    } else {
+        std.sys.Stdio.eprintln("[tool end $name err=false]")
+    }
+}
+
+pub fn Ui.print_meter(ui: Ui, meter_line: str) needs { std.sys.Stdio } {
+    if ui.color {
+        std.sys.Stdio.eprintln("\n\x1b[2m$meter_line\x1b[0m")
+    } else {
+        std.sys.Stdio.eprintln("\n$meter_line")
+    }
+}
+
+pub fn Ui.print_error(ui: Ui, msg: str) needs { std.sys.Stdio } {
+    if ui.color {
+        std.sys.Stdio.eprintln("\n\x1b[1;31m[error]\x1b[0m $msg")
+    } else {
+        std.sys.Stdio.eprintln("\n[error] $msg")
+    }
+}

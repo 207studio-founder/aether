@@ -1,0 +1,339 @@
+namespace aether_agent
+
+priv fn args_json(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn say(text: str) -> ScriptItem {
+    ScriptItem.Event { event: aether_wire.StreamEvent.TextDelta { text: text.clone() } }
+}
+
+priv fn call_item(id: str, name: str, arguments: str) -> ScriptItem {
+    ScriptItem.Event { event: aether_wire.StreamEvent.ToolCall { call: aether_core.ToolCall { id: id.clone(), name: name.clone(), arguments: args_json(arguments) } } }
+}
+
+priv fn usage_item(input_tokens: u64, output_tokens: u64, cache_read_tokens: u64, cache_write_tokens: u64) -> ScriptItem {
+    ScriptItem.Event { event: aether_wire.StreamEvent.Usage { usage: aether_core.Usage { input_tokens, output_tokens, cache_read_tokens, cache_write_tokens } } }
+}
+
+priv fn shell_reply(id: str, cmd: str) -> ScriptReply {
+    let quoted = aether_core.encode_str(cmd)
+    ScriptReply.Stream { items: [call_item(id, "sh", "{\"cmd\":$quoted}")] }
+}
+
+priv fn text_reply(text: str) -> ScriptReply {
+    ScriptReply.Stream { items: [say(text)] }
+}
+
+priv fn agent_config(provider: str, max_turns: Option<u64>) -> AgentConfig {
+    AgentConfig { provider: provider.clone(), model: "model-test", max_turns }
+}
+
+priv fn new_agent(task: str, state_path: str) -> AgentLoop needs { std.sys.Clock } {
+    let identity = aether_core.AttemptIdentity { task_id: task.clone(), run_id: "r1", turn_id: "t1", attempt_id: "att_0" }
+    AgentLoop.new(move identity, .Some(state_path.clone()))
+}
+
+priv fn turn_outcome(mut agent: AgentLoop, cfg: AgentConfig, prompt: str) -> str needs { Wire, Session, Tools, Frontend, aether_agent.exit_hook.Runner, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    try { agent.run_turn(cfg, prompt)? } catch { TurnError { message } => "error: $message" }
+}
+
+priv fn loop_stages() -> str needs { RigControl } {
+    let out = std.bytes.Bytes.new()
+    for event in RigControl.events() {
+        if event is .LoopFallback { stage, .. } { out.push_u64(stage.to_u64()) }
+    }
+    out.to_str() ?? ""
+}
+
+test "end to end agent loop runs anthropic tools checkpoint and rewind" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("e2e")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let state_path = std.path.join(root, "e2e.task.json")
+        let script: Vec<ScriptReply> = [
+            ScriptReply.Stream { items: [call_item("tu_cp", "ctx", "{\"op\":\"checkpoint\",\"label\":\"base\"}"), call_item("tu_wr", "patch", "{\"op\":\"write\",\"path\":\"hello.txt\",\"content\":\"world\\n\"}"), usage_item(100, 25, 0, 50)] },
+            ScriptReply.Stream { items: [call_item("tu_sh", "sh", "{\"cmd\":\"cat hello.txt\"}"), usage_item(20, 12, 150, 0)] },
+            ScriptReply.Stream { items: [say("Verified hello.txt = world"), usage_item(15, 10, 170, 0)] },
+        ]
+        provide { Wire.Rig(rig(RigOptions { workspace: root.clone() }, move script)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("e2e", state_path)
+            assert turn_outcome(mut agent, agent_config("anthropic", .Some(10)), "create hello.txt and check it") == "Verified hello.txt = world"
+            assert std.sys.Fs.read_text(std.path.join(root, "hello.txt"))? == "world\n"
+            assert agent.meter().turns == 3
+            assert agent.meter().cache_hit_ratio() > 0.65
+            assert std.sys.Fs.exists(state_path)?
+        }
+    }
+}
+
+test "unlimited max turns exceeds 24 steps and bounded enforces limit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("lim")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let script: Vec<ScriptReply> = []
+        for step in 0..27 { script.push(shell_reply("call_$step", "echo s$step")) }
+        script.push(text_reply("ALL_28_DONE"))
+        provide { Wire.Rig(rig(RigOptions { workspace: root.clone() }, move script)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("lim", std.path.join(root, "lim.task.json"))
+            assert turn_outcome(mut agent, agent_config("openai", .None), "run 28 steps") == "ALL_28_DONE"
+            assert RigControl.request_count() == 28
+        }
+
+        let bounded: Vec<ScriptReply> = [shell_reply("b_0", "echo x"), shell_reply("b_1", "echo x"), shell_reply("b_2", "echo x")]
+        provide { Wire.Rig(rig(RigOptions { workspace: root.clone() }, move bounded)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("lim", std.path.join(root, "lim.task.json"))
+            assert turn_outcome(mut agent, agent_config("openai", .Some(2)), "stop at 2") == "error: exceeded max_turns (2)"
+        }
+    }
+}
+
+test "unbounded turn and shell cancel cleanly and provider 400 passes through" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cancel")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let script: Vec<ScriptReply> = [shell_reply("c_sleep", "sleep 10")]
+        provide { Wire.Rig(rig(RigOptions { workspace: root.clone(), cancel_batches: true }, move script)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("lim", std.path.join(root, "lim.task.json"))
+            assert turn_outcome(mut agent, agent_config("openai", .None), "cancel sleeping sh") == "error: turn cancelled"
+            assert agent.last_cancel_scope() == .ProcessTree
+        }
+
+        let body = "{\"error\":\"max_tokens 250000 exceeds model limit 128000\"}"
+        let failing: Vec<ScriptReply> = [ScriptReply.OpenFails { error: aether_wire.WireError.ApiStatus { status: 400, body } }]
+        provide { Wire.Rig(rig(RigOptions { workspace: root.clone() }, move failing)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("lim", std.path.join(root, "lim.task.json"))
+            let outcome = turn_outcome(mut agent, agent_config("openai", .None), "huge max tokens")
+            assert outcome.contains("400")
+            assert outcome.contains("exceeds model limit 128000")
+        }
+    }
+}
+
+test "loop guard nudges once and allows recovery" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nudge")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let script: Vec<ScriptReply> = []
+        for _ in 0..3 { script.push(shell_reply("call_stuck", "echo stuck")) }
+        script.push(text_reply("RECOVERED"))
+        provide { Wire.Rig(rig(RigOptions { workspace: root.clone() }, move script)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("lim", std.path.join(root, "lim.task.json"))
+            assert turn_outcome(mut agent, agent_config("openai", .None), "trigger loop recovery") == "RECOVERED"
+            assert RigControl.request_count() == 4
+            assert RigControl.request_text(3).contains("[loop guard fallback]")
+            assert loop_stages() == "1"
+        }
+    }
+}
+
+test "loop guard aborts cleanly if loop continues after fallback" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("abort")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let state_path = std.path.join(root, "lim.task.json")
+        let script: Vec<ScriptReply> = []
+        for s in 0..8 { script.push(shell_reply("c_$s", "echo stuck")) }
+        provide { Wire.Rig(rig(RigOptions { workspace: root.clone() }, move script)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("lim", state_path)
+            let outcome = turn_outcome(mut agent, agent_config("openai", .None), "stay stuck forever")
+            assert outcome.starts_with("error: loop_detected (direct_repeat):")
+            assert RigControl.request_count() == 6
+            assert std.sys.Fs.exists(state_path)?
+            assert loop_stages() == "12"
+        }
+    }
+}
+
+priv fn compaction_config() -> AgentConfig {
+    let compaction = aether_core.CompactionPolicy { high_water_tokens: 120, pre_compact_tokens: 120, keep_recent_messages: 2, min_turns_between_compactions: 1 }
+    AgentConfig { provider: "openai", model: "model-test", compaction }
+}
+
+priv fn compaction_events() -> u64 needs { RigControl } {
+    let count: u64 = 0
+    for event in RigControl.events() {
+        if event is .ContextCompacted { .. } { count += 1 }
+    }
+    count
+}
+
+priv fn pad(word: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..45 { out.push_str(word) }
+    out.to_str() ?? ""
+}
+
+test "model assisted compaction preserves handoff and falls back on error" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("compact")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let finding = pad("FINDING_PAD_")
+        let script: Vec<ScriptReply> = [
+            ScriptReply.Stream { items: [say("Checked L1-50 of target.rs $finding"), call_item("call_s0", "sh", "{\"cmd\":\"sed -n '1,50p' target.rs || true\"}")] },
+            ScriptReply.Stream { items: [say("Checked L51-100"), call_item("call_s1", "sh", "{\"cmd\":\"echo STEP1_DONE\"}")] },
+            text_reply("MODEL_HANDOFF_OK"),
+        ]
+        let options = RigOptions { workspace: root.clone(), handoff: .Some("1) Inspected target.rs L1-50\n2) Keep security tests") }
+        provide { Wire.Rig(rig(move options, move script)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("lim", std.path.join(root, "lim.task.json"))
+            assert turn_outcome(mut agent, compaction_config(), "inspect target.rs thoroughly") == "MODEL_HANDOFF_OK"
+            assert !RigControl.handoff_had_tools()
+            let after = RigControl.request_text(2)
+            assert after.contains("[COMPACTED_CONTEXT]")
+            assert after.contains("1) Inspected target.rs L1-50")
+            let digest = RigControl.handoff_text()
+            assert digest.contains("Checked L1-50 of target.rs")
+            assert digest.contains("sed -n '1,50p' target.rs")
+            assert compaction_events() >= 1
+        }
+
+        let kept = pad("FALLBACK_PAD_")
+        let fallback: Vec<ScriptReply> = [
+            ScriptReply.Stream { items: [say("KEEP_THIS_FINDING $kept"), call_item("call_f0", "sh", "{\"cmd\":\"echo PROBE_KEEP_CMD\"}")] },
+            shell_reply("call_f1", "echo F1"),
+            text_reply("FALLBACK_HANDOFF_OK"),
+        ]
+        provide { Wire.Rig(rig(RigOptions { workspace: root.clone() }, move fallback)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("lim", std.path.join(root, "lim.task.json"))
+            assert turn_outcome(mut agent, compaction_config(), "test deterministic fallback") == "FALLBACK_HANDOFF_OK"
+            let commits = RigControl.commits()
+            assert commits.len() == 1
+            assert commits[0].is_none()
+            let digest = RigControl.handoff_text()
+            assert digest.contains("KEEP_THIS_FINDING")
+            assert digest.contains("call sh({\"cmd\":\"echo PROBE_KEEP_CMD\"})")
+        }
+    }
+}
+
+test "usage jsonl and cow branch collapse e2e" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cow")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let ws = std.path.join(root, "ws")
+        std.sys.Fs.make_dir_all(ws)?
+        let target = std.path.join(ws, "target.txt")
+        std.sys.Fs.write(target, std.bytes.of_str("clean-v1\n"))?
+        let usage_path = std.path.join(root, "test.usage.jsonl")
+        let script: Vec<ScriptReply> = [ScriptReply.Stream { items: [call_item("call_mut", "exec", "{\"cmd\":\"echo corrupted > target.txt\"}")] }]
+        for _ in 0..3 { script.push(ScriptReply.Stream { items: [call_item("call_fail", "exec", "{\"cmd\":\"cat nonexistent_file_xyz\"}")] }) }
+        script.push(text_reply("COLLAPSE_OK"))
+        provide { Wire.Rig(rig(RigOptions { workspace: ws.clone() }, move script)), aether_agent.exit_hook.Runner.Sh(ws.clone()) } {
+            let agent = new_agent("lim", std.path.join(root, "lim.task.json")).with_effort_mode(.Adaptive).with_usage_log_path(usage_path)
+            let cfg = AgentConfig { provider: "openai", model: "model-test", reasoning_effort: .Some("xhigh") }
+            assert turn_outcome(mut agent, cfg, "mutate then recover") == "COLLAPSE_OK"
+            let last = RigControl.request_text(4)
+            assert last.contains("[loop guard fallback]")
+            assert last.contains("[branch collapsed")
+            assert agent.branch_collapses() == 1
+            assert std.sys.Fs.read_text(target)? == "clean-v1\n"
+            assert std.sys.Fs.read_text(usage_path)?.lines().len() == 5
+        }
+    }
+}
+
+priv fn overloaded(body: str) -> ScriptItem {
+    ScriptItem.Fail { error: aether_wire.WireError.ApiStatus { status: 503, body: body.clone() } }
+}
+
+const OVERLOADED_374: str = "{\"type\":\"error\",\"sequence_number\":3550,\"error\":{\"type\":\"service_unavailable_error\",\"code\":\"server_is_overloaded\",\"headers\":{\"retry-after\":\"374\",\"retry-after-ms\":\"374000\"}}}"
+
+priv fn planned_wait(plan: Option<StreamRetryPlan>, wait_ms: u64, failover: bool) needs { std.test.Asserts } {
+    assert plan == .Some(StreamRetryPlan { wait_ms, failover })
+}
+
+test "plan stream retry respects retry after caps and failover" {
+    let err_374 = aether_wire.WireError.ApiStatus { status: 503, body: OVERLOADED_374.clone() }
+    planned_wait(plan_stream_retry(0, err_374, 1, 1, .Some(0)), 374000, false)
+    planned_wait(plan_stream_retry(0, err_374, 2, 1, .Some(0)), 0, true)
+    planned_wait(plan_stream_retry(0, err_374, 2, 0, .Some(10000)), 10050, false)
+    assert plan_stream_retry(0, err_374, 2, 0, .Some(900000)).is_none()
+
+    let err_huge = aether_wire.WireError.ApiStatus { status: 503, body: "{\"error\":{\"headers\":{\"retry-after\":\"3600\"}}}" }
+    planned_wait(plan_stream_retry(0, err_huge, 1, 1, .Some(0)), MAX_STREAM_RETRY_WAIT_MS, false)
+
+    assert stream_backoff_delay_ms(0) == 1500
+    assert stream_backoff_delay_ms(1) == 3000
+    assert stream_backoff_delay_ms(2) == 6000
+    assert stream_backoff_delay_ms(3) == 12000
+    assert stream_backoff_delay_ms(4) == 24000
+    assert stream_backoff_delay_ms(5) == 24000
+}
+
+priv fn retry_events(failover: bool, wait_ms: u64) -> u64 needs { RigControl } {
+    let count: u64 = 0
+    for event in RigControl.events() {
+        if event is .StreamRetry { attempt, failover: got_failover, wait_ms: got_wait, .. } {
+            if attempt == 1 && got_failover == failover && got_wait == wait_ms { count += 1 }
+        }
+    }
+    count
+}
+
+test "mid stream 503 after partial text retries turn with retry after and discards partial" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("retry")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let body = "{\"type\":\"error\",\"error\":{\"message\":\"Our servers are currently overloaded.\",\"code\":\"server_is_overloaded\",\"headers\":{\"retry-after-ms\":\"180\"}}}"
+        let script: Vec<ScriptReply> = [
+            ScriptReply.Stream { items: [say("DISCARD_PARTIAL "), overloaded(body)] },
+            ScriptReply.Stream { items: [say("CLEAN_RECOVERED_ANSWER"), usage_item(100, 20, 80, 0)] },
+        ]
+        provide { Wire.Rig(rig(RigOptions { workspace: root.clone() }, move script)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("resp", std.path.join(root, "resp.task.json"))
+            assert turn_outcome(mut agent, agent_config("openai", .Some(4)), "finish final report") == "CLEAN_RECOVERED_ANSWER"
+            assert RigControl.request_count() == 2
+            let sleeps = RigControl.sleeps()
+            assert sleeps.len() == 1
+            assert sleeps[0] == 180
+            assert retry_events(false, 180) == 1
+            let texts = RigControl.assistant_texts()
+            assert texts.len() == 1
+            assert texts[0] == "CLEAN_RECOVERED_ANSWER"
+        }
+    }
+}
+
+test "mid stream 503 after partial text fails over immediately across accounts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("failover")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let script: Vec<ScriptReply> = [
+            ScriptReply.Stream { items: [say("HALF_TEXT"), overloaded(OVERLOADED_374)] },
+            text_reply("FAILOVER_COMPLETE"),
+        ]
+        provide { Wire.Rig(rig(RigOptions { workspace: root.clone(), accounts: 2 }, move script)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("resp", std.path.join(root, "resp.task.json"))
+            assert turn_outcome(mut agent, agent_config("openai", .Some(4)), "finish with failover") == "FAILOVER_COMPLETE"
+            assert RigControl.sleeps().is_empty()
+            assert RigControl.request_count() == 2
+            assert retry_events(true, 0) == 1
+        }
+    }
+}
+
+test "mid stream 503 after tool call started does not retry" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("noretry")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let script: Vec<ScriptReply> = [
+            ScriptReply.Stream { items: [call_item("call_1", "exec", "{\"cmd\":\"echo hi\"}"), overloaded("{\"error\":{\"headers\":{\"retry-after-ms\":\"50\"}}}")] },
+        ]
+        provide { Wire.Rig(rig(RigOptions { workspace: root.clone() }, move script)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("resp", std.path.join(root, "resp.task.json"))
+            assert turn_outcome(mut agent, agent_config("openai", .Some(4)), "tool then error").contains("503")
+            assert RigControl.request_count() == 1
+        }
+    }
+}

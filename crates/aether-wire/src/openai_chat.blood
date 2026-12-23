@@ -1,0 +1,209 @@
+namespace aether_wire.openai_chat
+
+priv fn typed_text(kind: str, text: str) -> std.json.Value {
+    aether_wire.jv.object([("type", aether_wire.jv.string(kind)), ("text", aether_wire.jv.string(text))])
+}
+
+priv fn role_message(role: str, content: std.json.Value) -> std.json.Value {
+    aether_wire.jv.object([("role", aether_wire.jv.string(role)), ("content", content.clone())])
+}
+
+priv fn has_media(m: aether_core.Message) -> bool {
+    for b in m.blocks {
+        if b is .Media { .. } { return true }
+    }
+    false
+}
+
+priv fn assistant_message(m: aether_core.Message) -> std.json.Value {
+    let text = m.text_content()
+    let tool_calls: Vec<std.json.Value> = []
+    for block in m.blocks {
+        if block is .ToolUse { call } {
+            tool_calls.push(aether_wire.jv.object([
+                ("id", aether_wire.jv.string(call.id)),
+                ("type", aether_wire.jv.string("function")),
+                ("function", aether_wire.jv.object([
+                    ("name", aether_wire.jv.string(call.name)),
+                    ("arguments", aether_wire.jv.string(call.arguments.encode())),
+                ])),
+            ]))
+        }
+    }
+    let content = if text.is_empty() { std.json.Value.Null } else { aether_wire.jv.string(text) }
+    let obj = role_message("assistant", content)
+    if tool_calls.is_empty() {
+        obj
+    } else {
+        aether_wire.jv.with_member(obj, "tool_calls", aether_wire.jv.list(tool_calls))
+    }
+}
+
+pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value {
+    let msgs: Vec<std.json.Value> = []
+    if !req.system_prompt.is_empty() {
+        msgs.push(role_message("system", aether_wire.jv.string(req.system_prompt)))
+    }
+    for m in req.messages {
+        match m.role {
+            .System => msgs.push(role_message("system", aether_wire.jv.string(m.text_content()))),
+            .User => {
+                if has_media(m) {
+                    let parts: Vec<std.json.Value> = []
+                    for b in m.blocks {
+                        match b {
+                            .Text { text } => {
+                                if !text.is_empty() { parts.push(typed_text("text", text)) }
+                            },
+                            .Media { mime_type, data_base64 } => {
+                                parts.push(aether_wire.jv.object([
+                                    ("type", aether_wire.jv.string("image_url")),
+                                    ("image_url", aether_wire.jv.object([("url", aether_wire.jv.string("data:$mime_type;base64,$data_base64"))])),
+                                ]))
+                            },
+                            .ToolUse { .. } | .ToolResult { .. } | .Reasoning { .. } => (),
+                        }
+                    }
+                    msgs.push(role_message("user", aether_wire.jv.list(parts)))
+                } else {
+                    msgs.push(role_message("user", aether_wire.jv.string(m.text_content())))
+                }
+            },
+            .Assistant => msgs.push(assistant_message(m)),
+            .Tool => {
+                for block in m.blocks {
+                    if block is .ToolResult { result } {
+                        msgs.push(aether_wire.jv.object([
+                            ("role", aether_wire.jv.string("tool")),
+                            ("tool_call_id", aether_wire.jv.string(result.tool_call_id)),
+                            ("content", aether_wire.jv.string(result.output)),
+                        ]))
+                    }
+                }
+            },
+        }
+    }
+
+    let tools: Vec<std.json.Value> = []
+    for t in req.tools {
+        tools.push(aether_wire.jv.object([
+            ("type", aether_wire.jv.string("function")),
+            ("function", aether_wire.jv.object([
+                ("name", aether_wire.jv.string(t.name)),
+                ("description", aether_wire.jv.string(t.description)),
+                ("parameters", t.parameters.clone()),
+            ])),
+        ]))
+    }
+
+    let body = aether_wire.jv.object([
+        ("model", aether_wire.jv.string(req.model)),
+        ("messages", aether_wire.jv.list(msgs)),
+        ("stream", aether_wire.jv.boolean(true)),
+        ("stream_options", aether_wire.jv.object([("include_usage", aether_wire.jv.boolean(true))])),
+    ])
+    if req.max_tokens is .Some(max_tokens) {
+        body = aether_wire.jv.with_member(body, "max_tokens", aether_wire.jv.number(max_tokens.to_u64()))
+    }
+    if !tools.is_empty() {
+        body = aether_wire.jv.with_member(body, "tools", aether_wire.jv.list(tools))
+    }
+    body
+}
+
+priv struct PendingTool {
+    id: str,
+    name: str,
+    args: str,
+}
+
+pub struct OpenAiChatStream {
+    tools: Map<u64, PendingTool>,
+    done_emitted: bool,
+}
+
+pub fn OpenAiChatStream.new() -> OpenAiChatStream {
+    OpenAiChatStream { tools: Map.new(), done_emitted: false }
+}
+
+pub fn OpenAiChatStream.decode(mut s: OpenAiChatStream, frame: aether_wire.SseFrame) -> Vec<aether_wire.StreamEvent> needs { std.sys.Random } fails { aether_wire.WireError } {
+    let events: Vec<aether_wire.StreamEvent> = []
+    if frame.data.trim() == "[DONE]" {
+        flush_tools(mut s, mut events)
+        if !s.done_emitted {
+            s.done_emitted = true
+            events.push(.Done)
+        }
+        return events
+    }
+
+    let v = aether_wire.jv.parse(frame.data)?
+    if !aether_wire.jv.child(v, "error").is_null() && v.get_view("choices").is_none() {
+        fail aether_wire.WireError.ApiStatus { status: aether_wire.classify_sse_error_status(v), body: frame.data.clone() }
+    }
+    let usage = aether_wire.jv.child(v, "usage")
+    if !usage.is_null() {
+        let prompt = aether_wire.jv.count_at(usage, "prompt_tokens")
+        let cached = aether_wire.jv.count_at(aether_wire.jv.child(usage, "prompt_tokens_details"), "cached_tokens")
+        events.push(.Usage { usage: aether_core.Usage {
+            input_tokens: std.u64.saturating_sub(prompt, cached),
+            output_tokens: aether_wire.jv.count_at(usage, "completion_tokens"),
+            cache_read_tokens: cached,
+            cache_write_tokens: 0,
+        } })
+    }
+
+    for choice in aether_wire.jv.items_at(v, "choices") {
+        let delta = aether_wire.jv.child(choice, "delta")
+        if aether_wire.jv.text_at(delta, "content") is .Some(text) && !text.is_empty() {
+            events.push(.TextDelta { text: text.clone() })
+        }
+        for tc in aether_wire.jv.items_at(delta, "tool_calls") {
+            accumulate_tool(mut s, tc)
+        }
+        if aether_wire.jv.text_at(choice, "finish_reason") is .Some(reason) && !reason.is_empty() {
+            flush_tools(mut s, mut events)
+        }
+    }
+    events
+}
+
+priv fn accumulate_tool(mut s: OpenAiChatStream, tc: std.json.Value) {
+    let idx = aether_wire.jv.count_at(tc, "index")
+    let entry: PendingTool = match s.tools.remove(idx) {
+        .Some(prior) => move prior,
+        .None => PendingTool { id: "", name: "", args: "" },
+    }
+    if aether_wire.jv.text_at(tc, "id") is .Some(next) { entry.id = next.clone() }
+    let function = aether_wire.jv.child(tc, "function")
+    if aether_wire.jv.text_at(function, "name") is .Some(part) { entry.name.push(part) }
+    if aether_wire.jv.text_at(function, "arguments") is .Some(part) { entry.args.push(part) }
+    s.tools.insert(idx, move entry)
+}
+
+priv fn flush_tools(mut s: OpenAiChatStream, mut events: Vec<aether_wire.StreamEvent>) needs { std.sys.Random } {
+    let order: Vec<u64> = []
+    for idx in s.tools.keys_view() {
+        order.push(idx)
+    }
+    order.sort()
+    for idx in order {
+        if s.tools.remove(idx) is .Some(t) {
+            let id: str = if t.id.is_empty() {
+                let suffix = aether_wire.jv.random_hex(6)
+                "call_${idx}_$suffix"
+            } else {
+                t.id.clone()
+            }
+            events.push(.ToolCall { call: aether_core.ToolCall { id, name: t.name.clone(), arguments: aether_wire.jv.parse_or_string(t.args) } })
+        }
+    }
+}
+
+pub fn OpenAiChatStream.finish(mut s: OpenAiChatStream) -> Vec<aether_wire.StreamEvent> {
+    []
+}
+
+pub fn OpenAiChatStream.is_complete(s: OpenAiChatStream) -> bool {
+    s.done_emitted && s.tools.len() == 0
+}

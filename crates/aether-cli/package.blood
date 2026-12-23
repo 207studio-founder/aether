@@ -1,0 +1,21 @@
+Package {
+    name: "aether_cli"
+    entry: "aether_cli.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "aether_agent", source: .Path { path: "../aether-agent" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "aether_auth", source: .Path { path: "../aether-auth" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "aether_core", source: .Path { path: "../aether-core" } }
+        Dep { name: "aether_exec", source: .Path { path: "../aether-exec" }, allow_ffi: true }
+        Dep { name: "aether_mcp", source: .Path { path: "../aether-mcp" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "aether_policy", source: .Path { path: "../aether-policy" } }
+        Dep { name: "aether_rpc", source: .Path { path: "../aether-rpc" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "aether_supervisor", source: .Path { path: "../aether-supervisor" }, allow_ffi: true }
+        Dep { name: "aether_wire", source: .Path { path: "../aether-wire" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "semver", source: .Blood }
+    ]
+}

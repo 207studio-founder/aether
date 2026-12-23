@@ -1,0 +1,128 @@
+namespace aether_wire.google
+
+priv fn part_value(b: aether_core.ContentBlock) -> Option<std.json.Value> {
+    match b {
+        .Text { text } => .Some(aether_wire.jv.object([("text", aether_wire.jv.string(text))])),
+        .ToolUse { call } => .Some(aether_wire.jv.object([("functionCall", aether_wire.jv.object([
+            ("name", aether_wire.jv.string(call.name)),
+            ("args", call.arguments.clone()),
+        ]))])),
+        .ToolResult { result } => .Some(aether_wire.jv.object([("functionResponse", aether_wire.jv.object([
+            ("name", aether_wire.jv.string(result.name)),
+            ("response", aether_wire.jv.object([
+                ("output", aether_wire.jv.string(result.output)),
+                ("is_error", aether_wire.jv.boolean(result.is_error)),
+            ])),
+        ]))])),
+        .Media { mime_type, data_base64 } => .Some(aether_wire.jv.object([("inlineData", aether_wire.jv.object([
+            ("mimeType", aether_wire.jv.string(mime_type)),
+            ("data", aether_wire.jv.string(data_base64)),
+        ]))])),
+        .Reasoning { .. } => .None,
+    }
+}
+
+pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value {
+    let contents: Vec<std.json.Value> = []
+    for m in req.messages {
+        let role: str = match m.role {
+            .User | .Tool => "user",
+            .Assistant => "model",
+            .System => continue,
+        }
+        let parts: Vec<std.json.Value> = []
+        for b in m.blocks {
+            if part_value(b) is .Some(part) { parts.push(part) }
+        }
+        if !parts.is_empty() {
+            contents.push(aether_wire.jv.object([("role", aether_wire.jv.string(role)), ("parts", aether_wire.jv.list(parts))]))
+        }
+    }
+
+    let declarations: Vec<std.json.Value> = []
+    for t in req.tools {
+        declarations.push(aether_wire.jv.object([
+            ("name", aether_wire.jv.string(t.name)),
+            ("description", aether_wire.jv.string(t.description)),
+            ("parameters", t.parameters.clone()),
+        ]))
+    }
+
+    let body = aether_wire.jv.object([
+        ("systemInstruction", aether_wire.jv.object([
+            ("parts", aether_wire.jv.list([aether_wire.jv.object([("text", aether_wire.jv.string(req.system_prompt))])])),
+        ])),
+        ("contents", aether_wire.jv.list(contents)),
+    ])
+    if req.max_tokens is .Some(max_tokens) {
+        body = aether_wire.jv.with_member(body, "generationConfig", aether_wire.jv.object([("maxOutputTokens", aether_wire.jv.number(max_tokens.to_u64()))]))
+    }
+    if !declarations.is_empty() {
+        body = aether_wire.jv.with_member(body, "tools", aether_wire.jv.list([
+            aether_wire.jv.object([("functionDeclarations", aether_wire.jv.list(declarations))]),
+        ]))
+    }
+    body
+}
+
+pub struct GoogleStream {
+    last_usage: Option<aether_core.Usage>,
+    done_emitted: bool,
+}
+
+pub fn GoogleStream.new() -> GoogleStream {
+    GoogleStream { last_usage: .None, done_emitted: false }
+}
+
+pub fn GoogleStream.decode(mut s: GoogleStream, frame: aether_wire.SseFrame) -> Vec<aether_wire.StreamEvent> needs { std.sys.Random } fails { aether_wire.WireError } {
+    let events: Vec<aether_wire.StreamEvent> = []
+    let trimmed = frame.data.trim()
+    if trimmed.is_empty() || trimmed == "[DONE]" { return events }
+    let v = aether_wire.jv.parse(frame.data)?
+
+    if v.get_view("usageMetadata") is .Some(u) {
+        let prompt = aether_wire.jv.count_at(u, "promptTokenCount")
+        let candidates = aether_wire.jv.count_at(u, "candidatesTokenCount")
+        let thoughts = aether_wire.jv.count_at(u, "thoughtsTokenCount")
+        let cached = aether_wire.jv.count_at(u, "cachedContentTokenCount")
+        s.last_usage = .Some(aether_core.Usage {
+            input_tokens: std.u64.saturating_sub(prompt, cached),
+            output_tokens: std.u64.saturating_add(candidates, thoughts),
+            cache_read_tokens: cached,
+            cache_write_tokens: 0,
+        })
+    }
+
+    for cand in aether_wire.jv.items_at(v, "candidates") {
+        for part in aether_wire.jv.items_at(aether_wire.jv.child(cand, "content"), "parts") {
+            if aether_wire.jv.text_at(part, "text") is .Some(text) && !text.is_empty() {
+                events.push(.TextDelta { text: text.clone() })
+            }
+            if part.get_view("functionCall") is .Some(fc) {
+                let suffix = aether_wire.jv.random_hex(8)
+                let args: std.json.Value = fc.get("args") ?? aether_wire.jv.object([])
+                events.push(.ToolCall { call: aether_core.ToolCall {
+                    id: "gcall_$suffix",
+                    name: aether_wire.jv.text_at(fc, "name") ?? "",
+                    arguments: args,
+                } })
+            }
+        }
+        if aether_wire.jv.text_at(cand, "finishReason") is .Some(reason) && !reason.is_empty() {
+            if std.mem.replace(mut s.last_usage, .None) is .Some(u) { events.push(.Usage { usage: u }) }
+            if !s.done_emitted {
+                s.done_emitted = true
+                events.push(.Done)
+            }
+        }
+    }
+    events
+}
+
+pub fn GoogleStream.is_complete(s: GoogleStream) -> bool {
+    s.done_emitted
+}
+
+pub fn GoogleStream.finish(mut s: GoogleStream) -> Vec<aether_wire.StreamEvent> {
+    []
+}

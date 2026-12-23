@@ -1,0 +1,60 @@
+namespace aether_agent
+
+pub fn fixed_decimal(value: f64, places: u64) -> str {
+    let scale: u64 = 1
+    for _ in 0..places { scale *= 10 }
+    let negative = value < 0.0
+    let magnitude = if negative { 0.0 - value } else { value }
+    let scaled = (magnitude * scale.to_f64() + 0.5).to_u64()
+    let out = std.bytes.Bytes.new()
+    if negative { out.push_str("-") }
+    out.push_u64(scaled / scale)
+    if places > 0 {
+        out.push_str(".")
+        let frac = scaled % scale
+        let place = scale / 10
+        while place > 0 {
+            out.push_u64((frac / place) % 10)
+            place = place / 10
+        }
+    }
+    out.to_str() ?? ""
+}
+
+@derive(std.Eq)
+pub struct MediaBlock {
+    pub mime_type: str
+    pub data_base64: str
+}
+
+pub fn random_hex(bytes: u64) -> str needs { std.sys.Random, std.sys.Clock } {
+    let raw = try { std.sys.Random.bytes(bytes)? } catch {
+        std.os.Errno { .. } => std.bytes.of_str("${std.sys.Clock.wall().ns}00000000000000000000000000000000"),
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..bytes {
+        let b = raw[i].to_u64()
+        out.push_byte(std.enc.hex_digit_lower(b / 16))
+        out.push_byte(std.enc.hex_digit_lower(b % 16))
+    }
+    out.to_str() ?? ""
+}
+
+pub fn take_chars(s: str, max: u64) -> str {
+    let count: u64 = 0
+    for i in 0..s.len() {
+        if (s.byte(i) & 192) != 128 {
+            if count == max { return s[0..i].clone() }
+            count += 1
+        }
+    }
+    s.clone()
+}
+
+pub fn char_count(s: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..s.len() {
+        if (s.byte(i) & 192) != 128 { count += 1 }
+    }
+    count
+}

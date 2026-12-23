@@ -1,0 +1,43 @@
+namespace aether_rpc;
+
+pub struct CliError {
+    pub message: str,
+}
+
+priv fn cli_fail(message: str) -> () fails { CliError } {
+    fail CliError { message: message.clone() }
+}
+
+priv fn is_shim_name(arg0: str, shim: str) -> bool {
+    let start: u64 = 0
+    for i in 0..arg0.len() {
+        let b: u8 = arg0.byte(i)
+        if b == '/' || (std.os.target() is .Windows && b == '\\') { start = i + 1 }
+    }
+    let end: u64 = arg0.len()
+    for i in start..arg0.len() {
+        if arg0.byte(i) == '.' && i > start { end = i }
+    }
+    std.text.ascii_lower_str(arg0[start..end].clone()) == shim
+}
+
+priv fn workspace_from_env() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let configured: str = std.sys.Env.var("AETHER_WORKSPACE") ?? ""
+    if !configured.is_empty() { return .Some(configured) }
+    try { .Some(std.sys.Fs.resolve(".")?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn join_words(words: Vec<str>, from: u64) -> str {
+    let out: str = ""
+    for i in from..words.len() {
+        if i > from { out.push(" ") }
+        out.push(words[i])
+    }
+    out
+}
+
+priv fn trimmed(text: str) -> str {
+    text.trim().clone()
+}

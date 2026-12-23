@@ -1,0 +1,60 @@
+namespace aether_agent.limits
+
+pub struct LimitError {
+    pub message: str
+}
+
+pub fn parse_optional_u64_limit(raw: str) -> Option<u64> fails { LimitError } {
+    let norm = std.text.ascii_lower_str(raw.trim())
+    if norm.is_empty() { fail LimitError { message: "limit value cannot be empty" } }
+    if norm == "0" || norm == "unlimited" || norm == "none" || norm == "inf" || norm == "infinity" { return .None }
+    if norm.starts_with("-") { fail LimitError { message: invalid_limit(raw) } }
+    let val = try { std.num.parse_u64(norm)? } catch {
+        std.Malformed { .. } => fail LimitError { message: invalid_limit(raw) },
+        std.Overflow { .. } => fail LimitError { message: invalid_limit(raw) },
+    }
+    if val == 0 { .None } else { .Some(val) }
+}
+
+priv fn invalid_limit(raw: str) -> str {
+    "invalid limit '$raw': expected positive integer, 0, or \"unlimited\""
+}
+
+pub fn parse_optional_u32_limit(raw: str) -> Option<u32> fails { LimitError } {
+    let .Some(v) = parse_optional_u64_limit(raw)? else { return .None }
+    if v > 4294967295 { fail LimitError { message: "invalid limit '$raw': value exceeds u32::MAX" } }
+    .Some(v.to_u32())
+}
+
+pub fn parse_optional_usize_limit(raw: str) -> Option<u64> fails { LimitError } {
+    parse_optional_u64_limit(raw)?
+}
+
+pub fn parse_json_u64_limit(raw: Option<std.json.Value>, field: str, default: Option<u64>) -> Option<u64> fails { LimitError } {
+    if raw is .Some(val) {
+        match val {
+            .Null => .None,
+            .Number { .. } => {
+                let .Some(v) = val.as_u64() else { fail LimitError { message: invalid_field(field) } }
+                if v == 0 { .None } else { .Some(v) }
+            }
+            .Str { value } => try { parse_optional_u64_limit(value)? } catch {
+                LimitError { message } => fail LimitError { message: "$field: $message" },
+            },
+            _ => fail LimitError { message: invalid_field(field) },
+        }
+    } else {
+        default
+    }
+}
+
+priv fn invalid_field(field: str) -> str {
+    "invalid $field: expected non-negative integer, null, or \"unlimited\""
+}
+
+pub fn parse_json_u32_limit(raw: Option<std.json.Value>, field: str, default: Option<u32>) -> Option<u32> fails { LimitError } {
+    let wide: Option<u64> = if default is .Some(d) { .Some(d.to_u64()) } else { .None }
+    let .Some(v) = parse_json_u64_limit(raw, field, wide)? else { return .None }
+    if v > 4294967295 { fail LimitError { message: "invalid $field: value exceeds u32::MAX" } }
+    .Some(v.to_u32())
+}

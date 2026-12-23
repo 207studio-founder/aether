@@ -1,0 +1,63 @@
+namespace aether_mcp;
+
+priv fn put(dir: str, name: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, name), body)?
+}
+
+priv fn suffix_list(a: str, b: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(a.clone())
+    out.push(b.clone())
+    out
+}
+
+priv fn one_dir(a: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(a.clone())
+    out
+}
+
+test "resolve_in_dirs_honours_pathext_style_suffixes_and_skips_extensionless_shims" {
+    provide { std.sys.MemFs } {
+        let dir = "/mcp-path"
+        std.sys.Fs.make_dir_all(dir)?
+        put(dir, "claude", "#!/bin/sh")?
+        put(dir, "claude.cmd", "@echo off")?
+        let dirs = one_dir(dir)
+        let suffixes = suffix_list(".exe", ".cmd")
+        let expected = std.path.join(dir, "claude.cmd")
+        assert (resolve_in_dirs("claude", dirs, suffixes) ?? "") == expected
+        assert (resolve_in_dirs("claude.cmd", dirs, suffixes) ?? "") == expected
+        assert resolve_in_dirs("missing", dirs, suffixes).is_none()
+    }
+}
+
+test "resolve_in_dirs_without_suffixes_matches_the_literal_name_only" {
+    provide { std.sys.MemFs } {
+        let dir = "/mcp-path"
+        std.sys.Fs.make_dir_all(dir)?
+        put(dir, "tool", "x")?
+        put(dir, "other.exe", "x")?
+        let dirs = one_dir(dir)
+        let none: Vec<str> = []
+        assert resolve_in_dirs("tool", dirs, none).is_some()
+        assert resolve_in_dirs("other", dirs, none).is_none()
+    }
+}
+
+test "resolve_in_dirs_prefers_earlier_dirs_and_earlier_suffixes" {
+    provide { std.sys.MemFs } {
+        let first = "/mcp-path-a"
+        std.sys.Fs.make_dir_all(first)?
+        let second = "/mcp-path-b"
+        std.sys.Fs.make_dir_all(second)?
+        put(first, "t.bat", "x")?
+        put(second, "t.exe", "x")?
+        put(second, "t.bat", "x")?
+        let suffixes = suffix_list(".exe", ".bat")
+        let both = suffix_list(first, second)
+        assert (resolve_in_dirs("t", both, suffixes) ?? "") == std.path.join(first, "t.bat")
+        let only_second = one_dir(second)
+        assert (resolve_in_dirs("t", only_second, suffixes) ?? "") == std.path.join(second, "t.exe")
+    }
+}

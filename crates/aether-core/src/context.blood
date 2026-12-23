@@ -1,0 +1,290 @@
+namespace aether_core
+
+@derive(Copy, Eq)
+pub struct CompactionPolicy {
+    pub high_water_tokens: u64 = 0,
+    pub pre_compact_tokens: u64 = 0,
+    pub keep_recent_messages: u64 = 16,
+    pub min_turns_between_compactions: u64 = 4,
+}
+
+pub struct CompactionResult {
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+    pub compacted_count: u64,
+    pub covered_until: str,
+    pub summary_node_id: str,
+}
+
+pub struct AssembledContext {
+    pub system_prompt: str,
+    pub messages: Vec<Message>,
+    pub cache_anchor_index: Option<u64>,
+    pub cache_breakpoint_index: Option<u64>,
+    pub prefix_hash: [u8; 32],
+    pub wire_prefix_hash: [u8; 32],
+    pub compact_epoch: u64,
+    pub estimated_tokens: u64,
+    pub prefix_stability_ratio: f64,
+}
+
+pub struct ContextAssembler {
+    priv last_hashes: Vec<[u8; 32]>,
+    priv last_applied_epoch: u64,
+}
+
+pub fn ContextAssembler.new() -> ContextAssembler {
+    ContextAssembler { last_hashes: [], last_applied_epoch: 0 }
+}
+
+pub fn ContextAssembler.assemble(mut a: ContextAssembler, tree: SessionTree) -> AssembledContext {
+    a.assemble_with_system(tree, SYSTEM_PROMPT)
+}
+
+priv fn push_node_message(n: SessionNode, mask_active: bool, mut out: Vec<Message>) {
+    match n.payload {
+        .Message { message } => {
+            if mask_active && n.masked && message.role == .Tool {
+                out.push(masked_message(message))
+            } else {
+                out.push(message.clone())
+            }
+        },
+        .RewindNote { from_head, note } => out.push(Message.user_text(
+            "[context branch resumed from ancestor; discarded branch $from_head: $note]",
+        )),
+        .Checkpoint { .. } => {},
+        .CompactionSummary { .. } => {},
+    }
+}
+
+priv fn masked_message(message: Message) -> Message {
+    let blocks: Vec<ContentBlock> = []
+    for block in message.blocks {
+        if block is .ToolResult { result } {
+            blocks.push(ContentBlock.ToolResult(ToolResult {
+                tool_call_id: result.tool_call_id.clone(),
+                name: result.name.clone(),
+                output: "[masked stale output (${result.output.len()} bytes)]",
+                is_error: result.is_error,
+            }))
+        } else {
+            blocks.push(block.clone())
+        }
+    }
+    Message { role: message.role, blocks }
+}
+
+priv fn collect_messages(tree: SessionTree, chain: Vec<u64>, mask_active: bool, mut out: Vec<Message>) -> Option<u64> {
+    let at: u64 = chain.len()
+    while at > 0 {
+        at -= 1
+        if tree.nodes[chain[at]].payload is .CompactionSummary { summary, keep_from_node_id, .. } {
+            out.push(Message.user_text(summary))
+            let start: u64 = at
+            if keep_from_node_id is .Some(kid) {
+                for i in 0..at {
+                    if tree.nodes[chain[i]].id == kid {
+                        start = i
+                        break
+                    }
+                }
+            }
+            for i in start..chain.len() {
+                if i != at { push_node_message(tree.nodes[chain[i]], mask_active, mut out) }
+            }
+            return .Some(0)
+        }
+    }
+    for i in chain {
+        push_node_message(tree.nodes[i], mask_active, mut out)
+    }
+    .None
+}
+
+pub fn ContextAssembler.assemble_with_system(mut a: ContextAssembler, tree: SessionTree, system_prompt: str)
+    -> AssembledContext
+{
+    let chain: Vec<u64> = tree.chain_indices()
+    let current_epoch: u64 = tree.compact_epoch()
+    if current_epoch > a.last_applied_epoch { a.last_applied_epoch = current_epoch }
+    let collected: Vec<Message> = []
+    let cache_anchor_index: Option<u64> = collect_messages(tree, chain, a.last_applied_epoch > 0, mut collected)
+    let messages: Vec<Message> = sanitize_tool_pairs(collected)
+
+    let hashes: Vec<[u8; 32]> = []
+    let wire: [u8; 32] = [0u8; 32]
+    let estimated: u64 = estimate_tokens(system_prompt)
+    for m in messages {
+        wire = hash_emitted_message(wire, m)
+        hashes.push(wire)
+        estimated = std.u64.saturating_add(estimated, m.estimated_tokens())
+    }
+    let shared: u64 = 0
+    while shared < a.last_hashes.len() && shared < hashes.len() && a.last_hashes[shared] == hashes[shared] {
+        shared += 1
+    }
+    let stability: f64 = if hashes.is_empty() { 1.0 } else { shared.to_f64() / hashes.len().to_f64() }
+    a.last_hashes = hashes
+    let breakpoint: Option<u64> = if messages.is_empty() { .None } else { .Some(messages.len() - 1) }
+    let prefix_hash: [u8; 32] = if chain.is_empty() { [0u8; 32] } else { tree.nodes[chain[chain.len() - 1]].prefix_hash }
+    AssembledContext {
+        system_prompt: system_prompt.clone(),
+        messages,
+        cache_anchor_index,
+        cache_breakpoint_index: breakpoint,
+        prefix_hash,
+        wire_prefix_hash: wire,
+        compact_epoch: current_epoch,
+        estimated_tokens: estimated,
+        prefix_stability_ratio: stability,
+    }
+}
+
+priv fn push_sized(mut hasher: std.hash.Blake3, text: str) {
+    let length: std.bytes.Bytes = std.bytes.Bytes.new()
+    length.push_u64_le(text.len())
+    hasher.update(length.view_of())
+    hasher.update(std.bytes.of_str(text))
+}
+
+priv fn push_terminated(mut hasher: std.hash.Blake3, text: str) {
+    hasher.update(std.bytes.of_str(text))
+    hasher.update([0u8])
+}
+
+priv fn summary_json(items: Vec<std.json.Value>) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    write_summary_items(mut w, items)
+    w.finish()
+}
+
+priv fn hash_block(mut hasher: std.hash.Blake3, block: ContentBlock) {
+    match block {
+        .Text { text } => {
+            hasher.update(std.bytes.of_str("T"))
+            push_sized(mut hasher, text)
+        },
+        .ToolUse { call } => {
+            hasher.update(std.bytes.of_str("U"))
+            push_terminated(mut hasher, call.id)
+            push_terminated(mut hasher, call.name)
+            hasher.update(std.bytes.of_str(encode_value(call.arguments)))
+        },
+        .ToolResult { result } => {
+            hasher.update(std.bytes.of_str("R"))
+            push_terminated(mut hasher, result.tool_call_id)
+            hasher.update([if result.is_error { 1u8 } else { 0u8 }])
+            push_sized(mut hasher, result.output)
+        },
+        .Media { mime_type, data_base64 } => {
+            hasher.update(std.bytes.of_str("M"))
+            push_terminated(mut hasher, mime_type)
+            push_sized(mut hasher, data_base64)
+        },
+        .Reasoning { reasoning } => {
+            hasher.update(std.bytes.of_str("E"))
+            push_terminated(mut hasher, reasoning.id.clone() ?? "")
+            if reasoning.encrypted_content is .Some(enc) { push_sized(mut hasher, enc) }
+            hasher.update([0u8])
+            push_terminated(mut hasher, reasoning.model.clone() ?? "")
+            hasher.update(std.bytes.of_str(summary_json(reasoning.summary)))
+        },
+    }
+}
+
+priv fn hash_emitted_message(prev: [u8; 32], msg: Message) -> [u8; 32] {
+    let hasher: std.hash.Blake3 = std.hash.Blake3.new()
+    hasher.update(prev)
+    let role: u8 = match msg.role {
+        .System => 0,
+        .User => 1,
+        .Assistant => 2,
+        .Tool => 3,
+    }
+    hasher.update([role])
+    for block in msg.blocks {
+        hash_block(mut hasher, block)
+    }
+    hasher.finish()
+}
+
+priv fn interrupted(id: str, name: str) -> ToolResult {
+    ToolResult {
+        tool_call_id: id.clone(),
+        name: name.clone(),
+        output: "tool execution interrupted prior to result",
+        is_error: true,
+    }
+}
+
+priv fn has_result(message: Message, id: str) -> bool {
+    for block in message.blocks {
+        if block is .ToolResult { result } && result.tool_call_id == id { return true }
+    }
+    false
+}
+
+priv fn sanitize_tool_pairs(messages: Vec<Message>) -> Vec<Message> {
+    let out: Vec<Message> = []
+    let i: u64 = 0
+    while i < messages.len() {
+        out.push(messages[i].clone())
+        if messages[i].role != .Assistant || !messages[i].has_tool_use() {
+            i += 1
+            continue
+        }
+        if i + 1 < messages.len() && messages[i + 1].role == .Tool {
+            let tool_message: Message = messages[i + 1].clone()
+            for block in messages[i].blocks {
+                if block is .ToolUse { call } && !has_result(tool_message, call.id) {
+                    tool_message.blocks.push(ContentBlock.ToolResult(interrupted(call.id, call.name)))
+                }
+            }
+            out.push(tool_message)
+            i += 2
+            continue
+        }
+        let results: Vec<ToolResult> = []
+        for block in messages[i].blocks {
+            if block is .ToolUse { call } { results.push(interrupted(call.id, call.name)) }
+        }
+        out.push(Message.tool_results(move results))
+        i += 1
+    }
+    out
+}
+
+pub fn auto_compact_conversation(
+    mut tree: SessionTree,
+    system_prompt: str,
+    task_state: Option<TaskState>,
+    token_threshold: u64,
+    keep_recent_messages: u64,
+) -> Option<CompactionResult>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { SessionError }
+{
+    if token_threshold == 0 { return .None }
+    let before_tokens: u64 = assembled_tokens(tree, system_prompt)
+    if before_tokens <= token_threshold { return .None }
+    let state: TaskState = TaskState.new("auto-compact", "session")
+    if task_state is .Some(given) { state = given.clone() }
+    let .Some(snapshot) = tree.prepare_compaction_snapshot(keep_recent_messages, state) else { return .None }
+    let covered_until: str = snapshot.anchor_head_id.clone()
+    let prepared: PreparedCompaction = build_prepared_compaction(move snapshot)
+    let .Some(report) = tree.commit_prepared_compaction(prepared, state.active_conflicts.len())? else { return .None }
+    let after_tokens: u64 = assembled_tokens(tree, system_prompt)
+    .Some(CompactionResult {
+        before_tokens,
+        after_tokens,
+        compacted_count: report.dropped_nodes,
+        covered_until,
+        summary_node_id: report.summary_node_id.clone(),
+    })
+}
+
+priv fn assembled_tokens(tree: SessionTree, system_prompt: str) -> u64 {
+    let assembler: ContextAssembler = ContextAssembler.new()
+    assembler.assemble_with_system(tree, system_prompt).estimated_tokens
+}

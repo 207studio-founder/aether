@@ -1,0 +1,710 @@
+namespace aether_mcp.mcp_bridge;
+
+priv const URL_ENV: str = "AETHER_MCP_URL"
+priv const TOKEN_ENV_ENV: str = "AETHER_MCP_TOKEN_ENV"
+priv const DEFAULT_TOKEN_ENV: str = "AETHER_MCP_TOKEN"
+priv const PROTOCOL_VERSION: str = "2025-06-18"
+priv const CLIENT_VERSION: str = "0.1.0"
+priv const SESSION_HEADER: str = "mcp-session-id"
+priv const PROTOCOL_HEADER: str = "mcp-protocol-version"
+priv const MAX_LIST_PAGES: u64 = 64
+priv const MAX_ERROR_CHARS: u64 = 1024
+priv const REDACTED: str = "[REDACTED]"
+
+priv const EXIT_OK: u8 = 0
+priv const EXIT_FAILURE: u8 = 1
+priv const EXIT_DENIED: u8 = 2
+priv const EXIT_NOT_FOUND: u8 = 3
+priv const EXIT_USAGE: u8 = 64
+
+priv const HELP_TEXT: str = """
+Call tools on an external HTTP MCP server on demand
+
+Usage: aether mcp [OPTIONS] <COMMAND>
+
+Commands:
+  list  List tools, optionally filtered by case-insensitive query terms
+  help  Show a tool's description and input schema
+  call  Call a tool and print its result
+
+Options:
+      --url <URL>             MCP endpoint URL (default: $$AETHER_MCP_URL)
+      --token-env <VAR_NAME>  Name of the env var holding the bearer token (default: $$AETHER_MCP_TOKEN_ENV, else AETHER_MCP_TOKEN)
+  -h, --help                  Print help
+"""
+
+priv enum Fail {
+    Usage { message: str },
+    Denied { message: str },
+    NotFound { message: str },
+    Failed { message: str },
+}
+
+priv fn exit_code(failure: Fail) -> u8 {
+    match failure {
+        .Usage { .. } => EXIT_USAGE,
+        .Denied { .. } => EXIT_DENIED,
+        .NotFound { .. } => EXIT_NOT_FOUND,
+        .Failed { .. } => EXIT_FAILURE,
+    }
+}
+
+priv fn fail_message(failure: Fail) -> str {
+    match failure {
+        .Usage { message } => message.clone(),
+        .Denied { message } => message.clone(),
+        .NotFound { message } => message.clone(),
+        .Failed { message } => message.clone(),
+    }
+}
+
+priv struct Redactor {
+    secrets: Vec<str>,
+}
+
+priv fn redactor_new(token: Option<str>) -> Redactor {
+    let secrets: Vec<str> = []
+    if token is .Some(t) && !t.is_empty() {
+        secrets.push(t.clone())
+        let quoted = aether_core.encode_str(t)
+        let inner = quoted[1..quoted.len() - 1].clone()
+        if inner != t {
+            secrets.push(move inner)
+        }
+    }
+    Redactor { secrets }
+}
+
+priv fn redact(redactor: Redactor, text: str) -> str {
+    let out = text.clone()
+    for secret in redactor.secrets {
+        out = out.replace(secret, REDACTED)
+    }
+    out
+}
+
+priv fn out_line(redactor: Redactor, text: str) needs { std.sys.Stdio } {
+    let line = redact(redactor, text)
+    line.push("\n")
+    let _: Option<()> = try std.sys.Stdio.write_out(std.bytes.of_str(line))
+}
+
+priv fn err_line(redactor: Redactor, text: str) needs { std.sys.Stdio } {
+    let line = redact(redactor, text)
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn clip(text: str, max_chars: u64) -> str {
+    let count: u64 = 0
+    let cut: u64 = text.len()
+    for i in 0..text.len() {
+        if (text.byte(i) & 192) != 128 {
+            if count == max_chars {
+                cut = i
+                break
+            }
+            count += 1
+        }
+    }
+    if cut == text.len() {
+        return text.clone()
+    }
+    let out = text[0..cut].clone()
+    out.push("...")
+    out
+}
+
+priv fn one_line(text: str) -> str {
+    std.text.join(std.text.split_whitespace(text), " ")
+}
+
+priv struct Settings {
+    url: str,
+    token: Option<str>,
+}
+
+priv fn trimmed_non_empty(value: Option<str>) -> Option<str> {
+    let .Some(raw) = value else { return .None }
+    let out = raw.trim()
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn url_scheme(url: str) -> Option<str> {
+    let found = try url.find("://")
+    let .Ok(at) = found else { return .None }
+    if at == 0 || !std.text.is_ascii_alpha(url.byte(0)) {
+        return .None
+    }
+    for i in 0..at {
+        let b = url.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' {
+            return .None
+        }
+    }
+    .Some(std.text.ascii_lower_str(url[0..at].clone()))
+}
+
+priv fn normalize_url(raw: str) -> str fails { Fail } {
+    let .Some(scheme) = url_scheme(raw) else {
+        fail Fail.Usage { message: "invalid MCP endpoint URL: relative URL without a base" }
+    }
+    if scheme != "http" && scheme != "https" {
+        fail Fail.Usage { message: "MCP endpoint URL must use http or https" }
+    }
+    let url = "$scheme${raw[scheme.len()..]}"
+    let parsed: Option<http.Url> = try http.parse_url(url)
+    if parsed.is_none() {
+        fail Fail.Usage { message: "invalid MCP endpoint URL: invalid authority" }
+    }
+    url
+}
+
+priv fn resolve_settings(url: Option<str>, token_env: Option<str>) -> Settings needs { std.sys.Env } fails { Fail } {
+    let chosen = match url {
+        .Some(u) => Option.Some(u.clone()),
+        .None => std.sys.Env.var(URL_ENV),
+    }
+    let .Some(raw_url) = trimmed_non_empty(chosen) else {
+        fail Fail.Usage { message: "missing MCP endpoint: pass --url or set $URL_ENV" }
+    }
+    let endpoint = normalize_url(raw_url)?
+    let named = match token_env {
+        .Some(n) => Option.Some(n.clone()),
+        .None => std.sys.Env.var(TOKEN_ENV_ENV),
+    }
+    let explicit = trimmed_non_empty(named)
+    let is_explicit = explicit.is_some()
+    let name = explicit ?? DEFAULT_TOKEN_ENV.clone()
+    let token = trimmed_non_empty(std.sys.Env.var(name))
+    if is_explicit && token.is_none() {
+        fail Fail.Usage { message: "token environment variable $name is not set or empty" }
+    }
+    Settings { url: endpoint, token }
+}
+
+priv fn status_reason(status: u16) -> str {
+    match status {
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "<unknown status code>",
+    }
+}
+
+priv fn rpc_failure(error: std.json.Value) -> Fail {
+    let code: i64 = match error.get_view("code") {
+        .Some(c) => c.as_i64() ?? 0,
+        .None => 0,
+    }
+    let message = aether_mcp.str_member(error, "message") ?? "unknown error"
+    let text = "JSON-RPC error $code: $message"
+    if code == 401 || code == 403 {
+        Fail.Denied { message: text }
+    } else {
+        Fail.Failed { message: text }
+    }
+}
+
+priv fn reply_matches(value: std.json.Value, id: u64) -> bool {
+    let has_error = value.get_view("error").is_some()
+    if value.get_view("result").is_none() && !has_error {
+        return false
+    }
+    let .Some(found) = value.get_view("id") else { return false }
+    if found.as_u64() is .Some(n) {
+        return n == id
+    }
+    if found.as_str() is .Some(s) {
+        return s == "$id"
+    }
+    found.is_null() && has_error
+}
+
+priv fn pick_reply(value: std.json.Value, id: u64) -> Option<std.json.Value> {
+    if value.is_array() {
+        for i in 0..value.len() {
+            if value.at_view(i) is .Some(item) && pick_reply(item, id) is .Some(reply) {
+                return .Some(reply.clone())
+            }
+        }
+        return .None
+    }
+    if value.is_object() && reply_matches(value, id) {
+        return .Some(value.clone())
+    }
+    .None
+}
+
+priv fn parse_pick(text: str, id: u64) -> Option<std.json.Value> {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
+    let .Some(value) = parsed else { return .None }
+    pick_reply(value, id)
+}
+
+priv fn event_reply(event: str, id: u64) -> Option<std.json.Value> {
+    let data: Vec<str> = []
+    for line in event.lines() {
+        if line.starts_with("data:") {
+            let rest = line[5..].clone()
+            if rest.starts_with(" ") {
+                data.push(rest[1..].clone())
+            } else {
+                data.push(move rest)
+            }
+        }
+    }
+    let joined = std.text.join(data, "\n")
+    if joined.trim().is_empty() {
+        return .None
+    }
+    parse_pick(joined, id)
+}
+
+priv fn lossy_text(bytes: Vec<u8>, drop_cr: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        if !drop_cr || b != '\r' {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn sse_reply(text: str, id: u64, complete_only: bool) -> Option<std.json.Value> {
+    let events = text.split("\n\n")
+    let count = events.len()
+    for i in 0..count {
+        if complete_only && i + 1 == count {
+            break
+        }
+        if event_reply(events[i], id) is .Some(reply) {
+            return .Some(reply.clone())
+        }
+    }
+    .None
+}
+
+priv fn sse_reply_complete(body: Vec<u8>, id: u64) -> bool {
+    sse_reply(lossy_text(body, true), id, true).is_some()
+}
+
+priv fn read_reply(reply: McpReply, id: u64) -> std.json.Value fails { Fail } {
+    let is_stream = std.text.ascii_lower_str(reply.content_type).contains("text/event-stream")
+    let found = if is_stream {
+        sse_reply(lossy_text(reply.body, true), id, false)
+    } else {
+        parse_pick(lossy_text(reply.body, false), id)
+    }
+    let .Some(value) = found else {
+        fail Fail.Failed { message: "no valid JSON-RPC response received" }
+    }
+    value
+}
+
+priv struct McpClient {
+    url: str,
+    token: Option<str>,
+    session: Option<str>,
+    protocol: Option<str>,
+    next_id: u64,
+}
+
+priv fn post_for(client: McpClient, body: str, want_id: Option<u64>) -> McpPost {
+    let headers: Vec<(str, str)> = []
+    headers.push(("accept", "application/json, text/event-stream"))
+    if client.session is .Some(session) {
+        headers.push((SESSION_HEADER.clone(), session.clone()))
+    }
+    if client.protocol is .Some(protocol) {
+        headers.push((PROTOCOL_HEADER.clone(), protocol.clone()))
+    }
+    let bearer: Option<str> = client.token.clone()
+    McpPost { url: client.url.clone(), headers, bearer, body: body.clone(), want_id }
+}
+
+priv fn send(post: McpPost) -> McpReply needs { McpHttp } fails { Fail } {
+    let reply = try {
+        McpHttp.exchange(post)?
+    } catch {
+        McpTransportError { detail } => fail Fail.Failed { message: "transport error: $detail" },
+    }
+    if reply.body.len() > MAX_BODY_BYTES {
+        fail Fail.Failed { message: "response body too large" }
+    }
+    reply
+}
+
+priv fn check_status(reply: McpReply) fails { Fail } {
+    let status = reply.status
+    if status >= 200 && status < 300 {
+        return
+    }
+    let body = lossy_text(reply.body, false).trim()
+    let reason = status_reason(status)
+    let text = if body.is_empty() { "HTTP $status $reason" } else { "HTTP $status $reason: $body" }
+    if status == 401 || status == 403 {
+        fail Fail.Denied { message: text }
+    }
+    fail Fail.Failed { message: text }
+}
+
+priv fn client_call(mut client: McpClient, method: str, params: str) -> std.json.Value needs { McpHttp } fails { Fail } {
+    let id = client.next_id
+    client.next_id += 1
+    let quoted = aether_core.encode_str(method)
+    let body = "{\"id\":$id,\"jsonrpc\":\"2.0\",\"method\":$quoted,\"params\":$params}"
+    let reply = send(post_for(client, body, .Some(id)))?
+    check_status(reply)?
+    if method == "initialize" && reply.session is .Some(session) {
+        client.session = .Some(session.clone())
+    }
+    let value = read_reply(reply, id)?
+    if value.get_view("error") is .Some(error) {
+        fail rpc_failure(error)
+    }
+    let .Some(result) = value.get_view("result") else {
+        fail Fail.Failed { message: "JSON-RPC response has no result" }
+    }
+    result.to_owned()
+}
+
+priv fn client_notify(client: McpClient, method: str) needs { McpHttp } {
+    let quoted = aether_core.encode_str(method)
+    let body = "{\"jsonrpc\":\"2.0\",\"method\":$quoted}"
+    let _: Option<McpReply> = try McpHttp.exchange(post_for(client, body, .None))
+}
+
+priv fn connect(settings: Settings) -> McpClient needs { McpHttp } fails { Fail } {
+    let token: Option<str> = settings.token.clone()
+    let client = McpClient { url: settings.url.clone(), token, session: .None, protocol: .None, next_id: 1 }
+    let params = "{\"capabilities\":{},\"clientInfo\":{\"name\":\"aether\",\"version\":\"$CLIENT_VERSION\"},\"protocolVersion\":\"$PROTOCOL_VERSION\"}"
+    let result = client_call(mut client, "initialize", params)?
+    let negotiated = aether_mcp.str_member(result, "protocolVersion") ?? PROTOCOL_VERSION.clone()
+    client.protocol = .Some(move negotiated)
+    client_notify(client, "notifications/initialized")
+    client
+}
+
+priv fn client_tools(mut client: McpClient) -> Vec<std.json.Value> needs { McpHttp } fails { Fail } {
+    let tools: Vec<std.json.Value> = []
+    let cursor: Option<str> = .None
+    for _ in 0..MAX_LIST_PAGES {
+        let params = match cursor {
+            .Some(c) => "{\"cursor\":${aether_core.encode_str(c)}}",
+            .None => "{}",
+        }
+        let result = client_call(mut client, "tools/list", params)?
+        let .Some(page) = result.get_view("tools") else {
+            fail Fail.Failed { message: "tools/list result has no tools array" }
+        }
+        if !page.is_array() {
+            fail Fail.Failed { message: "tools/list result has no tools array" }
+        }
+        for i in 0..page.len() {
+            if page.at_view(i) is .Some(tool) {
+                tools.push(tool.to_owned())
+            }
+        }
+        cursor = .None
+        if aether_mcp.str_member(result, "nextCursor") is .Some(next) && !next.is_empty() {
+            cursor = .Some(next.clone())
+        }
+        if cursor.is_none() {
+            break
+        }
+    }
+    tools
+}
+
+priv fn str_field(tool: std.json.Value, key: str) -> str {
+    aether_mcp.str_member(tool, key) ?? ""
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } fails { Fail } {
+    let buffer = std.bytes.Bytes.new()
+    loop {
+        let got = try {
+            std.sys.Stdio.read_in(mut buffer)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail Fail.Usage { message: "cannot read stdin: $kind" },
+        }
+        if got == 0 {
+            break
+        }
+    }
+    try {
+        buffer.to_str()?
+    } catch {
+        std.Malformed { .. } => fail Fail.Usage { message: "cannot read stdin: stream did not contain valid UTF-8" },
+    }
+}
+
+priv fn parse_arguments(spec: Option<str>) -> std.json.Value needs { std.sys.Stdio, std.sys.Fs } fails { Fail } {
+    let .Some(given) = spec else { return std.json.Value.parse("{}") ?? .Null }
+    let raw = if given == "-" {
+        read_stdin()?
+    } else if given.starts_with("@") {
+        let path = given[1..].clone()
+        try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail Fail.Usage { message: "cannot read $path: $kind" },
+            std.Malformed { .. } => fail Fail.Usage { message: "cannot read $path: stream did not contain valid UTF-8" },
+        }
+    } else {
+        given.clone()
+    }
+    let text = if raw.starts_with("\u{feff}") { raw[3..].clone() } else { raw }
+    let value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        err => fail Fail.Usage { message: "invalid JSON arguments: $err" },
+    }
+    if !value.is_object() {
+        fail Fail.Usage { message: "arguments must be a JSON object" }
+    }
+    value
+}
+
+priv fn call_text(result: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    if result.get_view("content") is .Some(items) && items.is_array() {
+        for i in 0..items.len() {
+            if items.at_view(i) is .Some(item) {
+                let kind = aether_mcp.str_member(item, "type") ?? ""
+                let text = aether_mcp.str_member(item, "text")
+                if kind == "text" && text is .Some(body) {
+                    parts.push(body.clone())
+                } else {
+                    parts.push(aether_agent.canonical_json(item))
+                }
+            }
+        }
+    }
+    if parts.is_empty() && result.get_view("structuredContent") is .Some(structured) {
+        parts.push(aether_agent.canonical_json(structured))
+    }
+    std.text.join(parts, "\n")
+}
+
+priv struct Invocation {
+    url: Option<str>,
+    token_env: Option<str>,
+    command: str,
+    positionals: Vec<str>,
+    json: Option<str>,
+    help: bool,
+}
+
+priv fn parse_cli(args: Vec<str>) -> Invocation fails { Fail } {
+    let url: Option<str> = .None
+    let token_env: Option<str> = .None
+    let json: Option<str> = .None
+    let help: bool = false
+    let command = ""
+    let positionals: Vec<str> = []
+    loop (i: u64 = 0) {
+        if i >= args.len() {
+            break
+        }
+        let arg = args[i].clone()
+        if arg == "--help" || arg == "-h" {
+            help = true
+            continue(i + 1)
+        }
+        if arg.starts_with("--") {
+            let name = arg.clone()
+            let inline: Option<str> = .None
+            let split = try arg.find("=")
+            if split is .Ok(at) {
+                name = arg[0..at].clone()
+                inline = .Some(arg[at + 1..].clone())
+            }
+            if name != "--url" && name != "--token-env" && !(name == "--json" && command == "call") {
+                fail Fail.Usage { message: "unexpected argument '$arg' found" }
+            }
+            let next = i + 1
+            let value = match inline {
+                .Some(v) => v.clone(),
+                .None => {
+                    if next >= args.len() {
+                        fail Fail.Usage { message: "a value is required for '$name' but none was supplied" }
+                    }
+                    let taken = args[next].clone()
+                    next += 1
+                    taken
+                },
+            }
+            if name == "--url" {
+                url = .Some(move value)
+            } else if name == "--token-env" {
+                token_env = .Some(move value)
+            } else {
+                json = .Some(move value)
+            }
+            continue(next)
+        }
+        if command.is_empty() {
+            if arg != "list" && arg != "help" && arg != "call" {
+                fail Fail.Usage { message: "unrecognized subcommand '$arg'" }
+            }
+            command = move arg
+        } else {
+            positionals.push(move arg)
+        }
+        continue(i + 1)
+    }
+    if !help {
+        if command.is_empty() {
+            fail Fail.Usage { message: "a subcommand is required" }
+        }
+        if command != "list" && positionals.len() != 1 {
+            fail Fail.Usage { message: "'$command' requires exactly one <TOOL> argument" }
+        }
+    }
+    Invocation { url, token_env, command, positionals, json, help }
+}
+
+priv fn tool_named(tools: Vec<std.json.Value>, name: str) -> Option<std.json.Value> {
+    for tool in tools {
+        if str_field(tool, "name") == name {
+            return .Some(tool.clone())
+        }
+    }
+    .None
+}
+
+priv fn run_command(cli: Invocation, settings: Settings, redactor: Redactor) -> u8 needs { McpHttp, std.sys.Stdio, std.sys.Fs } fails { Fail } {
+    if cli.command == "list" {
+        let terms: Vec<str> = []
+        for query in cli.positionals {
+            for term in std.text.split_whitespace(query) {
+                terms.push(std.text.ascii_lower_str(term))
+            }
+        }
+        let client = connect(settings)?
+        for tool in client_tools(mut client)? {
+            let name = str_field(tool, "name")
+            let description = str_field(tool, "description")
+            if name.is_empty() {
+                continue
+            }
+            let haystack = std.text.ascii_lower_str("$name\n$description")
+            let all: bool = true
+            for term in terms {
+                if !haystack.contains(term) {
+                    all = false
+                }
+            }
+            if all {
+                out_line(redactor, "$name\t${one_line(description)}")
+            }
+        }
+        return EXIT_OK
+    }
+    let tool = cli.positionals[0].clone()
+    if cli.command == "help" {
+        let client = connect(settings)?
+        let tools = client_tools(mut client)?
+        let .Some(found) = tool_named(tools, tool) else {
+            fail Fail.NotFound { message: "tool not found: $tool" }
+        }
+        let schema = match found.get_view("inputSchema") {
+            .Some(s) => aether_agent.canonical_json(s),
+            .None => "{}",
+        }
+        out_line(redactor, "name: $tool")
+        out_line(redactor, "description: ${str_field(found, "description")}")
+        out_line(redactor, "inputSchema: $schema")
+        return EXIT_OK
+    }
+    let arguments = parse_arguments(cli.json)?
+    let client = connect(settings)?
+    let tools = client_tools(mut client)?
+    if tool_named(tools, tool).is_none() {
+        fail Fail.NotFound { message: "tool not found: $tool" }
+    }
+    let params = "{\"arguments\":${aether_agent.canonical_json(arguments)},\"name\":${aether_core.encode_str(tool)}}"
+    let result = client_call(mut client, "tools/call", params)?
+    let text = call_text(result)
+    if aether_mcp.bool_member(result, "isError") ?? false {
+        err_line(redactor, if text.is_empty() { "tool returned isError" } else { text })
+        return EXIT_FAILURE
+    }
+    if !text.is_empty() {
+        out_line(redactor, text)
+    }
+    EXIT_OK
+}
+
+priv fn report(redactor: Redactor, failure: Fail) -> u8 needs { std.sys.Stdio } {
+    let message = clip(redact(redactor, fail_message(failure)), MAX_ERROR_CHARS)
+    std.sys.Stdio.eprintln("error: $message")
+    exit_code(failure)
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { McpHttp, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let redactor = redactor_new(.None)
+    let cli = try {
+        parse_cli(args)?
+    } catch {
+        err => return report(redactor, err),
+    }
+    if cli.help {
+        out_line(redactor, HELP_TEXT)
+        return EXIT_OK
+    }
+    let settings = try {
+        resolve_settings(cli.url, cli.token_env)?
+    } catch {
+        err => return report(redactor, err),
+    }
+    let secrets = redactor_new(settings.token)
+    try {
+        run_command(cli, settings, secrets)?
+    } catch {
+        err => report(secrets, err),
+    }
+}
+
+pub fn is_shim_name(argv0: str) -> bool {
+    let parts = (if std.os.windows() { argv0.replace("\\", "/") } else { argv0.clone() }).split("/")
+    let name: str = ""
+    for part in parts {
+        if !part.is_empty() {
+            name = part.clone()
+        }
+    }
+    let stem = name.clone()
+    let at: u64 = name.len()
+    for i in 0..name.len() {
+        if name.byte(i) == '.' && i > 0 {
+            at = i
+        }
+    }
+    if at < name.len() {
+        stem = name[0..at].clone()
+    }
+    std.text.ascii_lower_str(stem) == "mcp"
+}

@@ -1,0 +1,51 @@
+namespace aether_auth;
+
+@derive(Eq)
+pub enum AuthError {
+    Io { message: str },
+    Http { message: str },
+    Json { message: str },
+    Toml { message: str },
+    Url { message: str },
+    Crypto { message: str },
+    ProviderNotFound { provider: str },
+    NoAccountAvailable { provider: str },
+    MixedBillingPool { provider: str },
+    OAuth { message: str },
+    StateMismatch,
+    DeviceTimeout,
+    DeviceDenied,
+    ExternalCmd { message: str },
+    InvalidConfig { message: str },
+}
+
+pub fn AuthError.message(e: AuthError) -> str {
+    match e {
+        .Io { message } => "io error: $message",
+        .Http { message } => "http error: $message",
+        .Json { message } => "json error: $message",
+        .Toml { message } => "toml error: $message",
+        .Url { message } => "url parse error: $message",
+        .Crypto { message } => "crypto error: $message",
+        .ProviderNotFound { provider } => "provider not configured: $provider",
+        .NoAccountAvailable { provider } => "no healthy account available for provider $provider",
+        .MixedBillingPool { provider } => "provider $provider mixes subscription (OAuth) and metered (API key) accounts; specify billing_mode ('subscription' or 'metered') to prevent unintended billing",
+        .OAuth { message } => "oauth error: $message",
+        .StateMismatch => "oauth state mismatch",
+        .DeviceTimeout => "device flow timed out",
+        .DeviceDenied => "device flow denied",
+        .ExternalCmd { message } => "external credential command failed: $message",
+        .InvalidConfig { message } => "invalid configuration: $message",
+    }
+}
+
+impl std.Show for AuthError {
+    fn show(x: Self, mut s: str) {
+        let text = AuthError.message(x)
+        s.push(text)
+    }
+}
+
+priv fn auth_io(e: std.sys.IoError) -> AuthError {
+    .Io { message: "$e" }
+}

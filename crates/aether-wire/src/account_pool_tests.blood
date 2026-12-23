@@ -1,0 +1,46 @@
+namespace aether_wire
+
+priv fn test_key_record(id: str, key: str) -> aether_auth.AccountRecord {
+    aether_auth.AccountRecord {
+        id: id.clone(),
+        provider: "anthropic",
+        label: id.clone(),
+        method: .ApiKey,
+        token: .Some(aether_auth.TokenSet {
+            access_token: aether_auth.SecretText.new(key),
+            refresh_token: .None,
+            expires_at_epoch_s: .None,
+            token_type: .None,
+            scope: .None,
+        }),
+        external_cmd: .None,
+        model_override: .None,
+        oauth_client_id: .None,
+    }
+}
+
+test "vault_account_pool_layer_acquires_and_fails_over_after_rate_limit" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let temp = std.r#test.TempDir.with_prefix("aether-wire-pool")?
+        let dir = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let vault = aether_auth.CredentialVault.new(dir)
+        vault.upsert_account(test_key_record("a", "key-a"))?
+        vault.upsert_account(test_key_record("b", "key-b"))?
+        let pool = std.sync.Shared.new(aether_auth.AccountPool.load(vault, aether_auth.ProviderAuthSpec.builtin_registry())?)
+        defer release_account_pool(move pool)
+        provide { AccountPool.Vault(std.sync.Shared.share(pool)) } {
+            let client = WireClient.new()
+            assert client.account_count_for_billing("anthropic", .StrictIsolated) == 2
+            let first = AccountPool.acquire_with_billing("anthropic", .StrictIsolated)?
+            assert first.header_name == "x-api-key"
+            AccountPool.report_rate_limit(first.account_id, std.time.seconds(120))
+            assert client.healthy_account_count_for_billing("anthropic", .StrictIsolated) == 1
+            for _ in 0..3 {
+                let next = AccountPool.acquire_with_billing("anthropic", .StrictIsolated)?
+                assert next.account_id != first.account_id
+            }
+            assert AccountPool.spec("nope").is_none()
+        }
+    }
+}

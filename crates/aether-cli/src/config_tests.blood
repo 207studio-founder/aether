@@ -1,0 +1,58 @@
+namespace aether_cli
+
+priv fn authorize_error(workspace: str, vault: str, roots: Vec<str>, scratch: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    let outcome: Result<OperatorRoots, CliError> = try authorize_operator_roots(workspace, vault, roots, scratch)
+    match outcome {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "operator roots are canonicalized disjoint and forwarded verbatim" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-roots")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.sys.Fs.resolve(dir.path())?
+        let ws: str = std.path.join(root, "ws")
+        let vault: str = std.path.join(root, "vault")
+        let refs: str = std.path.join(root, "refs")
+        let scratch: str = std.path.join(root, "scratch")
+        let home: str = std.path.join(root, "home")
+        for d in [ws.clone(), vault.clone(), refs.clone(), scratch.clone(), home.clone()] {
+            std.sys.Fs.make_dir_all(d)?
+        }
+        std.sys.Fs.make_dir_all(std.path.join(home, ".ssh"))?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            let dotted: str = "$refs/../refs"
+            let ok: OperatorRoots = authorize_operator_roots(ws, vault, [dotted], .Some(scratch.clone()))?
+            assert ok.read_roots == [refs.clone()]
+            assert ok.write_scratch == .Some(scratch.clone())
+            assert operator_root_args(ok.read_roots, ok.write_scratch)
+                == ["--read-root", refs.clone(), "--write-scratch", scratch.clone()]
+
+            assert authorize_error(ws, vault, [refs.clone(), refs.clone()], .None).contains("external read root not authorized")
+            assert authorize_error(ws, vault, [refs.clone()], .Some(refs.clone())).starts_with("write scratch not authorized")
+            assert authorize_error(ws, vault, [vault.clone()], .None).contains("credential vault")
+            assert authorize_error(ws, vault, [ws.clone()], .None).contains("overlaps the workspace")
+            assert authorize_error(ws, vault, [std.path.join(home, ".ssh")], .None).contains("protected credential path")
+            assert authorize_error(ws, vault, [std.path.join(root, "absent")], .None).contains("cannot resolve")
+        }
+    }
+}
+
+test "capability line reports enforcement and operator roots" {
+    assert aether_policy.effective_capability_line(.ReadOnly, .None, false, 0, .None) == "read-only · command filtering only · no OS isolation"
+    assert aether_policy.effective_capability_line(.WorkspaceWrite, .MacOsSeatbelt, false, 2, .Some("/s"))
+        == "workspace-write · Seatbelt unavailable · strict mode refuses exec · read-roots=2 · write-scratch=/s"
+}
+
+test "app paths follow aether home" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("AETHER_HOME", "/h")
+        let paths: aether_rpc.AppPaths = aether_rpc.AppPaths.resolve()
+        assert paths.providers_toml == "/h/config/providers.toml"
+        assert paths.vault_dir == "/h/data/vault"
+        assert paths.state_dir == "/h/data/state"
+    }
+}

@@ -1,0 +1,763 @@
+namespace aether_cli
+
+pub const DEFAULT_UPDATE_REPO: str = "207studio-oss/aether"
+pub const UPDATE_BASE_URL_ENV: str = "AETHER_UPDATE_BASE_URL"
+pub const MANIFEST_FILENAME: str = "manifest.json"
+pub const GITHUB_API_BASE: str = "https://api.github.com"
+pub const UPDATE_MAX_DOWNLOAD_BYTES: u64 = 536_870_912
+
+@derive(std.Eq, std.Show)
+pub struct UpdateArgs {
+    pub check: bool = false,
+    pub force: bool = false,
+    pub tag: Option<str> = Option.None,
+    pub stable: bool = false,
+    pub nightly: bool = false,
+    pub repo: str = "207studio-oss/aether",
+    pub json: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub enum ReportValue {
+    Text { value: str },
+    Number { value: u64 },
+    Flag { value: bool },
+    Null,
+}
+
+@derive(std.Eq, std.Show)
+pub struct UpdateReport {
+    pub fields: Map<str, ReportValue>,
+}
+
+priv fn report() -> UpdateReport {
+    UpdateReport { fields: Map.new() }
+}
+
+priv fn put_text(mut r: UpdateReport, key: str, value: str) {
+    r.fields.insert(key.clone(), ReportValue.Text { value: value.clone() })
+}
+
+priv fn put_number(mut r: UpdateReport, key: str, value: u64) {
+    r.fields.insert(key.clone(), ReportValue.Number { value })
+}
+
+priv fn put_flag(mut r: UpdateReport, key: str, value: bool) {
+    r.fields.insert(key.clone(), ReportValue.Flag { value })
+}
+
+pub fn UpdateReport.text(r: UpdateReport, key: str) -> str {
+    if r.fields.lookup(key) is .Some(found) {
+        if found is .Text(value) { return value.clone() }
+    }
+    ""
+}
+
+pub fn UpdateReport.to_json_pretty(r: UpdateReport) -> str {
+    let keys: Vec<str> = []
+    for key in r.fields.keys_view() {
+        keys.push(key.clone())
+    }
+    keys.sort()
+    let out: str = "{"
+    let first: bool = true
+    for key in keys {
+        out.push(if first { "\n  " } else { ",\n  " })
+        first = false
+        out.push(std.json.encode(key.clone()))
+        out.push(": ")
+        if r.fields.lookup(key) is .Some(value) {
+            match value {
+                .Text(text) => out.push(std.json.encode(text.clone())),
+                .Number(number) => out.push("$number"),
+                .Flag(flag) => out.push(if flag { "true" } else { "false" }),
+                .Null => out.push("null"),
+            }
+        }
+    }
+    out.push("\n}")
+    out
+}
+
+priv fn refuse(message: str) -> CliError {
+    CliError { message: message.clone() }
+}
+
+priv fn safe_bytes(s: str, extra: str) -> bool {
+    for c in s.chars() {
+        let alnum: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !alnum {
+            let found: bool = false
+            for e in extra.chars() {
+                if e == c { found = true }
+            }
+            if !found { return false }
+        }
+    }
+    true
+}
+
+pub fn validate_repo(repo: str) fails { CliError } {
+    let parts: Vec<str> = repo.split("/")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        fail refuse("invalid --repo `$repo` (expected owner/name)")
+    }
+    for part in parts {
+        if !safe_bytes(part, "-_.") || part.contains("..") {
+            fail refuse("invalid characters in --repo `$repo`")
+        }
+    }
+}
+
+pub fn validate_tag(tag: str) fails { CliError } {
+    if tag.is_empty() || tag.contains("..") || !safe_bytes(tag, "-_.") {
+        fail refuse("invalid --tag `$tag`")
+    }
+}
+
+pub fn validate_asset_name(name: str) fails { CliError } {
+    if !name.starts_with("aether-") || name.contains("..") || !safe_bytes(name, "-_.") {
+        fail refuse("unsafe asset name in manifest: `$name`")
+    }
+}
+
+pub fn validate_sha256_hex(digest: str) -> str fails { CliError } {
+    let lower: str = std.text.ascii_lower_str(digest.trim())
+    let hex: bool = lower.len() == 64 && safe_hex(lower)
+    if !hex { fail refuse("invalid sha256 digest in manifest: `$digest`") }
+    lower
+}
+
+priv fn safe_hex(s: str) -> bool {
+    for c in s.chars() {
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+pub fn semver_cmp(a: str, b: str) -> Option<Ordering> {
+    let left: semver.Version = parse_semver(a)?
+    let right: semver.Version = parse_semver(b)?
+    .Some(semver.Version.cmp_precedence(left, right))
+}
+
+priv fn parse_semver(raw: str) -> Option<semver.Version> {
+    let value: str = raw.trim().clone()
+    let bare: str = if value.starts_with("v") { value[1..value.len()].clone() } else { value }
+    let parsed: Result<semver.Version, semver.Error> = try semver.Version.parse(bare)
+    match parsed {
+        .Ok(version) => .Some(version),
+        .Err(_) => .None,
+    }
+}
+
+priv fn digits_at(s: str, from: u64, to: u64) -> Option<u64> {
+    let value: u64 = 0
+    for i in from..to {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        value = value * 10 + (b - 48u8).to_u64()
+    }
+    .Some(value)
+}
+
+priv fn is_leap(year: u64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+pub fn parse_rfc3339_epoch(raw: str) -> Option<u64> {
+    let s: str = raw.trim().clone()
+    if s.len() < 19 { return .None }
+    if s.byte(4) != 45u8 || s.byte(7) != 45u8 || s.byte(10) != 84u8 || s.byte(13) != 58u8 || s.byte(16) != 58u8 {
+        return .None
+    }
+    let year: u64 = digits_at(s, 0, 4)?
+    let month: u64 = digits_at(s, 5, 7)?
+    let day: u64 = digits_at(s, 8, 10)?
+    let hour: u64 = digits_at(s, 11, 13)?
+    let minute: u64 = digits_at(s, 14, 16)?
+    let second: u64 = digits_at(s, 17, 19)?
+    if month < 1 || month > 12 || day == 0 || hour > 23 || minute > 59 || second > 60 { return .None }
+    let month_days: Vec<u64> = [31, if is_leap(year) { 29u64 } else { 28u64 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    if day > month_days[month - 1] { return .None }
+    if year < 1970 { return .None }
+    let days: u64 = 0
+    for y in 1970..year {
+        days += if is_leap(y) { 366u64 } else { 365u64 }
+    }
+    for i in 0..(month - 1) {
+        days += month_days[i]
+    }
+    days += day - 1
+    .Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+@derive(std.Eq, std.Show)
+pub struct ManifestAsset {
+    pub name: str,
+    pub sha256: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ReleaseManifest {
+    pub tag: str,
+    pub version: str,
+    pub git_hash: str,
+    pub commit: str,
+    pub published_at: str,
+    pub commit_epoch: Option<u64>,
+    pub assets: Map<str, ManifestAsset>,
+}
+
+priv fn manifest_error(detail: str) -> CliError {
+    CliError { message: "parse release manifest: $detail" }
+}
+
+priv fn required_text(value: std.json.Value, key: str) -> str fails { CliError } {
+    let found: std.json.Value = try {
+        value.get(key)?
+    } catch {
+        std.NotFound => fail manifest_error("missing field `$key`"),
+    }
+    if found is .Str(text) { return text.clone() }
+    fail manifest_error("invalid type for field `$key`: expected a string")
+}
+
+priv fn optional_text(value: std.json.Value, key: str) -> str fails { CliError } {
+    try {
+        let _ = value.get(key)?
+    } catch {
+        std.NotFound => return "",
+    }
+    required_text(value, key)?
+}
+
+priv fn optional_number(value: std.json.Value, key: str) -> Option<u64> fails { CliError } {
+    let found: std.json.Value = value.get(key) catch { std.NotFound => return .None }
+    match found {
+        .Null => .None,
+        .Number(number) => {
+            let parsed: u64 = std.num.parse_u64(number.text) catch {
+                _ => fail manifest_error("invalid number for field `$key`"),
+            }
+            .Some(parsed)
+        }
+        _ => fail manifest_error("invalid type for field `$key`"),
+    }
+}
+
+pub fn parse_release_manifest(body: str) -> ReleaseManifest fails { CliError } {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(body)
+    let root: std.json.Value = std.json.Value.Null
+    match parsed {
+        .Ok(value) => {
+            root = value.clone()
+        }
+        .Err(e) => fail manifest_error("${e}"),
+    }
+    let commit_epoch: Option<u64> = optional_number(root, "commit_epoch")?
+    let assets: Map<str, ManifestAsset> = Map.new()
+    let table: std.json.Value = try {
+        root.get("assets")?
+    } catch {
+        std.NotFound => fail manifest_error("missing field `assets`"),
+    }
+    let .Object { keys, values } = table else { fail manifest_error("invalid type for field `assets`: expected a map") }
+    for i in 0..keys.len() {
+        let entry: std.json.Value = values[i].clone()
+        let name: str = required_text(entry, "name")?
+        let sha256: str = required_text(entry, "sha256")?
+        assets.insert(keys[i].clone(), ManifestAsset { name, sha256 })
+    }
+    ReleaseManifest {
+        tag: required_text(root, "tag")?,
+        version: required_text(root, "version")?,
+        git_hash: required_text(root, "git_hash")?,
+        commit: optional_text(root, "commit")?,
+        published_at: optional_text(root, "published_at")?,
+        commit_epoch,
+        assets,
+    }
+}
+
+priv fn remote_commit_epoch(manifest: ReleaseManifest) -> u64 {
+    if manifest.commit_epoch is .Some(epoch) {
+        if epoch > 0 { return epoch }
+    }
+    parse_rfc3339_epoch(manifest.published_at) ?? 0
+}
+
+pub fn asset_base_url(repo: str, tag: str, base_override: Option<str>) -> str fails { CliError } {
+    if base_override is .Some(given) {
+        let raw: str = given.trim().clone()
+        if !raw.is_empty() {
+            if !(raw.starts_with("https://") || raw.starts_with("http://127.0.0.1")) {
+                fail refuse("refusing insecure $UPDATE_BASE_URL_ENV: `$raw` (use https:// or http://127.0.0.1)")
+            }
+            let end: u64 = raw.len()
+            while end > 0 && raw.byte(end - 1) == 47u8 {
+                end -= 1
+            }
+            return raw[0..end].clone()
+        }
+    }
+    validate_repo(repo)?
+    validate_tag(tag)?
+    "https://github.com/$repo/releases/download/$tag"
+}
+
+priv fn select_manifest_target(manifest: ReleaseManifest, target: str) -> str fails { CliError } {
+    if manifest.assets.contains(target) { return target.clone() }
+    if target == "x86_64-pc-windows-gnu" && manifest.assets.contains("x86_64-pc-windows-msvc") {
+        return "x86_64-pc-windows-msvc"
+    }
+    let available: Vec<str> = []
+    for key in manifest.assets.keys_view() {
+        available.push(key.clone())
+    }
+    available.sort()
+    let listed: str = std.text.join(available, ", ")
+    fail refuse("no release binary for target `$target` in tag `${manifest.tag}` (available: $listed; install from source with `cargo install --git https://github.com/207studio-oss/aether aether-cli`)")
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(bytes)
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    for i in 0..32 {
+        let b: u64 = digest[i].to_u64()
+        out.push(digits[(b / 16)..(b / 16 + 1)])
+        out.push(digits[(b % 16)..(b % 16 + 1)])
+    }
+    out
+}
+
+priv fn status_text(status: u16) -> str {
+    let reason: str = match status {
+        200 => " OK",
+        301 => " Moved Permanently",
+        302 => " Found",
+        400 => " Bad Request",
+        401 => " Unauthorized",
+        403 => " Forbidden",
+        404 => " Not Found",
+        429 => " Too Many Requests",
+        500 => " Internal Server Error",
+        502 => " Bad Gateway",
+        503 => " Service Unavailable",
+        504 => " Gateway Timeout",
+        _ => "",
+    }
+    "$status$reason"
+}
+
+priv fn http_get(url: str, accept: str, context: str) -> http.ClientResponse needs { http.Client } fails { CliError } {
+    let timeout: http.ClientTimeout = http.ClientTimeout { connect_ms: 15_000, headers_ms: 120_000, total_ms: 120_000, idle_ms: 120_000 }
+    let req: http.ClientRequest = try {
+        http.ClientRequest.get(url)
+            .with_header("Accept", accept)?
+            .with_timeout(timeout)
+            .with_max_response_bytes(UPDATE_MAX_DOWNLOAD_BYTES)
+    } catch {
+        _ => fail refuse("$context $url: invalid request header"),
+    }
+    let sent: Result<http.ClientResponse, http.ClientError> = try http.execute_with_redirects(req, http.RedirectConfig {})
+    match sent {
+        .Ok(response) => response,
+        .Err(e) => fail refuse("$context $url: ${e}"),
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum TagResolution {
+    Tag { tag: str },
+    NoStableRelease,
+}
+
+priv fn body_text(body: Vec<u8>, context: str) -> str fails { CliError } {
+    try {
+        std.text.from_utf8_slice(body)?
+    } catch {
+        std.Malformed { .. } => fail refuse("$context: response is not valid UTF-8"),
+    }
+}
+
+pub fn resolve_effective_tag(args: UpdateArgs, github_api_base: str) -> TagResolution needs { http.Client } fails { CliError } {
+    if args.nightly { return .Tag { tag: "nightly" } }
+    if args.tag is .Some(tag) { return .Tag { tag: tag.clone() } }
+    validate_repo(args.repo)?
+    let api_url: str = "$github_api_base/repos/${args.repo}/releases/latest"
+    let resp: http.ClientResponse = http_get(api_url, "application/vnd.github+json", "query latest stable release")?
+    let status: u16 = resp.status
+    let shown: str = status_text(status)
+    if status == 404 { return .NoStableRelease }
+    if status == 403 || status == 429 {
+        fail refuse("latest stable release lookup was rate-limited ($shown) for $api_url; retry later or use --nightly for rolling main builds")
+    }
+    if status < 200 || status > 299 {
+        fail refuse("latest stable release lookup failed ($shown) for $api_url (use --nightly for rolling main builds)")
+    }
+    let text: str = body_text(resp.body, "parse latest release response")?
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(text)
+    let body: std.json.Value = std.json.Value.Null
+    match parsed {
+        .Ok(value) => {
+            body = value.clone()
+        }
+        .Err(e) => fail refuse("parse latest release response: ${e}"),
+    }
+    let found: std.json.Value = body.get("tag_name") catch {
+        std.NotFound => fail refuse("latest release response missing tag_name"),
+    }
+    let tag: str = ""
+    if found is .Str(value) { tag = value.trim().clone() }
+    if tag.is_empty() { fail refuse("latest release response missing tag_name") }
+    validate_tag(tag)?
+    if !tag.starts_with("v") || tag.len() == 1 { fail refuse("expected a stable v* release, got `$tag`") }
+    .Tag { tag }
+}
+
+priv fn parent_dir(path: str) -> str fails { CliError } {
+    try {
+        std.path.parent_in(std.path.host_flavor(), path)?
+    } catch {
+        std.NotFound => fail refuse("cannot determine parent directory of $path"),
+    }
+}
+
+priv fn staged_temp_path(target_exe: str) -> str needs { std.sys.Process, std.sys.Random } fails { CliError } {
+    let parent: str = parent_dir(target_exe)?
+    let suffix: str = if std.os.target() is .Windows { ".exe" } else { ".tmp" }
+    let pid: u32 = std.sys.Process.pid()
+    let nonce: str = random_hex(8)?
+    std.path.join_in(std.path.host_flavor(), parent, ".aether-update-$pid-$nonce$suffix")
+}
+
+pub fn random_hex(len: u64) -> str needs { std.sys.Random } fails { CliError } {
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    try {
+        for b in std.sys.Random.bytes(len)? {
+            let at: u64 = b.to_u64() % 16
+            out.push(digits[at..(at + 1)])
+        }
+    } catch {
+        std.os.Errno { .. } => fail refuse("read random bytes failed"),
+    }
+    out
+}
+
+priv fn verify_staged_executable(staged: str) -> str needs { std.sys.Process } fails { CliError } {
+    let cmd: std.sys.Command = std.sys.command(staged)
+    std.sys.arg(mut cmd, "--version")
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => fail refuse("failed to execute staged binary $staged: ${io_text(kind, path)}"),
+    }
+    if !(out.status == std.sys.Exit.Code { code: 0 }) {
+        let shown: str = match out.status {
+            .Code(code) => "exit status: $code",
+            .Signal(number) => "signal: $number",
+            .Unknown => "unknown status",
+        }
+        fail refuse("staged binary --version exited with $shown: ${out.stderr.trim()}")
+    }
+    let text: str = out.stdout.trim().clone()
+    if !text.starts_with("aether ") { fail refuse("unexpected --version output from staged binary: `$text`") }
+    text
+}
+
+priv fn write_staged(path: str, bytes: [u8]) needs { std.sys.Fs } fails { CliError } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.set_file_mode(fd, 493u32)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    } catch {
+        std.sys.IoError { kind, path: failed } => fail refuse("write staged binary $path: ${io_text(kind, failed)}"),
+    }
+}
+
+priv fn discard_file(path: str) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+}
+
+priv fn rename_file(from: str, to: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.rename(from, to)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some(io_text(kind, path)),
+    }
+}
+
+priv fn install_staged(staged: str, target_exe: str) needs { std.sys.Fs } fails { CliError } {
+    if !(std.os.target() is .Windows) {
+        if rename_file(staged, target_exe) is .Some(e) {
+            fail refuse("atomic rename $staged -> $target_exe failed: $e")
+        }
+        return
+    }
+    let backup: str = "$target_exe.old"
+    let existed: bool = try {
+        std.sys.Fs.exists(target_exe)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if existed {
+        if rename_file(target_exe, backup) is .Some(e) {
+            fail refuse("rename running binary $target_exe -> $backup failed: $e")
+        }
+    }
+    if rename_file(staged, target_exe) is .Some(e) {
+        if existed {
+            let _ = rename_file(backup, target_exe)
+        }
+        fail refuse("install staged binary $staged -> $target_exe failed: $e")
+    }
+    discard_file(backup)
+}
+
+priv fn replace_executable_atomically(
+    target_exe: str,
+    bytes: [u8],
+    smoke_verify: bool,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { CliError } {
+    discard_file("$target_exe.old")
+    let staged: str = staged_temp_path(target_exe)?
+    errdefer discard_file(staged)
+    write_staged(staged, bytes)?
+    let verified: Option<str> = .None
+    if smoke_verify { verified = .Some(verify_staged_executable(staged)?) }
+    install_staged(staged, target_exe)?
+    verified
+}
+
+@derive(std.Eq, std.Show)
+pub struct UpdateContext {
+    pub current_version: str,
+    pub current_hash: str,
+    pub current_commit_epoch: u64,
+    pub target: str,
+    pub target_exe: str,
+    pub base_override: Option<str> = Option.None,
+    pub github_api_base: str,
+    pub smoke_verify: bool,
+}
+
+pub fn run_update_impl(
+    args: UpdateArgs,
+    cx: UpdateContext,
+) -> UpdateReport needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Random } fails { CliError } {
+    let resolution: TagResolution = resolve_effective_tag(args, cx.github_api_base)?
+    let effective_tag: str = ""
+    match resolution {
+        .Tag(tag) => {
+            effective_tag = tag.clone()
+        }
+        .NoStableRelease => {
+            if args.check {
+                let r: UpdateReport = report()
+                put_text(mut r, "status", "no_stable_release")
+                put_text(mut r, "channel", "stable")
+                put_text(mut r, "repo", args.repo)
+                put_text(mut r, "recommended_channel", "nightly")
+                put_text(mut r, "message", "no stable (v*) release has been published yet; use --nightly for rolling main builds")
+                return r
+            }
+            fail refuse("no stable (v*) release has been published yet for ${args.repo}; run `aether update --nightly` for rolling main builds")
+        }
+    }
+    let base: str = asset_base_url(args.repo, effective_tag, cx.base_override)?
+
+    let manifest_url: str = "$base/$MANIFEST_FILENAME"
+    let resp: http.ClientResponse = http_get(manifest_url, "*/*", "fetch manifest")?
+    if resp.status < 200 || resp.status > 299 {
+        let shown: str = status_text(resp.status)
+        fail refuse("manifest request failed ($shown) for $manifest_url")
+    }
+    let manifest: ReleaseManifest = parse_release_manifest(body_text(resp.body, "parse release manifest")?)?
+
+    let resolved_target: str = select_manifest_target(manifest, cx.target)?
+    let asset_name: str = ""
+    let asset_sha: str = ""
+    if manifest.assets.lookup(resolved_target) is .Some(asset) {
+        asset_name = asset.name.clone()
+        asset_sha = asset.sha256.clone()
+    }
+    validate_asset_name(asset_name)?
+    let expected_sha: str = validate_sha256_hex(asset_sha)?
+
+    if manifest.tag != effective_tag { fail refuse("expected tag $effective_tag, got ${manifest.tag}") }
+    let .Some(order) = semver_cmp(manifest.version, cx.current_version) else {
+        fail refuse("invalid release version: ${manifest.version}")
+    }
+    let up_to_date: bool = order == .Equal && !cx.current_hash.is_empty() && cx.current_hash != "unknown"
+        && manifest.git_hash == cx.current_hash
+    if up_to_date && (args.check || !args.force) {
+        let r: UpdateReport = report()
+        put_text(mut r, "status", "up_to_date")
+        put_common(mut r, cx, manifest, resolved_target)
+        return r
+    }
+
+    if args.check || !args.force {
+        let remote_epoch: u64 = remote_commit_epoch(manifest)
+        let is_downgrade: bool = order == .Less
+            || (order == .Equal && remote_epoch > 0 && cx.current_commit_epoch > remote_epoch)
+        if is_downgrade {
+            let hint: str = if !args.stable && !args.nightly && args.tag.is_none() {
+                ". For rolling main builds, run `aether update --nightly`"
+            } else {
+                ""
+            }
+            if args.check {
+                let r: UpdateReport = report()
+                put_text(mut r, "status", "local_ahead")
+                put_flag(mut r, "downgrade", true)
+                put_common(mut r, cx, manifest, resolved_target)
+                put_number(mut r, "current_commit_epoch", cx.current_commit_epoch)
+                put_number(mut r, "remote_commit_epoch", remote_epoch)
+                put_text(mut r, "message", "local build ${cx.current_version} (${cx.current_hash}) is newer than remote ${manifest.version} (${manifest.git_hash}); pass --force to downgrade$hint")
+                return r
+            }
+            fail refuse("refusing to downgrade local build ${cx.current_version} (${cx.current_hash}) to older remote ${manifest.version} (${manifest.git_hash}); pass --force to override$hint")
+        }
+    }
+
+    if args.check {
+        let r: UpdateReport = report()
+        put_text(mut r, "status", "update_available")
+        put_common(mut r, cx, manifest, resolved_target)
+        put_text(mut r, "commit", manifest.commit)
+        put_text(mut r, "published_at", manifest.published_at)
+        put_text(mut r, "asset", asset_name)
+        put_text(mut r, "sha256", expected_sha)
+        return r
+    }
+
+    let asset_url: str = "$base/$asset_name"
+    let bin: http.ClientResponse = http_get(asset_url, "*/*", "download")?
+    if bin.status < 200 || bin.status > 299 {
+        let shown: str = status_text(bin.status)
+        fail refuse("binary download failed ($shown) for $asset_url")
+    }
+    if bin.body.is_empty() { fail refuse("downloaded binary $asset_url is empty") }
+
+    let actual_sha: str = sha256_hex(bin.body)
+    if actual_sha != expected_sha {
+        fail refuse("SHA-256 mismatch for $asset_name: expected $expected_sha, got $actual_sha")
+    }
+
+    let verified: Option<str> = replace_executable_atomically(cx.target_exe, bin.body, cx.smoke_verify)?
+
+    let r: UpdateReport = report()
+    put_text(mut r, "status", "updated")
+    put_text(mut r, "tag", manifest.tag)
+    put_text(mut r, "previous_version", cx.current_version)
+    put_text(mut r, "previous_hash", cx.current_hash)
+    put_text(mut r, "version", manifest.version)
+    put_text(mut r, "git_hash", manifest.git_hash)
+    put_text(mut r, "commit", manifest.commit)
+    put_text(mut r, "published_at", manifest.published_at)
+    put_text(mut r, "target", resolved_target)
+    put_text(mut r, "asset", asset_name)
+    put_text(mut r, "sha256", actual_sha)
+    put_number(mut r, "bytes", bin.body.len())
+    if verified is .Some(text) {
+        put_text(mut r, "verified_version", text)
+    } else {
+        r.fields.insert("verified_version", ReportValue.Null)
+    }
+    put_text(mut r, "path", cx.target_exe)
+    r
+}
+
+priv fn put_common(mut r: UpdateReport, cx: UpdateContext, manifest: ReleaseManifest, resolved_target: str) {
+    put_text(mut r, "tag", manifest.tag)
+    put_text(mut r, "current_version", cx.current_version)
+    put_text(mut r, "current_hash", cx.current_hash)
+    put_text(mut r, "remote_version", manifest.version)
+    put_text(mut r, "remote_hash", manifest.git_hash)
+    put_text(mut r, "target", resolved_target)
+    put_text(mut r, "path", cx.target_exe)
+}
+
+pub fn update_target_triple() -> str needs { std.sys.Env } {
+    let arch: str = "unknown"
+    if std.os.host_arch() is .Some(found) {
+        arch = match found {
+            .X86_64 => "x86_64",
+            .Aarch64 => "aarch64",
+        }
+    }
+    let suffix: str = match std.os.target() {
+        .MacOs => "apple-darwin",
+        .Linux => "unknown-linux-gnu",
+        .Windows => "pc-windows-msvc",
+        _ => "unknown",
+    }
+    "$arch-$suffix"
+}
+
+pub fn update_summary(r: UpdateReport) -> str {
+    let status: str = r.text("status")
+    if status == "up_to_date" {
+        return "aether ${r.text("current_version")} (${r.text("current_hash")}) is already up to date (tag=${r.text("tag")}, target=${r.text("target")})"
+    }
+    if status == "update_available" {
+        return "update available: ${r.text("current_version")} (${r.text("current_hash")}) -> ${r.text("remote_version")} (${r.text("remote_hash")}) [tag=${r.text("tag")}, target=${r.text("target")}]\nrerun without --check to install this release"
+    }
+    if status == "updated" {
+        let sha: str = r.text("sha256")
+        let short: str = if sha.len() >= 12 { sha[0..12].clone() } else { sha }
+        return "updated aether: ${r.text("previous_hash")} -> ${r.text("git_hash")} (${r.text("path")}) [sha256=$short..]"
+    }
+    if status == "local_ahead" {
+        let message: str = r.text("message")
+        return if message.is_empty() { "local build is newer than the remote release; pass --force to downgrade" } else { message }
+    }
+    if status == "no_stable_release" {
+        let message: str = r.text("message")
+        return if message.is_empty() { "no stable (v*) release has been published yet" } else { message }
+    }
+    "update status: $status"
+}
+
+pub fn run_update(args: UpdateArgs) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    let current_exe: str = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { kind, path } => fail refuse("locate current aether binary: ${io_text(kind, path)}"),
+    }
+    let cx: UpdateContext = UpdateContext {
+        current_version: AETHER_VERSION,
+        current_hash: AETHER_GIT_HASH,
+        current_commit_epoch: AETHER_GIT_COMMIT_EPOCH,
+        target: update_target_triple(),
+        target_exe: current_exe,
+        base_override: std.sys.Env.var(UPDATE_BASE_URL_ENV),
+        github_api_base: GITHUB_API_BASE,
+        smoke_verify: true,
+    }
+    let result: UpdateReport = run_update_impl(args, cx)?
+    let shown: str = if args.json { result.to_json_pretty() } else { update_summary(result) }
+    print_line(shown)?
+}
+
+pub fn print_line(text: str) needs { std.sys.Stdio } fails { CliError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(text)
+    out.push_byte(10u8)
+    try {
+        std.sys.Stdio.write_out(out.view_of())?
+    } catch {
+        std.sys.IoError { kind, path } => fail refuse("write stdout: ${io_text(kind, path)}"),
+    }
+}

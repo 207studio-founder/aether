@@ -1,0 +1,278 @@
+namespace aether_wire.openai_responses
+
+priv fn user_item(m: aether_core.Message) -> std.json.Value {
+    let has_media = false
+    for b in m.blocks {
+        if b is .Media { .. } { has_media = true }
+    }
+    if !has_media {
+        return aether_wire.jv.object([("role", aether_wire.jv.string("user")), ("content", aether_wire.jv.string(m.text_content()))])
+    }
+    let parts: Vec<std.json.Value> = []
+    for b in m.blocks {
+        match b {
+            .Text { text } => {
+                if !text.is_empty() {
+                    parts.push(aether_wire.jv.object([("type", aether_wire.jv.string("input_text")), ("text", aether_wire.jv.string(text))]))
+                }
+            },
+            .Media { mime_type, data_base64 } => {
+                parts.push(aether_wire.jv.object([
+                    ("type", aether_wire.jv.string("input_image")),
+                    ("image_url", aether_wire.jv.string("data:$mime_type;base64,$data_base64")),
+                ]))
+            },
+            .ToolUse { .. } | .ToolResult { .. } | .Reasoning { .. } => (),
+        }
+    }
+    aether_wire.jv.object([("role", aether_wire.jv.string("user")), ("content", aether_wire.jv.list(parts))])
+}
+
+priv fn has_following_output(blocks: [aether_core.ContentBlock], idx: u64) -> bool {
+    for j in (idx + 1)..blocks.len() {
+        match blocks[j] {
+            .Text { text } => {
+                if !text.is_empty() { return true }
+            },
+            .ToolUse { .. } => return true,
+            .ToolResult { .. } | .Media { .. } | .Reasoning { .. } => (),
+        }
+    }
+    false
+}
+
+priv fn replay_reasoning(r: aether_core.ReasoningBlock, model: str) -> Option<std.json.Value> {
+    let .Some(encrypted) = r.encrypted_content else { return .None }
+    if encrypted.is_empty() { return .None }
+    if r.model is .Some(produced_by) && produced_by != model { return .None }
+    let obj = aether_wire.jv.object([
+        ("type", aether_wire.jv.string("reasoning")),
+        ("summary", aether_wire.jv.list(r.summary)),
+        ("encrypted_content", aether_wire.jv.string(encrypted)),
+    ])
+    if r.id is .Some(id) && !id.is_empty() {
+        obj = aether_wire.jv.with_member(obj, "id", aether_wire.jv.string(id))
+    }
+    .Some(obj)
+}
+
+priv fn push_assistant_items(mut input: Vec<std.json.Value>, m: aether_core.Message, model: str) {
+    for idx in 0..m.blocks.len() {
+        match m.blocks[idx] {
+            .Reasoning { reasoning } => {
+                if has_following_output(m.blocks, idx) {
+                    if replay_reasoning(reasoning, model) is .Some(obj) { input.push(obj) }
+                }
+            },
+            .Text { text } => {
+                if !text.is_empty() {
+                    input.push(aether_wire.jv.object([("role", aether_wire.jv.string("assistant")), ("content", aether_wire.jv.string(text))]))
+                }
+            },
+            .ToolUse { call } => {
+                input.push(aether_wire.jv.object([
+                    ("type", aether_wire.jv.string("function_call")),
+                    ("call_id", aether_wire.jv.string(call.id)),
+                    ("name", aether_wire.jv.string(call.name)),
+                    ("arguments", aether_wire.jv.string(call.arguments.encode())),
+                ]))
+            },
+            .ToolResult { .. } | .Media { .. } => (),
+        }
+    }
+}
+
+pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value {
+    let input: Vec<std.json.Value> = []
+    for m in req.messages {
+        match m.role {
+            .System => (),
+            .User => input.push(user_item(m)),
+            .Assistant => push_assistant_items(mut input, m, req.model),
+            .Tool => {
+                for b in m.blocks {
+                    if b is .ToolResult { result } {
+                        input.push(aether_wire.jv.object([
+                            ("type", aether_wire.jv.string("function_call_output")),
+                            ("call_id", aether_wire.jv.string(result.tool_call_id)),
+                            ("output", aether_wire.jv.string(result.output)),
+                        ]))
+                    }
+                }
+            },
+        }
+    }
+
+    let tools: Vec<std.json.Value> = []
+    for t in req.tools {
+        tools.push(aether_wire.jv.object([
+            ("type", aether_wire.jv.string("function")),
+            ("name", aether_wire.jv.string(t.name)),
+            ("description", aether_wire.jv.string(t.description)),
+            ("parameters", t.parameters.clone()),
+        ]))
+    }
+
+    let body = aether_wire.jv.object([
+        ("model", aether_wire.jv.string(req.model)),
+        ("instructions", aether_wire.jv.string(req.system_prompt)),
+        ("input", aether_wire.jv.list(input)),
+        ("stream", aether_wire.jv.boolean(true)),
+        ("store", aether_wire.jv.boolean(false)),
+    ])
+    if !tools.is_empty() || req.reasoning_effort.is_some() {
+        body = aether_wire.jv.with_member(body, "include", aether_wire.jv.list([aether_wire.jv.string("reasoning.encrypted_content")]))
+    }
+    if req.max_tokens is .Some(max_tokens) {
+        body = aether_wire.jv.with_member(body, "max_output_tokens", aether_wire.jv.number(max_tokens.to_u64()))
+    }
+    if !tools.is_empty() {
+        body = aether_wire.jv.with_member(body, "tools", aether_wire.jv.list(tools))
+    }
+    if req.reasoning_effort is .Some(effort) {
+        body = aether_wire.jv.with_member(body, "reasoning", aether_wire.jv.object([("effort", aether_wire.jv.string(effort))]))
+    }
+    if req.prompt_cache_key is .Some(key) {
+        body = aether_wire.jv.with_member(body, "prompt_cache_key", aether_wire.jv.string(key))
+    }
+    if req.service_tier is .Some(tier) {
+        body = aether_wire.jv.with_member(body, "service_tier", aether_wire.jv.string(tier))
+    }
+    body
+}
+
+priv struct PendingFn {
+    call_id: str,
+    name: str,
+    args: str,
+}
+
+pub struct OpenAiResponsesStream {
+    items: Map<str, PendingFn>,
+    saw_reasoning_item: bool,
+    done_emitted: bool,
+}
+
+pub fn OpenAiResponsesStream.new() -> OpenAiResponsesStream {
+    OpenAiResponsesStream { items: Map.new(), saw_reasoning_item: false, done_emitted: false }
+}
+
+priv fn finish_call(move entry: PendingFn, full: Option<str>) -> aether_wire.StreamEvent {
+    let args: str = entry.args.clone()
+    if args.is_empty() {
+        if full is .Some(text) { args = text.clone() }
+    }
+    .ToolCall { call: aether_core.ToolCall { id: entry.call_id.clone(), name: entry.name.clone(), arguments: aether_wire.jv.parse_or_string(args) } }
+}
+
+priv fn decode_reasoning_item(item: std.json.Value) -> Option<aether_core.ReasoningBlock> {
+    let .Some(encrypted) = aether_wire.jv.text_at(item, "encrypted_content") else { return .None }
+    if encrypted.is_empty() { return .None }
+    let id: Option<str> = match aether_wire.jv.text_at(item, "id") {
+        .Some(text) => if text.is_empty() { .None } else { .Some(text.clone()) },
+        .None => .None,
+    }
+    .Some(aether_core.ReasoningBlock {
+        id,
+        encrypted_content: .Some(encrypted.clone()),
+        summary: aether_wire.jv.items_at(item, "summary"),
+        model: .None,
+    })
+}
+
+priv fn push_reasoning(mut s: OpenAiResponsesStream, mut events: Vec<aether_wire.StreamEvent>, item: std.json.Value) {
+    if decode_reasoning_item(item) is .Some(r) {
+        s.saw_reasoning_item = true
+        events.push(.Reasoning { reasoning: r.clone() })
+    }
+}
+
+priv fn is_type(item: std.json.Value, want: str) -> bool {
+    aether_wire.jv.text_at(item, "type") is .Some(found) && found == want
+}
+
+pub fn OpenAiResponsesStream.decode(mut s: OpenAiResponsesStream, frame: aether_wire.SseFrame) -> Vec<aether_wire.StreamEvent> fails { aether_wire.WireError } {
+    let events: Vec<aether_wire.StreamEvent> = []
+    if frame.data.trim() == "[DONE]" {
+        if !s.done_emitted {
+            s.done_emitted = true
+            events.push(.Done)
+        }
+        return events
+    }
+
+    let v = aether_wire.jv.parse(frame.data)?
+    let kind: str = match frame.event {
+        .Some(event) => event.clone(),
+        .None => aether_wire.jv.text_at(v, "type") ?? "",
+    }
+
+    if kind == "response.output_text.delta" {
+        if aether_wire.jv.text_at(v, "delta") is .Some(delta) && !delta.is_empty() {
+            events.push(.TextDelta { text: delta.clone() })
+        }
+    } else if kind == "response.output_item.added" {
+        let item = aether_wire.jv.child(v, "item")
+        if is_type(item, "function_call") {
+            let item_id: str = aether_wire.jv.text_at(item, "id") ?? ""
+            let call_id: str = aether_wire.jv.text_at(item, "call_id") ?? item_id.clone()
+            s.items.insert(item_id, PendingFn { call_id, name: aether_wire.jv.text_at(item, "name") ?? "", args: "" })
+        }
+    } else if kind == "response.function_call_arguments.delta" {
+        let item_id: str = aether_wire.jv.text_at(v, "item_id") ?? ""
+        let delta: str = aether_wire.jv.text_at(v, "delta") ?? ""
+        if s.items.remove(item_id) is .Some(entry) {
+            let grown: PendingFn = move entry
+            grown.args.push(delta)
+            s.items.insert(item_id.clone(), move grown)
+        }
+    } else if kind == "response.function_call_arguments.done" {
+        let item_id: str = aether_wire.jv.text_at(v, "item_id") ?? ""
+        if s.items.remove(item_id) is .Some(entry) {
+            events.push(finish_call(move entry, aether_wire.jv.text_at(v, "arguments")))
+        }
+    } else if kind == "response.output_item.done" {
+        let item = aether_wire.jv.child(v, "item")
+        if is_type(item, "function_call") {
+            let item_id: str = aether_wire.jv.text_at(item, "id") ?? ""
+            if s.items.remove(item_id) is .Some(entry) {
+                events.push(finish_call(move entry, aether_wire.jv.text_at(item, "arguments")))
+            }
+        } else if is_type(item, "reasoning") {
+            push_reasoning(mut s, mut events, item)
+        }
+    } else if kind == "response.completed" || kind == "response.incomplete" {
+        if kind == "response.incomplete" { s.items = Map.new() }
+        let response = aether_wire.jv.child(v, "response")
+        if !s.saw_reasoning_item {
+            for item in aether_wire.jv.items_at(response, "output") {
+                if is_type(item, "reasoning") { push_reasoning(mut s, mut events, item) }
+            }
+        }
+        if response.get_view("usage") is .Some(usage) {
+            let input = aether_wire.jv.count_at(usage, "input_tokens")
+            let cached = aether_wire.jv.count_at(aether_wire.jv.child(usage, "input_tokens_details"), "cached_tokens")
+            events.push(.Usage { usage: aether_core.Usage {
+                input_tokens: std.u64.saturating_sub(input, cached),
+                output_tokens: aether_wire.jv.count_at(usage, "output_tokens"),
+                cache_read_tokens: cached,
+                cache_write_tokens: 0,
+            } })
+        }
+        if !s.done_emitted {
+            s.done_emitted = true
+            events.push(.Done)
+        }
+    } else if kind == "response.failed" || kind == "error" {
+        fail aether_wire.WireError.ApiStatus { status: aether_wire.classify_sse_error_status(v), body: frame.data.clone() }
+    }
+    events
+}
+
+pub fn OpenAiResponsesStream.is_complete(s: OpenAiResponsesStream) -> bool {
+    s.done_emitted && s.items.len() == 0
+}
+
+pub fn OpenAiResponsesStream.finish(mut s: OpenAiResponsesStream) -> Vec<aether_wire.StreamEvent> {
+    []
+}

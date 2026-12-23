@@ -1,0 +1,586 @@
+namespace aether_auth;
+
+pub const AUTH_CONNECT_TIMEOUT_MS: u64 = 10000
+pub const AUTH_REQUEST_TIMEOUT_MS: u64 = 30000
+
+priv const FORM_CONTENT_TYPE: str = "application/x-www-form-urlencoded"
+priv const JSON_CONTENT_TYPE: str = "application/json"
+
+priv fn form_push(mut body: str, key: str, value: str) {
+    if !body.is_empty() {
+        body.push("&")
+    }
+    std.url.encode_form(mut body, key)
+    body.push("=")
+    std.url.encode_form(mut body, value)
+}
+
+priv fn auth_timeout(total_ms: u64) -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: std.num.min(AUTH_CONNECT_TIMEOUT_MS, total_ms),
+        headers_ms: total_ms,
+        total_ms,
+        idle_ms: total_ms,
+    }
+}
+
+priv fn auth_request(url: str, content_type: str, body: str, total_ms: u64) -> http.ClientRequest fails { AuthError } {
+    let request = try {
+        http.ClientRequest.post(url).with_header("content-type", content_type)?
+    } catch {
+        _ => fail .Http { message: "invalid request header" },
+    }
+    request.with_text_body(body).with_timeout(auth_timeout(total_ms))
+}
+
+priv fn auth_post(url: str, content_type: str, body: str) -> http.ClientResponse needs { http.Client } fails { AuthError } {
+    let request = auth_request(url, content_type, body, AUTH_REQUEST_TIMEOUT_MS)?
+    try {
+        http.Client.execute(request)?
+    } catch {
+        e => fail .Http { message: e.describe() },
+    }
+}
+
+priv fn status_line(status: u16) -> str {
+    let reason = if status == 200 {
+        "OK"
+    } else if status == 201 {
+        "Created"
+    } else if status == 204 {
+        "No Content"
+    } else if status == 301 {
+        "Moved Permanently"
+    } else if status == 302 {
+        "Found"
+    } else if status == 303 {
+        "See Other"
+    } else if status == 307 {
+        "Temporary Redirect"
+    } else if status == 308 {
+        "Permanent Redirect"
+    } else if status == 400 {
+        "Bad Request"
+    } else if status == 401 {
+        "Unauthorized"
+    } else if status == 403 {
+        "Forbidden"
+    } else if status == 404 {
+        "Not Found"
+    } else if status == 405 {
+        "Method Not Allowed"
+    } else if status == 408 {
+        "Request Timeout"
+    } else if status == 409 {
+        "Conflict"
+    } else if status == 429 {
+        "Too Many Requests"
+    } else if status == 500 {
+        "Internal Server Error"
+    } else if status == 502 {
+        "Bad Gateway"
+    } else if status == 503 {
+        "Service Unavailable"
+    } else if status == 504 {
+        "Gateway Timeout"
+    } else {
+        "<unknown status code>"
+    }
+    "$status $reason"
+}
+
+priv fn is_success(status: u16) -> bool {
+    status >= 200 && status < 300
+}
+
+priv fn response_text(response: http.ClientResponse) -> str {
+    std.text.from_utf8_lossy(response.bytes())
+}
+
+priv const MAX_CALLBACK_REQ_BYTES: u64 = 16384
+priv const CALLBACK_TIMEOUT_MS: u64 = 300000
+priv const SOCKET_READ_TIMEOUT_MS: u64 = 5000
+priv const SOCKET_POLL_MS: i64 = 5
+
+@derive(Show)
+pub struct PkcePair {
+    pub code_verifier: SecretText,
+    pub code_challenge: str,
+    pub state: str,
+    pub nonce: str,
+}
+
+@derive(Eq, Show)
+pub struct CallbackResult {
+    pub code: SecretText,
+    pub issued_client_id: Option<str>,
+}
+
+priv fn base64_url(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+}
+
+priv fn s256_challenge(verifier: str) -> str {
+    let digest = std.crypto.sha256(verifier)
+    base64_url(digest)
+}
+
+pub fn PkcePair.generate() -> PkcePair needs { std.sys.Random } fails { AuthError } {
+    let verifier_bytes = random_bytes(32)?
+    let code_verifier = base64_url(verifier_bytes)
+    let code_challenge = s256_challenge(code_verifier)
+    let state_bytes = random_bytes(16)?
+    let nonce_bytes = random_bytes(16)?
+    PkcePair {
+        code_verifier: SecretText.new(code_verifier),
+        code_challenge,
+        state: base64_url(state_bytes),
+        nonce: base64_url(nonce_bytes),
+    }
+}
+
+pub fn PkcePair.from_verifier_for_test(code_verifier: str, state: str) -> PkcePair {
+    PkcePair {
+        code_verifier: SecretText.new(code_verifier),
+        code_challenge: s256_challenge(code_verifier),
+        state: state.clone(),
+        nonce: "test-nonce",
+    }
+}
+
+priv fn append_url_query(base: str, query: str) -> str {
+    let head = base.clone()
+    let fragment: str = ""
+    if base.contains("#") {
+        let at = base.find("#") ?? base.len()
+        head = base[0..at].clone()
+        fragment = base[at..base.len()].clone()
+    }
+    let separator = if !head.contains("?") {
+        "?"
+    } else if head.ends_with("?") || head.ends_with("&") {
+        ""
+    } else {
+        "&"
+    }
+    "$head$separator$query$fragment"
+}
+
+pub fn build_authorize_url(spec: ProviderAuthSpec, pkce: PkcePair, redirect_uri: str, host_id: Option<str>) -> str fails { AuthError } {
+    let .Some(auth_url) = spec.auth_url else { fail .InvalidConfig { message: "missing auth_url for PKCE" } }
+    let base = try {
+        std.url.parse(auth_url)?.href()
+    } catch {
+        std.Malformed { .. } => fail .Url { message: "relative URL without a base" },
+    }
+    let query: str = ""
+    if spec.id == "openrouter" {
+        form_push(mut query, "callback_url", redirect_uri)
+        form_push(mut query, "code_challenge", pkce.code_challenge)
+        form_push(mut query, "code_challenge_method", "S256")
+        return append_url_query(base, query)
+    }
+    let .Some(client_id) = spec.client_id else { fail .InvalidConfig { message: "missing client_id for PKCE" } }
+    form_push(mut query, "response_type", "code")
+    form_push(mut query, "client_id", client_id)
+    form_push(mut query, "redirect_uri", redirect_uri)
+    form_push(mut query, "code_challenge", pkce.code_challenge)
+    form_push(mut query, "code_challenge_method", "S256")
+    form_push(mut query, "state", pkce.state)
+    form_push(mut query, "nonce", pkce.nonce)
+    if client_id == "dynamic_agent_client" {
+        form_push(mut query, "agent_name_hint", "Aether")
+        if host_id is .Some(hid) {
+            form_push(mut query, "ext_agent_host_id", hid)
+        }
+    }
+    if !spec.scopes.is_empty() {
+        let scope = std.text.join(spec.scopes, " ")
+        form_push(mut query, "scope", scope)
+    }
+    for key in spec.extra_params.keys_view() {
+        let value = spec.extra_params.lookup(key.clone()) ?? ""
+        form_push(mut query, key, value)
+    }
+    append_url_query(base, query)
+}
+
+pub linear struct LoopbackServer {
+    priv listener: std.os.Fd,
+    priv expected_path: str,
+    pub redirect_uri: str,
+}
+
+pub fn LoopbackServer.bind(path: str) -> LoopbackServer needs { std.sys.Net } fails { AuthError } {
+    let clean_path = if path.starts_with("/") { path.clone() } else { "/$path" }
+    try {
+        let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0)
+        let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+        let port: Result<u16, std.sys.IoError> = try {
+            std.sys.Net.set_nonblocking(listener, true)?
+            .Ok(std.sys.Net.local_port(listener)?)
+        } catch {
+            e => .Err(e),
+        }
+        match port {
+            .Ok(p) => LoopbackServer { listener: move listener, expected_path: clean_path.clone(), redirect_uri: "http://127.0.0.1:$p$clean_path" },
+            .Err(e) => {
+                std.sys.Net.close_quiet(move listener)
+                fail e.clone()
+            },
+        }
+    } catch {
+        std.sys.IoError { kind, path: at } => fail auth_io(std.sys.IoError { kind, path: at }),
+    }
+}
+
+pub fn LoopbackServer.close(move server: LoopbackServer) needs { std.sys.Net } {
+    let LoopbackServer { listener, expected_path: _, redirect_uri: _ } = move server
+    std.sys.Net.close_quiet(move listener)
+}
+
+pub fn LoopbackServer.wait_for_code(move server: LoopbackServer, expected_state: str) -> CallbackResult needs { std.sys.Net, std.sys.Clock } fails { AuthError } {
+    LoopbackServer.wait_for_code_with_timeout(move server, expected_state, std.time.millis(CALLBACK_TIMEOUT_MS.to_i64()))?
+}
+
+pub fn LoopbackServer.wait_for_code_with_timeout(move server: LoopbackServer, expected_state: str, timeout: std.time.Duration) -> CallbackResult needs { std.sys.Net, std.sys.Clock } fails { AuthError } {
+    let outcome: Result<CallbackResult, AuthError> = try {
+        .Ok(serve_callbacks(server.listener, server.expected_path, expected_state, deadline_after(timeout))?)
+    } catch {
+        e => .Err(e),
+    }
+    LoopbackServer.close(move server)
+    match outcome {
+        .Ok(result) => result.clone(),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn monotonic_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+priv fn duration_ns(d: std.time.Duration) -> u64 {
+    if d.ns <= 0 { 0 } else { d.ns.to_u64() }
+}
+
+priv fn deadline_after(timeout: std.time.Duration) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(monotonic_ns(), duration_ns(timeout))
+}
+
+priv fn callback_timed_out() -> AuthError {
+    .OAuth { message: "OAuth loopback callback timed out" }
+}
+
+priv fn serve_callbacks(listener: std.os.Fd, expected_path: str, expected_state: str, deadline: u64) -> CallbackResult needs { std.sys.Net, std.sys.Clock } fails { AuthError } {
+    loop {
+        if monotonic_ns() >= deadline {
+            fail callback_timed_out()
+        }
+        let accepted: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move accepted {
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock {
+                    std.time.sleep(std.time.millis(SOCKET_POLL_MS))
+                } else {
+                    fail auth_io(e.clone())
+                }
+            },
+            .Ok(stream) => {
+                let handled: Result<Option<CallbackResult>, AuthError> = try {
+                    .Ok(handle_callback(stream, expected_path, expected_state, deadline)?)
+                } catch {
+                    e => .Err(e),
+                }
+                let _ = try std.sys.Net.shutdown_write(stream)
+                std.sys.Net.close_quiet(move stream)
+                match handled {
+                    .Ok(result) => {
+                        if result is .Some(found) {
+                            return found.clone()
+                        }
+                    },
+                    .Err(e) => fail e.clone(),
+                }
+            },
+        }
+    }
+}
+
+priv fn read_request_head(stream: std.os.Fd, deadline: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock } fails { AuthError } {
+    let buffer = std.bytes.Bytes.new()
+    let read_deadline = std.num.min(deadline, deadline_after(std.time.millis(SOCKET_READ_TIMEOUT_MS.to_i64())))
+    try {
+        std.sys.Net.set_nonblocking(stream, true)?
+    } catch {
+        std.sys.IoError { kind, path } => fail auth_io(std.sys.IoError { kind, path }),
+    }
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let received: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(stream, mut chunk, 1024)?)
+        } catch {
+            e => .Err(e),
+        }
+        match received {
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.WouldBlock) {
+                    fail auth_io(e.clone())
+                }
+                let now = monotonic_ns()
+                if now >= deadline {
+                    fail callback_timed_out()
+                }
+                if now >= read_deadline {
+                    return .None
+                }
+                std.time.sleep(std.time.millis(SOCKET_POLL_MS))
+            },
+            .Ok(n) => {
+                if n == 0 {
+                    break
+                }
+                if buffer.len() + n > MAX_CALLBACK_REQ_BYTES {
+                    fail .OAuth { message: "callback request too large" }
+                }
+                buffer.push_bytes(chunk.view_of())
+                if std.text.from_utf8_lossy(buffer.view_of()).contains("\r\n\r\n") {
+                    break
+                }
+            },
+        }
+    }
+    .Some(std.text.from_utf8_lossy(buffer.view_of()))
+}
+
+priv fn respond(stream: std.os.Fd, status: str, content_type: str, body: str) needs { std.sys.Net } {
+    let response = "HTTP/1.1 $status\r\nContent-Type: $content_type; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let _ = try std.sys.Net.set_nonblocking(stream, false)
+    let _ = try std.sys.Net.send(stream, response)
+}
+
+priv fn respond_text(stream: std.os.Fd, status: str, body: str) needs { std.sys.Net } {
+    respond(stream, status, "text/plain", body)
+}
+
+priv fn callback_params(query: str) -> Map<str, str> fails { std.Malformed } {
+    let params: Map<str, str> = Map.new()
+    let at: u64 = 0
+    loop {
+        let found: Option<std.url.Param> = try {
+            .Some(std.url.next_param(query, mut at)?)
+        } catch {
+            NotFound {} => .None,
+            _ => ?,
+        }
+        let .Some(param) = found else { break }
+        params.insert(param.key.clone(), param.value.clone())
+    }
+    params
+}
+
+priv fn handle_callback(stream: std.os.Fd, expected_path: str, expected_state: str, deadline: u64) -> Option<CallbackResult> needs { std.sys.Net, std.sys.Clock } fails { AuthError } {
+    let .Some(request) = read_request_head(stream, deadline)? else { return .None }
+    let lines = request.lines()
+    let first_line: str = if lines.is_empty() { "" } else { lines[0].clone() }
+    let parts: Vec<str> = []
+    for part in first_line.split(" ") {
+        if !part.trim().is_empty() {
+            parts.push(part.trim().clone())
+        }
+    }
+    let method: str = if parts.len() > 0 { parts[0].clone() } else { "" }
+    let target: str = if parts.len() > 1 { parts[1].clone() } else { "" }
+    if method != "GET" || target.is_empty() {
+        respond_text(stream, "400 Bad Request", "Bad request")
+        return .None
+    }
+    let parsed: Option<std.url.Url> = try {
+        .Some(std.url.parse("http://127.0.0.1$target")?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(url) = parsed else {
+        respond_text(stream, "400 Bad Request", "Invalid URL")
+        return .None
+    }
+    if url.path != expected_path {
+        respond_text(stream, "404 Not Found", "Not found")
+        return .None
+    }
+    let query: str = url.query.clone() ?? ""
+    let decoded: Option<Map<str, str>> = try {
+        .Some(callback_params(query)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(params) = decoded else {
+        respond_text(stream, "400 Bad Request", "Invalid URL")
+        return .None
+    }
+    if !expected_state.is_empty() {
+        let got_state: str = params.lookup("state") ?? ""
+        if !std.crypto.ct_eq(got_state, expected_state) {
+            respond_text(stream, "400 Bad Request", "State mismatch")
+            return .None
+        }
+    }
+    if params.lookup("error") is .Some(error) {
+        let description: str = params.lookup("error_description") ?? ""
+        let body = "<html><body><h3>Aether auth error: ${html_escape(error)}</h3><p>${html_escape(description)}</p></body></html>"
+        respond(stream, "400 Bad Request", "text/html", body)
+        let message = if description.is_empty() { error.clone() } else { "$error: $description" }
+        fail .OAuth { message }
+    }
+    let .Some(code) = params.lookup("code") else {
+        respond_text(stream, "400 Bad Request", "Missing code")
+        return .None
+    }
+    respond(stream, "200 OK", "text/html", "<html><body><h3>Authorization received by Aether. Check your terminal for completion.</h3></body></html>")
+    .Some(CallbackResult { code: SecretText.new(code), issued_client_id: params.lookup("client_id") })
+}
+
+priv fn html_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+@derive(std.Json)
+priv struct TokenEndpointResponse {
+    access_token: str,
+    refresh_token: Option<str>,
+    expires_in: Option<u64>,
+    token_type: Option<str>,
+    scope: Option<str>,
+}
+
+@derive(std.Json)
+priv struct OpenRouterKeyResponse {
+    key: str,
+}
+
+@derive(std.Json)
+priv struct OpenRouterExchange {
+    code: str,
+    code_challenge_method: str,
+    code_verifier: str,
+}
+
+priv fn decode_body_error() -> AuthError {
+    .Http { message: "error decoding response body" }
+}
+
+priv fn parse_token_response(response: http.ClientResponse) -> TokenEndpointResponse fails { AuthError } {
+    let text = response_text(response)
+    try {
+        std.json.decode<TokenEndpointResponse>(text)?
+    } catch {
+        std.json.Bad { .. } => fail decode_body_error(),
+    }
+}
+
+priv fn epoch_seconds() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { ns.to_u64() / 1000000000 }
+}
+
+priv fn token_from_response(response: TokenEndpointResponse) -> TokenSet needs { std.sys.Clock } {
+    let now = epoch_seconds()
+    let expires_at: Option<u64> = match response.expires_in {
+        .None => .None,
+        .Some(ttl) => .Some(std.u64.saturating_add(now, ttl)),
+    }
+    let refresh: Option<SecretText> = match response.refresh_token {
+        .None => .None,
+        .Some(t) => .Some(SecretText.new(t)),
+    }
+    TokenSet {
+        access_token: SecretText.new(response.access_token),
+        refresh_token: refresh,
+        expires_at_epoch_s: expires_at,
+        token_type: response.token_type.clone(),
+        scope: response.scope.clone(),
+    }
+}
+
+priv fn client_id_for(spec: ProviderAuthSpec, client_id_override: Option<str>) -> str fails { AuthError } {
+    if client_id_override is .Some(id) {
+        return id.clone()
+    }
+    let .Some(id) = spec.client_id else { fail .InvalidConfig { message: "missing client_id" } }
+    id.clone()
+}
+
+pub fn exchange_code(spec: ProviderAuthSpec, code: str, code_verifier: str, redirect_uri: str, client_id_override: Option<str>) -> TokenSet needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let .Some(token_url) = spec.token_url else { fail .InvalidConfig { message: "missing token_url" } }
+    if spec.id == "openrouter" {
+        let payload = std.json.encode(OpenRouterExchange { code: code.clone(), code_challenge_method: "S256", code_verifier: code_verifier.clone() })
+        let response = auth_post(token_url, JSON_CONTENT_TYPE, payload)?
+        if !is_success(response.status) {
+            let body = scrub_secrets(response_text(response), [code.clone(), code_verifier.clone()])
+            fail .OAuth { message: "openrouter exchange HTTP ${status_line(response.status)}: $body" }
+        }
+        let text = response_text(response)
+        let parsed = try {
+            std.json.decode<OpenRouterKeyResponse>(text)?
+        } catch {
+            std.json.Bad { .. } => fail decode_body_error(),
+        }
+        return TokenSet {
+            access_token: SecretText.new(parsed.key),
+            refresh_token: .None,
+            expires_at_epoch_s: .None,
+            token_type: .Some("Bearer"),
+            scope: .None,
+        }
+    }
+    let client_id = client_id_for(spec, client_id_override)?
+    if client_id == "dynamic_agent_client" {
+        fail .OAuth { message: "dynamic_agent_client registration requires issued client_id from callback" }
+    }
+    let form: str = ""
+    form_push(mut form, "grant_type", "authorization_code")
+    form_push(mut form, "code", code)
+    form_push(mut form, "redirect_uri", redirect_uri)
+    form_push(mut form, "client_id", client_id)
+    form_push(mut form, "code_verifier", code_verifier)
+    if spec.extra_params.lookup("resource") is .Some(resource) {
+        form_push(mut form, "resource", resource)
+    }
+    let response = auth_post(token_url, FORM_CONTENT_TYPE, form)?
+    if !is_success(response.status) {
+        let body = scrub_secrets(response_text(response), [code.clone(), code_verifier.clone()])
+        let prefix = client_id[0..client_id.floor_char_boundary(8)].clone()
+        let has_resource = spec.extra_params.contains("resource")
+        fail .OAuth { message: "token exchange HTTP ${status_line(response.status)} (client_id_prefix=$prefix, has_resource=$has_resource, redirect_uri=$redirect_uri): $body" }
+    }
+    token_from_response(parse_token_response(response)?)
+}
+
+pub fn refresh_oauth_token(spec: ProviderAuthSpec, refresh_token: str, client_id_override: Option<str>) -> TokenSet needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let .Some(token_url) = spec.token_url else { fail .InvalidConfig { message: "missing token_url" } }
+    let client_id = client_id_for(spec, client_id_override)?
+    if client_id == "dynamic_agent_client" {
+        fail .OAuth { message: "missing issued oauth_client_id for token refresh" }
+    }
+    let form: str = ""
+    form_push(mut form, "grant_type", "refresh_token")
+    form_push(mut form, "refresh_token", refresh_token)
+    form_push(mut form, "client_id", client_id)
+    if spec.extra_params.lookup("resource") is .Some(resource) {
+        form_push(mut form, "resource", resource)
+    }
+    let response = auth_post(token_url, FORM_CONTENT_TYPE, form)?
+    if !is_success(response.status) {
+        let body = scrub_secrets(response_text(response), [refresh_token.clone()])
+        fail .OAuth { message: "token refresh HTTP ${status_line(response.status)}: $body" }
+    }
+    let parsed = parse_token_response(response)?
+    if parsed.refresh_token.is_none() {
+        parsed.refresh_token = .Some(refresh_token.clone())
+    }
+    token_from_response(parsed)
+}

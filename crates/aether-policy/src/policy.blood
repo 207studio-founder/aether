@@ -1,0 +1,151 @@
+namespace aether_policy
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SandboxPolicy {
+    ReadOnly,
+    WorkspaceWrite,
+    FullAccess,
+}
+
+pub fn SandboxPolicy.wire_name(p: SandboxPolicy) -> str {
+    match p {
+        SandboxPolicy.ReadOnly => "read_only",
+        SandboxPolicy.WorkspaceWrite => "workspace_write",
+        SandboxPolicy.FullAccess => "full_access",
+    }
+}
+
+pub enum PolicyError {
+    PathEscape(str),
+    ProtectedPath(str),
+    ReadOnlyViolation(str),
+    BlockedCommand(str),
+    ReadRootNotAuthorized(str),
+    WriteScratchNotAuthorized(str),
+    Io(std.sys.IoError),
+}
+
+impl std.Show for PolicyError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            PolicyError.PathEscape(d) => s.push("workspace escape denied: $d resolves outside the workspace"),
+            PolicyError.ProtectedPath(d) => s.push("protected harness/git control path denied: $d"),
+            PolicyError.ReadOnlyViolation(d) => s.push("read-only mutation denied: $d"),
+            PolicyError.BlockedCommand(d) => s.push("blocked destructive shell command: $d"),
+            PolicyError.ReadRootNotAuthorized(d) => s.push("external read root not authorized: $d"),
+            PolicyError.WriteScratchNotAuthorized(d) => s.push("write scratch not authorized: $d"),
+            PolicyError.Io(e) => s.push("io error: ${e.kind.message()}: ${e.path}"),
+        }
+    }
+}
+
+pub struct PolicyGate {
+    priv root: str,
+    priv mode: SandboxPolicy,
+    priv refs: Vec<str>,
+    priv scratch: Option<str>,
+}
+
+pub fn PolicyGate.new(workspace: str, policy: SandboxPolicy) -> PolicyGate needs { std.sys.Fs } {
+    PolicyGate { root: canonical_or_self(workspace), mode: policy, refs: [], scratch: .None }
+}
+
+pub fn PolicyGate.with_operator_roots(move gate: PolicyGate, move read_roots: Vec<str>, move write_scratch: Option<str>) -> PolicyGate {
+    PolicyGate { root: gate.root.clone(), mode: gate.mode, refs: read_roots, scratch: write_scratch }
+}
+
+pub fn PolicyGate.read_roots(gate: PolicyGate) -> Vec<str> {
+    gate.refs.clone()
+}
+
+pub fn PolicyGate.write_scratch(gate: PolicyGate) -> Option<str> {
+    gate.scratch.clone()
+}
+
+pub fn PolicyGate.policy(gate: PolicyGate) -> SandboxPolicy {
+    gate.mode
+}
+
+pub fn PolicyGate.workspace(gate: PolicyGate) -> str {
+    gate.root.clone()
+}
+
+pub fn PolicyGate.resolve_path(gate: PolicyGate, rel_or_abs: str, is_write: bool) -> str needs { std.sys.Fs } fails { PolicyError } {
+    if is_write && gate.mode == SandboxPolicy.ReadOnly {
+        fail PolicyError.ReadOnlyViolation(rel_or_abs.clone())
+    }
+    let joined = std.path.join_in(std.path.host_flavor(), gate.root, rel_or_abs)
+    if gate.mode == SandboxPolicy.FullAccess {
+        return joined
+    }
+    let found = contain_under(joined, gate.root)?
+    let .Some(resolved) = found else {
+        return resolve_external(gate, joined, rel_or_abs, is_write)?
+    }
+    if is_write && touches_protected(gate.root, joined, resolved) {
+        fail PolicyError.ProtectedPath(rel_or_abs.clone())
+    }
+    resolved.clone()
+}
+
+priv fn resolve_external(gate: PolicyGate, joined: str, raw: str, is_write: bool) -> str needs { std.sys.Fs } fails { PolicyError } {
+    for root in gate.refs {
+        if contain_under(joined, root)? is .Some(inside) {
+            if is_write {
+                fail PolicyError.ReadOnlyViolation("$raw is inside read-only external root $root")
+            }
+            return inside.clone()
+        }
+    }
+    if !is_write {
+        if gate.scratch is .Some(scratch) {
+            if contain_under(joined, scratch)? is .Some(inside) {
+                return inside.clone()
+            }
+        }
+        fail PolicyError.ReadRootNotAuthorized("$raw is outside the workspace and every --read-root")
+    }
+    fail PolicyError.PathEscape(raw.clone())
+}
+
+priv fn blocked_patterns() -> Vec<str> {
+    let root = "/"
+    let colon = ":"
+    let self_pipe = "$colon|$colon&"
+    let mk = "mk"
+    let flag = "-"
+    let if_arg = "if="
+    [
+        "rm ${flag}rf $root",
+        "rm ${flag}rf $root*",
+        "rm ${flag}fr $root",
+        "rm ${flag}r ${flag}f $root",
+        "$colon(){$self_pipe};$colon",
+        "$colon(){ $self_pipe };$colon",
+        "${mk}fs.",
+        "dd $if_arg${root}dev/zero of=${root}dev/",
+        ">${root}dev/sda",
+        "> ${root}dev/sda",
+        "shutdown ${flag}h",
+    ]
+}
+
+pub fn PolicyGate.check_shell(gate: PolicyGate, cmd: str) fails { PolicyError } {
+    PolicyGate.check_shell_with_seatbelt(gate, cmd, false)?
+}
+
+pub fn PolicyGate.check_shell_with_seatbelt(gate: PolicyGate, cmd: str, seatbelt_active: bool) fails { PolicyError } {
+    let lower = std.text.ascii_lower_str(cmd)
+    let compact = std.text.join(std.text.split_whitespace(lower), " ")
+    for pat in blocked_patterns() {
+        if compact.contains(pat) {
+            fail PolicyError.BlockedCommand(pat.clone())
+        }
+    }
+    if gate.mode == SandboxPolicy.ReadOnly && !seatbelt_active {
+        if first_shell_mutation_token(cmd) is .Some(tok) {
+            fail PolicyError.ReadOnlyViolation("blocked token `$tok` in: $cmd")
+        }
+    }
+}

@@ -1,0 +1,171 @@
+namespace aether_supervisor
+
+priv fn job_spec(id: str, cmd: str, ws: str, ledger: str, policy: aether_policy.SandboxPolicy, timeout_s: u64) -> aether_exec.job_client.AsyncJobSpec {
+    aether_exec.job_client.AsyncJobSpec {
+        id: id.clone(),
+        cmd: cmd.clone(),
+        cwd: ws.clone(),
+        workspace: ws.clone(),
+        sandbox_policy: policy,
+        sandbox: .None,
+        timeout_s: .Some(timeout_s),
+        ledger_path: .Some(ledger.clone()),
+    }
+}
+
+priv fn run_job(jobs: str, spec: aether_exec.job_client.AsyncJobSpec) -> u8
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, aether_exec.win32.Kernel32 }
+    fails { aether_exec.job_client.JobError }
+{
+    aether_exec.job_client.save_job_spec(jobs, spec)?
+    run_bg_runner_main(jobs, spec.id)
+}
+
+test "bg runner executes folds and merges a verified fact into the core ledger" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, aether_exec.win32.Kernel32 } {
+        let root: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup-job")?
+        defer std.r#test.TempDir.close(move root)?
+        let ws: str = root.join("ws")?
+        let jobs: str = root.join("jobs")?
+        let ledger: str = root.join("ledger.json")?
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.make_dir_all(jobs)?
+
+        let spec = job_spec("j-0badc0de", "printf 'ASYNC_RUNNER_OK\\n'; printf '%s\\n' \"$$AETHER_JOB_DIR\" \"$$PWD\" >&2", ws, ledger, .WorkspaceWrite, 10)
+        assert run_job(jobs, spec)? == 0u8
+
+        let rec = aether_exec.job_client.load_job(jobs, "j-0badc0de")?
+        assert rec.state == .Done
+        assert rec.exit_code == .Some(0i32)
+        assert rec.folded_summary.contains("ASYNC_RUNNER_OK")
+        assert rec.folded_summary.contains(jobs)
+        assert rec.output_hash == .Some(aether_exec.blake3_hex(std.sys.Fs.read(rec.log_path)?))
+
+        let saved = aether_core.TaskState.load(ledger)?
+        assert saved.verified_facts.len() == 1
+        assert saved.verified_facts[0].text.starts_with("bg job j-0badc0de (`printf 'ASYNC_RUNNER_OK\\n'; ")
+        assert saved.verified_facts[0].text.contains("-> exit=0 (")
+        assert saved.verified_facts[0].evidence_hash == rec.output_hash
+    }
+}
+
+test "bg runner records a dead end for a failing and a timed out command" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, aether_exec.win32.Kernel32 } {
+        let root: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup-job")?
+        defer std.r#test.TempDir.close(move root)?
+        let ws: str = root.join("ws")?
+        let jobs: str = root.join("jobs")?
+        let ledger: str = root.join("ledger.json")?
+        std.sys.Fs.make_dir_all(ws)?
+
+        assert run_job(jobs, job_spec("j-fail", "exit 3", ws, ledger, .WorkspaceWrite, 10))? == 1u8
+        let failed = aether_exec.job_client.load_job(jobs, "j-fail")?
+        assert failed.state == .Failed
+        assert failed.exit_code == .Some(3i32)
+
+        assert run_job(jobs, job_spec("j-slow", "sleep 30", ws, ledger, .WorkspaceWrite, 1))? == 1u8
+        let slow = aether_exec.job_client.load_job(jobs, "j-slow")?
+        assert slow.exit_code == .Some(124i32)
+        assert slow.folded_summary.starts_with("[timed out after 1s]\n")
+
+        let saved = aether_core.TaskState.load(ledger)?
+        assert saved.dead_ends.len() == 2
+        assert saved.dead_ends[0].reason == .Some("bg job j-fail exit=3")
+        assert saved.dead_ends[1].reason == .Some("bg job j-slow exit=124")
+    }
+}
+
+test "bg runner never runs a command the policy gate denies" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, aether_exec.win32.Kernel32 } {
+        let root: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup-job")?
+        defer std.r#test.TempDir.close(move root)?
+        let ws: str = root.join("ws")?
+        let jobs: str = root.join("jobs")?
+        let ledger: str = root.join("ledger.json")?
+        std.sys.Fs.make_dir_all(ws)?
+
+        assert run_job(jobs, job_spec("j-ro", "touch marker", ws, ledger, .ReadOnly, 10))? == 126u8
+        let rec = aether_exec.job_client.load_job(jobs, "j-ro")?
+        assert rec.state == .Failed
+        assert rec.exit_code == .Some(126i32)
+        assert rec.folded_summary.starts_with("policy denied: read-only mutation denied: ")
+        assert !std.sys.Fs.exists(std.path.join(ws, "marker"))?
+        assert !std.sys.Fs.exists(rec.log_path)?
+        assert !std.sys.Fs.exists(ledger)?
+    }
+}
+
+test "bg runner reports a spawn failure and rejects bad ids and specs" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, aether_exec.win32.Kernel32 } {
+        let root: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup-job")?
+        defer std.r#test.TempDir.close(move root)?
+        let jobs: str = root.join("jobs")?
+        let gone: str = root.join("gone")?
+        assert run_job(jobs, job_spec("j-nocwd", "true", gone, root.join("l.json")?, .WorkspaceWrite, 10))? == 127u8
+        let rec = aether_exec.job_client.load_job(jobs, "j-nocwd")?
+        assert rec.exit_code == .Some(127i32)
+        assert rec.folded_summary.starts_with("spawn failed: ")
+
+        assert run_bg_runner_main(jobs, "../escape") == 2u8
+        assert run_bg_runner_main(jobs, "j-absent") == 1u8
+        std.sys.write_text(std.path.join(jobs, "j-junk.spec.json"), "{}")?
+        assert run_bg_runner_main(jobs, "j-junk") == 1u8
+    }
+}
+
+test "list kill and collect work on records written by the job client" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, aether_exec.win32.Kernel32 } {
+        let root: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup-job")?
+        defer std.r#test.TempDir.close(move root)?
+        let jobs: str = root.join("jobs")?
+        std.sys.Fs.make_dir_all(jobs)?
+        let child: i32 = aether_exec.spawn.spawn(aether_exec.spawn.SpawnRequest {
+            program: "/bin/sh",
+            argv: ["/bin/sh", "-c", "sleep 30"],
+            env: aether_exec.spawn.env_entries([]),
+            fds: [],
+            new_session: true,
+        })?
+        let running = aether_exec.job_client.AsyncJobRecord {
+            id: "j-run",
+            cmd: "sleep 30",
+            cwd: root.path().clone(),
+            state: .Running,
+            pid: .Some(child.to_i64().to_u64().to_u32()),
+            pgid: .Some(child),
+            started_unix_ms: aether_exec.status.unix_ms_now(),
+            log_path: aether_exec.job_client.log_path(jobs, "j-run"),
+        }
+        aether_exec.job_client.save_job_record(jobs, "j-run", running)?
+        assert list_jobs(jobs).len() == 1
+
+        let seen: Set<str> = Set.new()
+        assert collect_newly_completed_jobs(jobs, mut seen).is_empty()
+
+        let killed = kill_job(jobs, "j-run")?
+        assert killed.state == .Killed
+        assert killed.exit_code == .Some(137i32)
+        let status: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 }
+        assert std.sys.ProcSys.wait(child, mut status, 0i32)? == child
+        assert (status.value & 0x7f) != 0
+        assert kill_job(jobs, "j-run")?.state == .Killed
+
+        let done = collect_newly_completed_jobs(jobs, mut seen)
+        assert done.len() == 1
+        assert done[0].id == "j-run"
+        assert collect_newly_completed_jobs(jobs, mut seen).is_empty()
+    }
+}
+
+test "main dispatches the bg runner subcommand" {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.os.Libc } {
+        let root: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup-job")?
+        defer std.r#test.TempDir.close(move root)?
+        let jobs: str = root.join("jobs")?
+        let ledger: str = root.join("ledger.json")?
+        aether_exec.job_client.save_job_spec(jobs, job_spec("j-main", "exit 0", root.path(), ledger, .WorkspaceWrite, 10))?
+        assert dispatch([aether_exec.job_client.BG_RUNNER_SUBCOMMAND.clone(), jobs.clone(), "j-main"]) == 0u8
+        assert aether_exec.job_client.load_job(jobs, "j-main")?.state == .Done
+        assert dispatch([aether_exec.job_client.BG_RUNNER_SUBCOMMAND.clone(), jobs.clone()]) == 2u8
+    }
+}

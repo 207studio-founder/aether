@@ -1,0 +1,16 @@
+namespace aether_mcp;
+
+pub fn str_member(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(member) = v.get_view(key) else { return .None }
+    member.as_str()
+}
+
+pub fn u64_member(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(member) = v.get_view(key) else { return .None }
+    member.as_u64()
+}
+
+pub fn bool_member(v: std.json.Value, key: str) -> Option<bool> {
+    let .Some(member) = v.get_view(key) else { return .None }
+    member.as_bool()
+}

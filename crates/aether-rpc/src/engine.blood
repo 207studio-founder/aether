@@ -1,0 +1,151 @@
+namespace aether_rpc;
+
+priv const APPROVAL_POLL_NS: u64 = 10000000
+
+pub struct EngineError {
+    pub message: str,
+}
+
+pub struct SessionSpec {
+    pub session_id: str,
+    pub workspace: str,
+    pub goal: str,
+    pub sandbox: aether_policy.SandboxConfig,
+    pub sandbox_policy: aether_policy.SandboxPolicy,
+    pub require_approval: bool,
+    pub trust_hooks: bool,
+    pub default_shell_timeout_s: Option<u64>,
+    pub effort_mode: aether_agent.EffortMode,
+    pub paths: AppPaths,
+}
+
+pub struct TaskStateView {
+    pub state_json: str,
+    pub handoff_capsule: str,
+}
+
+pub struct TurnRequest {
+    pub session_id: str,
+    pub prompt: str,
+    pub media: Vec<aether_agent.MediaBlock>,
+    pub provider: str,
+    pub model: str,
+    pub billing_policy: aether_auth.BillingPolicy,
+    pub max_turns: Option<u64>,
+    pub max_tokens: Option<u32>,
+    pub shell_timeout_s: Option<u64>,
+    pub restore_shell_timeout_s: Option<u64>,
+    pub reasoning_effort: Option<str>,
+    pub service_tier: Option<str>,
+    pub stream_idle_timeout_s: Option<Option<u64>>,
+    pub system_prompt: Option<str>,
+    pub turn_id: Option<str>,
+    pub compaction_threshold_tokens: u64,
+}
+
+pub struct TurnSummary {
+    pub final_text: str,
+    pub meter: str,
+    pub turns: u64,
+    pub usage: aether_core.Usage,
+    pub context_tokens: u64,
+    pub cost_usd: f64,
+}
+
+pub enum TurnOutcome {
+    Completed { summary: TurnSummary }
+    Failed { error: str }
+}
+
+pub struct TurnResult {
+    pub outcome: TurnOutcome,
+    pub cancel_scope: aether_policy.CancelScope,
+}
+
+pub enum ServerEvent {
+    Input { bytes: Vec<u8> }
+    Eof
+    ReadFailed { message: str }
+    Notify { line: str }
+    ApprovalRequested { tool: str, arguments_json: str }
+    TurnFinished { result: TurnResult }
+}
+
+pub struct RssGauge {
+    pub live: std.sync.Atomic<u64>,
+    pub peak: std.sync.Atomic<u64>,
+}
+
+pub fn RssGauge.new() -> RssGauge {
+    RssGauge { live: std.sync.Atomic.new(0), peak: std.sync.Atomic.new(0) }
+}
+
+pub fn RssGauge.sample(gauge: RssGauge) needs { std.sys.Fs } {
+    gauge.live.store(aether_core.current_live_rss_bytes(), std.sync.Ordering.SeqCst)
+    gauge.peak.store(aether_core.current_rss_bytes(), std.sync.Ordering.SeqCst)
+}
+
+pub shareable service Engine {
+    fn stream_idle_timeout_ms() -> Option<u64>;
+    fn providers() -> Vec<aether_auth.ProviderAuthSpec>;
+    fn default_model(provider: str) -> Option<str>;
+    fn add_api_key(account_id: str, provider: str, label: str, api_key: str) fails { EngineError };
+    fn remove_account(account_id: str) -> bool fails { EngineError };
+    fn account_status() -> Vec<aether_auth.AccountStatus>;
+    fn open_session(spec: SessionSpec) fails { EngineError };
+    fn close_sessions();
+    fn session_tree(sessions_dir: str, session_id: str) -> str fails { EngineError };
+    fn rewind_session(sessions_dir: str, session_id: str, target: str, note: str) -> str fails { EngineError };
+    fn live_task_state(session_id: str) -> TaskStateView fails { EngineError };
+    fn load_attachments(paths: Vec<str>, provider: str) -> aether_agent.MediaAttachments fails { EngineError };
+}
+
+pub service TurnHost {
+    fn run_turn(
+        request: TurnRequest,
+        events: std.sync.Channel<ServerEvent>,
+        steer: std.sync.Channel<str>,
+        decisions: std.sync.Channel<aether_exec.services.ApprovalDecision>,
+        cancel: std.sync.Atomic<bool>,
+    ) -> TurnResult;
+}
+
+pub fn turn_cancelled(cancel: std.sync.Atomic<bool>) -> bool {
+    cancel.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn send_server_event(events: std.sync.Channel<ServerEvent>, move event: ServerEvent) -> bool {
+    match events.send(move event) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn emit_agent_event(events: std.sync.Channel<ServerEvent>, session_id: str, event: aether_agent.AgentEvent) -> bool {
+    send_server_event(events, ServerEvent.Notify { line: agent_event_notification(session_id, event) })
+}
+
+pub fn request_approval(
+    events: std.sync.Channel<ServerEvent>,
+    decisions: std.sync.Channel<aether_exec.services.ApprovalDecision>,
+    cancel: std.sync.Atomic<bool>,
+    tool: str,
+    arguments_json: str,
+) -> aether_exec.services.ApprovalDecision {
+    let asked: bool = send_server_event(events, ServerEvent.ApprovalRequested {
+        tool: tool.clone(),
+        arguments_json: arguments_json.clone(),
+    })
+    if !asked {
+        return aether_exec.services.ApprovalDecision { allow: false, reason: .Some("rpc notification channel closed") }
+    }
+    loop {
+        match decisions.recv_timeout(APPROVAL_POLL_NS) {
+            .Ok(decision) => return decision,
+            .Err(e) => {
+                if e is .Closed || turn_cancelled(cancel) { break }
+            },
+        }
+    }
+    aether_exec.services.ApprovalDecision { allow: false, reason: .Some("approval channel closed") }
+}

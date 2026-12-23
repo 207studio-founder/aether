@@ -1,0 +1,417 @@
+namespace aether_core
+
+@derive(Copy, Eq)
+pub enum Role {
+    System
+    User
+    Assistant
+    Tool
+}
+
+pub fn Role.as_str(r: Role) -> str {
+    match r {
+        .System => "system",
+        .User => "user",
+        .Assistant => "assistant",
+        .Tool => "tool",
+    }
+}
+
+pub fn Role.label(r: Role) -> str {
+    match r {
+        .System => "System",
+        .User => "User",
+        .Assistant => "Assistant",
+        .Tool => "Tool",
+    }
+}
+
+priv fn role_from_str(s: str) -> Role fails { JsonError } {
+    if s == "system" {
+        .System
+    } else if s == "user" {
+        .User
+    } else if s == "assistant" {
+        .Assistant
+    } else if s == "tool" {
+        .Tool
+    } else {
+        fail JsonError.of("unknown role `$s`")
+    }
+}
+
+@derive(Eq)
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    pub arguments: std.json.Value,
+}
+
+@derive(Eq)
+pub struct ToolResult {
+    pub tool_call_id: str,
+    pub name: str,
+    pub output: str,
+    pub is_error: bool,
+}
+
+@derive(Eq)
+pub struct ReasoningBlock {
+    pub id: Option<str> = .None,
+    pub encrypted_content: Option<str> = .None,
+    pub summary: Vec<std.json.Value> = [],
+    pub model: Option<str> = .None,
+}
+
+@derive(Eq)
+pub enum ContentBlock {
+    Text { text: str }
+    ToolUse { call: ToolCall }
+    ToolResult { result: ToolResult }
+    Media { mime_type: str, data_base64: str }
+    Reasoning { reasoning: ReasoningBlock }
+}
+
+@derive(Eq)
+pub struct Message {
+    pub role: Role,
+    pub blocks: Vec<ContentBlock>,
+}
+
+pub fn Message.user_text(text: str) -> Message {
+    Message { role: .User, blocks: text_blocks(text) }
+}
+
+pub fn Message.user_with_media(text: str, media: Vec<(str, str)>) -> Message {
+    let blocks: Vec<ContentBlock> = text_blocks(text)
+    for pair in media {
+        let (mime_type, data_base64) = pair
+        blocks.push(ContentBlock.Media { mime_type: mime_type.clone(), data_base64: data_base64.clone() })
+    }
+    Message { role: .User, blocks }
+}
+
+pub fn Message.assistant_text(text: str) -> Message {
+    Message { role: .Assistant, blocks: text_blocks(text) }
+}
+
+pub fn Message.assistant_blocks(move blocks: Vec<ContentBlock>) -> Message {
+    Message { role: .Assistant, blocks }
+}
+
+pub fn Message.tool_results(move results: Vec<ToolResult>) -> Message {
+    let blocks: Vec<ContentBlock> = []
+    for result in results {
+        blocks.push(ContentBlock.ToolResult(result.clone()))
+    }
+    Message { role: .Tool, blocks }
+}
+
+priv fn text_blocks(text: str) -> Vec<ContentBlock> {
+    let blocks: Vec<ContentBlock> = []
+    blocks.push(ContentBlock.Text(text.clone()))
+    blocks
+}
+
+pub fn Message.text_content(m: Message) -> str {
+    let out: str = ""
+    for block in m.blocks {
+        if block is .Text { text } {
+            if !out.is_empty() { out.push("\n") }
+            out.push(text)
+        }
+    }
+    out
+}
+
+pub fn Message.serialized_len(m: Message) -> u64 {
+    m.to_json().len()
+}
+
+pub fn Message.estimated_tokens(m: Message) -> u64 {
+    let total: u64 = 6
+    for block in m.blocks {
+        total = std.u64.saturating_add(total, block.estimated_tokens())
+    }
+    total
+}
+
+pub fn Message.has_tool_use(m: Message) -> bool {
+    for block in m.blocks {
+        if block is .ToolUse { .. } { return true }
+    }
+    false
+}
+
+pub fn Message.has_tool_result(m: Message) -> bool {
+    for block in m.blocks {
+        if block is .ToolResult { .. } { return true }
+    }
+    false
+}
+
+pub fn Message.tool_use_ids(m: Message) -> Vec<str> {
+    let ids: Vec<str> = []
+    for block in m.blocks {
+        if block is .ToolUse { call } { ids.push(call.id.clone()) }
+    }
+    ids
+}
+
+pub fn Message.tool_result_ids(m: Message) -> Vec<str> {
+    let ids: Vec<str> = []
+    for block in m.blocks {
+        if block is .ToolResult { result } { ids.push(result.tool_call_id.clone()) }
+    }
+    ids
+}
+
+pub fn ContentBlock.estimated_tokens(b: ContentBlock) -> u64 {
+    match b {
+        .Text { text } => estimate_tokens(text),
+        .ToolUse { call } => std.u64.saturating_add(
+            std.u64.saturating_add(estimate_tokens(call.name), estimate_json_bytes(call.arguments) / 4),
+            16,
+        ),
+        .ToolResult { result } => std.u64.saturating_add(estimate_tokens(result.output), 12),
+        .Media { .. } => 1000,
+        .Reasoning { reasoning } => {
+            let summary_toks: u64 = 0
+            for v in reasoning.summary {
+                summary_toks += estimate_json_bytes(v) / 4
+            }
+            std.u64.saturating_add(64, summary_toks)
+        },
+    }
+}
+
+priv fn estimate_json_bytes(v: std.json.Value) -> u64 {
+    match v {
+        .Null => 4,
+        .Bool { value } => if value { 4 } else { 5 },
+        .Number { .. } => 8,
+        .Str { value } => std.u64.saturating_add(value.len(), 2),
+        .List { items } => {
+            let sum: u64 = 2
+            for i in 0..items.len() {
+                sum = std.u64.saturating_add(std.u64.saturating_add(sum, estimate_json_bytes(items[i])), 1)
+            }
+            sum
+        },
+        .Object { keys, values } => {
+            let sum: u64 = 2
+            for i in 0..keys.len() {
+                sum = std.u64.saturating_add(sum, keys[i].len())
+                sum = std.u64.saturating_add(sum, estimate_json_bytes(values[i]))
+                sum = std.u64.saturating_add(sum, 4)
+            }
+            sum
+        },
+    }
+}
+
+@derive(Copy, Eq, Default)
+pub struct Usage {
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    pub cache_read_tokens: u64 = 0,
+    pub cache_write_tokens: u64 = 0,
+}
+
+pub fn Usage.add_assign(mut u: Usage, rhs: Usage) {
+    u.input_tokens = std.u64.saturating_add(u.input_tokens, rhs.input_tokens)
+    u.output_tokens = std.u64.saturating_add(u.output_tokens, rhs.output_tokens)
+    u.cache_read_tokens = std.u64.saturating_add(u.cache_read_tokens, rhs.cache_read_tokens)
+    u.cache_write_tokens = std.u64.saturating_add(u.cache_write_tokens, rhs.cache_write_tokens)
+}
+
+@derive(Eq)
+pub struct ToolSpec {
+    pub name: str,
+    pub description: str,
+    pub parameters: std.json.Value,
+}
+
+pub fn write_usage(mut w: std.json.Writer, u: Usage) {
+    w.begin_object()
+    w.field_u64("input_tokens", u.input_tokens)
+    w.field_u64("output_tokens", u.output_tokens)
+    w.field_u64("cache_read_tokens", u.cache_read_tokens)
+    w.field_u64("cache_write_tokens", u.cache_write_tokens)
+    w.end_object()
+}
+
+pub fn Usage.to_json(u: Usage) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    write_usage(mut w, u)
+    w.finish()
+}
+
+pub fn usage_from_value(v: std.json.Value) -> Usage fails { JsonError } {
+    expect_object(v)?
+    Usage {
+        input_tokens: u64_field(v, "input_tokens")?,
+        output_tokens: u64_field(v, "output_tokens")?,
+        cache_read_tokens: u64_field(v, "cache_read_tokens")?,
+        cache_write_tokens: u64_field(v, "cache_write_tokens")?,
+    }
+}
+
+priv fn write_tool_call_fields(mut w: std.json.Writer, c: ToolCall) {
+    w.field_str("id", c.id)
+    w.field_str("name", c.name)
+    w.key("arguments")
+    write_value(mut w, c.arguments)
+}
+
+pub fn write_tool_call(mut w: std.json.Writer, c: ToolCall) {
+    w.begin_object()
+    write_tool_call_fields(mut w, c)
+    w.end_object()
+}
+
+pub fn tool_call_from_value(v: std.json.Value) -> ToolCall fails { JsonError } {
+    expect_object(v)?
+    ToolCall {
+        id: str_field(v, "id")?,
+        name: str_field(v, "name")?,
+        arguments: member(v, "arguments")?,
+    }
+}
+
+priv fn write_tool_result_fields(mut w: std.json.Writer, r: ToolResult) {
+    w.field_str("tool_call_id", r.tool_call_id)
+    w.field_str("name", r.name)
+    w.field_str("output", r.output)
+    w.field_bool("is_error", r.is_error)
+}
+
+pub fn write_tool_result(mut w: std.json.Writer, r: ToolResult) {
+    w.begin_object()
+    write_tool_result_fields(mut w, r)
+    w.end_object()
+}
+
+pub fn tool_result_from_value(v: std.json.Value) -> ToolResult fails { JsonError } {
+    expect_object(v)?
+    ToolResult {
+        tool_call_id: str_field(v, "tool_call_id")?,
+        name: str_field(v, "name")?,
+        output: str_field(v, "output")?,
+        is_error: bool_field(v, "is_error")?,
+    }
+}
+
+priv fn write_summary_items(mut w: std.json.Writer, items: Vec<std.json.Value>) {
+    w.begin_array()
+    for item in items {
+        write_value(mut w, item)
+    }
+    w.end_array()
+}
+
+pub fn write_content_block(mut w: std.json.Writer, b: ContentBlock) {
+    w.begin_object()
+    match b {
+        .Text { text } => {
+            w.field_str("type", "text")
+            w.field_str("text", text)
+        },
+        .ToolUse { call } => {
+            w.field_str("type", "tool_use")
+            write_tool_call_fields(mut w, call)
+        },
+        .ToolResult { result } => {
+            w.field_str("type", "tool_result")
+            write_tool_result_fields(mut w, result)
+        },
+        .Media { mime_type, data_base64 } => {
+            w.field_str("type", "media")
+            w.field_str("mime_type", mime_type)
+            w.field_str("data_base64", data_base64)
+        },
+        .Reasoning { reasoning } => {
+            w.field_str("type", "reasoning")
+            if reasoning.id is .Some(id) { w.field_str("id", id) }
+            if reasoning.encrypted_content is .Some(enc) { w.field_str("encrypted_content", enc) }
+            w.key("summary")
+            write_summary_items(mut w, reasoning.summary)
+            if reasoning.model is .Some(model) { w.field_str("model", model) }
+        },
+    }
+    w.end_object()
+}
+
+pub fn content_block_from_value(v: std.json.Value) -> ContentBlock fails { JsonError } {
+    expect_object(v)?
+    let tag: str = str_field(v, "type")?
+    if tag == "text" {
+        ContentBlock.Text(str_field(v, "text")?)
+    } else if tag == "tool_use" {
+        ContentBlock.ToolUse(tool_call_from_value(v)?)
+    } else if tag == "tool_result" {
+        ContentBlock.ToolResult(tool_result_from_value(v)?)
+    } else if tag == "media" {
+        ContentBlock.Media { mime_type: str_field(v, "mime_type")?, data_base64: str_field(v, "data_base64")? }
+    } else if tag == "reasoning" {
+        ContentBlock.Reasoning(ReasoningBlock {
+            id: opt_str_field(v, "id")?,
+            encrypted_content: opt_str_field(v, "encrypted_content")?,
+            summary: items_field_or_empty(v, "summary")?,
+            model: opt_str_field(v, "model")?,
+        })
+    } else {
+        fail JsonError.of("unknown variant `$tag`")
+    }
+}
+
+pub fn write_message(mut w: std.json.Writer, m: Message) {
+    w.begin_object()
+    w.field_str("role", m.role.as_str())
+    w.key("blocks")
+    w.begin_array()
+    for block in m.blocks {
+        write_content_block(mut w, block)
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn Message.to_json(m: Message) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    write_message(mut w, m)
+    w.finish()
+}
+
+pub fn message_from_value(v: std.json.Value) -> Message fails { JsonError } {
+    expect_object(v)?
+    let role: Role = role_from_str(str_field(v, "role")?)?
+    let blocks: Vec<ContentBlock> = []
+    for item in items_field(v, "blocks")? {
+        blocks.push(content_block_from_value(item)?)
+    }
+    Message { role, blocks }
+}
+
+pub fn Message.from_json(text: str) -> Message fails { JsonError } {
+    message_from_value(parse_value(text)?)?
+}
+
+pub fn write_tool_spec(mut w: std.json.Writer, t: ToolSpec) {
+    w.begin_object()
+    w.field_str("name", t.name)
+    w.field_str("description", t.description)
+    w.key("parameters")
+    write_value(mut w, t.parameters)
+    w.end_object()
+}
+
+pub fn encode_tool_specs(tools: Vec<ToolSpec>) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    for t in tools {
+        write_tool_spec(mut w, t)
+    }
+    w.end_array()
+    w.finish()
+}

@@ -1,0 +1,75 @@
+namespace aether_cli
+
+pub const EXEC_STATUS_DIR_ENV: str = "AETHER_EXEC_STATUS_DIR"
+
+@derive(std.Eq, std.Show)
+pub struct OperatorRoots {
+    pub read_roots: Vec<str>,
+    pub write_scratch: Option<str>,
+}
+
+pub fn authorize_operator_roots(
+    workspace: str,
+    vault_dir: str,
+    read_roots: Vec<str>,
+    write_scratch: Option<str>,
+) -> OperatorRoots needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let home: Option<str> = std.sys.Env.var(if std.os.windows() { "USERPROFILE" } else { "HOME" })
+    let ws: str = try {
+        let resolved: str = std.sys.Fs.resolve(workspace)?
+        let _ = std.sys.Fs.stat(resolved)?
+        resolved
+    } catch {
+        std.sys.IoError { kind, path } => fail CliError { message: "resolve workspace $workspace: ${io_text(kind, path)}" },
+    }
+    let roots: Vec<str> = []
+    try {
+        for raw in read_roots {
+            let guards = aether_policy.OperatorRootGuards { workspace: ws.clone(), vault_dir: .Some(vault_dir.clone()), home: home.clone(), disjoint_from: roots.clone() }
+            roots.push(aether_policy.authorize_operator_root(raw, .ReadRoot, guards)?)
+        }
+        let scratch: Option<str> = .None
+        if write_scratch is .Some(raw) {
+            let guards = aether_policy.OperatorRootGuards { workspace: ws.clone(), vault_dir: .Some(vault_dir.clone()), home: home.clone(), disjoint_from: roots.clone() }
+            scratch = .Some(aether_policy.authorize_operator_root(raw, .WriteScratch, guards)?)
+        }
+        OperatorRoots { read_roots: roots, write_scratch: scratch }
+    } catch {
+        e => fail CliError { message: "$e" },
+    }
+}
+
+pub fn capability_line(
+    policy: aether_policy.SandboxPolicy,
+    sandbox: aether_policy.SandboxConfig,
+    read_roots: Vec<str>,
+    write_scratch: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Process } {
+    aether_policy.effective_capability_line(policy, sandbox, aether_policy.macos_seatbelt_available(), read_roots.len(), write_scratch)
+}
+
+pub fn exec_status_dir_from_env() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var(EXEC_STATUS_DIR_ENV) is .Some(dir) {
+        if std.path.is_abs_in(std.path.host_flavor(), dir) {
+            try {
+                if std.sys.Fs.stat(std.sys.Fs.resolve(dir)?)?.kind is .Dir { return .Some(dir) }
+            } catch {
+                std.sys.IoError { .. } => return .None,
+            }
+        }
+    }
+    .None
+}
+
+pub fn operator_root_args(read_roots: Vec<str>, write_scratch: Option<str>) -> Vec<str> {
+    let args: Vec<str> = []
+    for root in read_roots {
+        args.push("--read-root")
+        args.push(root.clone())
+    }
+    if write_scratch is .Some(dir) {
+        args.push("--write-scratch")
+        args.push(dir.clone())
+    }
+    args
+}

@@ -1,0 +1,91 @@
+namespace aether_core
+
+priv fn io_kind_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "entity not found",
+        .Denied => "permission denied",
+        .Exists => "entity already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid input parameter",
+        .Other { code } => "os error $code",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected end of file",
+        .WouldBlock => "operation would block",
+    }
+}
+
+pub fn io_error_text(e: std.sys.IoError) -> str {
+    let kind: str = io_kind_text(e.kind)
+    if e.path.is_empty() { return kind }
+    "$kind: ${e.path}"
+}
+
+priv fn errno_io(e: std.os.Errno) -> std.sys.IoError {
+    std.sys.io_of(e.code, "")
+}
+
+priv fn parent_dir(path: str) -> str {
+    try { std.path.parent_in(std.path.host_flavor(), path)? } catch {
+        NotFound { .. } => "."
+    }
+}
+
+pub fn atomic_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = parent_dir(path)
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.Fs.write_durable(path, bytes, std.os.SyncMode.Stable)?
+}
+
+priv fn append_durable(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = parent_dir(path)
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
+
+priv fn hash_file_hex(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let hasher: std.hash.Blake3 = std.hash.Blake3.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    loop {
+        chunk.clear()
+        let n: u64 = std.sys.Fs.read_some(fd, mut chunk)?
+        if n == 0 { break }
+        hasher.update(chunk)
+    }
+    std.enc.hex_32(hasher.finish())
+}
+
+priv fn hash_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.hash.blake3(bytes))
+}
+
+priv fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes((n + 1) / 2)? } catch {
+        e => fail errno_io(e)
+    }
+    let out: str = ""
+    for b in raw {
+        out.push(std.text.fmt_hex_u64(b.to_u64(), 2))
+    }
+    out[0..n].clone()
+}
+
+priv fn split_lines_bytes(data: [u8]) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    for i in 0..data.len() {
+        if data[i] == '\n' {
+            spans.push((start, i))
+            start = i + 1
+        }
+    }
+    if start < data.len() { spans.push((start, data.len())) }
+    spans
+}

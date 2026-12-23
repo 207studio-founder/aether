@@ -1,0 +1,892 @@
+namespace aether_cli
+
+@derive(std.Eq, std.Show)
+pub struct CliStop {
+    pub output: str,
+    pub code: u8,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum SandboxArg {
+    Auto,
+    Strict,
+    None,
+}
+
+pub fn SandboxArg.cli_name(arg: SandboxArg) -> str {
+    match arg {
+        .Auto => "auto",
+        .Strict => "strict",
+        .None => "none",
+    }
+}
+
+pub fn SandboxArg.value_variants() -> Vec<SandboxArg> {
+    [SandboxArg.Auto, SandboxArg.Strict, SandboxArg.None]
+}
+
+pub fn SandboxArg.from_name(name: str) -> Option<SandboxArg> {
+    for variant in SandboxArg.value_variants() {
+        if variant.cli_name() == name { return .Some(variant) }
+    }
+    .None
+}
+
+pub fn SandboxArg.to_config(arg: SandboxArg) -> aether_policy.SandboxConfig {
+    match arg {
+        .Auto => .Auto,
+        .Strict => .MacOsSeatbelt,
+        .None => .None,
+    }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum SandboxPolicyArg {
+    ReadOnly,
+    WorkspaceWrite,
+    FullAccess,
+}
+
+pub fn SandboxPolicyArg.cli_name(arg: SandboxPolicyArg) -> str {
+    match arg {
+        .ReadOnly => "read-only",
+        .WorkspaceWrite => "workspace-write",
+        .FullAccess => "full-access",
+    }
+}
+
+pub fn SandboxPolicyArg.value_variants() -> Vec<SandboxPolicyArg> {
+    [SandboxPolicyArg.ReadOnly, SandboxPolicyArg.WorkspaceWrite, SandboxPolicyArg.FullAccess]
+}
+
+pub fn SandboxPolicyArg.from_name(name: str) -> Option<SandboxPolicyArg> {
+    for variant in SandboxPolicyArg.value_variants() {
+        if variant.cli_name() == name { return .Some(variant) }
+    }
+    .None
+}
+
+pub fn SandboxPolicyArg.to_policy(arg: SandboxPolicyArg) -> aether_policy.SandboxPolicy {
+    match arg {
+        .ReadOnly => .ReadOnly,
+        .WorkspaceWrite => .WorkspaceWrite,
+        .FullAccess => .FullAccess,
+    }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum EffortModeArg {
+    Adaptive,
+    Fixed,
+}
+
+pub fn EffortModeArg.as_str(arg: EffortModeArg) -> str {
+    match arg {
+        .Adaptive => "adaptive",
+        .Fixed => "fixed",
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct RunArgs {
+    pub prompt: Option<str>,
+    pub provider: str,
+    pub model: Option<str>,
+    pub workspace: str,
+    pub session: Option<str>,
+    pub max_turns: Option<u64>,
+    pub json: bool,
+    pub sandbox: SandboxArg,
+    pub sandbox_policy: SandboxPolicyArg,
+    pub trust_hooks: bool,
+    pub max_tokens: Option<u64>,
+    pub sh_timeout: Option<u64>,
+    pub stream_idle_timeout: Option<u64>,
+    pub connect_timeout: Option<u64>,
+    pub reasoning_effort: Option<str>,
+    pub service_tier: Option<str>,
+    pub effort_mode: EffortModeArg,
+    pub no_contract_gate: bool,
+    pub done_check: Vec<str>,
+    pub done_check_file: Option<str>,
+    pub done_check_max_retries: u64,
+    pub no_cow_rollback: bool,
+    pub critic: Option<str>,
+    pub attach: Vec<str>,
+    pub read_root: Vec<str>,
+    pub write_scratch: Option<str>,
+    pub ledger: Option<str>,
+    pub exec_detach_after: Option<u64>,
+    pub receipt_cache: bool,
+    pub events: Option<str>,
+    pub route_orient: Option<str>,
+    pub route_escalate: Option<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ServeArgs {
+    pub workspace: str,
+    pub sandbox: SandboxArg,
+    pub trust_hooks: bool,
+    pub max_turns: Option<u64>,
+    pub max_tokens: Option<u64>,
+    pub sh_timeout: Option<u64>,
+    pub stream_idle_timeout: Option<u64>,
+    pub connect_timeout: Option<u64>,
+    pub max_rpc_line_bytes: Option<u64>,
+    pub effort_mode: Option<EffortModeArg>,
+    pub cleanup_on_eof: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct McpToolsArgs {
+    pub workspace: str,
+    pub sandbox: SandboxArg,
+    pub sandbox_policy: SandboxPolicyArg,
+    pub trust_hooks: bool,
+    pub sh_timeout: Option<u64>,
+    pub read_root: Vec<str>,
+    pub write_scratch: Option<str>,
+    pub ledger: Option<str>,
+    pub exec_detach_after: Option<u64>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct WrapClaudeArgs {
+    pub prompt: Option<str>,
+    pub model: str,
+    pub effort: str,
+    pub workspace: str,
+    pub sandbox: SandboxArg,
+    pub sandbox_policy: SandboxPolicyArg,
+    pub json: bool,
+    pub sh_timeout: u64,
+    pub events: Option<str>,
+    pub resume: Option<str>,
+    pub read_root: Vec<str>,
+    pub write_scratch: Option<str>,
+    pub baton_threshold: u64,
+    pub baton_max: Option<u64>,
+    pub ledger: Option<str>,
+    pub done_check: Vec<str>,
+    pub done_check_file: Option<str>,
+    pub done_check_max_retries: u64,
+    pub exec_detach_after: u64,
+    pub receipt_cache: bool,
+    pub substrate_events: Option<str>,
+    pub claude_account_dir: Vec<str>,
+    pub claude_args: Vec<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub enum AuthCmd {
+    Login {
+        provider: str,
+        label: str,
+        auth_url: Option<str>,
+        token_url: Option<str>,
+        client_id: Option<str>,
+        callback_path: str,
+        no_browser: bool,
+    },
+    Device {
+        provider: str,
+        label: str,
+        device_url: Option<str>,
+        token_url: Option<str>,
+        client_id: Option<str>,
+    },
+    AddKey {
+        provider: str,
+        key: Option<str>,
+        key_stdin: bool,
+        label: str,
+    },
+    AddCmd {
+        provider: str,
+        cmd: str,
+        label: str,
+    },
+    Status,
+    Logout { id: str },
+}
+
+@derive(std.Eq, std.Show)
+pub enum SessionCmd {
+    List,
+    Tree { session_id: str },
+    Rewind { session_id: str, target: str, note: str },
+}
+
+@derive(std.Eq, std.Show)
+pub enum DriverCmd {
+    List,
+    Inspect { id: str },
+}
+
+@derive(std.Eq, std.Show)
+pub enum Command {
+    Run { args: RunArgs },
+    ApplyPatch { workspace: str, sandbox_policy: SandboxPolicyArg },
+    Note { args: Vec<str> },
+    Bg { args: Vec<str> },
+    ReceiptService { socket: Option<str>, cache_dir: Option<str>, idle_timeout: u64 },
+    Auth { sub: AuthCmd },
+    Session { sub: SessionCmd },
+    Driver { sub: DriverCmd },
+    Serve { args: ServeArgs },
+    Bench { json: bool },
+    InspectPrompt,
+    Doctor,
+    Setup,
+    Update { args: UpdateArgs },
+    Mcp { args: Vec<str> },
+    McpTools { args: McpToolsArgs },
+    WrapClaude { args: WrapClaudeArgs },
+    Supervisor { args: Vec<str> },
+    BgRunner { job_dir: str, job_id: str },
+}
+
+@derive(std.Eq, std.Show, Copy)
+priv enum OptKind {
+    Switch,
+    Value,
+    Many,
+    Positional,
+    Trailing,
+    Last,
+}
+
+@derive(std.Eq, std.Show)
+priv struct Opt {
+    name: str,
+    kind: OptKind,
+    default: str = "",
+    required: bool = false,
+    hidden: bool = false,
+    help: str = "",
+}
+
+priv fn switch(name: str, help: str) -> Opt {
+    Opt { name: name.clone(), kind: .Switch, help: help.clone() }
+}
+
+priv fn value(name: str, default: str, help: str) -> Opt {
+    Opt { name: name.clone(), kind: .Value, default: default.clone(), help: help.clone() }
+}
+
+priv fn need(name: str) -> Opt {
+    Opt { name: name.clone(), kind: .Value, required: true }
+}
+
+priv fn many(name: str, help: str) -> Opt {
+    Opt { name: name.clone(), kind: .Many, help: help.clone() }
+}
+
+priv fn positional(name: str, required: bool, help: str) -> Opt {
+    Opt { name: name.clone(), kind: .Positional, required, help: help.clone() }
+}
+
+priv const READ_ROOT_HELP: str = "Authorize read-only access to an external directory (repeatable; canonicalized; Seatbelt denies writes there; credential/vault paths are refused)"
+priv const SCRATCH_HELP: str = "Opt-in writable scratch directory outside the workspace (exported as AETHER_WRITE_SCRATCH; writable under Seatbelt even with read-only policy)"
+priv const DONE_CHECK_HELP: str = "Opt-in supervisor exit check command (repeatable; prefix with @PATH to load a spec file). Omitting allows immediate exit"
+priv const DONE_CHECK_FILE_HELP: str = "Opt-in file (e.g. .aether/done-checks.json or line-delimited commands) defining supervisor exit checks"
+priv const RETRIES_HELP: str = "Maximum retry cycles when --done-check fails (0 = unlimited)"
+priv const RECEIPT_HELP: str = "Reuse supervisor exit-0 done-check receipts matching exact (state_hash, cmd) across workers"
+priv const PROMPT_HELP: str = "Task prompt; omit or pass `-` to read it from stdin"
+
+priv fn run_opts() -> Vec<Opt> {
+    [
+        positional("prompt", false, PROMPT_HELP),
+        value("provider", "openai", ""), value("model", "", ""), value("workspace", ".", ""), value("session", "", ""),
+        value("max-turns", "0", ""), switch("json", "Print a single final JSON summary object on stdout after the run finishes"),
+        value("sandbox", "auto", ""), value("sandbox-policy", "workspace-write", ""), switch("trust-hooks", ""),
+        value("max-tokens", "0", ""), value("sh-timeout", "0", ""), value("stream-idle-timeout", "300", ""),
+        value("connect-timeout", "15", ""), value("reasoning-effort", "", ""), value("service-tier", "", ""),
+        value("effort-mode", "adaptive", ""), Opt { name: "no-contract-gate", kind: .Switch, hidden: true },
+        many("done-check", DONE_CHECK_HELP), value("done-check-file", "", DONE_CHECK_FILE_HELP),
+        value("done-check-max-retries", "6", RETRIES_HELP), switch("no-cow-rollback", ""), value("critic", "", ""),
+        many("attach", ""), many("read-root", READ_ROOT_HELP), value("write-scratch", "", SCRATCH_HELP),
+        value("ledger", "", "Persistent working ledger JSON path (defaults to run-scoped ledger under Aether state dir; never wiped on exit)"),
+        value("exec-detach-after", "0", "Detach long-running exec calls into background jobs after N seconds (0 disables auto-detach)"),
+        switch("receipt-cache", RECEIPT_HELP),
+        value("events", "", "Append unified substrate JSONL events (session/turn/tool/heartbeat/done-check) to this path"),
+        value("route-orient", "", "Optional step-level route override for orient/cruise exploration steps"),
+        value("route-escalate", "", "Optional step-level route override for synthesis/recovery/audit escalation steps"),
+    ]
+}
+
+priv fn serve_opts() -> Vec<Opt> {
+    [
+        value("workspace", ".", ""), value("sandbox", "auto", ""), switch("trust-hooks", ""), value("max-turns", "0", ""),
+        value("max-tokens", "0", ""), value("sh-timeout", "0", ""), value("stream-idle-timeout", "300", ""),
+        value("connect-timeout", "15", ""), value("max-rpc-line-bytes", "8388608", ""), value("effort-mode", "", ""),
+        switch("cleanup-on-eof", "Cancel active turns and archive sessions created on this connection when stdin reaches EOF"),
+    ]
+}
+
+priv fn mcp_tools_opts() -> Vec<Opt> {
+    [
+        value("workspace", ".", ""), value("sandbox", "auto", ""), value("sandbox-policy", "workspace-write", ""),
+        switch("trust-hooks", ""), value("sh-timeout", "0", ""), many("read-root", READ_ROOT_HELP),
+        value("write-scratch", "", SCRATCH_HELP),
+        value("ledger", "", "Persistent working ledger JSON path (defaults to AETHER_LEDGER_PATH or workspace-scoped ledger)"),
+        value("exec-detach-after", "0", "Detach long-running exec calls into background jobs after N seconds (0 disables auto-detach)"),
+    ]
+}
+
+priv fn wrap_claude_opts() -> Vec<Opt> {
+    [
+        positional("prompt", false, "Task prompt; omit or pass `-` to read it from stdin (an argv prompt is visible in process lists)"),
+        value("model", "sonnet", ""), value("effort", "medium", ""), value("workspace", ".", ""), value("sandbox", "auto", ""),
+        value("sandbox-policy", "workspace-write", ""),
+        switch("json", "Print a single final JSON summary object on stdout after the run finishes"),
+        value("sh-timeout", "0", "Default shell timeout in seconds forwarded to mcp-tools (0 = unlimited)"),
+        value("events", "", "Append raw stream-json lines from claude to this JSONL file (high-volume content_block_delta partial-message lines are skipped)"),
+        value("resume", "", "Resume an existing claude session id instead of starting a non-persistent one"),
+        many("read-root", READ_ROOT_HELP), value("write-scratch", "", SCRATCH_HELP),
+        value("baton-threshold", "0", "Optional token threshold to force a baton handoff at a clean tool boundary (default 0 = disabled; handoffs only trigger on actual runtime/provider limit signals)"),
+        value("baton-max", "0", "Maximum automatic baton handoffs per wrap-claude run (0 = unlimited; disable batons with --baton-threshold 0)"),
+        value("ledger", "", "Persistent working ledger JSON path shared across sessions and batons (defaults to run-scoped ledger)"),
+        many("done-check", DONE_CHECK_HELP), value("done-check-file", "", DONE_CHECK_FILE_HELP),
+        value("done-check-max-retries", "6", RETRIES_HELP),
+        value("exec-detach-after", "0", "Detach long-running exec calls into background jobs after N seconds (0 disables)"),
+        switch("receipt-cache", RECEIPT_HELP),
+        value("substrate-events", "", "Append unified substrate JSONL events (matching `aether run --events`) to this path"),
+        many("claude-account-dir", "Claude config directory for multi-account pooling and 429 failover (repeatable; or AETHER_CLAUDE_ACCOUNT_DIRS)"),
+        Opt { name: "claude-args", kind: .Last, help: "Extra arguments passed through to claude after `--` (permission-bypass flags are always dropped)" },
+    ]
+}
+
+priv fn update_opts() -> Vec<Opt> {
+    [
+        switch("check", "Check whether a newer build is available without replacing the binary"),
+        switch("force", "Reinstall even when the installed binary matches or is ahead of the remote release"),
+        value("tag", "", "Pull a specific GitHub release tag"),
+        switch("stable", "Pull the latest stable v* GitHub release (default)"),
+        switch("nightly", "Pull the rolling nightly CI prerelease"),
+        value("repo", DEFAULT_UPDATE_REPO, "GitHub repository in owner/name form"),
+        switch("json", "Print JSON status on stdout"),
+    ]
+}
+
+priv fn command_opts(path: str) -> Vec<Opt> {
+    match path {
+        "run" => run_opts(),
+        "serve" => serve_opts(),
+        "mcp-tools" => mcp_tools_opts(),
+        "wrap-claude" => wrap_claude_opts(),
+        "update" => update_opts(),
+        "apply-patch" => [value("workspace", ".", ""), value("sandbox-policy", "workspace-write", "")],
+        "receipt-service" => [value("socket", "", ""), value("cache-dir", "", ""), value("idle-timeout", "", "")],
+        "note" => [Opt { name: "args", kind: .Trailing }],
+        "bg" => [Opt { name: "args", kind: .Trailing }],
+        "mcp" => [Opt { name: "args", kind: .Trailing }],
+        "bench" => [switch("json", "Print the benchmark report as JSON")],
+        "auth login" => [
+            need("provider"), value("label", "default", ""), value("auth-url", "", ""), value("token-url", "", ""),
+            value("client-id", "", ""), value("callback-path", "/callback", ""), switch("no-browser", ""),
+        ],
+        "auth device" => [
+            need("provider"), value("label", "default", ""), value("device-url", "", ""), value("token-url", "", ""),
+            value("client-id", "", ""),
+        ],
+        "auth add-key" => [need("provider"), value("key", "", ""), switch("key-stdin", ""), value("label", "default", "")],
+        "auth add-cmd" => [need("provider"), need("cmd"), value("label", "cli-bridge", "")],
+        "auth logout" => [need("id")],
+        "session tree" => [positional("session_id", true, "")],
+        "session rewind" => [positional("session_id", true, ""), positional("target", true, ""), value("note", "manual rewind", "")],
+        "driver inspect" => [positional("id", true, "")],
+        _ => [],
+    }
+}
+
+priv fn subcommands(path: str) -> Vec<str> {
+    match path {
+        "" => [
+            "run", "apply-patch", "note", "bg", "receipt-service", "auth", "session", "driver", "serve", "bench",
+            "inspect-prompt", "doctor", "setup", "update", "mcp", "mcp-tools", "wrap-claude",
+        ],
+        "auth" => ["login", "device", "add-key", "add-cmd", "status", "logout"],
+        "session" => ["list", "tree", "rewind"],
+        "driver" => ["list", "inspect"],
+        _ => [],
+    }
+}
+
+priv fn about(path: str) -> str {
+    match path {
+        "" => "OAuth-subscription universal Rust agent harness",
+        "note" => "Record or inspect persistent working ledger entries (fact|dead-end|hyp|resolve|target|show)",
+        "bg" => "Manage detached async jobs (start|status|wait|tail|kill|list)",
+        "receipt-service" => "Run on-demand auto-idle local receipt deduplication service (0 processes when idle)",
+        "update" => "Check or atomically update aether from GitHub release artifacts",
+        "mcp" => "Call tools on an external HTTP MCP server on demand (list|help|call)",
+        _ => "",
+    }
+}
+
+priv fn shout(name: str) -> str {
+    std.text.ascii_upper_str(name).replace("-", "_")
+}
+
+pub fn help_text(path: str) -> str {
+    let shown: str = if path.is_empty() { "aether" } else { "aether $path" }
+    let out: str = ""
+    let summary: str = about(path)
+    if !summary.is_empty() { out.push("$summary\n\n") }
+    out.push("Usage: $shown")
+    let subs: Vec<str> = subcommands(path)
+    if !subs.is_empty() {
+        out.push(" <COMMAND>\n\nCommands:")
+        for sub in subs {
+            out.push("\n  $sub")
+        }
+    } else {
+        out.push(" [OPTIONS]")
+        for opt in command_opts(path) {
+            if opt.hidden { continue }
+            let upper: str = shout(opt.name)
+            let label: str = match opt.kind {
+                .Switch => "--${opt.name}",
+                .Value | .Many => "--${opt.name} <$upper>",
+                .Positional => if opt.required { "<$upper>" } else { "[$upper]" },
+                .Trailing => "[ARGS]...",
+                .Last => "-- [CLAUDE_ARGS]...",
+            }
+            out.push("\n  $label")
+            if !opt.help.is_empty() { out.push("\n          ${opt.help}") }
+        }
+    }
+    out.push("\n  -h, --help")
+    if path.is_empty() { out.push("\n  -V, --version") }
+    out
+}
+
+priv fn usage(message: str) -> CliStop {
+    CliStop { output: "error: $message\n\nFor more information, try '--help'.", code: 2 }
+}
+
+priv fn shown_help(path: str) -> CliStop {
+    CliStop { output: help_text(path), code: 0 }
+}
+
+priv struct Parsed {
+    values: Map<str, Vec<str>>,
+}
+
+priv fn Parsed.on(p: Parsed, name: str) -> bool {
+    p.values.contains(name)
+}
+
+priv fn Parsed.many(p: Parsed, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if p.values.get_view(name) is .Some(found) {
+        for i in 0..found.len() {
+            out.push(found[i].clone())
+        }
+    }
+    out
+}
+
+priv fn Parsed.opt(p: Parsed, name: str) -> Option<str> {
+    if p.values.get_view(name) is .Some(found) {
+        if !found.is_empty() { return .Some(found[0].clone()) }
+    }
+    .None
+}
+
+priv fn Parsed.text(p: Parsed, name: str) -> str {
+    p.opt(name) ?? ""
+}
+
+priv fn add_value(mut p: Parsed, name: str, v: str) {
+    let list: Vec<str> = p.many(name)
+    list.push(v.clone())
+    p.values.insert(name.clone(), list)
+}
+
+priv fn find_opt(opts: Vec<Opt>, name: str) -> Option<Opt> {
+    for opt in opts {
+        let named: bool = opt.kind == .Switch || opt.kind == .Value || opt.kind == .Many
+        if named && opt.name == name { return .Some(opt.clone()) }
+    }
+    .None
+}
+
+priv fn rest_from(argv: Vec<str>, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..argv.len() {
+        out.push(argv[i].clone())
+    }
+    out
+}
+
+priv fn parse_options(path: str, argv: Vec<str>, start: u64) -> Parsed fails { CliStop } {
+    let opts: Vec<Opt> = command_opts(path)
+    let p: Parsed = Parsed { values: Map.new() }
+    let slots: Vec<str> = []
+    let trailing: bool = false
+    let has_last: bool = false
+    for opt in opts {
+        if opt.kind == .Positional { slots.push(opt.name.clone()) }
+        if opt.kind == .Trailing { trailing = true }
+        if opt.kind == .Last { has_last = true }
+    }
+    if trailing {
+        let from: u64 = if start < argv.len() && argv[start] == "--" { start + 1 } else { start }
+        p.values.insert("args", rest_from(argv, from))
+        return p
+    }
+    let filled: u64 = 0
+    let literal: bool = false
+    let at: u64 = start
+    while at < argv.len() {
+        let token: str = argv[at].clone()
+        at += 1
+        if !literal && token == "--" {
+            if has_last {
+                p.values.insert("claude-args", rest_from(argv, at))
+                break
+            }
+            literal = true
+            continue
+        }
+        if !literal && (token == "--help" || token == "-h") { fail shown_help(path) }
+        if !literal && token.starts_with("--") {
+            let body: str = token[2..token.len()].clone()
+            let name: str = body.clone()
+            let inline: Option<str> = .None
+            let parts: Vec<str> = body.split("=")
+            if parts.len() > 1 {
+                name = parts[0].clone()
+                inline = .Some(body[(name.len() + 1)..body.len()].clone())
+            }
+            let .Some(opt) = find_opt(opts, name) else { fail usage("unexpected argument '--$name' found") }
+            if opt.kind != .Many && p.on(opt.name) {
+                fail usage("the argument '--$name' cannot be used multiple times")
+            }
+            if opt.kind == .Switch {
+                if inline.is_some() { fail usage("unexpected value for '--$name' found") }
+                add_value(mut p, opt.name, "true")
+                continue
+            }
+            if inline is .Some(v) {
+                add_value(mut p, opt.name, v)
+                continue
+            }
+            let missing: bool = at >= argv.len() || (argv[at].starts_with("-") && argv[at].len() > 1)
+            if missing { fail usage("a value is required for '--$name <${shout(name)}>' but none was supplied") }
+            add_value(mut p, opt.name, argv[at])
+            at += 1
+            continue
+        }
+        if !literal && token.starts_with("-") && token.len() > 1 {
+            fail usage("unexpected argument '$token' found")
+        }
+        if filled >= slots.len() { fail usage("unexpected argument '$token' found") }
+        add_value(mut p, slots[filled], token)
+        filled += 1
+    }
+    let absent: Vec<str> = []
+    for opt in opts {
+        if p.on(opt.name) { continue }
+        if opt.required {
+            let shown: str = if opt.kind == .Positional { "<${shout(opt.name)}>" } else { "--${opt.name} <${shout(opt.name)}>" }
+            absent.push(shown)
+        } else if opt.kind == .Value && !opt.default.is_empty() {
+            p.values.insert("default:${opt.name}", [opt.default.clone()])
+        }
+    }
+    if !absent.is_empty() {
+        let listed: str = std.text.join(absent, "\n  ")
+        fail usage("the following required arguments were not provided:\n  $listed")
+    }
+    for opt in opts {
+        let key: str = "default:${opt.name}"
+        if p.on(key) { p.values.insert(opt.name.clone(), p.many(key)) }
+    }
+    p
+}
+
+priv fn bad_value(name: str, raw: str, why: str) -> CliStop {
+    usage("invalid value '$raw' for '--$name <${shout(name)}>': $why")
+}
+
+priv fn plain_number(raw: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow => .None,
+    }
+}
+
+pub fn parse_optional_u64_limit(raw: str) -> Option<u64> fails { CliError } {
+    let norm: str = std.text.ascii_lower_str(raw.trim())
+    if norm.is_empty() { fail CliError { message: "limit value cannot be empty" } }
+    if norm == "0" || norm == "unlimited" || norm == "none" || norm == "inf" || norm == "infinity" { return .None }
+    let message: str = "invalid limit '$raw': expected positive integer, 0, or \"unlimited\""
+    let .Some(number) = plain_number(norm) else { fail CliError { message: message.clone() } }
+    if number == 0 { .None } else { .Some(number) }
+}
+
+priv fn limit(p: Parsed, name: str, ceiling: u64, type_name: str) -> Option<u64> fails { CliStop } {
+    let raw: str = p.text(name)
+    let parsed: Result<Option<u64>, CliError> = try parse_optional_u64_limit(raw)
+    match parsed {
+        .Ok(found) => {
+            if found is .Some(number) {
+                if number > ceiling { fail bad_value(name, raw, "invalid limit '$raw': value exceeds $type_name::MAX") }
+            }
+            found
+        }
+        .Err(e) => fail bad_value(name, raw, e.message),
+    }
+}
+
+priv fn limit64(p: Parsed, name: str) -> Option<u64> fails { CliStop } {
+    limit(p, name, std.u64.MAX, "u64")?
+}
+
+priv fn limit32(p: Parsed, name: str) -> Option<u64> fails { CliStop } {
+    limit(p, name, 4_294_967_295, "u32")?
+}
+
+priv fn number(p: Parsed, name: str, fallback: u64) -> u64 fails { CliStop } {
+    let .Some(raw) = p.opt(name) else { return fallback }
+    let .Some(parsed) = plain_number(raw) else { fail bad_value(name, raw, "invalid digit found in string") }
+    parsed
+}
+
+priv fn bad_choice(name: str, raw: str, choices: str) -> CliStop {
+    usage("invalid value '$raw' for '--$name <${shout(name)}>'\n  [possible values: $choices]")
+}
+
+priv fn sandbox_of(p: Parsed) -> SandboxArg fails { CliStop } {
+    let raw: str = p.text("sandbox")
+    let .Some(found) = SandboxArg.from_name(raw) else { fail bad_choice("sandbox", raw, "auto, strict, none") }
+    found
+}
+
+priv fn policy_of(p: Parsed) -> SandboxPolicyArg fails { CliStop } {
+    let raw: str = p.text("sandbox-policy")
+    let .Some(found) = SandboxPolicyArg.from_name(raw) else {
+        fail bad_choice("sandbox-policy", raw, "read-only, workspace-write, full-access")
+    }
+    found
+}
+
+priv fn effort_of(raw: str) -> EffortModeArg fails { CliStop } {
+    if raw == "adaptive" { return .Adaptive }
+    if raw == "fixed" { return .Fixed }
+    fail bad_choice("effort-mode", raw, "adaptive, fixed")
+}
+
+priv fn run_args(p: Parsed) -> RunArgs fails { CliStop } {
+    RunArgs {
+        prompt: p.opt("prompt"),
+        provider: p.text("provider"),
+        model: p.opt("model"),
+        workspace: p.text("workspace"),
+        session: p.opt("session"),
+        max_turns: limit64(p, "max-turns")?,
+        json: p.on("json"),
+        sandbox: sandbox_of(p)?,
+        sandbox_policy: policy_of(p)?,
+        trust_hooks: p.on("trust-hooks"),
+        max_tokens: limit32(p, "max-tokens")?,
+        sh_timeout: limit64(p, "sh-timeout")?,
+        stream_idle_timeout: limit64(p, "stream-idle-timeout")?,
+        connect_timeout: limit64(p, "connect-timeout")?,
+        reasoning_effort: p.opt("reasoning-effort"),
+        service_tier: p.opt("service-tier"),
+        effort_mode: effort_of(p.text("effort-mode"))?,
+        no_contract_gate: p.on("no-contract-gate"),
+        done_check: p.many("done-check"),
+        done_check_file: p.opt("done-check-file"),
+        done_check_max_retries: number(p, "done-check-max-retries", 6)?,
+        no_cow_rollback: p.on("no-cow-rollback"),
+        critic: p.opt("critic"),
+        attach: p.many("attach"),
+        read_root: p.many("read-root"),
+        write_scratch: p.opt("write-scratch"),
+        ledger: p.opt("ledger"),
+        exec_detach_after: limit64(p, "exec-detach-after")?,
+        receipt_cache: p.on("receipt-cache"),
+        events: p.opt("events"),
+        route_orient: p.opt("route-orient"),
+        route_escalate: p.opt("route-escalate"),
+    }
+}
+
+priv fn serve_args(p: Parsed) -> ServeArgs fails { CliStop } {
+    let effort: Option<EffortModeArg> = .None
+    if p.opt("effort-mode") is .Some(raw) { effort = .Some(effort_of(raw)?) }
+    ServeArgs {
+        workspace: p.text("workspace"),
+        sandbox: sandbox_of(p)?,
+        trust_hooks: p.on("trust-hooks"),
+        max_turns: limit64(p, "max-turns")?,
+        max_tokens: limit32(p, "max-tokens")?,
+        sh_timeout: limit64(p, "sh-timeout")?,
+        stream_idle_timeout: limit64(p, "stream-idle-timeout")?,
+        connect_timeout: limit64(p, "connect-timeout")?,
+        max_rpc_line_bytes: limit64(p, "max-rpc-line-bytes")?,
+        effort_mode: effort,
+        cleanup_on_eof: p.on("cleanup-on-eof"),
+    }
+}
+
+priv fn mcp_tools_args(p: Parsed) -> McpToolsArgs fails { CliStop } {
+    McpToolsArgs {
+        workspace: p.text("workspace"),
+        sandbox: sandbox_of(p)?,
+        sandbox_policy: policy_of(p)?,
+        trust_hooks: p.on("trust-hooks"),
+        sh_timeout: limit64(p, "sh-timeout")?,
+        read_root: p.many("read-root"),
+        write_scratch: p.opt("write-scratch"),
+        ledger: p.opt("ledger"),
+        exec_detach_after: limit64(p, "exec-detach-after")?,
+    }
+}
+
+priv fn wrap_claude_args(p: Parsed) -> WrapClaudeArgs fails { CliStop } {
+    WrapClaudeArgs {
+        prompt: p.opt("prompt"),
+        model: p.text("model"),
+        effort: p.text("effort"),
+        workspace: p.text("workspace"),
+        sandbox: sandbox_of(p)?,
+        sandbox_policy: policy_of(p)?,
+        json: p.on("json"),
+        sh_timeout: number(p, "sh-timeout", 0)?,
+        events: p.opt("events"),
+        resume: p.opt("resume"),
+        read_root: p.many("read-root"),
+        write_scratch: p.opt("write-scratch"),
+        baton_threshold: number(p, "baton-threshold", 0)?,
+        baton_max: limit32(p, "baton-max")?,
+        ledger: p.opt("ledger"),
+        done_check: p.many("done-check"),
+        done_check_file: p.opt("done-check-file"),
+        done_check_max_retries: number(p, "done-check-max-retries", 6)?,
+        exec_detach_after: number(p, "exec-detach-after", 0)?,
+        receipt_cache: p.on("receipt-cache"),
+        substrate_events: p.opt("substrate-events"),
+        claude_account_dir: p.many("claude-account-dir"),
+        claude_args: p.many("claude-args"),
+    }
+}
+
+priv fn update_args(p: Parsed) -> UpdateArgs fails { CliStop } {
+    let tag: Option<str> = p.opt("tag")
+    for channel in ["stable", "nightly"] {
+        if tag.is_some() && p.on(channel) {
+            fail usage("the argument '--tag <TAG>' cannot be used with '--$channel'")
+        }
+    }
+    if p.on("stable") && p.on("nightly") { fail usage("the argument '--stable' cannot be used with '--nightly'") }
+    UpdateArgs {
+        check: p.on("check"),
+        force: p.on("force"),
+        tag,
+        stable: p.on("stable"),
+        nightly: p.on("nightly"),
+        repo: p.text("repo"),
+        json: p.on("json"),
+    }
+}
+
+pub fn version_line() -> str {
+    "aether $AETHER_VERSION ($AETHER_GIT_HASH)"
+}
+
+pub fn parse_cli(argv: Vec<str>) -> Command fails { CliStop } {
+    let path: str = ""
+    let at: u64 = 1
+    let helping: bool = false
+    loop {
+        let subs: Vec<str> = subcommands(path)
+        if subs.is_empty() { break }
+        if at >= argv.len() {
+            if helping { fail shown_help(path) }
+            fail CliStop { output: help_text(path), code: 2 }
+        }
+        let token: str = argv[at].clone()
+        at += 1
+        if token == "--help" || token == "-h" { fail shown_help(path) }
+        if path.is_empty() && (token == "--version" || token == "-V") {
+            fail CliStop { output: version_line(), code: 0 }
+        }
+        if token == "help" {
+            helping = true
+            continue
+        }
+        if !subs.contains(token) { fail usage("unrecognized subcommand '$token'") }
+        path = if path.is_empty() { token } else { "$path $token" }
+    }
+    if helping { fail shown_help(path) }
+    let p: Parsed = parse_options(path, argv, at)?
+    match path {
+        "run" => .Run { args: run_args(p)? },
+        "apply-patch" => .ApplyPatch { workspace: p.text("workspace"), sandbox_policy: policy_of(p)? },
+        "note" => .Note { args: p.many("args") },
+        "bg" => .Bg { args: p.many("args") },
+        "receipt-service" => .ReceiptService {
+            socket: p.opt("socket"),
+            cache_dir: p.opt("cache-dir"),
+            idle_timeout: number(p, "idle-timeout", DEFAULT_DAEMON_IDLE_SECS)?,
+        },
+        "auth login" => .Auth {
+            sub: AuthCmd.Login {
+                provider: p.text("provider"),
+                label: p.text("label"),
+                auth_url: p.opt("auth-url"),
+                token_url: p.opt("token-url"),
+                client_id: p.opt("client-id"),
+                callback_path: p.text("callback-path"),
+                no_browser: p.on("no-browser"),
+            },
+        },
+        "auth device" => .Auth {
+            sub: AuthCmd.Device {
+                provider: p.text("provider"),
+                label: p.text("label"),
+                device_url: p.opt("device-url"),
+                token_url: p.opt("token-url"),
+                client_id: p.opt("client-id"),
+            },
+        },
+        "auth add-key" => .Auth {
+            sub: AuthCmd.AddKey {
+                provider: p.text("provider"),
+                key: p.opt("key"),
+                key_stdin: p.on("key-stdin"),
+                label: p.text("label"),
+            },
+        },
+        "auth add-cmd" => .Auth {
+            sub: AuthCmd.AddCmd { provider: p.text("provider"), cmd: p.text("cmd"), label: p.text("label") },
+        },
+        "auth status" => .Auth { sub: AuthCmd.Status },
+        "auth logout" => .Auth { sub: AuthCmd.Logout { id: p.text("id") } },
+        "session list" => .Session { sub: SessionCmd.List },
+        "session tree" => .Session { sub: SessionCmd.Tree { session_id: p.text("session_id") } },
+        "session rewind" => .Session {
+            sub: SessionCmd.Rewind { session_id: p.text("session_id"), target: p.text("target"), note: p.text("note") },
+        },
+        "driver list" => .Driver { sub: DriverCmd.List },
+        "driver inspect" => .Driver { sub: DriverCmd.Inspect { id: p.text("id") } },
+        "serve" => .Serve { args: serve_args(p)? },
+        "bench" => .Bench { json: p.on("json") },
+        "inspect-prompt" => .InspectPrompt,
+        "doctor" => .Doctor,
+        "setup" => .Setup,
+        "update" => .Update { args: update_args(p)? },
+        "mcp" => .Mcp { args: p.many("args") },
+        "mcp-tools" => .McpTools { args: mcp_tools_args(p)? },
+        "wrap-claude" => .WrapClaude { args: wrap_claude_args(p)? },
+        _ => fail usage("unrecognized subcommand '$path'"),
+    }
+}

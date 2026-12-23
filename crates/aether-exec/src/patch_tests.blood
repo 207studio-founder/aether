@@ -1,0 +1,47 @@
+namespace aether_exec.patch
+
+test "line_hash2 is two hex chars" {
+    assert line_hash2("abc") == "64"
+}
+
+test "hashline replace is all or nothing and keeps CRLF" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("patch")?
+        defer std.test.TempDir.close_quiet(move t)
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+        let file = std.path.join(t.path(), "a.txt")
+        std.sys.write_text(file, "one\r\ntwo\r\n")?
+        let stale = try {
+            let _ = apply_patch(gate, .HashReplace { path: "a.txt", start_line: 1, start_hash: line_hash2("one"), end_line: 2, end_hash: "zz", content: "x" }, blobs)?
+            ""
+        } catch {
+            PatchError.HashMismatch { line, expected, .. } => "$line $expected",
+            _ => "other",
+        }
+        assert stale == "2 zz"
+        assert std.sys.Fs.read_text(file)? == "one\r\ntwo\r\n"
+        let ok = apply_patch(gate, .HashReplace { path: "a.txt", start_line: 2, start_hash: line_hash2("two"), end_line: 2, end_hash: line_hash2("two"), content: "2" }, blobs)?
+        assert ok.output.starts_with("patched a.txt lines 2..=2 (blake3:")
+        assert std.sys.Fs.read_text(file)? == "one\r\n2\r\n"
+    }
+}
+
+test "protected and escaping paths are denied" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("patch")?
+        defer std.test.TempDir.close_quiet(move t)
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+        for path in [".git/config", "../escape.txt"] {
+            let denied = try {
+                let _ = apply_patch(gate, .Write { path: path.clone(), content: "x" }, blobs)?
+                false
+            } catch {
+                PatchError.Policy(_) => true,
+                _ => false,
+            }
+            assert denied
+        }
+    }
+}

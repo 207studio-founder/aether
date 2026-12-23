@@ -1,5 +1,9 @@
 /target/
+.blood/
 .aether/
+.swarm-logs/
+aether-blood
+aether-supervisor-blood
 bench/worktrees/
 bench/*.tmp
 *.swp

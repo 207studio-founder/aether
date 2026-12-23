@@ -1,0 +1,74 @@
+namespace aether_exec.job_tree
+
+priv fn entry(pid: u32, ppid: u32) -> ProcessSnapshotEntry {
+    ProcessSnapshotEntry { pid, ppid }
+}
+
+priv fn table(rows: Vec<(u32, u64)>) -> Map<u32, u64> {
+    let out: Map<u32, u64> = Map.new()
+    for row in rows { let _ = out.insert(row.0, row.1) }
+    out
+}
+
+priv fn run(mut roots: Map<u32, u64>, entries: Vec<ProcessSnapshotEntry>, self_pid: u32, times: Vec<(u32, u64)>) -> str {
+    let known = table(times)
+    let live = collect_descendants_with_times(mut roots, entries, self_pid, { pid => known.get_cloned(pid) })
+    let text = ""
+    for item in live { text.push("${item.pid}:${item.created} ") }
+    text
+}
+
+priv fn recorded(roots: Map<u32, u64>, pid: u32) -> u64 {
+    match roots.get_cloned(pid) {
+        .Some(t) => t,
+        .None => 0,
+    }
+}
+
+test "collects multihop chain in top down order and anchors descendants" {
+    let roots = table([(100, 1000)])
+    let entries: Vec<ProcessSnapshotEntry> = [entry(100, 1), entry(200, 100), entry(300, 200), entry(400, 300), entry(999, 1)]
+    let live = run(mut roots, entries, 1, [(100, 1000), (200, 1050), (300, 1100), (400, 1150), (999, 900)])
+    assert live == "100:1000 200:1050 300:1100 400:1150 "
+    assert recorded(roots, 200) == 1050
+    assert recorded(roots, 300) == 1100
+    assert recorded(roots, 400) == 1150
+    assert recorded(roots, 999) == 0
+}
+
+test "catches escaped children after root exits" {
+    let roots = table([(100, 1000)])
+    let live = run(mut roots, [entry(200, 100), entry(300, 200)], 1, [(200, 1050), (300, 1080)])
+    assert live == "200:1050 300:1080 "
+}
+
+test "catches grandchildren after previously tracked shim exits" {
+    let roots = table([(100, 1000)])
+    let first = run(mut roots, [entry(100, 1), entry(200, 100)], 1, [(100, 1000), (200, 1050)])
+    assert first == "100:1000 200:1050 "
+    let second = run(mut roots, [entry(300, 200)], 1, [(300, 1090)])
+    assert second == "300:1090 "
+    assert recorded(roots, 300) == 1090
+}
+
+test "rejects older unrelated children and recycled root pid" {
+    let roots = table([(100, 1000)])
+    let live = run(mut roots, [entry(100, 1), entry(200, 100), entry(201, 100), entry(202, 100)], 1, [(100, 2000), (200, 900), (201, 1200), (202, 2050)])
+    assert live == "201:1200 "
+    assert recorded(roots, 100) == 1000
+    assert recorded(roots, 200) == 0
+    assert recorded(roots, 201) == 1200
+    assert recorded(roots, 202) == 0
+}
+
+test "skips system pids self pid and cycles" {
+    let roots = table([(0, 1), (4, 1), (50, 1000), (100, 1000)])
+    let live = run(mut roots, [entry(0, 0), entry(4, 0), entry(50, 100), entry(100, 200), entry(200, 100)], 50, [(0, 1), (4, 1), (50, 1050), (100, 1000), (200, 1020)])
+    assert live == "100:1000 200:1020 "
+}
+
+test "returns live roots even when snapshot is empty" {
+    let roots = table([(100, 1000), (200, 1050)])
+    let live = run(mut roots, [], 1, [(200, 1050)])
+    assert live == "200:1050 "
+}

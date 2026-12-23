@@ -1,0 +1,89 @@
+namespace aether_exec.status
+
+pub const STATUS_SUFFIX: str = ".exec-status.json"
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ExecPhase {
+    Running
+    Draining
+    Reaping
+}
+
+pub fn ExecPhase.as_str(p: ExecPhase) -> str {
+    match p {
+        .Running => "running",
+        .Draining => "draining",
+        .Reaping => "reaping",
+    }
+}
+
+@derive(std.Json)
+pub struct ExecStatusRecord {
+    pub cmd_key: str
+    pub phase: ExecPhase
+    pub started_unix_ms: u64
+    pub last_output_unix_ms: Option<u64>
+}
+
+pub fn exec_cmd_key(cmd: str) -> str {
+    let hex = aether_exec.blake3_hex(cmd)
+    hex[0..16].clone()
+}
+
+pub fn unix_ms_now() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns < 0 { 0 } else { (ns / 1000000).to_u64() }
+}
+
+pub struct ExecStatusFile {
+    pub path: str
+    pub record: ExecStatusRecord
+}
+
+pub fn ExecStatusFile.start(dir: str, cmd: str) -> Option<ExecStatusFile> needs { std.sys.Fs, std.sys.Clock } {
+    let is_dir = try {
+        let st = std.sys.Fs.stat(dir)?
+        st.kind is .Dir || st.kind is .Symlink
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !is_dir { return .None }
+    let seed = std.sys.Fs.temp_seed(".exec-status")
+    let pid = seed.0
+    let seq = seed.1
+    let path = std.path.join_in(std.path.host_flavor(), dir, "$pid-$seq$STATUS_SUFFIX")
+    let record = ExecStatusRecord { cmd_key: exec_cmd_key(cmd), phase: .Running, started_unix_ms: unix_ms_now(), last_output_unix_ms: .None }
+    let file = ExecStatusFile { path, record }
+    file.write()
+    .Some(file)
+}
+
+priv fn ExecStatusFile.write(f: ExecStatusFile) needs { std.sys.Fs } {
+    let body = std.json.encode(f.record)
+    let tmp = "${f.path[0..f.path.len() - 5]}.tmp"
+    try {
+        std.sys.write_text(tmp, body)?
+        std.sys.Fs.rename(tmp, f.path)?
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+}
+
+pub fn ExecStatusFile.mark_phase(mut f: ExecStatusFile, phase: ExecPhase) needs { std.sys.Fs } {
+    if f.record.phase != phase {
+        f.record.phase = phase
+        f.write()
+    }
+}
+
+pub fn ExecStatusFile.note_output_at(mut f: ExecStatusFile, unix_ms: u64) needs { std.sys.Fs } {
+    if unix_ms > 0 && f.record.last_output_unix_ms != .Some(unix_ms) {
+        f.record.last_output_unix_ms = .Some(unix_ms)
+        f.write()
+    }
+}
+
+pub fn ExecStatusFile.remove(f: ExecStatusFile) needs { std.sys.Fs } {
+    aether_exec.unlink_quiet(f.path)
+}

@@ -1,0 +1,99 @@
+namespace aether_exec.job_tree
+
+@derive(Copy, Eq)
+pub struct ProcessSnapshotEntry {
+    pub pid: u32
+    pub ppid: u32
+}
+
+@derive(Copy)
+pub struct TrackedProcess {
+    pub pid: u32
+    pub created: u64
+}
+
+priv fn skipped(pid: u32, self_pid: u32) -> bool {
+    pid == 0 || pid == 4 || pid == self_pid
+}
+
+priv fn insert_sorted(mut list: Vec<u32>, value: u32) {
+    let out: Vec<u32> = []
+    let placed = false
+    for item in list {
+        if !placed && value <= item {
+            if value != item { out.push(value) }
+            placed = true
+        }
+        out.push(item)
+    }
+    if !placed { out.push(value) }
+    list = out
+}
+
+priv fn cached_time(mut queried: Map<u32, Option<u64>>, pid: u32, query: u32 -> Option<u64>) -> Option<u64> {
+    if queried.get_cloned(pid) is .Some(found) { return found }
+    let answer = query(pid)
+    let _ = queried.insert(pid, answer)
+    answer
+}
+
+pub fn collect_descendants_with_times(mut roots: Map<u32, u64>, entries: [ProcessSnapshotEntry], self_pid: u32, query_live_creation_time: u32 -> Option<u64>) -> Vec<TrackedProcess> {
+    let children_by_ppid: Map<u32, Vec<u32>> = Map.new()
+    for entry in entries {
+        if skipped(entry.pid, self_pid) || entry.pid == entry.ppid { continue }
+        let siblings: Vec<u32> = []
+        if children_by_ppid.get_cloned(entry.ppid) is .Some(known) {
+            for pid in known { siblings.push(pid) }
+        }
+        insert_sorted(mut siblings, entry.pid)
+        let _ = children_by_ppid.insert(entry.ppid, siblings)
+    }
+
+    let root_pids: Vec<u32> = []
+    for pid in roots.keys() { insert_sorted(mut root_pids, pid) }
+    let queue: Vec<TrackedProcess> = []
+    for pid in root_pids {
+        if roots.get_cloned(pid) is .Some(created) { queue.push(TrackedProcess { pid, created: created }) }
+    }
+
+    let visited: Set<u32> = Set.new()
+    let queried: Map<u32, Option<u64>> = Map.new()
+    let live: Vec<TrackedProcess> = []
+    let head: u64 = 0
+
+    while head < queue.len() {
+        let pid = queue[head].pid
+        let recorded = queue[head].created
+        head += 1
+        if skipped(pid, self_pid) || visited.contains(pid) { continue }
+        let _ = visited.insert(pid)
+
+        let recycled_at: Option<u64> = .None
+        if cached_time(mut queried, pid, query_live_creation_time) is .Some(current) {
+            if current == recorded {
+                live.push(TrackedProcess { pid, created: recorded })
+            } else {
+                recycled_at = .Some(current)
+            }
+        }
+
+        let children: Vec<u32> = []
+        if children_by_ppid.get_cloned(pid) is .Some(known) {
+            for child in known { children.push(child) }
+        }
+        for child in children {
+            if visited.contains(child) { continue }
+            let .Some(child_time) = cached_time(mut queried, child, query_live_creation_time) else { continue }
+            if child_time < recorded { continue }
+            if recycled_at is .Some(reused) {
+                if reused <= recorded || child_time >= reused { continue }
+            }
+            if !roots.contains(child) {
+                let _ = roots.insert(child, child_time)
+                queue.push(TrackedProcess { pid: child, created: child_time })
+            }
+        }
+    }
+
+    live
+}

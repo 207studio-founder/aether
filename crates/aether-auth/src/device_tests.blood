@@ -1,0 +1,47 @@
+namespace aether_auth;
+
+priv fn poll_against(status: u16, body: str, expires_in: u64) -> Result<TokenSet, AuthError> needs { http.Client, http.ClientStubCtrl, std.sys.Clock } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_post("/token", status, body)
+    let device = DeviceCodeResponse {
+        device_code: SecretText.new("device-secret"),
+        user_code: "U",
+        verification_uri: "https://example.test/dev",
+        verification_uri_complete: .None,
+        expires_in,
+        interval: 1,
+    }
+    try poll_device_token(google_spec_at("http://127.0.0.1:1"), device, .Some(std.time.millis(100)))
+}
+
+test "device_poll_maps_denial_expiry_and_unknown_errors" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        assert poll_against(400u16, "{\"error\":\"access_denied\"}", 30) == .Err(.DeviceDenied)
+        assert poll_against(400u16, "{\"error\":\"expired_token\"}", 30) == .Err(.DeviceTimeout)
+        assert poll_against(400u16, "{\"error\":\"authorization_pending\"}", 1) == .Err(.DeviceTimeout)
+        assert poll_against(400u16, "{\"error\":\"slow_down\"}", 1) == .Err(.DeviceTimeout)
+        assert poll_against(503u16, "busy", 1) == .Err(.DeviceTimeout)
+        assert poll_against(400u16, "{\"error\":\"bad_thing\",\"error_description\":\"why\"}", 30) == .Err(.OAuth { message: "bad_thing: why" })
+        assert poll_against(418u16, "no device-secret here", 30) == .Err(.OAuth { message: "device token HTTP 418 <unknown status code>: no [REDACTED] here" })
+        assert poll_against(400u16, "{}", 30) == .Err(.OAuth { message: "unexpected HTTP 400 Bad Request during device polling" })
+    }
+}
+
+test "device_code_request_sends_scope_and_defaults_the_interval" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/device", 200u16, "{\"device_code\":\"d-secret\",\"user_code\":\"U\",\"verification_uri\":\"https://example.test/dev\",\"expires_in\":30}")
+        let device = request_device_code(google_spec_at("http://127.0.0.1:1"))?
+        assert device.interval == 5
+        assert device.verification_uri_complete == .None
+        let shown = "$device"
+        assert !shown.contains("d-secret")
+        let requests = http.ClientStubCtrl.requests()
+        assert request_body(requests[0]) == "client_id=cid&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fgenerative-language.retriever"
+        assert requests[0].headers.get("content-type") == .Some("application/x-www-form-urlencoded")
+
+        let specs = ProviderAuthSpec.builtin_registry()
+        let ollama = specs.lookup("ollama") ?? google_spec_at("")
+        let missing = try request_device_code(ollama)
+        assert missing.is_err()
+    }
+}

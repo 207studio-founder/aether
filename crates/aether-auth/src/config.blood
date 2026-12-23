@@ -1,0 +1,219 @@
+namespace aether_auth;
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AuthMethod {
+    @std.Json(rename: "o_auth_pkce")
+    OAuthPkce,
+    @std.Json(rename: "o_auth_device")
+    OAuthDevice,
+    @std.Json(rename: "api_key")
+    ApiKey,
+    @std.Json(rename: "external_cmd")
+    ExternalCmd,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum BillingClass {
+    @std.Json(rename: "subscription")
+    Subscription,
+    @std.Json(rename: "metered")
+    Metered,
+}
+
+pub fn AuthMethod.billing_class(m: AuthMethod) -> BillingClass {
+    match m {
+        .OAuthPkce | .OAuthDevice => .Subscription,
+        .ApiKey | .ExternalCmd => .Metered,
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BillingPolicy {
+    @std.Json(rename: "strict_isolated")
+    StrictIsolated,
+    @std.Json(rename: "subscription_only")
+    SubscriptionOnly,
+    @std.Json(rename: "metered_only")
+    MeteredOnly,
+}
+
+impl std.Default for BillingPolicy {
+    fn default() -> Self {
+        .StrictIsolated
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireKind {
+    @std.Json(rename: "open_ai_chat")
+    OpenAiChat,
+    @std.Json(rename: "open_ai_responses")
+    OpenAiResponses,
+    @std.Json(rename: "anthropic_messages")
+    AnthropicMessages,
+    @std.Json(rename: "google_gen_ai")
+    GoogleGenAi,
+}
+
+pub struct ProviderAuthSpec {
+    pub id: str,
+    pub wire: WireKind,
+    pub base_url: str,
+    pub default_model: str,
+    pub auth_url: Option<str>,
+    pub token_url: Option<str>,
+    pub device_url: Option<str>,
+    pub client_id: Option<str>,
+    pub scopes: Vec<str>,
+    pub extra_params: Map<str, str>,
+    pub header_name: str,
+    pub header_prefix: str,
+    pub static_headers: Map<str, str>,
+}
+
+priv fn bearer_spec(id: str, wire: WireKind, base_url: str, default_model: str) -> ProviderAuthSpec {
+    ProviderAuthSpec {
+        id: id.clone(),
+        wire,
+        base_url: base_url.clone(),
+        default_model: default_model.clone(),
+        auth_url: .None,
+        token_url: .None,
+        device_url: .None,
+        client_id: .None,
+        scopes: [],
+        extra_params: Map.new(),
+        header_name: "authorization",
+        header_prefix: "Bearer ",
+        static_headers: Map.new(),
+    }
+}
+
+pub fn ProviderAuthSpec.builtin_registry() -> Map<str, ProviderAuthSpec> {
+    let map: Map<str, ProviderAuthSpec> = Map.new()
+    let openai = bearer_spec("openai", .OpenAiResponses, "https://api.openai.com/v1", "gpt-6.1-terra")
+    openai.auth_url = .Some("https://auth.openai.com/api/accounts/authorize")
+    openai.token_url = .Some("https://auth.openai.com/api/accounts/oauth/token")
+    openai.client_id = .Some("dynamic_agent_client")
+    openai.scopes = ["openid", "profile", "email", "offline_access", "resource.invoke", "chatgpt.tokens.use.direct"]
+    openai.extra_params.insert("resource", "https://api.openai.com/v1")
+    map.insert("openai", move openai)
+
+    let anthropic = bearer_spec("anthropic", .AnthropicMessages, "https://api.anthropic.com/v1", "claude-sonnet-4-5")
+    anthropic.header_name = "x-api-key"
+    anthropic.header_prefix = ""
+    map.insert("anthropic", move anthropic)
+
+    let google = bearer_spec("google", .GoogleGenAi, "https://generativelanguage.googleapis.com/v1beta", "gemini-2.5-pro")
+    google.auth_url = .Some("https://accounts.google.com/o/oauth2/v2/auth")
+    google.token_url = .Some("https://oauth2.googleapis.com/token")
+    google.device_url = .Some("https://oauth2.googleapis.com/device/code")
+    google.scopes = ["https://www.googleapis.com/auth/generative-language.retriever"]
+    google.extra_params.insert("access_type", "offline")
+    google.extra_params.insert("prompt", "consent")
+    map.insert("google", move google)
+
+    let openrouter = bearer_spec("openrouter", .OpenAiChat, "https://openrouter.ai/api/v1", "anthropic/claude-sonnet-4.5")
+    openrouter.auth_url = .Some("https://openrouter.ai/auth")
+    openrouter.token_url = .Some("https://openrouter.ai/api/v1/auth/keys")
+    map.insert("openrouter", move openrouter)
+
+    map.insert("ollama", bearer_spec("ollama", .OpenAiChat, "http://127.0.0.1:11434/v1", "qwen2.5-coder:32b"))
+    map
+}
+
+pub fn ProviderAuthSpec.load_with_overrides(path: Option<str>) -> Map<str, ProviderAuthSpec> needs { std.sys.Fs } fails { AuthError } {
+    let map = ProviderAuthSpec.builtin_registry()
+    let .Some(p) = path else { return map }
+    let present = std.sys.Fs.exists(p) ?? false
+    if !present {
+        return map
+    }
+    let raw = try {
+        std.sys.Fs.read_text(p)?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail auth_io(std.sys.IoError { kind, path: at }),
+        std.Malformed { .. } => fail .Io { message: "stream did not contain valid UTF-8" },
+    }
+    let doc = try {
+        toml.parse(raw)?
+    } catch {
+        toml.Error { line, col, msg, .. } => fail .Toml { message: "$msg at line $line column $col" },
+    }
+    let .Some(providers) = doc.get("providers") else { return map }
+    let .Table(entries) = providers else { fail .Toml { message: "invalid type for `providers`: expected a table" } }
+    for entry in entries {
+        let spec = spec_from_toml(entry.key, entry.value)?
+        map.insert(entry.key.clone(), move spec)
+    }
+    map
+}
+
+priv fn toml_required_str(table: toml.Value, key: str) -> str fails { AuthError } {
+    let .Some(value) = table.get(key) else { fail .Toml { message: "missing field `$key`" } }
+    let .Str(text) = value else { fail .Toml { message: "invalid type for `$key`: expected a string" } }
+    text.clone()
+}
+
+priv fn toml_optional_str(table: toml.Value, key: str) -> Option<str> fails { AuthError } {
+    let .Some(value) = table.get(key) else { return .None }
+    let .Str(text) = value else { fail .Toml { message: "invalid type for `$key`: expected a string" } }
+    .Some(text.clone())
+}
+
+priv fn toml_str_list(table: toml.Value, key: str) -> Vec<str> fails { AuthError } {
+    let out: Vec<str> = []
+    let .Some(value) = table.get(key) else { return out }
+    let .Array(items) = value else { fail .Toml { message: "invalid type for `$key`: expected an array" } }
+    for item in items {
+        let .Str(text) = item else { fail .Toml { message: "invalid type in `$key`: expected a string" } }
+        out.push(text.clone())
+    }
+    out
+}
+
+priv fn toml_str_map(table: toml.Value, key: str) -> Map<str, str> fails { AuthError } {
+    let out: Map<str, str> = Map.new()
+    let .Some(value) = table.get(key) else { return out }
+    let .Table(entries) = value else { fail .Toml { message: "invalid type for `$key`: expected a table" } }
+    for entry in entries {
+        let .Str(text) = entry.value else { fail .Toml { message: "invalid type in `$key`: expected a string" } }
+        out.insert(entry.key.clone(), text.clone())
+    }
+    out
+}
+
+priv fn wire_from_name(name: str) -> WireKind fails { AuthError } {
+    if name == "open_ai_chat" {
+        .OpenAiChat
+    } else if name == "open_ai_responses" {
+        .OpenAiResponses
+    } else if name == "anthropic_messages" {
+        .AnthropicMessages
+    } else if name == "google_gen_ai" {
+        .GoogleGenAi
+    } else {
+        fail .Toml { message: "unknown variant `$name`, expected one of `open_ai_chat`, `open_ai_responses`, `anthropic_messages`, `google_gen_ai`" }
+    }
+}
+
+priv fn spec_from_toml(id: str, table: toml.Value) -> ProviderAuthSpec fails { AuthError } {
+    let .Table(_) = table else { fail .Toml { message: "invalid type for provider `$id`: expected a table" } }
+    let _declared = toml_required_str(table, "id")?
+    let wire_name = toml_required_str(table, "wire")?
+    ProviderAuthSpec {
+        id: id.clone(),
+        wire: wire_from_name(wire_name)?,
+        base_url: toml_required_str(table, "base_url")?,
+        default_model: toml_required_str(table, "default_model")?,
+        auth_url: toml_optional_str(table, "auth_url")?,
+        token_url: toml_optional_str(table, "token_url")?,
+        device_url: toml_optional_str(table, "device_url")?,
+        client_id: toml_optional_str(table, "client_id")?,
+        scopes: toml_str_list(table, "scopes")?,
+        extra_params: toml_str_map(table, "extra_params")?,
+        header_name: toml_required_str(table, "header_name")?,
+        header_prefix: toml_required_str(table, "header_prefix")?,
+        static_headers: toml_str_map(table, "static_headers")?,
+    }
+}

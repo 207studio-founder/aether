@@ -1,0 +1,391 @@
+namespace aether_cli
+
+pub const AETHER_VERSION: str = "0.1.0"
+pub const AETHER_GIT_HASH: str = "unknown"
+pub const AETHER_GIT_COMMIT_EPOCH: u64 = 0
+pub const RUN_HEARTBEAT_SECS: u64 = 15
+pub const DEFAULT_DAEMON_IDLE_SECS: u64 = 60
+pub const SUPERVISOR_SUBCOMMAND: str = "__supervise-exec"
+pub const BG_RUNNER_SUBCOMMAND: str = "__aether_bg_runner"
+pub const POSITIONAL_PROMPT_WARNING: str = "[aether wrap-claude] warning: a positional prompt is visible to other users in process lists; pipe it via stdin instead (echo \"...\" | aether wrap-claude)"
+pub const STDIN_PROMPT_MAX_BYTES: u64 = 67_108_864
+
+pub fn command_name(command: Command) -> str {
+    match command {
+        .Run { .. } => "run",
+        .ApplyPatch { .. } => "apply-patch",
+        .Note { .. } => "note",
+        .Bg { .. } => "bg",
+        .ReceiptService { .. } => "receipt-service",
+        .Auth { .. } => "auth",
+        .Session { .. } => "session",
+        .Driver { .. } => "driver",
+        .Serve { .. } => "serve",
+        .Bench { .. } => "bench",
+        .InspectPrompt => "inspect-prompt",
+        .Doctor => "doctor",
+        .Setup => "setup",
+        .Update { .. } => "update",
+        .Mcp { .. } => "mcp",
+        .McpTools { .. } => "mcp-tools",
+        .WrapClaude { .. } => "wrap-claude",
+        .Supervisor { .. } => SUPERVISOR_SUBCOMMAND,
+        .BgRunner { .. } => BG_RUNNER_SUBCOMMAND,
+    }
+}
+
+pub fn run_heartbeat_interval_ms() -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var("AETHER_HEARTBEAT_MS") is .Some(raw) {
+        let parsed: u64 = std.num.parse_u64(raw.trim()) catch {
+            std.Malformed { .. } | std.Overflow => 0,
+        }
+        if parsed > 0 { return std.num.max(parsed, 50u64) }
+    }
+    RUN_HEARTBEAT_SECS * 1000
+}
+
+pub fn format_expiry_status(expires_in_s: Option<i64>, method: aether_auth.AuthMethod) -> str {
+    let .Some(seconds) = expires_in_s else { return "none" }
+    if seconds > 0 { return "${seconds}s" }
+    let ago: i64 = 0 - seconds
+    if method == .OAuthPkce || method == .OAuthDevice {
+        return "expired (${ago}s ago, auto-refresh on next use)"
+    }
+    "expired (${ago}s ago)"
+}
+
+pub fn cleanup_mcp_session_state(paths: aether_rpc.AppPaths, sid: str) needs { std.sys.Fs } {
+    if !sid.starts_with("mcp-") { return }
+    discard_file(std.path.join_in(std.path.host_flavor(), paths.state_dir, "$sid.receipts.jsonl"))
+    discard_file(std.path.join_in(std.path.host_flavor(), paths.state_dir, "$sid.task.json"))
+    discard_file(std.path.join_in(std.path.host_flavor(), paths.sessions_dir, "$sid.jsonl"))
+    for root in [paths.state_dir.clone(), paths.sessions_dir.clone()] {
+        let dir: str = std.path.join_in(std.path.host_flavor(), root, sid)
+        try {
+            if std.sys.Fs.stat(dir)?.kind is .Dir { std.sys.Fs.remove_tree(dir)? }
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+    }
+}
+
+pub fn is_positional_prompt(arg: Option<str>) -> bool {
+    if arg is .Some(prompt) { return prompt != "-" }
+    false
+}
+
+pub fn resolve_prompt(
+    arg: Option<str>,
+    is_tty: bool,
+    read: () -> Result<Vec<u8>, str>,
+) -> str fails { CliError } {
+    if arg is .Some(prompt) {
+        if prompt != "-" { return prompt.clone() }
+    }
+    if is_tty {
+        fail CliError { message: "no prompt given: pass it as an argument or pipe it via stdin (stdin is a terminal)" }
+    }
+    let got: Result<Vec<u8>, str> = read()
+    let bytes: Vec<u8> = []
+    match got {
+        .Ok(found) => {
+            bytes = found.clone()
+        }
+        .Err(why) => fail CliError { message: "read prompt from stdin: $why" },
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail CliError { message: "read prompt from stdin: stream did not contain valid UTF-8" },
+    }
+    if text.trim().is_empty() { fail CliError { message: "prompt from stdin is empty" } }
+    text
+}
+
+pub fn resolve_stdin_prompt(arg: Option<str>) -> str needs { std.sys.Stdio } fails { CliError } {
+    let is_tty: bool = std.sys.Stdio.is_tty(0)
+    resolve_prompt(arg, is_tty) { => read_stdin_prompt() }?
+}
+
+priv fn read_stdin_prompt() -> Result<Vec<u8>, str> needs { std.sys.Stdio } {
+    try {
+        let data: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(STDIN_PROMPT_MAX_BYTES)?
+        .Ok(std.bytes.Bytes.into_vec(move data))
+    } catch {
+        std.sys.IoError { kind, path } => .Err(io_text(kind, path)),
+    }
+}
+
+priv fn program_stem(arg0: str) -> str {
+    let parts: Vec<str> = (if std.os.windows() { arg0.replace("\\", "/") } else { arg0.clone() }).split("/")
+    let base: str = if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+    let dots: Vec<str> = base.split(".")
+    if dots.len() < 2 || (dots.len() == 2 && dots[0].is_empty()) { return std.text.ascii_lower_str(base) }
+    let keep: u64 = base.len() - dots[dots.len() - 1].len() - 1
+    std.text.ascii_lower_str(base[0..keep].clone())
+}
+
+pub fn multicall_command(arg0: str, args: Vec<str>, env_workspace: str, env_policy: str) -> Option<Command> {
+    if !args.is_empty() && args[0] == SUPERVISOR_SUBCOMMAND {
+        return .Some(Command.Supervisor { args: rest_from(args, 1) })
+    }
+    if !args.is_empty() && args[0] == BG_RUNNER_SUBCOMMAND {
+        let job_dir: str = if args.len() > 1 { args[1].clone() } else { "." }
+        let job_id: str = if args.len() > 2 { args[2].clone() } else { "" }
+        return .Some(Command.BgRunner { job_dir, job_id })
+    }
+    let stem: str = program_stem(arg0)
+    if stem == "apply_patch" {
+        let sandbox_policy: SandboxPolicyArg = match env_policy {
+            "read_only" => SandboxPolicyArg.ReadOnly,
+            "full_access" => SandboxPolicyArg.FullAccess,
+            _ => SandboxPolicyArg.WorkspaceWrite,
+        }
+        let workspace: str = if env_workspace.is_empty() { "." } else { env_workspace.clone() }
+        return .Some(Command.ApplyPatch { workspace, sandbox_policy })
+    }
+    if stem == "note" { return .Some(Command.Note { args: rest_from(args, 0) }) }
+    if stem == "bg" { return .Some(Command.Bg { args: rest_from(args, 0) }) }
+    if stem == "mcp" { return .Some(Command.Mcp { args: rest_from(args, 0) }) }
+    .None
+}
+
+pub fn inspect_prompt_text() -> str {
+    let (prompt, tools, total) = aether_core.turn_zero_overhead_tokens()
+    "System Prompt ($prompt est. tokens):\n${aether_core.SYSTEM_PROMPT}\n\nTurn-0 Fixed Overhead: $total tokens (prompt=$prompt, 1 tool=$tools)"
+}
+
+pub fn host_shell_doctor_line(ui: Ui, probe: aether_exec.shell.HostShellProbe) -> str {
+    let path: str = probe.path.clone() ?? ""
+    match probe.kind {
+        "posix_sh" => "${ui.ok_badge()} POSIX sh found: $path",
+        "cmd" => "${ui.warn_badge()} POSIX `sh.exe` not found; shell tool falls back to cmd.exe ($path) and ReadOnly is refused (install Git for Windows or set AETHER_SHELL to an absolute sh.exe path)",
+        _ => "${ui.fail_badge()} No usable host shell found (install Git for Windows or set AETHER_SHELL to an absolute sh.exe path)",
+    }
+}
+
+priv fn octal(number: u64) -> str {
+    let out: str = ""
+    let rest: u64 = number
+    loop {
+        let next: str = "${rest % 8}"
+        next.push(out)
+        out = next
+        rest /= 8
+        if rest == 0 { break }
+    }
+    out
+}
+
+priv fn find_in_path(tool: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.which(tool, std.sys.WhichMode.BinaryOnly).is_some() { return true }
+    std.os.target() is .Windows && tool == "python3" && std.sys.which("python", std.sys.WhichMode.BinaryOnly).is_some()
+}
+
+priv fn vault_line(ui: Ui, paths: aether_rpc.AppPaths) -> str needs { std.sys.Fs } {
+    let vault_file: str = std.path.join_in(std.path.host_flavor(), paths.vault_dir, "vault.enc.json")
+    try {
+        let mode: u64 = std.sys.Fs.stat(vault_file)?.mode.to_u64() % 512
+        if std.os.target() is .Windows {
+            "${ui.ok_badge()} Vault file present (access relies on the user profile ACL; no POSIX mode bits)"
+        } else if mode == 384 {
+            "${ui.ok_badge()} Vault file encrypted (mode 0600)"
+        } else {
+            "${ui.fail_badge()} Vault file permissions ${octal(mode)} (expected 600)"
+        }
+    } catch {
+        std.sys.IoError { .. } => "${ui.warn_badge()} Vault not initialized yet (run `aether setup`)",
+    }
+}
+
+priv fn run_doctor(paths: aether_rpc.AppPaths) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    let ui: Ui = Ui.detect()
+    print_line("AETHER v$AETHER_VERSION diagnostic report")?
+    print_line("Config providers.toml : ${paths.providers_toml}")?
+    print_line("Vault directory       : ${paths.vault_dir}")?
+    print_line(vault_line(ui, paths))?
+    if std.os.target() is .Windows {
+        print_line("${ui.warn_badge()} Vault protection: user profile ACL on %LOCALAPPDATA%\\aether\\vault (${paths.vault_dir})")?
+    }
+    let accounts: Result<Vec<aether_auth.AccountStatus>, CliError> = try account_statuses(paths)
+    match accounts {
+        .Ok(list) => {
+            if list.is_empty() {
+                print_line("${ui.warn_badge()} No provider accounts connected")?
+            } else {
+                print_line("${ui.ok_badge()} Connected accounts: ${list.len()}")?
+                for s in list {
+                    let expiry: str = format_expiry_status(s.expires_in_s, s.method)
+                    print_line("     - ${s.id} | provider=${s.provider} | method=${method_name(s.method)} | cooldown=${s.cooldown_remaining_s}s | expires_in=$expiry")?
+                }
+            }
+        }
+        .Err(e) => print_line("${ui.warn_badge()} Provider accounts unknown: ${e.message}")?,
+    }
+    if std.os.target() is .Windows {
+        print_line("${ui.warn_badge()} Sandbox: none (PolicyGate static filter only; no OS sandbox on Windows)")?
+        print_line("${ui.ok_badge()} Process isolation: Job Object + ancestry sweep (kill-on-close; not a sandbox)")?
+        if aether_exec.shell.windows_apps_precedes_native_in_path(std.sys.Env.var("PATH") ?? "", ";") {
+            print_line("${ui.warn_badge()} PATH places Microsoft\\WindowsApps ahead of native directories (Aether demotes WindowsApps in child PATH and sweeps escaped descendants, but external hard-kills cannot intercept AppExecutionAlias breakouts)")?
+        }
+    } else if aether_policy.macos_seatbelt_available() {
+        print_line("${ui.ok_badge()} Sandbox: macOS Seatbelt available")?
+    } else {
+        print_line("${ui.warn_badge()} Sandbox: PolicyGate active (OS Seatbelt unavailable)")?
+    }
+    print_line(host_shell_doctor_line(ui, aether_exec.shell.probe_host_shell()))?
+    for tool in ["git", "cargo", "go", "python3", "node"] {
+        if find_in_path(tool) {
+            print_line("${ui.ok_badge()} Toolchain `$tool` found in PATH")?
+        } else {
+            print_line("${ui.warn_badge()} Toolchain `$tool` missing from PATH")?
+        }
+    }
+}
+
+priv fn list_sessions(paths: aether_rpc.AppPaths) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let entries: Vec<std.sys.DirEntry> = []
+    try {
+        if !std.sys.Fs.exists(paths.sessions_dir)? { return }
+        entries = std.sys.Fs.list(paths.sessions_dir)?
+    } catch {
+        std.sys.IoError { kind, path } => fail CliError { message: io_text(kind, path) },
+    }
+    for entry in entries {
+        if entry.name.ends_with(".jsonl") {
+            print_line(entry.name[0..(entry.name.len() - 6)].clone())?
+        }
+    }
+}
+
+priv fn self_exe() -> str needs { std.sys.Process } fails { CliError } {
+    try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { kind, path } => fail CliError { message: io_text(kind, path) },
+    }
+}
+
+pub bundle CliHost = {
+    RunHost,
+    std.sys.Poll,
+    std.sys.Signals,
+}
+
+priv fn print_nonempty(text: str) needs { std.sys.Stdio } fails { CliError } {
+    if !text.is_empty() { print_line(text)? }
+}
+
+pub fn dispatch(command: Command) -> u8 needs { CliHost } fails { CliError } {
+    let paths: aether_rpc.AppPaths = aether_rpc.AppPaths.resolve()
+    match command {
+        .InspectPrompt => print_line(inspect_prompt_text())?,
+        .Bench { json } => run_bench_suite(self_exe()?, aether_exec.supervisor.SupervisorLauncher.resolve_for_cli_binary(), json)?,
+        .Update { args } => run_update(args)?,
+        .Doctor => run_doctor(paths)?,
+        .Setup => run_setup(paths)?,
+        .Auth { sub } => run_auth(paths, sub)?,
+        .Session { sub } => run_session(paths, sub)?,
+        .Driver { sub } => run_driver(sub)?,
+        .ApplyPatch { workspace, sandbox_policy } => run_apply_patch(workspace, sandbox_policy)?,
+        .Note { args } => print_nonempty(run_note(args)?)?,
+        .Bg { args } => print_nonempty(run_bg(args)?)?,
+        .ReceiptService { socket, cache_dir, idle_timeout } => run_receipt_service(paths, socket, cache_dir, idle_timeout)?,
+        .Mcp { args } => return run_mcp(args),
+        .McpTools { args } => run_mcp_tools(paths, args)?,
+        .WrapClaude { args } => run_wrap_claude(paths, args)?,
+        .Serve { args } => run_serve(paths, args)?,
+        .Run { args } => run_agent(paths, args, aether_exec.supervisor.SupervisorLauncher.resolve_for_cli_binary())?,
+        .Supervisor { .. } => return aether_supervisor.run_supervisor_main(),
+        .BgRunner { job_dir, job_id } => return aether_supervisor.run_bg_runner_main(job_dir, job_id),
+    }
+    0
+}
+
+pub fn run_cli(
+    arg0: str,
+    args: Vec<str>,
+) -> u8 needs { CliHost } {
+    let env_workspace: str = std.sys.Env.var("AETHER_WORKSPACE") ?? ""
+    let env_policy: str = std.sys.Env.var("AETHER_SANDBOX_POLICY") ?? ""
+    let command: Command = Command.InspectPrompt
+    if multicall_command(arg0, args, env_workspace, env_policy) is .Some(shim) {
+        command = shim.clone()
+    } else {
+        let argv: Vec<str> = ["aether"]
+        for a in args {
+            argv.push(a.clone())
+        }
+        let parsed: Result<Command, CliStop> = try parse_cli(argv)
+        match parsed {
+            .Ok(found) => {
+                command = found.clone()
+            }
+            .Err(stop) => {
+                if stop.code == 0 {
+                    try {
+                        print_line(stop.output)?
+                    } catch {
+                        CliError { .. } => return 1,
+                    }
+                } else {
+                    std.sys.Stdio.eprintln(stop.output)
+                }
+                return stop.code
+            }
+        }
+    }
+    let outcome: Result<u8, CliError> = try dispatch(command)
+    match outcome {
+        .Ok(code) => code,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            1
+        }
+    }
+}
+
+priv fn update_fetch_config() -> http.ClientFetchConfig needs { std.sys.Env } {
+    let base: str = std.sys.Env.var(UPDATE_BASE_URL_ENV) ?? ""
+    let loopback: bool = base.trim().starts_with("http://127.0.0.1")
+    http.ClientFetchConfig { allow_http: loopback, allow_private_ips: loopback }
+}
+
+priv fn provider_client_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+}
+
+priv fn run_process() -> u8 needs { CliHost } {
+    let arg0: str = "aether"
+    if std.sys.Env.arg0_bytes() is .Some(raw) {
+        arg0 = std.text.from_utf8_slice(raw.view_of()) catch {
+            std.Malformed { .. } => "aether",
+        }
+    }
+    let args: Vec<str> = std.os.args()
+    if !args.is_empty() && args[0] == BG_RUNNER_SUBCOMMAND { return run_cli(arg0, args) }
+    if aether_rpc.is_note_shim_name(arg0) { return aether_rpc.run_note_cli_from_env() }
+    if aether_rpc.is_bg_shim_name(arg0) { return aether_rpc.run_bg_cli_from_env() }
+    run_cli(arg0, args)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide {
+            std.sys.Env.Snapshot,
+            std.os.Libc,
+            std.sys.ProcSys,
+            std.tasks.PoolTasks,
+            aether_exec.supervisor.Posix,
+            aether_exec.win32.Kernel32,
+            aether_exec.supervisor.ProcInfo,
+            http.DnsLookup,
+        } {
+            if std.sys.Env.arg(0) == .Some("update") {
+                provide { http.ClientFetch(update_fetch_config()) } { run_process() }
+            } else {
+                provide { http.Client.Reactor(provider_client_config()) } { run_process() }
+            }
+        }
+    }
+}

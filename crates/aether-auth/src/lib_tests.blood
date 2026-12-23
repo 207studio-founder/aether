@@ -1,0 +1,341 @@
+namespace aether_auth;
+
+test "pkce_s256_vector_matches_rfc7636" {
+    let pair = PkcePair.from_verifier_for_test("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "state-xyz")
+    assert pair.code_challenge == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}
+
+test "loopback_pkce_and_exchange_succeeds" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/token", 200u16, "{\"access_token\":\"acc-pkce\",\"refresh_token\":\"ref-pkce\",\"expires_in\":3600,\"token_type\":\"Bearer\"}")
+        let pkce = PkcePair.generate()?
+        let server = LoopbackServer.bind("/callback")?
+        let redirect_uri = server.redirect_uri.clone()
+        let spec = google_spec_at("http://127.0.0.1:1")
+        spec.client_id = .Some("test-client")
+
+        let auth_url = build_authorize_url(spec, pkce, redirect_uri, .None) ?? ""
+        assert auth_url.contains("code_challenge_method=S256")
+
+        let conn = send_get_ok(redirect_uri, "/callback?code=auth-code-123&state=${pkce.state}")
+        let waited = try LoopbackServer.wait_for_code(move server, pkce.state)
+        assert read_reply(move conn).starts_with("HTTP/1.1 200 OK")
+        let .Ok(callback) = waited else {
+            assert false
+            return
+        }
+        assert callback.code.expose() == "auth-code-123"
+
+        let tokens = exchange_code(spec, callback.code.expose(), pkce.code_verifier.expose(), redirect_uri, .None)?
+        assert tokens.access_token.expose() == "acc-pkce"
+        assert tokens.refresh_token == .Some(SecretText.new("ref-pkce"))
+
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
+        let body = request_body(requests[0])
+        assert body.contains("code_verifier=")
+        assert body.contains("code=auth-code-123")
+    }
+}
+
+test "device_flow_handles_pending_and_slow_down" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(loopback_client_config()) } {
+        let listener = fake_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let hits = std.sync.Atomic.new(0u64)
+        let stop = std.sync.Atomic.new(0u32)
+        let replies: Vec<FakeReply> = [
+            fake_reply("200 OK", "{\"device_code\":\"dev-1\",\"user_code\":\"ABCD-EFGH\",\"verification_uri\":\"https://example.test/dev\",\"expires_in\":30,\"interval\":1}"),
+            fake_reply("400 Bad Request", "{\"error\":\"authorization_pending\"}"),
+            fake_reply("400 Bad Request", "{\"error\":\"slow_down\"}"),
+            fake_reply("200 OK", "{\"access_token\":\"dev-access\",\"refresh_token\":\"dev-ref\",\"expires_in\":3600}"),
+        ]
+        scope {
+            let server = fork { serve_fake(listener, replies, 0, hits, stop) }
+            defer {
+                stop.store(1u32, std.sync.Ordering.Release)
+                let _ = std.tasks.Task.join(move server)
+            }
+            let spec = google_spec_at(base)
+            let device = request_device_code(spec)?
+            assert device.user_code == "ABCD-EFGH"
+            let tokens = poll_device_token(spec, device, .Some(std.time.millis(20)))?
+            assert tokens.access_token.expose() == "dev-access"
+            assert hits.load(std.sync.Ordering.SeqCst) == 4
+        }
+    }
+}
+
+test "vault_encrypts_atomically_with_owner_only_permissions" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("aether-auth")?
+        let dir = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let vault = CredentialVault.new(dir)
+        vault.upsert_account(api_key_record("acct-1", "openai", "secret-token-xyz"))?
+
+        let raw = std.sys.Fs.read_text(std.path.join(dir, "vault.enc.json"))?
+        assert !raw.contains("secret-token-xyz")
+        let sealed = std.sys.Fs.stat(std.path.join(dir, "vault.enc.json"))?
+        assert (sealed.mode & 511) == 384
+        let key = std.sys.Fs.stat(std.path.join(dir, "vault.key"))?
+        assert (key.mode & 511) == 384
+        let lock = std.sys.Fs.stat(std.path.join(dir, "vault.lock"))?
+        assert (lock.mode & 511) == 384
+
+        let loaded = vault.load_accounts()?
+        assert loaded.len() == 1
+        assert loaded[0].token == .Some(test_token("secret-token-xyz", .None, .None))
+    }
+}
+
+priv fn acquire_expecting(pool: AccountPool, expected: str, matched: std.sync.Atomic<u64>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let outcome = try pool.acquire("google")
+    if outcome is .Ok(auth) && auth.token.expose() == expected {
+        let _ = matched.fetch_add(1, std.sync.Ordering.SeqCst)
+    }
+}
+
+test "single_flight_refresh_deduplicates_concurrent_callers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(loopback_client_config()) } {
+        let listener = fake_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let temp = std.r#test.TempDir.with_prefix("aether-auth")?
+        let dir = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let vault = CredentialVault.new(dir)
+        let stale = epoch_seconds() - 10
+        vault.upsert_account(test_record("oauth-1", "google", .OAuthPkce, .Some(test_token("stale-tok", .Some("ref-1"), .Some(stale)))))?
+
+        let pool = AccountPool.load(vault, specs_with_google_at(base))?
+        defer AccountPool.close(move pool)
+        let hits = std.sync.Atomic.new(0u64)
+        let stop = std.sync.Atomic.new(0u32)
+        let matched = std.sync.Atomic.new(0u64)
+        let replies: Vec<FakeReply> = [fake_reply("200 OK", "{\"access_token\":\"fresh-tok\",\"refresh_token\":\"ref-2\",\"expires_in\":3600}")]
+        scope {
+            let server = fork { serve_fake(listener, replies, 50, hits, stop) }
+            defer {
+                stop.store(1u32, std.sync.Ordering.Release)
+                let _ = std.tasks.Task.join(move server)
+            }
+            let callers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..10 {
+                callers.push_linear(fork { acquire_expecting(pool, "fresh-tok", matched) })
+            }
+            callers.drain_with { move caller =>
+                let _ = std.tasks.Task.join(move caller)
+            }
+            assert matched.load(std.sync.Ordering.SeqCst) == 10
+            assert hits.load(std.sync.Ordering.SeqCst) == 1
+        }
+    }
+}
+
+test "pool_rotates_away_from_rate_limited_account" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let temp = std.r#test.TempDir.with_prefix("aether-auth")?
+        let dir = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let vault = CredentialVault.new(dir)
+        vault.upsert_account(api_key_record("a1", "openai", "tok-1"))?
+        vault.upsert_account(api_key_record("a2", "openai", "tok-2"))?
+        let pool = AccountPool.load(vault, ProviderAuthSpec.builtin_registry())?
+        defer AccountPool.close(move pool)
+
+        let first = pool.acquire("openai")?
+        assert pool.healthy_account_count_for_billing("openai", .StrictIsolated) == 2
+        assert pool.min_cooldown_remaining_for_billing("openai", .StrictIsolated) == .Some(std.time.millis(0))
+        pool.report_rate_limit(first.account_id, std.time.seconds(60))
+        assert pool.healthy_account_count_for_billing("openai", .StrictIsolated) == 1
+        let second = pool.acquire("openai")?
+        assert first.account_id != second.account_id
+        let third = pool.acquire("openai")?
+        assert third.account_id == second.account_id
+
+        pool.report_rate_limit(second.account_id, std.time.seconds(12))
+        assert pool.healthy_account_count_for_billing("openai", .StrictIsolated) == 0
+        let shortest = pool.min_cooldown_remaining_for_billing("openai", .StrictIsolated) ?? std.time.millis(0)
+        assert shortest.ns > 0 && shortest.ns <= std.time.seconds(12).ns
+
+        pool.report_rate_limit(second.account_id, std.time.Duration { ns: std.i64.MAX })
+        let outcome = try pool.acquire("openai")
+        assert outcome == .Err(.NoAccountAvailable { provider: "openai" })
+        let statuses = pool.list_status()
+        for status in statuses {
+            assert status.cooldown_remaining_s <= 86400
+        }
+    }
+}
+
+test "vault_rejects_corrupt_nonce_without_panic_and_missing_key" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("aether-auth")?
+        let dir = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let vault = CredentialVault.new(dir)
+        vault.upsert_account(api_key_record("k1", "openai", "tok-secret"))?
+
+        let loaded = vault.load_accounts()?
+        let shown = "${loaded[0]}"
+        assert shown.contains("[REDACTED]")
+        assert !shown.contains("tok-secret")
+
+        std.sys.write_text(std.path.join(dir, "vault.enc.json"), "{\"version\":1,\"nonce_b64\":\"\",\"ciphertext_b64\":\"\"}")?
+        let corrupt = try vault.load_accounts()
+        assert corrupt == .Err(.Crypto { message: "invalid vault nonce length: 0 (expected 12)" })
+
+        std.sys.Fs.remove(std.path.join(dir, "vault.key"))?
+        let keyless = try vault.load_accounts()
+        assert keyless == .Err(.Crypto { message: "vault.enc.json exists without vault.key; refusing to overwrite" })
+        let overwrite = try vault.upsert_account(api_key_record("k2", "openai", "other"))
+        assert overwrite.is_err()
+        assert !(std.sys.Fs.exists(std.path.join(dir, "vault.key"))?)
+    }
+}
+
+test "loopback_ignores_non_callback_probe_and_times_out" {
+    provide { std.sys.Host } {
+        let server = LoopbackServer.bind("/callback")?
+        let redirect_uri = server.redirect_uri.clone()
+        let probe = send_get_ok(redirect_uri, "/favicon.ico")
+        let real = send_get_ok(redirect_uri, "/callback?code=ok-code&state=good-state")
+        let waited = try LoopbackServer.wait_for_code_with_timeout(move server, "good-state", std.time.seconds(3))
+        let probe_reply = read_reply(move probe)
+        let real_reply = read_reply(move real)
+        assert probe_reply.starts_with("HTTP/1.1 404 Not Found")
+        assert real_reply.starts_with("HTTP/1.1 200 OK")
+        let .Ok(callback) = waited else {
+            assert false
+            return
+        }
+        assert callback.code.expose() == "ok-code"
+
+        let idle = LoopbackServer.bind("/callback")?
+        let outcome = try LoopbackServer.wait_for_code_with_timeout(move idle, "s", std.time.millis(40))
+        assert outcome == .Err(.OAuth { message: "OAuth loopback callback timed out" })
+    }
+}
+
+test "openai_dynamic_agent_client_flow_captures_issued_client_id" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/oauth/token", 200u16, "{\"access_token\":\"acc-oai\",\"refresh_token\":\"ref-oai\",\"expires_in\":3600,\"token_type\":\"Bearer\"}")
+        let temp = std.r#test.TempDir.with_prefix("aether-auth")?
+        let dir = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let vault = CredentialVault.new(dir)
+        let host_id = vault.load_or_create_host_id()?
+        assert host_id.starts_with("urn:uuid:")
+        assert vault.load_or_create_host_id()? == host_id
+
+        let specs = ProviderAuthSpec.builtin_registry()
+        let spec = specs.lookup("openai") ?? google_spec_at("")
+        spec.token_url = .Some("http://127.0.0.1:1/oauth/token")
+        let pkce = PkcePair.generate()?
+        let server = LoopbackServer.bind("/callback")?
+        let redirect_uri = server.redirect_uri.clone()
+
+        let url = build_authorize_url(spec, pkce, redirect_uri, .Some(host_id)) ?? ""
+        assert url.contains("client_id=dynamic_agent_client")
+        assert url.contains("agent_name_hint=Aether")
+        assert url.contains("ext_agent_host_id=")
+        assert url.contains("chatgpt.tokens.use.direct")
+        assert url.contains("resource=https%3A%2F%2Fapi.openai.com%2Fv1")
+
+        let conn = send_get_ok(redirect_uri, "/callback?code=oai-code-99&state=${pkce.state}&client_id=oaiapp_test123")
+        let waited = try LoopbackServer.wait_for_code(move server, pkce.state)
+        assert read_reply(move conn).starts_with("HTTP/1.1 200 OK")
+        let .Ok(callback) = waited else {
+            assert false
+            return
+        }
+        assert callback.code.expose() == "oai-code-99"
+        assert callback.issued_client_id == .Some("oaiapp_test123")
+
+        let tokens = exchange_code(spec, callback.code.expose(), pkce.code_verifier.expose(), redirect_uri, callback.issued_client_id)?
+        assert tokens.access_token.expose() == "acc-oai"
+        let requests = http.ClientStubCtrl.requests()
+        let body = request_body(requests[0])
+        assert body.contains("client_id=oaiapp_test123")
+        assert !body.contains("client_id=dynamic_agent_client")
+        assert body.contains("resource=https%3A%2F%2Fapi.openai.com%2Fv1")
+    }
+}
+
+test "force_refresh_updates_unexpired_oauth_token" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/token", 200u16, "{\"access_token\":\"forced-fresh-tok\",\"refresh_token\":\"ref-new\",\"expires_in\":3600}")
+        let temp = std.r#test.TempDir.with_prefix("aether-auth")?
+        let dir = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let vault = CredentialVault.new(dir)
+        let later = epoch_seconds() + 3600
+        vault.upsert_account(test_record("oauth-1", "google", .OAuthPkce, .Some(test_token("still-unexpired-tok", .Some("ref-old"), .Some(later)))))?
+        let pool = AccountPool.load(vault, specs_with_google_at("http://127.0.0.1:1"))?
+        defer AccountPool.close(move pool)
+
+        let refreshed = pool.force_refresh("google", "oauth-1")?
+        assert refreshed.token.expose() == "forced-fresh-tok"
+        let after = pool.acquire("google")?
+        assert after.token.expose() == "forced-fresh-tok"
+        assert after.header_name == "authorization"
+        assert after.header_value.expose() == "Bearer forced-fresh-tok"
+        assert http.ClientStubCtrl.request_count() == 1
+        let persisted = vault.load_accounts()?
+        assert persisted[0].token is .Some(token) && token.refresh_token == .Some(SecretText.new("ref-new"))
+    }
+}
+
+test "google_api_key_uses_x_goog_api_key_while_oauth_uses_bearer" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let temp = std.r#test.TempDir.with_prefix("aether-auth")?
+        let dir = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let vault = CredentialVault.new(dir)
+        vault.upsert_account(api_key_record("google-key-1", "google", "AIzaTestKey123"))?
+        let pool = AccountPool.load(vault, ProviderAuthSpec.builtin_registry())?
+        defer AccountPool.close(move pool)
+        let auth = pool.acquire("google")?
+        assert auth.header_name == "x-goog-api-key"
+        assert auth.header_value.expose() == "AIzaTestKey123"
+        assert auth.billing_class == .Metered
+    }
+}
+
+test "billing_isolation_blocks_mixed_pool_and_prevents_metered_fallback" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let temp = std.r#test.TempDir.with_prefix("aether-auth")?
+        let dir = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let vault = CredentialVault.new(dir)
+        let later = epoch_seconds() + 3600
+        let sub_record = test_record("openai-sub-1", "openai", .OAuthPkce, .Some(test_token("sub-tok-1", .Some("sub-ref-1"), .Some(later))))
+        sub_record.oauth_client_id = .Some("dynamic_agent_client")
+        vault.upsert_account(sub_record)?
+        vault.upsert_account(api_key_record("openai-key-1", "openai", "sk-metered-1"))?
+        let pool = AccountPool.load(vault, ProviderAuthSpec.builtin_registry())?
+        defer AccountPool.close(move pool)
+
+        let mixed = try pool.acquire("openai")
+        assert mixed == .Err(.MixedBillingPool { provider: "openai" })
+        assert pool.provider_account_count_for_billing("openai", .StrictIsolated) == 0
+        assert pool.provider_account_count_for_billing("openai", .SubscriptionOnly) == 1
+        assert pool.provider_account_count_for_billing("openai", .MeteredOnly) == 1
+        assert pool.provider_account_count("openai") == 2
+
+        let sub = pool.acquire_with_billing("openai", .SubscriptionOnly)?
+        assert sub.account_id == "openai-sub-1"
+        assert sub.billing_class == .Subscription
+        let metered = pool.acquire_with_billing("openai", .MeteredOnly)?
+        assert metered.account_id == "openai-key-1"
+        assert metered.billing_class == .Metered
+
+        pool.report_rate_limit("openai-sub-1", std.time.seconds(60))
+        let cooled = try pool.acquire_with_billing("openai", .SubscriptionOnly)
+        assert cooled == .Err(.NoAccountAvailable { provider: "openai" })
+        let still_metered = pool.acquire_with_billing("openai", .MeteredOnly)?
+        assert still_metered.account_id == "openai-key-1"
+    }
+}

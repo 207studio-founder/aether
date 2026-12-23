@@ -1,0 +1,637 @@
+namespace aether_exec.win32
+
+const LIMIT_KILL_ON_JOB_CLOSE: u64 = 0x2000
+const JOB_BASIC_ACCOUNTING_CLASS: u32 = 1
+const JOB_PROCESS_ID_LIST_CLASS: u32 = 3
+const JOB_EXTENDED_LIMIT_CLASS: u32 = 9
+const JOB_EXTENDED_LIMIT_BYTES: u32 = 144
+const JOB_ACCOUNTING_BYTES: u32 = 48
+const CREATE_SUSPENDED: u32 = 0x4
+const DETACHED_PROCESS: u32 = 0x8
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x200
+const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400
+const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x80000
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x1000000
+const CREATE_NO_WINDOW: u32 = 0x8000000
+const STARTUPINFOEX_BYTES: u64 = 112
+const STARTF_USESTDHANDLES_HIGH: u64 = 0x10000000000
+const ATTRIBUTE_HANDLE_LIST: u64 = 0x20002
+const ATTRIBUTE_PARENT_PROCESS: u64 = 0x20000
+const PROCESS_CREATE_PROCESS: u32 = 0x80
+pub const AETHER_HOST_PROCESS_ENV: str = "AETHER_HOST_PROCESS"
+const HEAP_ZERO_MEMORY: u32 = 0x8
+const HANDLE_FLAG_INHERIT: u32 = 1
+const PIPE_NOWAIT: u32 = 1
+const PIPE_BYTES: u32 = 65536
+const GENERIC_READ: u32 = 0x80000000
+const GENERIC_WRITE: u32 = 0x40000000
+const FILE_SHARE_READ_WRITE: u32 = 3
+const OPEN_EXISTING: u32 = 3
+const FILE_ATTRIBUTE_NORMAL: u32 = 128
+const TH32CS_SNAPPROCESS: u32 = 0x2
+const PROCESS_ENTRY_WORDS: u64 = 142
+const PROCESS_ENTRY_BYTES: u32 = 568
+const PROCESS_TERMINATE: u32 = 0x1
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000
+const SYNCHRONIZE: u32 = 0x100000
+const WAIT_OBJECT_0: u32 = 0
+const RESUME_FAILED: u32 = 0xFFFFFFFF
+const INVALID_HANDLE: u64 = 0xFFFFFFFFFFFFFFFF
+const ERROR_ACCESS_DENIED: u32 = 5
+const ERROR_HANDLE_EOF: u32 = 38
+const ERROR_BROKEN_PIPE: u32 = 109
+const ERROR_NO_DATA: u32 = 232
+const ERROR_PIPE_NOT_CONNECTED: u32 = 233
+const ERROR_MORE_DATA: u32 = 234
+const JOB_TERMINATE_EXIT_CODE: u32 = 1
+const STD_INPUT: i32 = -10
+const FILE_TYPE_PIPE: u32 = 3
+const CREATE_ALWAYS: u32 = 2
+const FILE_SHARE_ALL: u32 = 7
+
+@derive(Copy)
+@repr(transparent)
+pub struct WinPtr {
+    priv addr: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct U32Out {
+    value: u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ProcessInfo {
+    process: u64
+    thread: u64
+    pid: u32
+    tid: u32
+}
+
+@target(os: "windows")
+pub shareable extern service Kernel32 {
+    fn get_last_error() -> u32 = "GetLastError";
+    fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    fn get_current_process_id() -> u32 = "GetCurrentProcessId";
+    fn set_handle_information(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation";
+    fn wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 = "WaitForSingleObject";
+    fn create_pipe(mut read_pipe: u64, mut write_pipe: u64, attrs: Option<WinPtr>, size: u32) -> i32 = "CreatePipe";
+    fn set_named_pipe_state(pipe: u64, mut mode: u32, max_collection: Option<WinPtr>, timeout: Option<WinPtr>) -> i32 = "SetNamedPipeHandleState";
+    fn peek_named_pipe(pipe: u64, buf: Option<WinPtr>, size: u32, read: Option<WinPtr>, mut available: u32, left: Option<WinPtr>) -> i32 = "PeekNamedPipe";
+    fn create_file_w(@ptr path: [u16], access: u32, share: u32, attrs: Option<WinPtr>, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn create_hard_link_w(@ptr link: [u16], @ptr target: [u16], attrs: Option<WinPtr>) -> i32 = "CreateHardLinkW";
+    fn get_std_handle(which: i32) -> Option<WinPtr> = "GetStdHandle";
+    fn get_file_type(handle: u64) -> u32 = "GetFileType";
+    fn read_file(handle: Option<WinPtr>, @ptr mut buf: [u8], size: u32, mut count: Option<U32Out>, overlapped: Option<WinPtr>) -> i32 = "ReadFile";
+    fn write_file(handle: Option<WinPtr>, @ptr buf: [u8], size: u32, mut count: Option<U32Out>, overlapped: Option<WinPtr>) -> i32 = "WriteFile";
+    fn get_process_heap() -> u64 = "GetProcessHeap";
+    fn heap_alloc(heap: u64, flags: u32, bytes: u64) -> Option<WinPtr> = "HeapAlloc";
+    fn heap_free(heap: u64, flags: u32, memory: Option<WinPtr>) -> i32 = "HeapFree";
+    fn init_attr_list(list: Option<WinPtr>, count: u32, flags: u32, mut size: u64) -> i32 = "InitializeProcThreadAttributeList";
+    fn update_attr(list: Option<WinPtr>, flags: u32, attribute: u64, @ptr value: [u64], size: u64, previous: Option<WinPtr>, returned: Option<WinPtr>) -> i32 = "UpdateProcThreadAttribute";
+    fn delete_attr_list(list: Option<WinPtr>) = "DeleteProcThreadAttributeList";
+    fn create_process_w(@ptr app: Option<[u16]>, @ptr mut command_line: [u16], process_attrs: Option<WinPtr>, thread_attrs: Option<WinPtr>, inherit: i32, flags: u32, @ptr env: Option<[u16]>, @ptr cwd: Option<[u16]>, @ptr startup: [u64], mut info: ProcessInfo) -> i32 = "CreateProcessW";
+    fn resume_thread(thread: u64) -> u32 = "ResumeThread";
+    fn terminate_process(process: Option<WinPtr>, exit_code: u32) -> i32 = "TerminateProcess";
+    fn get_exit_code_process(process: u64, mut exit_code: u32) -> i32 = "GetExitCodeProcess";
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    fn get_process_times(process: u64, mut created: u64, mut exited: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes";
+    fn create_job_object_w(attrs: Option<WinPtr>, name: Option<WinPtr>) -> u64 = "CreateJobObjectW";
+    fn set_information_job_object(job: u64, class: u32, @ptr info: [u64], size: u32) -> i32 = "SetInformationJobObject";
+    fn query_information_job_object(job: u64, class: u32, @ptr mut info: [u64], size: u32, mut returned: u32) -> i32 = "QueryInformationJobObject";
+    fn assign_process_to_job_object(job: u64, process: u64) -> i32 = "AssignProcessToJobObject";
+    fn terminate_job_object(job: u64, exit_code: u32) -> i32 = "TerminateJobObject";
+    fn create_snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot";
+    fn process_first(snapshot: u64, @ptr mut entry: [u32]) -> i32 = "Process32FirstW";
+    fn process_next(snapshot: u64, @ptr mut entry: [u32]) -> i32 = "Process32NextW";
+}
+
+pub struct Launch {
+    pub program: str
+    pub command_line: str
+    pub env: Vec<str>
+    pub cwd: str = ""
+    pub stdin: i32
+    pub stdout: i32
+    pub stderr: i32
+    pub detached: bool = false
+    pub host: str = ""
+}
+
+@derive(Copy)
+pub struct Launched {
+    pub process: u64
+    pub job: u64
+    pub pid: u32
+}
+
+pub struct JobTree {
+    pub job: u64 = 0
+    pub process: u64 = 0
+    pub pid: u32 = 0
+    pub roots: Map<u32, u64>
+}
+
+pub fn JobTree.empty() -> JobTree {
+    JobTree { roots: Map.new() }
+}
+
+priv fn opt(addr: u64) -> Option<WinPtr> {
+    if addr == 0 { .None } else { .Some(WinPtr { addr }) }
+}
+
+priv fn raw(ptr: Option<WinPtr>) -> u64 {
+    match ptr {
+        .Some(p) => p.addr,
+        .None => 0,
+    }
+}
+
+priv fn valid(handle: u64) -> bool {
+    handle != 0 && handle != INVALID_HANDLE
+}
+
+priv fn handle_of(fd: i32) -> u64 {
+    if fd > 0 { fd.to_u64() } else { 0 }
+}
+
+priv fn last_error() -> u32 needs { aether_exec.win32.Kernel32 } {
+    if std.os.target() is .Windows {
+        Kernel32.get_last_error()
+    } else {
+        0
+    }
+}
+
+priv fn last_io(what: str) -> std.sys.IoError needs { aether_exec.win32.Kernel32 } {
+    std.sys.win_error_to_io(last_error(), what)
+}
+
+pub fn close(handle: u64) needs { aether_exec.win32.Kernel32 } {
+    if std.os.target() is .Windows {
+        if valid(handle) {
+            let _ = Kernel32.close_handle(handle)
+        }
+    }
+}
+
+pub fn close_fd(fd: i32) needs { aether_exec.win32.Kernel32 } {
+    close(handle_of(fd))
+}
+
+pub fn open_pipe() -> aether_exec.spawn.Pipe needs { aether_exec.win32.Kernel32 } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let read: u64 = 0
+        let write: u64 = 0
+        let made = Kernel32.create_pipe(mut read, mut write, .None, PIPE_BYTES)
+        if made == 0 { fail last_io("pipe") }
+        aether_exec.spawn.Pipe { read: read.to_i32(), write: write.to_i32() }
+    } else {
+        fail std.sys.io_of(std.os.ENOSYS, "pipe")
+    }
+}
+
+pub fn open_nul(writable: bool) -> i32 needs { aether_exec.win32.Kernel32 } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let path = std.sys.utf8_to_utf16_nul(r"\\.\NUL")
+        let access = if writable { GENERIC_WRITE } else { GENERIC_READ }
+        let handle = Kernel32.create_file_w(path.view_of(), access, FILE_SHARE_READ_WRITE, .None, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0)
+        if !valid(handle) { fail last_io("NUL") }
+        handle.to_i32()
+    } else {
+        fail std.sys.io_of(std.os.ENOSYS, "NUL")
+    }
+}
+
+pub fn create_log(path: str) -> i32 needs { aether_exec.win32.Kernel32 } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let wide = std.sys.to_win32_wide_path(path)
+        let handle = Kernel32.create_file_w(wide.view_of(), GENERIC_WRITE, FILE_SHARE_ALL, .None, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0)
+        if !valid(handle) { fail last_io(path) }
+        handle.to_i32()
+    } else {
+        fail std.sys.io_of(std.os.ENOSYS, path)
+    }
+}
+
+pub fn stdin_ready() -> bool needs { aether_exec.win32.Kernel32 } {
+    if std.os.target() is .Windows {
+        let handle = raw(Kernel32.get_std_handle(STD_INPUT))
+        if !valid(handle) || Kernel32.get_file_type(handle) != FILE_TYPE_PIPE { return true }
+        let available: u32 = 0
+        Kernel32.peek_named_pipe(handle, .None, 0, .None, mut available, .None) == 0 || available > 0
+    } else {
+        true
+    }
+}
+
+pub fn hard_link(target: str, link: str) -> bool needs { aether_exec.win32.Kernel32 } {
+    if std.os.target() is .Windows {
+        let to = std.sys.to_win32_wide_path(link)
+        let from = std.sys.to_win32_wide_path(target)
+        Kernel32.create_hard_link_w(to.view_of(), from.view_of(), .None) != 0
+    } else {
+        false
+    }
+}
+
+pub fn set_nonblocking_writes(fd: i32) needs { aether_exec.win32.Kernel32 } {
+    if std.os.target() is .Windows {
+        let mode = PIPE_NOWAIT
+        let _ = Kernel32.set_named_pipe_state(handle_of(fd), mut mode, .None, .None)
+    }
+}
+
+priv fn is_pipe_end(code: u32) -> bool {
+    code == ERROR_BROKEN_PIPE || code == ERROR_HANDLE_EOF || code == ERROR_PIPE_NOT_CONNECTED
+}
+
+pub fn read_available(fd: i32, mut buf: [u8]) -> i64 needs { aether_exec.win32.Kernel32 } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let handle = handle_of(fd)
+        let available: u32 = 0
+        let peeked = Kernel32.peek_named_pipe(handle, .None, 0, .None, mut available, .None)
+        if peeked == 0 {
+            let code = last_error()
+            if is_pipe_end(code) { return 0 }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(code) }
+        }
+        if available == 0 { fail std.os.Errno { code: std.os.EAGAIN } }
+        let want = std.num.min(available.to_u64(), buf.len()).to_u32()
+        let count: Option<U32Out> = .Some(U32Out { value: 0 })
+        let ok = Kernel32.read_file(opt(handle), mut buf, want, mut count, .None)
+        if ok == 0 {
+            let code = last_error()
+            if is_pipe_end(code) { return 0 }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(code) }
+        }
+        match count {
+            .Some(got) => got.value.to_i64(),
+            .None => 0,
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+pub fn write_available(fd: i32, data: [u8]) -> i64 needs { aether_exec.win32.Kernel32 } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let size = std.num.min(data.len(), 32768)
+        while size > 0 {
+            let count: Option<U32Out> = .Some(U32Out { value: 0 })
+            let ok = Kernel32.write_file(opt(handle_of(fd)), data[0..size], size.to_u32(), mut count, .None)
+            if ok == 0 {
+                let code = last_error()
+                if code == ERROR_NO_DATA || is_pipe_end(code) { fail std.os.Errno { code: std.os.EPIPE } }
+                fail std.os.Errno { code: std.sys.win32_error_to_errno(code) }
+            }
+            if count is .Some(put) {
+                if put.value > 0 { return put.value.to_i64() }
+            }
+            size /= 2
+        }
+        fail std.os.Errno { code: std.os.EAGAIN }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+priv fn create_kill_on_close_job() -> u64 needs { aether_exec.win32.Kernel32 } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let job = Kernel32.create_job_object_w(.None, .None)
+        if !valid(job) { fail last_io("CreateJobObjectW") }
+        let info: [u64; 18] = [0u64; 18]
+        info[2] = LIMIT_KILL_ON_JOB_CLOSE
+        let ok = Kernel32.set_information_job_object(job, JOB_EXTENDED_LIMIT_CLASS, info[0..18], JOB_EXTENDED_LIMIT_BYTES)
+        if ok == 0 {
+            let failure = last_io("SetInformationJobObject")
+            close(job)
+            fail failure
+        }
+        job
+    } else {
+        fail std.sys.io_of(std.os.ENOSYS, "CreateJobObjectW")
+    }
+}
+
+priv fn create_suspended(req: Launch, attrs: u64, handles: Vec<u64>, extra_flags: u32) -> Result<ProcessInfo, u32> needs { aether_exec.win32.Kernel32 } {
+    if std.os.target() is .Windows {
+        let app = std.sys.to_win32_wide_path(req.program)
+        let has_app = req.program.contains("\\") || req.program.contains("/")
+        let line = std.sys.utf8_to_utf16_nul(req.command_line)
+        let env = std.sys.win_build_env_block(req.env)
+        let cwd = std.sys.utf8_to_utf16_nul(req.cwd)
+        let startup: [u64; 14] = [0u64; 14]
+        startup[0] = STARTUPINFOEX_BYTES
+        let inherit: i32 = if handles[0] == 0 { 0 } else { 1 }
+        if inherit == 1 { startup[7] = STARTF_USESTDHANDLES_HIGH }
+        startup[10] = handles[0]
+        startup[11] = handles[1]
+        startup[12] = handles[2]
+        startup[13] = attrs
+        let app_arg: Option<[u16]> = if has_app { .Some(app.view_of()) } else { .None }
+        let cwd_arg: Option<[u16]> = if req.cwd.is_empty() { .None } else { .Some(cwd.view_of()) }
+        let info = ProcessInfo { process: 0, thread: 0, pid: 0, tid: 0 }
+        let flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | extra_flags
+        let ok = {
+            let line_mut: [u16] = line.slice_mut(0, line.len())
+            Kernel32.create_process_w(app_arg, mut line_mut, .None, .None, inherit, flags, .Some(env.view_of()), cwd_arg, startup[0..14], mut info)
+        }
+        if ok == 0 { .Err(last_error()) } else { .Ok(info) }
+    } else {
+        .Err(120)
+    }
+}
+
+priv fn unique_handles(handles: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for handle in handles {
+        if valid(handle) && !out.contains(handle) { out.push(handle) }
+    }
+    out
+}
+
+pub fn launch(req: Launch) -> Launched needs { aether_exec.win32.Kernel32 } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let handles: Vec<u64> = [handle_of(req.stdin), handle_of(req.stdout), handle_of(req.stderr)]
+        let host = if req.detached { open_host(req.host) } else { 0 }
+        defer close(host)
+        if host != 0 { handles = [0, 0, 0] }
+        let inherited = unique_handles(handles)
+        for handle in inherited {
+            if Kernel32.set_handle_information(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0 {
+                fail last_io(req.program)
+            }
+        }
+        let size: u64 = 0
+        let _ = Kernel32.init_attr_list(.None, 1, 0, mut size)
+        let heap = Kernel32.get_process_heap()
+        let list = raw(Kernel32.heap_alloc(heap, HEAP_ZERO_MEMORY, size))
+        if list == 0 { fail std.sys.io_of(std.os.ENOMEM, req.program) }
+        defer { let _ = Kernel32.heap_free(heap, 0, opt(list)) }
+        if Kernel32.init_attr_list(opt(list), 1, 0, mut size) == 0 { fail last_io(req.program) }
+        defer Kernel32.delete_attr_list(opt(list))
+        let attribute = if host != 0 { ATTRIBUTE_PARENT_PROCESS } else { ATTRIBUTE_HANDLE_LIST }
+        let values: Vec<u64> = if host != 0 { [host] } else { inherited.clone() }
+        let listed = Kernel32.update_attr(opt(list), 0, attribute, values.view_of(), values.len() * 8, .None, .None)
+        if listed == 0 { fail last_io(req.program) }
+
+        let job = if req.detached { 0 } else { create_kill_on_close_job()? }
+        errdefer close(job)
+        let base = if req.detached { DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP } else { CREATE_NO_WINDOW }
+        let first = if req.detached { base | CREATE_BREAKAWAY_FROM_JOB } else { base }
+        let made = create_suspended(req, list, handles, first)
+        if req.detached {
+            if made is .Err(code) {
+                if code == ERROR_ACCESS_DENIED { made = create_suspended(req, list, handles, base) }
+            }
+        }
+        let _keep = values.len()
+        let info = match made {
+            .Ok(found) => found,
+            .Err(code) => fail std.sys.win_error_to_io(code, req.program),
+        }
+        defer close(info.thread)
+        if job != 0 {
+            if Kernel32.assign_process_to_job_object(job, info.process) == 0 {
+                let failure = last_io("AssignProcessToJobObject")
+                abandon(info.process)
+                fail failure
+            }
+        }
+        if Kernel32.resume_thread(info.thread) == RESUME_FAILED {
+            let failure = last_io("ResumeThread")
+            abandon(info.process)
+            fail failure
+        }
+        Launched { process: info.process, job, pid: info.pid }
+    } else {
+        fail std.sys.io_of(std.os.ENOSYS, req.program)
+    }
+}
+
+priv fn abandon(process: u64) needs { aether_exec.win32.Kernel32 } {
+    if std.os.target() is .Windows {
+        let _ = Kernel32.terminate_process(opt(process), JOB_TERMINATE_EXIT_CODE)
+        close(process)
+    }
+}
+
+pub fn exit_code(process: u64, wait_ms: u32) -> Option<i32> needs { aether_exec.win32.Kernel32 } {
+    if std.os.target() is .Windows {
+        if !valid(process) { return .None }
+        if Kernel32.wait_for_single_object(process, wait_ms) != WAIT_OBJECT_0 { return .None }
+        let code: u32 = 0
+        if Kernel32.get_exit_code_process(process, mut code) == 0 { return .Some(0 - 1) }
+        .Some(signed(code))
+    } else {
+        .None
+    }
+}
+
+pub fn signed(code: u32) -> i32 {
+    if code <= 0x7FFFFFFF { code.to_i32() } else { (code.to_i64() - 4294967296).to_i32() }
+}
+
+priv fn creation_time_of(process: u64) -> Option<u64> needs { aether_exec.win32.Kernel32 } {
+    if std.os.target() is .Windows {
+        let created: u64 = 0
+        let exited: u64 = 0
+        let kernel: u64 = 0
+        let user: u64 = 0
+        let ok = Kernel32.get_process_times(process, mut created, mut exited, mut kernel, mut user)
+        if ok == 0 || created == 0 { .None } else { .Some(created) }
+    } else {
+        .None
+    }
+}
+
+priv fn open_live(pid: u32, access: u32) -> u64 needs { aether_exec.win32.Kernel32 } {
+    if std.os.target() is .Windows {
+        if pid == 0 || pid == 4 { return 0 }
+        let process = Kernel32.open_process(access | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid)
+        if !valid(process) { return 0 }
+        if Kernel32.wait_for_single_object(process, 0) == WAIT_OBJECT_0 {
+            close(process)
+            return 0
+        }
+        process
+    } else {
+        0
+    }
+}
+
+pub fn live_creation_time(pid: u32) -> Option<u64> needs { aether_exec.win32.Kernel32 } {
+    let process = open_live(pid, 0)
+    if process == 0 { return .None }
+    defer close(process)
+    creation_time_of(process)
+}
+
+pub fn host_identity() -> str needs { aether_exec.win32.Kernel32 } {
+    let pid = self_pid()
+    let created = live_creation_time(pid) ?? 0
+    "$pid:$created"
+}
+
+priv fn open_host(identity: str) -> u64 needs { aether_exec.win32.Kernel32 } {
+    let parts = identity.split(":")
+    if parts.len() != 2 { return 0 }
+    let pid: Option<u64> = try std.num.parse_u64(parts[0])
+    let created: Option<u64> = try std.num.parse_u64(parts[1])
+    if pid is .Some(found) && found > 0 && found <= 0xFFFFFFFF {
+        let process = open_live(found.to_u32(), PROCESS_CREATE_PROCESS)
+        if process == 0 { return 0 }
+        if created.is_some() && creation_time_of(process) == created { return process }
+        close(process)
+    }
+    0
+}
+
+pub fn process_entries() -> Vec<aether_exec.job_tree.ProcessSnapshotEntry> needs { aether_exec.win32.Kernel32 } {
+    let out: Vec<aether_exec.job_tree.ProcessSnapshotEntry> = []
+    if std.os.target() is .Windows {
+        let snapshot = Kernel32.create_snapshot(TH32CS_SNAPPROCESS, 0)
+        if !valid(snapshot) { return out }
+        defer close(snapshot)
+        let entry: Vec<u32> = []
+        for _ in 0..PROCESS_ENTRY_WORDS { entry.push(0) }
+        entry[0] = PROCESS_ENTRY_BYTES
+        let more = {
+            let view: [u32] = entry.slice_mut(0, PROCESS_ENTRY_WORDS)
+            Kernel32.process_first(snapshot, mut view)
+        }
+        while more != 0 {
+            out.push(aether_exec.job_tree.ProcessSnapshotEntry { pid: entry[2], ppid: entry[8] })
+            entry[0] = PROCESS_ENTRY_BYTES
+            let view: [u32] = entry.slice_mut(0, PROCESS_ENTRY_WORDS)
+            more = Kernel32.process_next(snapshot, mut view)
+        }
+    }
+    out
+}
+
+priv fn self_pid() -> u32 needs { aether_exec.win32.Kernel32 } {
+    if std.os.target() is .Windows {
+        Kernel32.get_current_process_id()
+    } else {
+        0
+    }
+}
+
+priv fn terminate_if_matches(pid: u32, created: u64, own: u32) needs { aether_exec.win32.Kernel32 } {
+    if std.os.target() is .Windows {
+        if pid == own { return }
+        let process = open_live(pid, PROCESS_TERMINATE)
+        if process == 0 { return }
+        defer close(process)
+        if creation_time_of(process) == .Some(created) {
+            let _ = Kernel32.terminate_process(opt(process), JOB_TERMINATE_EXIT_CODE)
+        }
+    }
+}
+
+pub fn JobTree.adopt(started: Launched) -> JobTree needs { aether_exec.win32.Kernel32 } {
+    let tree = JobTree { job: started.job, process: started.process, pid: started.pid, roots: Map.new() }
+    if creation_time_of(started.process) is .Some(created) { let _ = tree.roots.insert(started.pid, created) }
+    tree
+}
+
+pub fn JobTree.active(t: JobTree) -> Option<u32> needs { aether_exec.win32.Kernel32 } {
+    if t.job == 0 { return .None }
+    if std.os.target() is .Windows {
+        let info: Vec<u64> = [0, 0, 0, 0, 0, 0]
+        let returned: u32 = 0
+        let ok = {
+            let view: [u64] = info.slice_mut(0, 6)
+            Kernel32.query_information_job_object(t.job, JOB_BASIC_ACCOUNTING_CLASS, mut view, JOB_ACCOUNTING_BYTES, mut returned)
+        }
+        if ok == 0 { return .None }
+        .Some((info[5] & 0xFFFFFFFF).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn JobTree.job_pids(t: JobTree) -> Vec<u32> needs { aether_exec.win32.Kernel32 } {
+    let out: Vec<u32> = []
+    if t.job == 0 { return out }
+    if std.os.target() is .Windows {
+        let capacity: u64 = 64
+        for _ in 0..8 {
+            let info: Vec<u64> = []
+            for _ in 0..capacity + 1 { info.push(0) }
+            let returned: u32 = 0
+            let bytes = (info.len() * 8).to_u32()
+            let ok = {
+                let view: [u64] = info.slice_mut(0, info.len())
+                Kernel32.query_information_job_object(t.job, JOB_PROCESS_ID_LIST_CLASS, mut view, bytes, mut returned)
+            }
+            if ok != 0 {
+                let count = std.num.min(info[0] >> 32, capacity)
+                for i in 0..count { out.push((info[i + 1] & 0xFFFFFFFF).to_u32()) }
+                return out
+            }
+            if last_error() != ERROR_MORE_DATA { return out }
+            capacity = std.num.max(info[0] & 0xFFFFFFFF, capacity * 2)
+        }
+    }
+    out
+}
+
+pub fn JobTree.refresh(mut t: JobTree) -> Vec<aether_exec.job_tree.TrackedProcess> needs { aether_exec.win32.Kernel32 } {
+    for pid in t.job_pids() {
+        if live_creation_time(pid) is .Some(created) { let _ = t.roots.insert(pid, created) }
+    }
+    if t.roots.len() == 0 { return [] }
+    let entries = process_entries()
+    aether_exec.job_tree.collect_descendants_with_times(mut t.roots, entries, self_pid(), { pid => live_creation_time(pid) })
+}
+
+pub fn JobTree.active_tree(mut t: JobTree) -> Option<u32> needs { aether_exec.win32.Kernel32 } {
+    let .Some(in_job) = t.active() else { return .None }
+    let tracked = t.refresh().len().to_u32()
+    .Some(std.num.max(in_job, tracked))
+}
+
+pub fn JobTree.terminate_tracked(mut t: JobTree) needs { aether_exec.win32.Kernel32 } {
+    let own = self_pid()
+    for item in t.refresh() { terminate_if_matches(item.pid, item.created, own) }
+}
+
+pub fn JobTree.terminate_all(mut t: JobTree) -> str needs { aether_exec.win32.Kernel32 } {
+    if std.os.target() is .Windows {
+        let own = self_pid()
+        let before = t.refresh()
+        let ok = if t.job == 0 { 0 } else { Kernel32.terminate_job_object(t.job, JOB_TERMINATE_EXIT_CODE) }
+        let code = if ok == 0 { last_error() } else { 0 }
+        for item in before { terminate_if_matches(item.pid, item.created, own) }
+        t.terminate_tracked()
+        if ok == 0 { "TerminateJobObject failed: os error $code" } else { "" }
+    } else {
+        "job objects are unavailable on this host"
+    }
+}
+
+pub fn JobTree.release(mut t: JobTree) needs { aether_exec.win32.Kernel32 } {
+    close(t.process)
+    close(t.job)
+    t.process = 0
+    t.job = 0
+}
+
+pub fn terminate_process_tree(pid: u32) -> bool needs { aether_exec.win32.Kernel32 } {
+    let .Some(created) = live_creation_time(pid) else { return false }
+    let roots: Map<u32, u64> = Map.new()
+    let _ = roots.insert(pid, created)
+    let tree = JobTree { roots: move roots }
+    for _ in 0..20 {
+        let own = self_pid()
+        let live = tree.refresh()
+        if live.len() == 0 { return true }
+        for item in live { terminate_if_matches(item.pid, item.created, own) }
+    }
+    tree.refresh().len() == 0
+}

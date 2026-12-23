@@ -1,0 +1,1468 @@
+namespace aether_core
+
+pub const DEFAULT_CAPSULE_TOKENS: u64 = 2000
+priv const MAX_IN_MEMORY_RECEIPTS: u64 = 256
+priv const MAX_REQUIREMENTS: u64 = 32
+priv const MAX_CONFLICTS: u64 = 16
+priv const MAX_DRIFTS: u64 = 16
+priv const MAX_EVIDENCE_REFS: u64 = 64
+priv const MAX_DECISIONS: u64 = 32
+priv const MAX_CONSTRAINTS: u64 = 32
+priv const MAX_VERIFIED_RESULTS: u64 = 24
+priv const MAX_VERIFIED_FACTS: u64 = 48
+priv const MAX_DEAD_ENDS: u64 = 32
+priv const MAX_HYPOTHESES: u64 = 24
+priv const MAX_WORKING_TARGETS: u64 = 48
+
+pub enum TaskStateError {
+    Io { error: std.sys.IoError }
+    Json { message: str }
+}
+
+pub fn TaskStateError.message(e: TaskStateError) -> str {
+    match e {
+        .Io { error } => {
+            let detail: str = io_error_text(error)
+            "io error: $detail"
+        },
+        .Json { message } => "json error: $message",
+    }
+}
+
+@derive(Eq)
+pub struct AttemptIdentity {
+    pub task_id: str,
+    pub run_id: str,
+    pub turn_id: str,
+    pub attempt_id: str,
+}
+
+priv fn new_attempt_id() -> str needs { std.sys.Random } fails { TaskStateError } {
+    let hex: str = try { random_hex(10)? } catch {
+        e => fail TaskStateError.Io(e)
+    }
+    "att_$hex"
+}
+
+pub fn AttemptIdentity.new(task_id: str, run_id: str, turn_id: str) -> AttemptIdentity
+    needs { std.sys.Random }
+    fails { TaskStateError }
+{
+    AttemptIdentity {
+        task_id: task_id.clone(),
+        run_id: run_id.clone(),
+        turn_id: turn_id.clone(),
+        attempt_id: new_attempt_id()?,
+    }
+}
+
+pub fn AttemptIdentity.next_attempt(a: AttemptIdentity) -> AttemptIdentity
+    needs { std.sys.Random }
+    fails { TaskStateError }
+{
+    AttemptIdentity.new(a.task_id, a.run_id, a.turn_id)?
+}
+
+pub fn AttemptIdentity.to_json(a: AttemptIdentity) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("task_id", a.task_id)
+    w.field_str("run_id", a.run_id)
+    w.field_str("turn_id", a.turn_id)
+    w.field_str("attempt_id", a.attempt_id)
+    w.end_object()
+    w.finish()
+}
+
+pub fn AttemptIdentity.from_json(text: str) -> AttemptIdentity fails { JsonError } {
+    let v: std.json.Value = parse_value(text)?
+    AttemptIdentity {
+        task_id: str_field(v, "task_id")?,
+        run_id: str_field(v, "run_id")?,
+        turn_id: str_field(v, "turn_id")?,
+        attempt_id: str_field(v, "attempt_id")?,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RequirementPolarity {
+    Must
+    MustNot
+}
+
+@derive(Eq)
+pub struct RequirementEntry {
+    pub id: str,
+    pub text: str,
+    pub polarity: RequirementPolarity,
+    pub active: bool,
+    pub superseded_by: Option<str> = .None,
+    pub source: str,
+    pub revision: u64,
+}
+
+@derive(Eq)
+pub struct RequirementConflict {
+    pub older_id: str,
+    pub older_text: str,
+    pub newer_id: str,
+    pub newer_text: str,
+    pub reason: str,
+}
+
+@derive(Eq)
+pub struct PersistenceDrift {
+    pub path: str,
+    pub recorded_blake3: str,
+    pub current_blake3: Option<str> = .None,
+    pub kind: str,
+}
+
+@derive(Copy, Eq)
+pub enum LedgerSource {
+    Harness
+    Agent
+}
+
+@derive(Eq)
+pub struct VerifiedFact {
+    pub id: str,
+    pub text: str,
+    pub command: Option<str> = .None,
+    pub evidence_hash: Option<str> = .None,
+    pub state_hash: Option<str> = .None,
+    pub source: LedgerSource = .Harness,
+    pub recorded_at_ms: u64 = 0,
+}
+
+@derive(Eq)
+pub struct DeadEnd {
+    pub id: str,
+    pub text: str,
+    pub reason: Option<str> = .None,
+    pub evidence_hash: Option<str> = .None,
+    pub source: LedgerSource = .Harness,
+    pub recorded_at_ms: u64 = 0,
+}
+
+@derive(Eq)
+pub struct ActiveHypothesis {
+    pub id: str,
+    pub text: str,
+    pub active: bool = true,
+    pub resolution: Option<str> = .None,
+    pub source: LedgerSource = .Harness,
+    pub recorded_at_ms: u64 = 0,
+}
+
+@derive(Eq)
+pub struct WorkingTarget {
+    pub path: str,
+    pub summary: Option<str> = .None,
+    pub blake3: Option<str> = .None,
+    pub recorded_at_ms: u64 = 0,
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { ns.to_u64() / 1000000 }
+}
+
+pub fn workspace_ledger_path(state_dir: str, workspace: str) -> str needs { std.sys.Fs } {
+    let canon: str = try { std.sys.Fs.resolve(workspace)? } catch {
+        std.sys.IoError { .. } => workspace.clone()
+    }
+    let hex: str = hash_hex(std.bytes.of_str(canon))
+    let short: str = hex[0..16].clone()
+    std.path.join_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), state_dir, "ledgers"), short), "ledger.json")
+}
+
+pub fn run_ledger_path(state_dir: str, run_id: str) -> str {
+    let safe: str = ""
+    for c in run_id.chars() {
+        if c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_') {
+            safe.push(run_id_piece(c))
+        } else {
+            safe.push("_")
+        }
+    }
+    let name: str = if safe.is_empty() { "run" } else { safe }
+    std.path.join_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), state_dir, "ledgers"), "runs"), "$name.json")
+}
+
+priv fn run_id_piece(c: u32) -> str {
+    std.text.from_scalar(c)
+}
+
+@derive(Eq)
+pub struct TaskState {
+    pub task_id: str = "",
+    pub goal: str = "",
+    pub latest_instruction: str = "",
+    pub constraints: Vec<str> = [],
+    pub decisions: Vec<str> = [],
+    pub changed_files: std.BTreeMap<str, str>,
+    pub verified_results: Vec<str> = [],
+    pub pending_effects: Vec<str> = [],
+    pub evidence_refs: Vec<str> = [],
+    pub requirements: Vec<RequirementEntry> = [],
+    pub active_conflicts: Vec<RequirementConflict> = [],
+    pub persistence_drifts: Vec<PersistenceDrift> = [],
+    pub verified_facts: Vec<VerifiedFact> = [],
+    pub dead_ends: Vec<DeadEnd> = [],
+    pub active_hypotheses: Vec<ActiveHypothesis> = [],
+    pub working_targets: Vec<WorkingTarget> = [],
+    pub next_action: str = "",
+    pub revision: u64 = 0,
+}
+
+pub fn TaskState.new(task_id: str, goal: str) -> TaskState {
+    TaskState {
+        task_id: task_id.clone(),
+        goal: goal.clone(),
+        latest_instruction: goal.clone(),
+        changed_files: std.BTreeMap.new(),
+        revision: 1,
+    }
+}
+
+pub fn TaskState.load_or_create(path: str, task_id: str, goal: str) -> TaskState
+    needs { std.sys.Fs }
+    fails { TaskStateError }
+{
+    if path_exists(path)? {
+        let loaded: TaskState = TaskState.load(path)?
+        if !goal.is_empty() && loaded.latest_instruction != goal {
+            loaded.latest_instruction = goal.clone()
+            loaded.revision += 1
+        }
+        return loaded
+    }
+    TaskState.new(task_id, goal)
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } fails { TaskStateError } {
+    try { std.sys.Fs.exists(path)? } catch {
+        e => fail TaskStateError.Io(e)
+    }
+}
+
+priv fn push_bounded<T>(mut items: Vec<T>, move item: T, limit: u64) {
+    items.push(item)
+    keep_newest(mut items, limit)
+}
+
+priv fn keep_newest<T>(mut items: Vec<T>, limit: u64) {
+    while items.len() > limit {
+        let _ = items.try_remove(0)
+    }
+}
+
+pub fn TaskState.record_changed_file(mut s: TaskState, path: str, blake3_hex: str) {
+    s.changed_files.insert(path.clone(), blake3_hex.clone())
+    s.revision += 1
+}
+
+pub fn TaskState.record_constraint(mut s: TaskState, text: str) {
+    if !trim_space(text).is_empty() && !s.constraints.contains(text) {
+        push_bounded(mut s.constraints, text.clone(), MAX_CONSTRAINTS)
+        s.revision += 1
+    }
+}
+
+pub fn TaskState.record_decision(mut s: TaskState, text: str) {
+    if !trim_space(text).is_empty() && !s.decisions.contains(text) {
+        push_bounded(mut s.decisions, text.clone(), MAX_DECISIONS)
+        s.revision += 1
+    }
+}
+
+pub fn TaskState.record_verification(mut s: TaskState, summary: str) {
+    push_bounded(mut s.verified_results, summary.clone(), MAX_VERIFIED_RESULTS)
+    s.revision += 1
+}
+
+pub fn TaskState.record_evidence(mut s: TaskState, handle: str) {
+    if !s.evidence_refs.contains(handle) {
+        push_bounded(mut s.evidence_refs, handle.clone(), MAX_EVIDENCE_REFS)
+    }
+    s.revision += 1
+}
+
+priv fn find_fact(facts: Vec<VerifiedFact>, text: str, command: Option<str>) -> Option<u64> {
+    for i in 0..facts.len() {
+        if facts[i].text == text && facts[i].command == command { return .Some(i) }
+    }
+    .None
+}
+
+pub fn TaskState.record_verified_fact(
+    mut s: TaskState,
+    text: str,
+    command: Option<str>,
+    evidence_hash: Option<str>,
+    state_hash: Option<str>,
+    source: LedgerSource,
+) -> str needs { std.sys.Clock } {
+    let entry_text: str = trim_space(text)
+    if entry_text.is_empty() { return "" }
+    let now: u64 = now_ms()
+    if find_fact(s.verified_facts, entry_text, command) is .Some(i) {
+        if evidence_hash.is_some() { s.verified_facts[i].evidence_hash = evidence_hash.clone() }
+        if state_hash.is_some() { s.verified_facts[i].state_hash = state_hash.clone() }
+        if source == .Harness { s.verified_facts[i].source = .Harness }
+        s.verified_facts[i].recorded_at_ms = now
+        s.revision += 1
+        return s.verified_facts[i].id.clone()
+    }
+    s.revision += 1
+    let ordinal: u64 = s.verified_facts.len() + 1
+    let id: str = "fact_${s.revision}_$ordinal"
+    push_bounded(
+        mut s.verified_facts,
+        VerifiedFact {
+            id: id.clone(),
+            text: entry_text,
+            command: command.clone(),
+            evidence_hash: evidence_hash.clone(),
+            state_hash: state_hash.clone(),
+            source,
+            recorded_at_ms: now,
+        },
+        MAX_VERIFIED_FACTS,
+    )
+    id
+}
+
+priv fn find_dead_end(items: Vec<DeadEnd>, text: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].text == text { return .Some(i) }
+    }
+    .None
+}
+
+pub fn TaskState.record_dead_end(
+    mut s: TaskState,
+    text: str,
+    reason: Option<str>,
+    evidence_hash: Option<str>,
+    source: LedgerSource,
+) -> str needs { std.sys.Clock } {
+    let entry_text: str = trim_space(text)
+    if entry_text.is_empty() { return "" }
+    let now: u64 = now_ms()
+    if find_dead_end(s.dead_ends, entry_text) is .Some(i) {
+        if reason.is_some() { s.dead_ends[i].reason = reason.clone() }
+        if evidence_hash.is_some() { s.dead_ends[i].evidence_hash = evidence_hash.clone() }
+        s.dead_ends[i].recorded_at_ms = now
+        s.revision += 1
+        return s.dead_ends[i].id.clone()
+    }
+    s.revision += 1
+    let ordinal: u64 = s.dead_ends.len() + 1
+    let id: str = "dead_${s.revision}_$ordinal"
+    push_bounded(
+        mut s.dead_ends,
+        DeadEnd {
+            id: id.clone(),
+            text: entry_text,
+            reason: reason.clone(),
+            evidence_hash: evidence_hash.clone(),
+            source,
+            recorded_at_ms: now,
+        },
+        MAX_DEAD_ENDS,
+    )
+    id
+}
+
+priv fn find_open_hypothesis(items: Vec<ActiveHypothesis>, text: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].active && items[i].text == text { return .Some(i) }
+    }
+    .None
+}
+
+pub fn TaskState.record_hypothesis(mut s: TaskState, text: str, source: LedgerSource) -> str
+    needs { std.sys.Clock }
+{
+    let entry_text: str = trim_space(text)
+    if entry_text.is_empty() { return "" }
+    let now: u64 = now_ms()
+    if find_open_hypothesis(s.active_hypotheses, entry_text) is .Some(i) {
+        s.active_hypotheses[i].recorded_at_ms = now
+        s.revision += 1
+        return s.active_hypotheses[i].id.clone()
+    }
+    s.revision += 1
+    let ordinal: u64 = s.active_hypotheses.len() + 1
+    let id: str = "hyp_${s.revision}_$ordinal"
+    push_bounded(
+        mut s.active_hypotheses,
+        ActiveHypothesis { id: id.clone(), text: entry_text, source, recorded_at_ms: now },
+        MAX_HYPOTHESES,
+    )
+    id
+}
+
+priv fn find_matching_hypothesis(items: Vec<ActiveHypothesis>, needle: str) -> Option<u64> {
+    let i: u64 = items.len()
+    while i > 0 {
+        i -= 1
+        if items[i].active && (items[i].id == needle || items[i].text.contains(needle)) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn TaskState.resolve_hypothesis(mut s: TaskState, query: str, resolution: Option<str>) -> bool
+    needs { std.sys.Clock }
+{
+    let needle: str = trim_space(query)
+    if needle.is_empty() { return false }
+    let .Some(i) = find_matching_hypothesis(s.active_hypotheses, needle) else { return false }
+    s.active_hypotheses[i].active = false
+    let kept: Option<str> = if resolution is .Some(r) && !trim_space(r).is_empty() { .Some(r.clone()) } else { .None }
+    s.active_hypotheses[i].resolution = kept
+    s.active_hypotheses[i].recorded_at_ms = now_ms()
+    s.revision += 1
+    true
+}
+
+priv fn find_target(items: Vec<WorkingTarget>, path: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+pub fn TaskState.record_working_target(mut s: TaskState, path: str, summary: Option<str>, blake3: Option<str>)
+    needs { std.sys.Clock }
+{
+    let target_path: str = trim_space(path)
+    if target_path.is_empty() { return }
+    let now: u64 = now_ms()
+    if find_target(s.working_targets, target_path) is .Some(i) {
+        if summary is .Some(text) && !trim_space(text).is_empty() { s.working_targets[i].summary = summary.clone() }
+        if blake3.is_some() { s.working_targets[i].blake3 = blake3.clone() }
+        s.working_targets[i].recorded_at_ms = now
+        s.revision += 1
+        return
+    }
+    s.revision += 1
+    push_bounded(
+        mut s.working_targets,
+        WorkingTarget { path: target_path, summary: summary.clone(), blake3: blake3.clone(), recorded_at_ms: now },
+        MAX_WORKING_TARGETS,
+    )
+}
+
+pub fn TaskState.merge_verified_from(mut s: TaskState, other: TaskState) needs { std.sys.Clock } {
+    for fact in other.verified_facts {
+        if fact.evidence_hash.is_some() {
+            let _ = s.record_verified_fact(fact.text, fact.command, fact.evidence_hash, fact.state_hash, fact.source)
+        }
+    }
+    for dead in other.dead_ends {
+        if dead.evidence_hash.is_some() {
+            let _ = s.record_dead_end(dead.text, dead.reason, dead.evidence_hash, dead.source)
+        }
+    }
+    for target in other.working_targets {
+        s.record_working_target(target.path, target.summary, target.blake3)
+    }
+}
+
+priv fn find_same_fact(items: Vec<VerifiedFact>, fact: VerifiedFact) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].id == fact.id || (items[i].text == fact.text && items[i].command == fact.command) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_same_dead_end(items: Vec<DeadEnd>, dead: DeadEnd) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].id == dead.id || items[i].text == dead.text { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_same_hypothesis(items: Vec<ActiveHypothesis>, hyp: ActiveHypothesis) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].id == hyp.id || items[i].text == hyp.text { return .Some(i) }
+    }
+    .None
+}
+
+pub fn TaskState.merge_session_state(mut s: TaskState, other: TaskState) needs { std.sys.Clock } {
+    for (path, hash) in other.changed_files.entries_cloned() {
+        s.changed_files.insert(path.clone(), hash.clone())
+    }
+    for v in other.verified_results {
+        if !s.verified_results.contains(v) { s.verified_results.push(v.clone()) }
+    }
+    keep_newest(mut s.verified_results, MAX_VERIFIED_RESULTS)
+    for fact in other.verified_facts {
+        if find_same_fact(s.verified_facts, fact) is .Some(i) {
+            if fact.evidence_hash.is_some() { s.verified_facts[i].evidence_hash = fact.evidence_hash.clone() }
+            if fact.state_hash.is_some() { s.verified_facts[i].state_hash = fact.state_hash.clone() }
+            if fact.source == .Harness { s.verified_facts[i].source = .Harness }
+            s.verified_facts[i].recorded_at_ms = std.num.max(s.verified_facts[i].recorded_at_ms, fact.recorded_at_ms)
+        } else {
+            s.verified_facts.push(fact.clone())
+            s.revision += 1
+        }
+    }
+    keep_newest(mut s.verified_facts, MAX_VERIFIED_FACTS)
+    for dead in other.dead_ends {
+        if find_same_dead_end(s.dead_ends, dead) is .Some(i) {
+            if dead.reason.is_some() { s.dead_ends[i].reason = dead.reason.clone() }
+            if dead.evidence_hash.is_some() { s.dead_ends[i].evidence_hash = dead.evidence_hash.clone() }
+            s.dead_ends[i].recorded_at_ms = std.num.max(s.dead_ends[i].recorded_at_ms, dead.recorded_at_ms)
+        } else {
+            s.dead_ends.push(dead.clone())
+            s.revision += 1
+        }
+    }
+    keep_newest(mut s.dead_ends, MAX_DEAD_ENDS)
+    for hyp in other.active_hypotheses {
+        if find_same_hypothesis(s.active_hypotheses, hyp) is .Some(i) {
+            if !hyp.active {
+                s.active_hypotheses[i].active = false
+                if hyp.resolution.is_some() { s.active_hypotheses[i].resolution = hyp.resolution.clone() }
+            }
+            s.active_hypotheses[i].recorded_at_ms = std.num.max(s.active_hypotheses[i].recorded_at_ms, hyp.recorded_at_ms)
+        } else {
+            s.active_hypotheses.push(hyp.clone())
+            s.revision += 1
+        }
+    }
+    keep_newest(mut s.active_hypotheses, MAX_HYPOTHESES)
+    for target in other.working_targets {
+        s.record_working_target(target.path, target.summary, target.blake3)
+    }
+}
+
+pub fn TaskState.save_locked_merge(s: TaskState, path: str) -> TaskState
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { TaskStateError }
+{
+    let merged: TaskState = if path_exists(path)? {
+        try { TaskState.load(path)? } catch {
+            TaskStateError.Io { .. } | TaskStateError.Json { .. } => s.clone()
+        }
+    } else {
+        s.clone()
+    }
+    if merged.task_id.is_empty() { merged.task_id = s.task_id.clone() }
+    if merged.goal.is_empty() { merged.goal = s.goal.clone() }
+    if !s.latest_instruction.is_empty() { merged.latest_instruction = s.latest_instruction.clone() }
+    if !s.next_action.is_empty() { merged.next_action = s.next_action.clone() }
+    merged.merge_session_state(s)
+    merged.save_atomic(path)?
+    merged
+}
+
+priv fn find_requirement(items: Vec<RequirementEntry>, polarity: RequirementPolarity, text: str) -> bool {
+    for r in items {
+        if r.active && r.polarity == polarity && r.text == text { return true }
+    }
+    false
+}
+
+priv fn has_conflict(items: Vec<RequirementConflict>, older_id: str, newer_text: str) -> bool {
+    for c in items {
+        if c.older_id == older_id && c.newer_text == newer_text { return true }
+    }
+    false
+}
+
+pub fn TaskState.ingest_instruction(mut s: TaskState, text: str, source: str) -> Vec<RequirementConflict> {
+    let trimmed: str = trim_space(text)
+    let newly_detected: Vec<RequirementConflict> = []
+    if trimmed.is_empty() { return newly_detected }
+    if s.latest_instruction != trimmed {
+        s.latest_instruction = trimmed.clone()
+        s.revision += 1
+    }
+    for clause in extract_requirement_clauses(trimmed) {
+        let .Some(verdict) = classify_clause_polarity(clause) else { continue }
+        let (polarity, has_override) = verdict
+        let normalized: str = trim_space(clause)
+        if normalized.is_empty() { continue }
+        if find_requirement(s.requirements, polarity, normalized) { continue }
+        let next_rev: u64 = s.revision + 1
+        let ordinal: u64 = s.requirements.len() + 1
+        let new_id: str = "req_${next_rev}_$ordinal"
+        let new_tokens: Set<str> = extract_topic_tokens(normalized)
+        for i in 0..s.requirements.len() {
+            if !s.requirements[i].active { continue }
+            let older_tokens: Set<str> = extract_topic_tokens(s.requirements[i].text)
+            let overlap: u64 = topic_overlap_count(older_tokens, new_tokens)
+            let min_need: u64 = if std.num.min(older_tokens.len(), new_tokens.len()) <= 2 { 1 } else { 2 }
+            let flipped: bool = s.requirements[i].polarity != polarity
+            if overlap >= min_need && (flipped || has_override) {
+                let conflict: RequirementConflict = RequirementConflict {
+                    older_id: s.requirements[i].id.clone(),
+                    older_text: s.requirements[i].text.clone(),
+                    newer_id: new_id.clone(),
+                    newer_text: normalized.clone(),
+                    reason: if flipped { "polarity_conflict" } else { "override_cue" },
+                }
+                if !has_conflict(s.active_conflicts, conflict.older_id, conflict.newer_text) {
+                    newly_detected.push(conflict.clone())
+                    push_bounded(mut s.active_conflicts, conflict, MAX_CONFLICTS)
+                }
+            }
+        }
+        s.revision = next_rev
+        push_bounded(
+            mut s.requirements,
+            RequirementEntry {
+                id: new_id,
+                text: normalized,
+                polarity,
+                active: true,
+                source: source.clone(),
+                revision: next_rev,
+            },
+            MAX_REQUIREMENTS,
+        )
+    }
+    newly_detected
+}
+
+priv fn hashes_match(recorded: str, actual: str) -> bool {
+    if recorded.len() <= actual.len() { actual.starts_with(recorded) } else { recorded.starts_with(actual) }
+}
+
+priv fn drift_for(full: str, rel: str, recorded: str) -> Option<PersistenceDrift> needs { std.sys.Fs } {
+    let opened: bool = try {
+        let fd: std.os.Fd = std.sys.Fs.open(full, std.sys.OpenHow.Read)?
+        std.sys.Fs.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !opened {
+        return .Some(PersistenceDrift { path: rel.clone(), recorded_blake3: recorded.clone(), kind: "deleted_externally" })
+    }
+    let hashed: Result<str, std.sys.IoError> = try hash_file_hex(full)
+    let .Some(actual) = move hashed.ok() else { return .None }
+    if hashes_match(recorded, actual) { return .None }
+    .Some(PersistenceDrift {
+        path: rel.clone(),
+        recorded_blake3: recorded.clone(),
+        current_blake3: .Some(actual),
+        kind: "modified_externally",
+    })
+}
+
+pub fn TaskState.detect_persistence_drift(mut s: TaskState, workspace: str) -> Vec<PersistenceDrift>
+    needs { std.sys.Fs }
+{
+    let drifts: Vec<PersistenceDrift> = []
+    for (rel, recorded) in s.changed_files.entries_cloned() {
+        let full: str = if std.path.is_abs_in(std.path.host_flavor(), rel) { rel.clone() } else { std.path.join_in(std.path.host_flavor(), workspace, rel) }
+        if drift_for(full, rel, recorded) is .Some(drift) { drifts.push(drift.clone()) }
+    }
+    drifts.truncate(MAX_DRIFTS)
+    if s.persistence_drifts != drifts {
+        s.persistence_drifts = drifts.clone()
+        s.revision += 1
+    }
+    drifts
+}
+
+pub fn TaskState.render_default_capsule(s: TaskState) -> str {
+    s.render_handoff_capsule(DEFAULT_CAPSULE_TOKENS)
+}
+
+priv fn tail_start(len: u64, keep: u64) -> u64 {
+    std.u64.saturating_sub(len, keep)
+}
+
+priv fn head_bytes(s: str, max_bytes: u64) -> str {
+    s[0..s.floor_char_boundary(std.num.min(max_bytes, s.len()))].clone()
+}
+
+priv fn push_list(mut out: str, title: str, items: Vec<str>, keep: u64) {
+    if items.is_empty() { return }
+    out.push("$title:\n")
+    for i in tail_start(items.len(), keep)..items.len() {
+        out.push("- ")
+        out.push(items[i])
+        out.push("\n")
+    }
+}
+
+priv fn push_requirements(mut out: str, items: Vec<RequirementEntry>) {
+    let active: Vec<u64> = []
+    for i in 0..items.len() {
+        if items[i].active { active.push(i) }
+    }
+    if active.is_empty() { return }
+    out.push("requirements:\n")
+    for at in tail_start(active.len(), 12)..active.len() {
+        let i: u64 = active[at]
+        let tag: str = match items[i].polarity {
+            .Must => "MUST",
+            .MustNot => "MUST_NOT",
+        }
+        out.push("- [$tag] ${items[i].text} (${items[i].id})\n")
+    }
+}
+
+priv fn push_conflicts_and_drifts(mut out: str, s: TaskState) {
+    if !s.active_conflicts.is_empty() {
+        out.push("active_conflicts:\n")
+        for c in s.active_conflicts {
+            out.push("- [${c.reason}] '${c.older_text}' vs '${c.newer_text}' (${c.older_id})\n")
+        }
+    }
+    if !s.persistence_drifts.is_empty() {
+        out.push("persistence_drifts:\n")
+        for d in s.persistence_drifts {
+            out.push("- ${d.kind}: ${d.path}\n")
+        }
+    }
+}
+
+priv fn push_facts(mut out: str, facts: Vec<VerifiedFact>) {
+    if facts.is_empty() { return }
+    out.push("verified_facts:\n")
+    for i in tail_start(facts.len(), 12)..facts.len() {
+        let tag: str = match facts[i].source {
+            .Harness => "harness",
+            .Agent => "agent",
+        }
+        out.push("- [$tag")
+        if facts[i].evidence_hash is .Some(h) {
+            out.push(" ev:")
+            out.push(head_bytes(h, 10))
+        }
+        out.push("] ")
+        out.push(facts[i].text)
+        if facts[i].command is .Some(c) {
+            out.push(" cmd=`")
+            out.push(take_chars(c, 64))
+            out.push("`")
+        }
+        out.push("\n")
+    }
+}
+
+priv fn push_dead_ends(mut out: str, items: Vec<DeadEnd>) {
+    if items.is_empty() { return }
+    out.push("dead_ends:\n")
+    for i in tail_start(items.len(), 8)..items.len() {
+        out.push("- ")
+        out.push(items[i].text)
+        if items[i].reason is .Some(r) {
+            out.push(" (")
+            out.push(r)
+            out.push(")")
+        }
+        out.push("\n")
+    }
+}
+
+priv fn push_hypotheses(mut out: str, items: Vec<ActiveHypothesis>) {
+    let open: Vec<u64> = []
+    for i in 0..items.len() {
+        if items[i].active { open.push(i) }
+    }
+    if open.is_empty() { return }
+    out.push("active_hypotheses:\n")
+    for at in tail_start(open.len(), 8)..open.len() {
+        let i: u64 = open[at]
+        out.push("- [${items[i].id}] ${items[i].text}\n")
+    }
+}
+
+priv fn push_targets(mut out: str, items: Vec<WorkingTarget>) {
+    if items.is_empty() { return }
+    out.push("working_targets:\n")
+    for i in tail_start(items.len(), 12)..items.len() {
+        out.push("- ")
+        out.push(items[i].path)
+        if items[i].blake3 is .Some(h) {
+            out.push(" (blake3:")
+            out.push(head_bytes(h, 10))
+            out.push(")")
+        }
+        if items[i].summary is .Some(text) {
+            out.push(" — ")
+            out.push(text)
+        }
+        out.push("\n")
+    }
+}
+
+pub fn TaskState.render_handoff_capsule(s: TaskState, max_tokens: u64) -> str {
+    let out: str = "[TASK_STATE rev=${s.revision} id=${s.task_id}]\n"
+    out.push("goal: ${s.goal}\n")
+    if s.latest_instruction != s.goal && !s.latest_instruction.is_empty() {
+        out.push("latest_instruction: ${s.latest_instruction}\n")
+    }
+    push_list(mut out, "constraints", s.constraints, s.constraints.len())
+    push_requirements(mut out, s.requirements)
+    push_conflicts_and_drifts(mut out, s)
+    push_list(mut out, "decisions", s.decisions, 8)
+    if !s.changed_files.is_empty() {
+        out.push("changed_files:\n")
+        for (path, hash) in s.changed_files.entries_cloned() {
+            let short: str = take_chars(hash, 12)
+            out.push("- $path (blake3:$short)\n")
+        }
+    }
+    push_list(mut out, "verified_results", s.verified_results, 6)
+    push_facts(mut out, s.verified_facts)
+    push_dead_ends(mut out, s.dead_ends)
+    push_hypotheses(mut out, s.active_hypotheses)
+    push_targets(mut out, s.working_targets)
+    push_list(mut out, "pending_effects", s.pending_effects, s.pending_effects.len())
+    if !s.evidence_refs.is_empty() {
+        let joined: str = std.text.join(s.evidence_refs, ", ")
+        out.push("evidence_refs: $joined\n")
+    }
+    if !s.next_action.is_empty() {
+        out.push("next_action: ${s.next_action}\n")
+    }
+    if estimate_tokens(out) > max_tokens {
+        let cut: str = head_bytes(out, std.u64.saturating_mul(max_tokens, 3))
+        return "$cut\n[truncated to capsule budget]"
+    }
+    out
+}
+
+priv fn polarity_name(p: RequirementPolarity) -> str {
+    match p {
+        .Must => "must",
+        .MustNot => "must_not",
+    }
+}
+
+priv fn source_name(s: LedgerSource) -> str {
+    match s {
+        .Harness => "harness",
+        .Agent => "agent",
+    }
+}
+
+priv fn write_requirement(mut w: std.json.Writer, r: RequirementEntry) {
+    w.begin_object()
+    w.field_str("id", r.id)
+    w.field_str("text", r.text)
+    w.field_str("polarity", polarity_name(r.polarity))
+    w.field_bool("active", r.active)
+    write_opt_str(mut w, "superseded_by", r.superseded_by)
+    w.field_str("source", r.source)
+    w.field_u64("revision", r.revision)
+    w.end_object()
+}
+
+priv fn write_conflict(mut w: std.json.Writer, c: RequirementConflict) {
+    w.begin_object()
+    w.field_str("older_id", c.older_id)
+    w.field_str("older_text", c.older_text)
+    w.field_str("newer_id", c.newer_id)
+    w.field_str("newer_text", c.newer_text)
+    w.field_str("reason", c.reason)
+    w.end_object()
+}
+
+priv fn write_drift(mut w: std.json.Writer, d: PersistenceDrift) {
+    w.begin_object()
+    w.field_str("path", d.path)
+    w.field_str("recorded_blake3", d.recorded_blake3)
+    write_opt_str(mut w, "current_blake3", d.current_blake3)
+    w.field_str("kind", d.kind)
+    w.end_object()
+}
+
+priv fn write_fact(mut w: std.json.Writer, f: VerifiedFact) {
+    w.begin_object()
+    w.field_str("id", f.id)
+    w.field_str("text", f.text)
+    write_opt_str(mut w, "command", f.command)
+    write_opt_str(mut w, "evidence_hash", f.evidence_hash)
+    write_opt_str(mut w, "state_hash", f.state_hash)
+    w.field_str("source", source_name(f.source))
+    w.field_u64("recorded_at_ms", f.recorded_at_ms)
+    w.end_object()
+}
+
+priv fn write_dead_end(mut w: std.json.Writer, d: DeadEnd) {
+    w.begin_object()
+    w.field_str("id", d.id)
+    w.field_str("text", d.text)
+    write_opt_str(mut w, "reason", d.reason)
+    write_opt_str(mut w, "evidence_hash", d.evidence_hash)
+    w.field_str("source", source_name(d.source))
+    w.field_u64("recorded_at_ms", d.recorded_at_ms)
+    w.end_object()
+}
+
+priv fn write_hypothesis(mut w: std.json.Writer, h: ActiveHypothesis) {
+    w.begin_object()
+    w.field_str("id", h.id)
+    w.field_str("text", h.text)
+    w.field_bool("active", h.active)
+    write_opt_str(mut w, "resolution", h.resolution)
+    w.field_str("source", source_name(h.source))
+    w.field_u64("recorded_at_ms", h.recorded_at_ms)
+    w.end_object()
+}
+
+priv fn write_target(mut w: std.json.Writer, t: WorkingTarget) {
+    w.begin_object()
+    w.field_str("path", t.path)
+    write_opt_str(mut w, "summary", t.summary)
+    write_opt_str(mut w, "blake3", t.blake3)
+    w.field_u64("recorded_at_ms", t.recorded_at_ms)
+    w.end_object()
+}
+
+pub fn TaskState.to_json(s: TaskState) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("task_id", s.task_id)
+    w.field_str("goal", s.goal)
+    w.field_str("latest_instruction", s.latest_instruction)
+    write_strs(mut w, "constraints", s.constraints)
+    write_strs(mut w, "decisions", s.decisions)
+    w.key("changed_files")
+    w.begin_object()
+    for (path, hash) in s.changed_files.entries_cloned() {
+        w.field_str(path, hash)
+    }
+    w.end_object()
+    write_strs(mut w, "verified_results", s.verified_results)
+    write_strs(mut w, "pending_effects", s.pending_effects)
+    write_strs(mut w, "evidence_refs", s.evidence_refs)
+    w.key("requirements")
+    w.begin_array()
+    for r in s.requirements {
+        write_requirement(mut w, r)
+    }
+    w.end_array()
+    w.key("active_conflicts")
+    w.begin_array()
+    for c in s.active_conflicts {
+        write_conflict(mut w, c)
+    }
+    w.end_array()
+    w.key("persistence_drifts")
+    w.begin_array()
+    for d in s.persistence_drifts {
+        write_drift(mut w, d)
+    }
+    w.end_array()
+    w.key("verified_facts")
+    w.begin_array()
+    for f in s.verified_facts {
+        write_fact(mut w, f)
+    }
+    w.end_array()
+    w.key("dead_ends")
+    w.begin_array()
+    for d in s.dead_ends {
+        write_dead_end(mut w, d)
+    }
+    w.end_array()
+    w.key("active_hypotheses")
+    w.begin_array()
+    for h in s.active_hypotheses {
+        write_hypothesis(mut w, h)
+    }
+    w.end_array()
+    w.key("working_targets")
+    w.begin_array()
+    for t in s.working_targets {
+        write_target(mut w, t)
+    }
+    w.end_array()
+    w.field_str("next_action", s.next_action)
+    w.field_u64("revision", s.revision)
+    w.end_object()
+    w.finish()
+}
+
+priv fn polarity_field(v: std.json.Value) -> RequirementPolarity fails { JsonError } {
+    let name: str = str_field(v, "polarity")?
+    if name == "must" {
+        .Must
+    } else if name == "must_not" {
+        .MustNot
+    } else {
+        fail JsonError.of("unknown variant `$name`")
+    }
+}
+
+priv fn source_field(v: std.json.Value) -> LedgerSource fails { JsonError } {
+    if v.get_view("source") is .None { return .Harness }
+    let name: str = str_field(v, "source")?
+    if name == "harness" {
+        .Harness
+    } else if name == "agent" {
+        .Agent
+    } else {
+        fail JsonError.of("unknown variant `$name`")
+    }
+}
+
+priv fn u64_field_or_zero(v: std.json.Value, key: str) -> u64 fails { JsonError } {
+    if v.get_view(key) is .None { return 0 }
+    u64_field(v, key)?
+}
+
+priv fn requirement_from(v: std.json.Value) -> RequirementEntry fails { JsonError } {
+    RequirementEntry {
+        id: str_field(v, "id")?,
+        text: str_field(v, "text")?,
+        polarity: polarity_field(v)?,
+        active: bool_field(v, "active")?,
+        superseded_by: opt_str_field(v, "superseded_by")?,
+        source: str_field(v, "source")?,
+        revision: u64_field(v, "revision")?,
+    }
+}
+
+priv fn conflict_from(v: std.json.Value) -> RequirementConflict fails { JsonError } {
+    RequirementConflict {
+        older_id: str_field(v, "older_id")?,
+        older_text: str_field(v, "older_text")?,
+        newer_id: str_field(v, "newer_id")?,
+        newer_text: str_field(v, "newer_text")?,
+        reason: str_field(v, "reason")?,
+    }
+}
+
+priv fn drift_from(v: std.json.Value) -> PersistenceDrift fails { JsonError } {
+    PersistenceDrift {
+        path: str_field(v, "path")?,
+        recorded_blake3: str_field(v, "recorded_blake3")?,
+        current_blake3: opt_str_field(v, "current_blake3")?,
+        kind: str_field(v, "kind")?,
+    }
+}
+
+priv fn fact_from(v: std.json.Value) -> VerifiedFact fails { JsonError } {
+    VerifiedFact {
+        id: str_field(v, "id")?,
+        text: str_field(v, "text")?,
+        command: opt_str_field(v, "command")?,
+        evidence_hash: opt_str_field(v, "evidence_hash")?,
+        state_hash: opt_str_field(v, "state_hash")?,
+        source: source_field(v)?,
+        recorded_at_ms: u64_field_or_zero(v, "recorded_at_ms")?,
+    }
+}
+
+priv fn dead_end_from(v: std.json.Value) -> DeadEnd fails { JsonError } {
+    DeadEnd {
+        id: str_field(v, "id")?,
+        text: str_field(v, "text")?,
+        reason: opt_str_field(v, "reason")?,
+        evidence_hash: opt_str_field(v, "evidence_hash")?,
+        source: source_field(v)?,
+        recorded_at_ms: u64_field_or_zero(v, "recorded_at_ms")?,
+    }
+}
+
+priv fn hypothesis_from(v: std.json.Value) -> ActiveHypothesis fails { JsonError } {
+    let active: bool = if v.get_view("active") is .None { true } else { bool_field(v, "active")? }
+    ActiveHypothesis {
+        id: str_field(v, "id")?,
+        text: str_field(v, "text")?,
+        active,
+        resolution: opt_str_field(v, "resolution")?,
+        source: source_field(v)?,
+        recorded_at_ms: u64_field_or_zero(v, "recorded_at_ms")?,
+    }
+}
+
+priv fn target_from(v: std.json.Value) -> WorkingTarget fails { JsonError } {
+    WorkingTarget {
+        path: str_field(v, "path")?,
+        summary: opt_str_field(v, "summary")?,
+        blake3: opt_str_field(v, "blake3")?,
+        recorded_at_ms: u64_field_or_zero(v, "recorded_at_ms")?,
+    }
+}
+
+priv fn changed_files_from(v: std.json.Value) -> std.BTreeMap<str, str> fails { JsonError } {
+    let found: std.json.Value = member(v, "changed_files")?
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    match found {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                out.insert(keys[i].clone(), as_string(values[i], "changed_files")?)
+            }
+        },
+        _ => fail JsonError.of("invalid type for `changed_files`: expected a map"),
+    }
+    out
+}
+
+pub fn TaskState.from_json(text: str) -> TaskState fails { JsonError } {
+    let v: std.json.Value = parse_value(text)?
+    expect_object(v)?
+    let state: TaskState = TaskState {
+        task_id: str_field(v, "task_id")?,
+        goal: str_field(v, "goal")?,
+        latest_instruction: str_field(v, "latest_instruction")?,
+        constraints: strs_field(v, "constraints")?,
+        decisions: strs_field(v, "decisions")?,
+        changed_files: changed_files_from(v)?,
+        verified_results: strs_field(v, "verified_results")?,
+        pending_effects: strs_field(v, "pending_effects")?,
+        evidence_refs: strs_field(v, "evidence_refs")?,
+        next_action: str_field(v, "next_action")?,
+        revision: u64_field(v, "revision")?,
+    }
+    for item in items_field_or_empty(v, "requirements")? {
+        state.requirements.push(requirement_from(item)?)
+    }
+    for item in items_field_or_empty(v, "active_conflicts")? {
+        state.active_conflicts.push(conflict_from(item)?)
+    }
+    for item in items_field_or_empty(v, "persistence_drifts")? {
+        state.persistence_drifts.push(drift_from(item)?)
+    }
+    for item in items_field_or_empty(v, "verified_facts")? {
+        state.verified_facts.push(fact_from(item)?)
+    }
+    for item in items_field_or_empty(v, "dead_ends")? {
+        state.dead_ends.push(dead_end_from(item)?)
+    }
+    for item in items_field_or_empty(v, "active_hypotheses")? {
+        state.active_hypotheses.push(hypothesis_from(item)?)
+    }
+    for item in items_field_or_empty(v, "working_targets")? {
+        state.working_targets.push(target_from(item)?)
+    }
+    state
+}
+
+priv fn pretty_json(compact: str) -> str fails { TaskStateError } {
+    try { std.json.format_pretty(compact)? } catch {
+        e => fail TaskStateError.Json(e.format())
+    }
+}
+
+pub fn TaskState.save_atomic(s: TaskState, path: str) needs { std.sys.Fs } fails { TaskStateError } {
+    let encoded: str = pretty_json(s.to_json())?
+    try { atomic_write(path, std.bytes.of_str(encoded))? } catch {
+        e => fail TaskStateError.Io(e)
+    }
+}
+
+priv fn read_state_text(path: str) -> str needs { std.sys.Fs } fails { TaskStateError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: failed } => fail TaskStateError.Io(std.sys.io(kind, failed)),
+        std.Malformed { .. } => fail TaskStateError.Json("stream did not contain valid UTF-8")
+    }
+}
+
+pub fn TaskState.load(path: str) -> TaskState needs { std.sys.Fs } fails { TaskStateError } {
+    let raw: str = read_state_text(path)?
+    try { TaskState.from_json(raw)? } catch {
+        e => fail TaskStateError.Json(e.message.clone())
+    }
+}
+
+@derive(Eq)
+pub struct ToolReceipt {
+    pub key: str,
+    pub attempt_id: str,
+    pub tool_name: str,
+    pub result: ToolResult,
+}
+
+pub fn ToolReceipt.to_json(r: ToolReceipt) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("key", r.key)
+    w.field_str("attempt_id", r.attempt_id)
+    w.field_str("tool_name", r.tool_name)
+    w.key("result")
+    write_tool_result(mut w, r.result)
+    w.end_object()
+    w.finish()
+}
+
+pub fn ToolReceipt.from_json(text: str) -> ToolReceipt fails { JsonError } {
+    let v: std.json.Value = parse_value(text)?
+    expect_object(v)?
+    let result: std.json.Value = member(v, "result")?
+    ToolReceipt {
+        key: str_field(v, "key")?,
+        attempt_id: str_field(v, "attempt_id")?,
+        tool_name: str_field(v, "tool_name")?,
+        result: tool_result_from_value(result)?,
+    }
+}
+
+pub struct ToolReceiptLedger {
+    pub path: Option<str>,
+    priv receipts: Map<str, ToolReceipt>,
+}
+
+pub fn ToolReceiptLedger.in_memory() -> ToolReceiptLedger {
+    ToolReceiptLedger { path: .None, receipts: Map.new() }
+}
+
+priv fn insert_bounded_receipt(mut ledger: ToolReceiptLedger, move receipt: ToolReceipt) {
+    let key: str = receipt.key.clone()
+    ledger.receipts.insert(key, receipt)
+    while ledger.receipts.len() > MAX_IN_MEMORY_RECEIPTS {
+        let oldest: str = ledger.receipts.keys_view()[0].clone()
+        let _ = ledger.receipts.shift_remove(oldest)
+    }
+}
+
+priv fn read_receipts(path: str) -> Vec<u8> needs { std.sys.Fs } fails { TaskStateError } {
+    try {
+        if std.sys.Fs.exists(path)? { std.sys.Fs.read(path)? } else { [] }
+    } catch {
+        e => fail TaskStateError.Io(e)
+    }
+}
+
+pub fn ToolReceiptLedger.open_or_create(path: str) -> ToolReceiptLedger
+    needs { std.sys.Fs }
+    fails { TaskStateError }
+{
+    let ledger: ToolReceiptLedger = ToolReceiptLedger { path: .Some(path.clone()), receipts: Map.new() }
+    let data: Vec<u8> = read_receipts(path)?
+    let spans: Vec<(u64, u64)> = split_lines_bytes(data)
+    for i in 0..spans.len() {
+        let (from, to) = spans[i]
+        let is_last: bool = i + 1 == spans.len()
+        let parsed: Result<Option<ToolReceipt>, JsonError> = try parse_receipt_line(data[from..to])
+        match parsed {
+            .Ok(found) => {
+                if found is .Some(receipt) { insert_bounded_receipt(mut ledger, receipt.clone()) }
+            },
+            .Err(e) => {
+                if is_last { break }
+                fail TaskStateError.Json(e.message.clone())
+            },
+        }
+    }
+    ledger
+}
+
+priv fn line_text(line: [u8]) -> str fails { JsonError } {
+    try { std.text.from_utf8_slice(line)? } catch {
+        _ => fail JsonError.of("stream did not contain valid UTF-8")
+    }
+}
+
+priv fn parse_receipt_line(line: [u8]) -> Option<ToolReceipt> fails { JsonError } {
+    let text: str = line_text(line)?
+    if trim_space(text).is_empty() { return .None }
+    .Some(ToolReceipt.from_json(text)?)
+}
+
+pub fn ToolReceiptLedger.compute_key(turn_id: str, tool_name: str, args: std.json.Value, call_seq: u64) -> str {
+    let input: std.bytes.Bytes = std.bytes.Bytes.new()
+    input.push_str(turn_id)
+    input.push_byte(0)
+    input.push_str(tool_name)
+    input.push_byte(0)
+    input.push_str(encode_value(args))
+    input.push_byte(0)
+    input.push_u64_le(call_seq)
+    hash_hex(input.view_of())
+}
+
+pub fn ToolReceiptLedger.lookup(l: ToolReceiptLedger, key: str) -> Option<ToolReceipt> {
+    match l.receipts.get_view(key) {
+        .Some(found) => .Some(found.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn ToolReceiptLedger.len(l: ToolReceiptLedger) -> u64 { l.receipts.len() }
+
+pub fn ToolReceiptLedger.is_empty(l: ToolReceiptLedger) -> bool { l.receipts.len() == 0 }
+
+pub fn ToolReceiptLedger.record(mut l: ToolReceiptLedger, move receipt: ToolReceipt)
+    needs { std.sys.Fs }
+    fails { TaskStateError }
+{
+    if l.path is .Some(path) {
+        let line: str = receipt.to_json()
+        line.push("\n")
+        try { append_durable(path, std.bytes.of_str(line))? } catch {
+            e => fail TaskStateError.Io(e)
+        }
+    }
+    insert_bounded_receipt(mut l, receipt)
+}
+
+priv fn extract_requirement_clauses(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        for piece in line.split(".") {
+            for part in piece.split(";") {
+                let s: str = trim_space(strip_bullets(trim_space(part)))
+                if !s.is_empty() && s.len() <= 240 { out.push(s) }
+            }
+        }
+    }
+    out
+}
+
+priv fn strip_bullets(s: str) -> str {
+    let start: u64 = 0
+    for c in s.chars() {
+        if c != '-' && c != '*' && c != 0x2022 { break }
+        start += char_width(c)
+    }
+    s[start..s.len()].clone()
+}
+
+priv fn contains_any(haystack: str, needles: [str]) -> bool {
+    for needle in needles {
+        if haystack.contains(needle) { return true }
+    }
+    false
+}
+
+priv const OVERRIDE_CUES_LOWER: [str; 3] = ["instead", "actually", "override"]
+priv const OVERRIDE_CUES_KO: [str; 3] = ["말고", "대신", "변경"]
+priv const NEGATION_CUES_LOWER: [str; 7] = ["never ", "do not ", "don't ", "must not ", "no ", "avoid ", "without "]
+priv const NEGATION_CUES_KO: [str; 6] = ["하지 마", "하지마", "금지", "ㄴㄴ", "말고", "없이"]
+priv const POSITIVE_CUES_LOWER: [str; 7] = ["must ", "always ", "keep ", "only ", "require", "preserve", "enable"]
+priv const POSITIVE_CUES_KO: [str; 5] = ["유지", "필수", "해제", "반드시", "꼭"]
+
+priv fn classify_clause_polarity(clause: str) -> Option<(RequirementPolarity, bool)> {
+    let lower: str = std.text.ascii_lower_str(clause)
+    let has_override: bool = contains_any(lower, OVERRIDE_CUES_LOWER) || contains_any(clause, OVERRIDE_CUES_KO)
+    if contains_any(lower, NEGATION_CUES_LOWER) || contains_any(clause, NEGATION_CUES_KO) {
+        return .Some((RequirementPolarity.MustNot, has_override))
+    }
+    if contains_any(lower, POSITIVE_CUES_LOWER) || contains_any(clause, POSITIVE_CUES_KO) {
+        return .Some((RequirementPolarity.Must, has_override))
+    }
+    .None
+}
+
+priv const TOPIC_STOP_WORDS: [str; 31] = [
+    "never", "must", "not", "keep", "always", "only", "the", "and", "for", "with",
+    "that", "this", "from", "into", "instead", "actually", "override", "avoid",
+    "without", "require", "required", "유지", "필수", "금지", "하지", "말고", "대신",
+    "변경", "반드시", "없이", "없이",
+]
+
+priv fn is_hangul(c: u32) -> bool { c >= 0xAC00 && c <= 0xD7A3 }
+
+priv fn extract_topic_tokens(clause: str) -> Set<str> {
+    let tokens: Set<str> = Set.new()
+    let cur: str = ""
+    for c in clause.chars() {
+        if c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '_') {
+            cur.push(std.text.ascii_lower_str(std.text.from_scalar(c)))
+        } else if is_hangul(c) {
+            cur.push(std.text.from_scalar(c))
+        } else if !cur.is_empty() {
+            push_topic_token(cur, mut tokens)
+            cur = ""
+        }
+    }
+    if !cur.is_empty() { push_topic_token(cur, mut tokens) }
+    tokens
+}
+
+priv fn push_topic_token(raw: str, mut out: Set<str>) {
+    for stop in TOPIC_STOP_WORDS {
+        if stop == raw { return }
+    }
+    let count: u64 = char_count(raw)
+    let korean: bool = has_hangul(raw)
+    if (korean && count >= 2) || (!korean && count >= 3) {
+        let _ = out.insert(raw.clone())
+    }
+}
+
+priv fn has_hangul(s: str) -> bool {
+    for c in s.chars() {
+        if is_hangul(c) { return true }
+    }
+    false
+}
+
+priv fn topic_overlap_count(a: Set<str>, b: Set<str>) -> u64 {
+    let n: u64 = 0
+    for token in a.items_view() {
+        if b.contains(token) || overlaps_prefix(token, b) { n += 1 }
+    }
+    n
+}
+
+priv fn overlaps_prefix(token: str, others: Set<str>) -> bool {
+    for other in others.items_view() {
+        let min_len: u64 = std.num.min(char_count(token), char_count(other))
+        if min_len >= 2 && (token.starts_with(other) || other.starts_with(token)) { return true }
+    }
+    false
+}
+
+pub struct DeterministicGate {
+    pub state_path: str,
+    priv hashes: std.BTreeMap<str, str>,
+}
+
+priv fn gate_hashes_from(raw: str) -> std.BTreeMap<str, str> fails { JsonError } {
+    let v: std.json.Value = parse_value(raw)?
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                out.insert(keys[i].clone(), as_string(values[i], keys[i])?)
+            }
+        },
+        _ => fail JsonError.of("invalid type: expected a map"),
+    }
+    out
+}
+
+pub fn DeterministicGate.open_or_create(state_path: str) -> DeterministicGate
+    needs { std.sys.Fs }
+    fails { TaskStateError }
+{
+    let hashes: std.BTreeMap<str, str> = if path_exists(state_path)? {
+        let raw: str = read_state_text(state_path)?
+        try { gate_hashes_from(raw)? } catch {
+            e => fail TaskStateError.Json(e.message.clone())
+        }
+    } else {
+        std.BTreeMap.new()
+    }
+    DeterministicGate { state_path: state_path.clone(), hashes }
+}
+
+pub fn DeterministicGate.has_material_change(mut g: DeterministicGate, scope: str, input_bytes: [u8]) -> bool
+    needs { std.sys.Fs }
+    fails { TaskStateError }
+{
+    let digest: str = hash_hex(input_bytes)
+    if g.hashes.get_view(scope) is .Some(current) && current == digest { return false }
+    g.hashes.insert(scope.clone(), digest)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    for (key, value) in g.hashes.entries_cloned() {
+        w.field_str(key, value)
+    }
+    w.end_object()
+    let encoded: str = pretty_json(w.finish())?
+    try { atomic_write(g.state_path, std.bytes.of_str(encoded))? } catch {
+        e => fail TaskStateError.Io(e)
+    }
+    true
+}

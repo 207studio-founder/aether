@@ -1,0 +1,622 @@
+namespace aether_rpc;
+
+priv struct Reply {
+    pub wire: str,
+    pub hold: bool = false,
+}
+
+priv struct Script {
+    pub replies: Vec<Reply>,
+    pub at: u64 = 0,
+    pub requests: Vec<str>,
+    pub stop: bool = false,
+}
+
+priv fn lit(text: str) -> str { std.json.encode(text.clone()) }
+
+priv fn says_after(text: str, prompt_tokens: u64, cached: u64) -> Reply {
+    sse("{\"choices\":[{\"delta\":{\"content\":${lit(text)}},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":$prompt_tokens,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":$cached}}}")
+}
+
+priv fn says(text: str) -> Reply { says_after(text, 20, 0) }
+
+priv fn calls_after(id: str, name: str, arguments: str, prompt_tokens: u64) -> Reply {
+    sse("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":${lit(id)},\"function\":{\"name\":${lit(name)},\"arguments\":${lit(arguments)}}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":$prompt_tokens,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":0}}}")
+}
+
+priv fn shell(id: str, cmd: str) -> Reply {
+    calls_after(id, "exec", "{\"cmd\":${lit(cmd)}}", 20)
+}
+
+priv fn sse(data: str) -> Reply {
+    let body: str = "data: $data\n\ndata: [DONE]\n\n"
+    Reply { wire: "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body" }
+}
+
+priv fn stalls(text: str) -> Reply {
+    Reply { wire: "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":${lit(text)}}}]}\n\n", hold: true }
+}
+
+priv fn request_complete(text: str) -> bool {
+    let head_end: u64 = text.find("\r\n\r\n") ?? return false
+    let lower: str = std.text.ascii_lower_str(text[0..head_end].clone())
+    let length: u64 = 0
+    for line in lower.lines() {
+        if line.starts_with("content-length:") { length = std.num.parse_u64(line[15..line.len()].trim()) ?? 0 }
+    }
+    text.len() >= head_end + 4 + length
+}
+
+priv fn receive(peer: std.os.Fd, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    try {
+        .Some(std.sys.Net.recv_upto(peer, mut into, 65536)?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind == .WouldBlock { .None } else { .Some(0) },
+    }
+}
+
+priv fn read_request(peer: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..2000 {
+        let read: Option<u64> = receive(peer, mut got)
+        if read is .Some(n) && n == 0 { break }
+        if request_complete(std.text.from_utf8_lossy(got.view_of())) { break }
+        if read.is_none() { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+priv fn next_scripted(mut s: Script, request: str) -> Reply {
+    s.requests.push(request.clone())
+    if s.at >= s.replies.len() { return says("out of script") }
+    let at: u64 = s.at
+    s.at += 1
+    s.replies[at].clone()
+}
+
+priv fn stopped(script: std.sync.Shared<std.sync.Mutex<Script>>) -> bool {
+    std.sync.Shared.with_mutex(script, { mut s => s.stop })
+}
+
+priv fn hang(peer: std.os.Fd, script: std.sync.Shared<std.sync.Mutex<Script>>) needs { std.sys.Net, std.sys.Clock } {
+    let sink: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..2000 {
+        if stopped(script) { return }
+        let read: Option<u64> = receive(peer, mut sink)
+        if read is .Some(n) && n == 0 { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+priv fn answer_peer(move peer: std.os.Fd, script: std.sync.Shared<std.sync.Mutex<Script>>) needs { std.sys.Net, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move peer)
+    try {
+        std.sys.Net.set_nonblocking(peer, true)?
+        let request: str = read_request(peer)
+        std.sys.Net.set_nonblocking(peer, false)?
+        let reply: Reply = std.sync.Shared.with_mutex(script, { mut s => next_scripted(mut s, request) })
+        std.sys.Net.send(peer, std.bytes.of_str(reply.wire))?
+        if reply.hold {
+            std.sys.Net.set_nonblocking(peer, true)?
+            hang(peer, script)
+        }
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+}
+
+priv fn accept(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } {
+    try {
+        .Some(std.sys.Net.accept_nonblocking(listener)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn serve_provider(listener: std.os.Fd, script: std.sync.Shared<std.sync.Mutex<Script>>) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        match accept(listener) {
+            .Some(peer) => answer_peer(move peer, script),
+            .None => {
+                if stopped(script) { break }
+                std.sys.Clock.sleep(std.time.millis(2))
+            },
+        }
+    }
+}
+
+priv fn loopback_specs(base: str) -> Map<str, aether_auth.ProviderAuthSpec> {
+    let specs: Map<str, aether_auth.ProviderAuthSpec> = aether_auth.ProviderAuthSpec.builtin_registry()
+    let .Some(found) = specs.get_cloned("openai") else { return specs }
+    let spec: aether_auth.ProviderAuthSpec = found.clone()
+    spec.wire = .OpenAiChat
+    spec.base_url = base.clone()
+    specs.insert("openai", move spec)
+    specs
+}
+
+priv fn test_key() -> aether_auth.AccountRecord {
+    aether_auth.AccountRecord {
+        id: "oai-1",
+        provider: "openai",
+        label: "test",
+        method: .ApiKey,
+        token: .Some(aether_auth.TokenSet { access_token: aether_auth.SecretText.new("sk-oai-test"), refresh_token: .None, expires_at_epoch_s: .None, token_type: .None, scope: .None }),
+        external_cmd: .None,
+        model_override: .None,
+        oauth_client_id: .None,
+    }
+}
+
+priv fn run_live_server(
+    root: str,
+    base: str,
+    events: std.sync.Channel<ServerEvent>,
+    lines: std.sync.Channel<str>,
+) -> str needs {
+    http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Random,
+    std.sys.Unix, std.os.Libc, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, std.tasks.Tasks,
+    aether_exec.win32.Kernel32,
+} {
+    let paths: AppPaths = AppPaths.from_roots(std.path.join(root, "cfg"), std.path.join(root, "data"))
+    try {
+        let vault: aether_auth.CredentialVault = aether_auth.CredentialVault.new(paths.vault_dir)
+        vault.upsert_account(test_key())?
+        let pool: std.sync.Shared<aether_auth.AccountPool> =
+            std.sync.Shared.new(aether_auth.AccountPool.load(vault, loopback_specs(base))?)
+        let config: ServerConfig = ServerConfig {
+            paths,
+            default_workspace: std.path.join(root, "ws"),
+            sandbox: .None,
+            trust_hooks: false,
+            limits: RpcLimits.default(),
+        }
+        let supervisor: aether_exec.supervisor.SupervisorLauncher = .InProcess
+        serve_events_live(
+            config, move pool, aether_wire.WireClient.new(), supervisor, events,
+            { line => lines.send(line.clone()).is_ok() },
+        )?
+        ""
+    } catch {
+        ServeError { message } => message.clone(),
+        e => "vault or account pool setup failed: $e",
+    }
+}
+
+priv fn collect_until(lines: std.sync.Channel<str>, path: str, expected: str) -> Vec<str> {
+    let seen: Vec<str> = []
+    loop {
+        let line: str = next_line(lines)
+        let done: bool = json_at(line, path) == expected || line.is_empty()
+        seen.push(line)
+        if done { break }
+    }
+    seen
+}
+
+priv fn line_with(seen: Vec<str>, method: str) -> str {
+    for line in seen {
+        if json_at(line, "method") == quoted(method) { return line.clone() }
+    }
+    ""
+}
+
+priv fn reply_with(seen: Vec<str>, id: u64) -> str {
+    for line in seen {
+        if json_at(line, "id") == "$id" { return line.clone() }
+    }
+    ""
+}
+
+priv fn wait_for_file(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..500 {
+        if file_exists(path) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "<unreadable>",
+        std.Malformed { .. } => "<unreadable>",
+    }
+}
+
+priv fn elapsed_ms(since: u64) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - since) / 1000000
+}
+
+priv fn open_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), 0), std.sys.ListenOptions { backlog: 8 })?
+    listener
+}
+
+priv fn new_script(move replies: Vec<Reply>) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex<Script>(Script { replies, requests: [] })
+}
+
+priv fn stop_script(script: std.sync.Shared<std.sync.Mutex<Script>>) {
+    std.sync.Shared.with_mutex(script, { mut s => s.stop = true })
+}
+
+priv fn requests_of(script: std.sync.Shared<std.sync.Mutex<Script>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(script, { mut s => s.requests.clone() })
+}
+
+priv bundle LoopbackNet = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup }
+
+priv fn loopback_client() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+}
+
+test "live turn runs a shell command and reports outcome, cache miss, metrics and session state" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
+    provide { http.Client.Reactor(loopback_client()) } {
+        let t = std.r#test.TempDir.with_prefix("rpc-live-turn")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path()
+        let ws: str = std.path.join(root, "ws")
+        std.sys.Fs.make_dir_all(ws)?
+        let listener: std.os.Fd = open_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let base: str = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1"
+        let script = new_script([
+            calls_after("c1", "exec", "{\"cmd\":\"printf rpc-live | tee made.txt\"}", 20000),
+            says_after("finished", 20100, 0),
+        ])
+        defer std.sync.Shared.release_mutex(move script)
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let provider = fork { serve_provider(listener, script) }
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 1, "session/create", "{\"session_id\":\"s-live\",\"goal\":\"make the file\"}")
+                assert json_at(next_reply(lines, 1), "result.session_id") == quoted("s-live")
+                send_request(events, 2, "turn/run", "{\"session_id\":\"s-live\",\"prompt\":\"make the file\",\"provider\":\"openai\",\"model\":\"loop-model\"}")
+                let seen: Vec<str> = collect_until(lines, "id", "2")
+                assert json_at(reply_with(seen, 2), "result.final_text") == quoted("finished")
+                assert json_at(reply_with(seen, 2), "result.usage.input_tokens") == "40100"
+                assert json_at(line_with(seen, "tool/start"), "params.name") == quoted("exec")
+                assert json_at(line_with(seen, "tool/end"), "params.output").contains("rpc-live")
+                assert json_at(line_with(seen, "tool/end"), "params.is_error") == "false"
+                let outcome: str = line_with(seen, "turn/outcome")
+                assert json_at(outcome, "params.success") == "true"
+                assert json_at(outcome, "params.stop_reason") == quoted("completed")
+                let miss: str = line_with(seen, "cache/miss")
+                assert json_at(miss, "params.session_id") == quoted("s-live")
+                assert json_at(miss, "params.provider") == quoted("openai")
+                assert json_at(miss, "params.expected_cached") == "20000"
+                assert json_at(miss, "params.actual_cached") == "0"
+                assert json_at(miss, "params.missed_tokens") == "20000"
+                assert read_or_empty(std.path.join(ws, "made.txt")) == "rpc-live"
+
+                send_request(events, 3, "server/metrics", "{}")
+                let metrics: str = next_reply(lines, 3)
+                assert json_at(metrics, "result.sessions") == "1"
+                assert json_at(metrics, "result.active_turn") == "false"
+                assert (std.num.parse_u64(json_at(metrics, "result.live_rss_bytes")) ?? 0) > 1048576
+                assert (std.num.parse_u64(json_at(metrics, "result.peak_rss_bytes")) ?? 0) > 1048576
+                send_request(events, 4, "session/tree", "{\"session_id\":\"s-live\"}")
+                assert json_at(next_reply(lines, 4), "result.tree").contains("make the file")
+                send_request(events, 5, "task/state", "{\"session_id\":\"s-live\"}")
+                let state: str = next_reply(lines, 5)
+                assert json_at(state, "result.state.task_id") == quoted("s-live")
+                assert json_at(state, "result.handoff_capsule").contains("make the file")
+                send_request(events, 6, "session/rewind", "{\"session_id\":\"s-live\",\"target\":\"missing\"}")
+                assert json_at(next_reply(lines, 6), "error.code") == "-32001"
+                send_request(events, 9, "shutdown", "{}")
+                assert json_at(next_reply(lines, 9), "result.ok") == "true"
+                true
+            }
+            assert run_live_server(root, base, events, lines) == ""
+            assert std.tasks.Task.join_ok(move client)
+            stop_script(script)
+            std.tasks.Task.join_ok(move provider)
+        }
+        let requests: Vec<str> = requests_of(script)
+        assert requests.len() == 2
+        assert requests[0].contains("Bearer sk-oai-test")
+        assert requests[1].contains("rpc-live")
+        release_pipes(move events, move lines)
+    }
+    }
+}
+
+test "live auth management, provider list and driver list use the real vault and specs" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
+    provide { http.Client.Reactor(loopback_client()) } {
+        let t = std.r#test.TempDir.with_prefix("rpc-live-auth")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "ws"))?
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 1, "auth/providers", "{}")
+                let providers: str = next_reply(lines, 1)
+                assert providers.contains("\"id\":\"openai\",\"wire\":\"open_ai_chat\"")
+                send_request(events, 2, "auth/add_key", "{\"provider\":\"google\",\"api_key\":\"SECRET_LIVE_KEY\",\"label\":\"g-main\"}")
+                let added: str = next_reply(lines, 2)
+                assert !added.contains("SECRET_LIVE_KEY")
+                let account: str = json_at(added, "result.id")
+                send_request(events, 3, "auth/status", "{}")
+                let status: str = next_reply(lines, 3)
+                assert !status.contains("SECRET_LIVE_KEY")
+                assert status.contains(account)
+                assert status.contains("\"method\":\"api_key\",\"billing_class\":\"metered\"")
+                send_request(events, 4, "auth/remove", "{\"id\":$account}")
+                assert json_at(next_reply(lines, 4), "result.removed") == "true"
+                send_request(events, 5, "driver/list", "{}")
+                assert json_at(next_reply(lines, 5), "result.codex.transport") == quoted("json_rpc")
+                send_request(events, 6, "prompt/inspect", "{}")
+                assert json_at(next_reply(lines, 6), "result.system_prompt") == std.json.encode(aether_core.SYSTEM_PROMPT.clone())
+                send_request(events, 7, "initialize", "{}")
+                assert json_at(next_reply(lines, 7), "result.limits.stream_idle_timeout_ms") != "null"
+                send_request(events, 9, "shutdown", "{}")
+                assert json_at(next_reply(lines, 9), "result.ok") == "true"
+                true
+            }
+            assert run_live_server(root, "http://127.0.0.1:1/v1", events, lines) == ""
+            assert std.tasks.Task.join_ok(move client)
+        }
+        release_pipes(move events, move lines)
+    }
+    }
+}
+
+test "live turn/steer reaches the model during a running command" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
+    provide { http.Client.Reactor(loopback_client()) } {
+        let t = std.r#test.TempDir.with_prefix("rpc-live-steer")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path()
+        let ws: str = std.path.join(root, "ws")
+        std.sys.Fs.make_dir_all(ws)?
+        let listener: std.os.Fd = open_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let base: str = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1"
+        let script = new_script([
+            shell("c1", "touch ready.txt; while [ ! -f go.txt ]; do sleep 0.02; done; echo TOOL_DONE"),
+            says("STEERED_FINAL"),
+        ])
+        defer std.sync.Shared.release_mutex(move script)
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let provider = fork { serve_provider(listener, script) }
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 2, "turn/run", "{\"session_id\":\"s-steer\",\"prompt\":\"run\",\"provider\":\"openai\",\"model\":\"loop-model\"}")
+                assert wait_for_file(std.path.join(ws, "ready.txt"))
+                send_request(events, 3, "turn/steer", "{\"session_id\":\"s-steer\",\"text\":\"STEER_ONE\"}")
+                let queued: Vec<str> = collect_until(lines, "id", "3")
+                assert json_at(reply_with(queued, 3), "result.queued") == "true"
+                send_request(events, 4, "turn/steer", "{\"text\":\"STEER_TWO\"}")
+                assert json_at(next_reply(lines, 4), "result.queued") == "true"
+                try { std.sys.write_text(std.path.join(ws, "go.txt"), "go")? } catch {
+                    std.sys.IoError { .. } => assert false,
+                }
+                let seen: Vec<str> = collect_until(lines, "id", "2")
+                let steered: str = line_with(seen, "turn/steered")
+                assert json_at(steered, "params.count") == "2"
+                assert json_at(steered, "params.text").contains("STEER_ONE")
+                assert json_at(reply_with(seen, 2), "result.final_text") == quoted("STEERED_FINAL")
+                send_request(events, 9, "shutdown", "{}")
+                assert json_at(next_reply(lines, 9), "result.ok") == "true"
+                true
+            }
+            assert run_live_server(root, base, events, lines) == ""
+            assert std.tasks.Task.join_ok(move client)
+            stop_script(script)
+            std.tasks.Task.join_ok(move provider)
+        }
+        let requests: Vec<str> = requests_of(script)
+        assert requests.len() == 2
+        let one: u64 = requests[1].find("STEER_ONE") ?? std.u64.MAX
+        let two: u64 = requests[1].find("STEER_TWO") ?? 0
+        assert one < two
+        release_pipes(move events, move lines)
+    }
+    }
+}
+
+test "live turn/cancel kills a running shell grandchild and the session recovers" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
+    provide { http.Client.Reactor(loopback_client()) } {
+        let t = std.r#test.TempDir.with_prefix("rpc-live-kill")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path()
+        let ws: str = std.path.join(root, "ws")
+        std.sys.Fs.make_dir_all(ws)?
+        let listener: std.os.Fd = open_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let base: str = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1"
+        let script = new_script([
+            shell("c_hang", "(echo started > rpc_ready.txt; sleep 3; echo leaked > rpc_marker.txt) & wait"),
+            says("RECOVERED_AFTER_SHELL_CANCEL"),
+        ])
+        defer std.sync.Shared.release_mutex(move script)
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let provider = fork { serve_provider(listener, script) }
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 2, "turn/run", "{\"session_id\":\"s-sh-cancel\",\"prompt\":\"run long\",\"provider\":\"openai\",\"model\":\"loop-model\"}")
+                assert wait_for_file(std.path.join(ws, "rpc_ready.txt"))
+                let asked: u64 = std.sys.Clock.now()
+                send_request(events, 3, "turn/cancel", "{\"session_id\":\"s-sh-cancel\"}")
+                let seen: Vec<str> = collect_until(lines, "id", "3")
+                assert elapsed_ms(asked) < 2000
+                let cancel: str = reply_with(seen, 3)
+                assert json_at(cancel, "result.cancelled") == "true"
+                assert json_at(cancel, "result.termination_confirmed") == "true"
+                assert json_at(cancel, "result.termination_scope") == quoted("direct_child_and_pinned_pgid")
+                assert json_at(cancel, "result.full_tree_verified") == "false"
+                assert json_at(reply_with(seen, 2), "error.code") == "-32004"
+                assert json_at(line_with(seen, "turn/outcome"), "params.stop_reason") == quoted("cancelled")
+                std.sys.Clock.sleep(std.time.millis(3500))
+                assert !file_exists(std.path.join(ws, "rpc_marker.txt"))
+                send_request(events, 4, "turn/run", "{\"session_id\":\"s-sh-cancel\",\"prompt\":\"resume\",\"provider\":\"openai\",\"model\":\"loop-model\"}")
+                assert json_at(reply_with(collect_until(lines, "id", "4"), 4), "result.final_text") == quoted("RECOVERED_AFTER_SHELL_CANCEL")
+                send_request(events, 9, "shutdown", "{}")
+                assert json_at(next_reply(lines, 9), "result.ok") == "true"
+                true
+            }
+            assert run_live_server(root, base, events, lines) == ""
+            assert std.tasks.Task.join_ok(move client)
+            stop_script(script)
+            std.tasks.Task.join_ok(move provider)
+        }
+        let requests: Vec<str> = requests_of(script)
+        assert requests.len() == 2
+        assert requests[1].contains("\"tool_call_id\":\"c_hang\"")
+        release_pipes(move events, move lines)
+    }
+    }
+}
+
+test "live turn/cancel interrupts a blocked provider stream" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
+    provide { http.Client.Reactor(loopback_client()) } {
+        let t = std.r#test.TempDir.with_prefix("rpc-live-stall")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "ws"))?
+        let listener: std.os.Fd = open_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let base: str = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1"
+        let script = new_script([stalls("partial"), says("after stall")])
+        defer std.sync.Shared.release_mutex(move script)
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let provider = fork { serve_provider(listener, script) }
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 2, "turn/run", "{\"session_id\":\"s-stall\",\"prompt\":\"go\",\"provider\":\"openai\",\"model\":\"loop-model\"}")
+                let delta: str = next_with(lines, "method", quoted("turn/delta"))
+                assert json_at(delta, "params.delta") == quoted("partial")
+                let asked: u64 = std.sys.Clock.now()
+                send_request(events, 3, "turn/cancel", "{}")
+                let seen: Vec<str> = collect_until(lines, "id", "3")
+                assert elapsed_ms(asked) < 2000
+                assert json_at(reply_with(seen, 3), "result.cancelled") == "true"
+                assert json_at(reply_with(seen, 2), "error.code") == "-32004"
+                send_request(events, 4, "turn/run", "{\"session_id\":\"s-stall\",\"prompt\":\"again\",\"provider\":\"openai\",\"model\":\"loop-model\"}")
+                assert json_at(reply_with(collect_until(lines, "id", "4"), 4), "result.final_text") == quoted("after stall")
+                send_request(events, 9, "shutdown", "{}")
+                assert json_at(next_reply(lines, 9), "result.ok") == "true"
+                true
+            }
+            assert run_live_server(root, base, events, lines) == ""
+            assert std.tasks.Task.join_ok(move client)
+            stop_script(script)
+            std.tasks.Task.join_ok(move provider)
+        }
+        release_pipes(move events, move lines)
+    }
+    }
+}
+
+test "live turns and restarts do not replay stale shell results" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
+    provide { http.Client.Reactor(loopback_client()) } {
+        let t = std.r#test.TempDir.with_prefix("rpc-live-stale")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path()
+        let ws: str = std.path.join(root, "ws")
+        std.sys.Fs.make_dir_all(ws)?
+        let listener: std.os.Fd = open_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let base: str = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1"
+        let script = new_script([shell("c1", "cat counter.txt"), says("T1"), shell("c2", "cat counter.txt"), says("T2")])
+        defer std.sync.Shared.release_mutex(move script)
+        scope {
+            let provider = fork { serve_provider(listener, script) }
+            for turn in 1..=2u64 {
+                let wrote: Result<(), std.sys.IoError> = try std.sys.write_text(std.path.join(ws, "counter.txt"), "value-$turn\n")
+                assert wrote.is_ok()
+                let events: std.sync.Channel<ServerEvent> = new_server_events()
+                let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+                scope {
+                    let client = fork {
+                        defer std.sync.Channel.close(events)
+                        send_request(events, 2, "turn/run", "{\"session_id\":\"s-stale\",\"prompt\":\"read $turn\",\"provider\":\"openai\",\"model\":\"loop-model\"}")
+                        let seen: Vec<str> = collect_until(lines, "id", "2")
+                        assert json_at(line_with(seen, "tool/end"), "params.output").contains("value-$turn")
+                        assert json_at(reply_with(seen, 2), "result.final_text") == quoted("T$turn")
+                        send_request(events, 9, "shutdown", "{}")
+                        assert json_at(next_reply(lines, 9), "result.ok") == "true"
+                        true
+                    }
+                    assert run_live_server(root, base, events, lines) == ""
+                    assert std.tasks.Task.join_ok(move client)
+                }
+                release_pipes(move events, move lines)
+            }
+            stop_script(script)
+            std.tasks.Task.join_ok(move provider)
+        }
+        let requests: Vec<str> = requests_of(script)
+        assert requests.len() == 4
+        assert requests[3].contains("value-2")
+    }
+    }
+}
+
+test "live interactive approval denies and allows real patches" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
+    provide { http.Client.Reactor(loopback_client()) } {
+        let t = std.r#test.TempDir.with_prefix("rpc-live-approve")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path()
+        let ws: str = std.path.join(root, "ws")
+        std.sys.Fs.make_dir_all(ws)?
+        let listener: std.os.Fd = open_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let base: str = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1"
+        let script = new_script([shell("c1", "echo nope > blocked.txt"), shell("c2", "echo yes > allowed.txt"), says("APPROVAL_FLOW_OK")])
+        defer std.sync.Shared.release_mutex(move script)
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let provider = fork { serve_provider(listener, script) }
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 1, "session/create", "{\"session_id\":\"s-ap\",\"require_approval\":true}")
+                assert json_at(next_reply(lines, 1), "result.require_approval") == "true"
+                send_request(events, 2, "turn/run", "{\"session_id\":\"s-ap\",\"prompt\":\"write\",\"provider\":\"openai\",\"model\":\"loop-model\"}")
+                let first: str = next_with(lines, "method", quoted("approval/request"))
+                let first_id: str = json_at(first, "params.approval_id")
+                send_request(events, 101, "approval/respond", "{\"approval_id\":$first_id,\"allow\":false,\"reason\":\"no\"}")
+                let second: str = next_with(lines, "method", quoted("approval/request"))
+                let second_id: str = json_at(second, "params.approval_id")
+                send_request(events, 102, "approval/respond", "{\"approval_id\":$second_id,\"allow\":true}")
+                assert json_at(reply_with(collect_until(lines, "id", "2"), 2), "result.final_text") == quoted("APPROVAL_FLOW_OK")
+                send_request(events, 9, "shutdown", "{}")
+                assert json_at(next_reply(lines, 9), "result.ok") == "true"
+                true
+            }
+            assert run_live_server(root, base, events, lines) == ""
+            assert std.tasks.Task.join_ok(move client)
+            stop_script(script)
+            std.tasks.Task.join_ok(move provider)
+        }
+        assert !file_exists(std.path.join(ws, "blocked.txt"))
+        assert read_or_empty(std.path.join(ws, "allowed.txt")) == "yes\n"
+        assert requests_of(script)[1].contains("approval denied")
+        release_pipes(move events, move lines)
+    }
+    }
+}

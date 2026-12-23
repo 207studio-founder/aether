@@ -1,0 +1,1310 @@
+namespace aether_core
+
+priv const RENDER_NODE_LIMIT: u64 = 500
+priv const MAX_SESSION_ID_BYTES: u64 = 64
+
+@derive(Eq)
+pub struct SessionLockBusy {
+    pub session_id: str,
+}
+
+pub fn SessionLockBusy.message(b: SessionLockBusy) -> str {
+    "session ${b.session_id} is locked by another writer"
+}
+
+pub enum SessionError {
+    Io { error: std.sys.IoError }
+    Json { message: str }
+    TargetNotFound { target: str }
+    InvalidSessionId { id: str }
+    LockBusy { busy: SessionLockBusy }
+}
+
+pub fn SessionError.message(e: SessionError) -> str {
+    match e {
+        .Io { error } => {
+            let detail: str = io_error_text(error)
+            "io error: $detail"
+        },
+        .Json { message } => "json error: $message",
+        .TargetNotFound { target } => "target node or label not found: $target",
+        .InvalidSessionId { id } => "invalid session id: $id",
+        .LockBusy { busy } => busy.message(),
+    }
+}
+
+pub fn validate_session_id(session_id: str) fails { SessionError } {
+    if session_id.is_empty() || session_id.len() > MAX_SESSION_ID_BYTES {
+        fail SessionError.InvalidSessionId(session_id.clone())
+    }
+    for i in 0..session_id.len() {
+        let b: u8 = session_id.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') {
+            fail SessionError.InvalidSessionId(session_id.clone())
+        }
+    }
+}
+
+@derive(Eq)
+pub enum NodeKind {
+    Message { message: Message }
+    Checkpoint { label: str }
+    RewindNote { from_head: str, note: str }
+    CompactionSummary {
+        summary: str,
+        dropped_nodes: u64,
+        compact_epoch: u64,
+        summary_hash: [u8; 32],
+        keep_from_node_id: Option<str>,
+    }
+}
+
+@derive(Eq)
+pub struct SessionNode {
+    pub id: str,
+    pub parent: Option<str>,
+    pub timestamp_ms: u64,
+    pub payload: NodeKind,
+    pub masked: bool,
+    pub prefix_hash: [u8; 32],
+}
+
+priv enum JournalEntry {
+    Node { node: SessionNode }
+    SetHead { head: str }
+    Mask { node_id: str, masked: bool }
+    CompactEpoch { epoch: u64 }
+}
+
+pub struct BranchSummary {
+    pub leaf_id: str,
+    pub is_active: bool,
+    pub depth: u64,
+    pub last_label: Option<str>,
+}
+
+@derive(Eq)
+pub struct CompactionReport {
+    pub compact_epoch: u64,
+    pub dropped_nodes: u64,
+    pub kept_nodes: u64,
+    pub summary_node_id: str,
+    pub evicted_media: u64,
+    pub evicted_in_memory: u64,
+}
+
+pub struct CompactionSnapshot {
+    pub anchor_head_id: str,
+    pub keep_from_node_id: Option<str>,
+    pub dropped_nodes: u64,
+    pub dropped_messages: Vec<Message>,
+    pub task_state: TaskState,
+}
+
+pub struct PreparedCompaction {
+    pub anchor_head_id: str,
+    pub keep_from_node_id: Option<str>,
+    pub dropped_nodes: u64,
+    pub summary: str,
+    pub task_state_rev: u64,
+    pub conflict_count: u64,
+}
+
+pub struct SessionTree {
+    priv id: str,
+    priv path: str,
+    priv tail_checked: bool,
+    priv nodes: Vec<SessionNode>,
+    priv index: Map<str, u64>,
+    priv order: Vec<str>,
+    priv children: Map<str, Vec<str>>,
+    priv labels: Map<str, str>,
+    priv head: Option<str>,
+    priv epoch: u64,
+}
+
+priv fn write_hash(mut w: std.json.Writer, hash: [u8; 32]) {
+    w.begin_array()
+    for i in 0..32u64 {
+        w.u64(hash[i].to_u64())
+    }
+    w.end_array()
+}
+
+pub fn write_node_kind(mut w: std.json.Writer, k: NodeKind) {
+    w.begin_object()
+    match k {
+        .Message { message } => {
+            w.field_str("kind", "message")
+            w.key("message")
+            write_message(mut w, message)
+        },
+        .Checkpoint { label } => {
+            w.field_str("kind", "checkpoint")
+            w.field_str("label", label)
+        },
+        .RewindNote { from_head, note } => {
+            w.field_str("kind", "rewind_note")
+            w.field_str("from_head", from_head)
+            w.field_str("note", note)
+        },
+        .CompactionSummary { summary, dropped_nodes, compact_epoch, summary_hash, keep_from_node_id } => {
+            w.field_str("kind", "compaction_summary")
+            w.field_str("summary", summary)
+            w.field_u64("dropped_nodes", dropped_nodes)
+            w.field_u64("compact_epoch", compact_epoch)
+            w.key("summary_hash")
+            write_hash(mut w, summary_hash)
+            write_opt_str(mut w, "keep_from_node_id", keep_from_node_id)
+        },
+    }
+    w.end_object()
+}
+
+priv fn write_node_fields(mut w: std.json.Writer, n: SessionNode) {
+    w.field_str("id", n.id)
+    write_opt_str(mut w, "parent", n.parent)
+    w.field_u64("timestamp_ms", n.timestamp_ms)
+    w.key("payload")
+    write_node_kind(mut w, n.payload)
+    w.field_bool("masked", n.masked)
+    w.key("prefix_hash")
+    write_hash(mut w, n.prefix_hash)
+}
+
+priv fn node_line(n: SessionNode) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("op", "node")
+    write_node_fields(mut w, n)
+    w.end_object()
+    w.finish()
+}
+
+priv fn entry_line(e: JournalEntry) -> str {
+    match e {
+        .Node { node } => node_line(node),
+        .SetHead { head } => {
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("op", "set_head")
+            w.field_str("head", head)
+            w.end_object()
+            w.finish()
+        },
+        .Mask { node_id, masked } => {
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("op", "mask")
+            w.field_str("node_id", node_id)
+            w.field_bool("masked", masked)
+            w.end_object()
+            w.finish()
+        },
+        .CompactEpoch { epoch } => {
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("op", "compact_epoch")
+            w.field_u64("epoch", epoch)
+            w.end_object()
+            w.finish()
+        },
+    }
+}
+
+priv fn hash_field(v: std.json.Value, key: str) -> [u8; 32] fails { JsonError } {
+    let items: Vec<std.json.Value> = items_field(v, key)?
+    if items.len() != 32 { fail JsonError.of("invalid length for `$key`: expected 32") }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        let n: u64 = as_unsigned(items[i], key)?
+        if n > 255 { fail JsonError.of("invalid value for `$key`: expected u8") }
+        out[i] = n.to_u8()
+    }
+    out
+}
+
+pub fn node_kind_from_value(v: std.json.Value) -> NodeKind fails { JsonError } {
+    expect_object(v)?
+    let kind: str = str_field(v, "kind")?
+    if kind == "message" {
+        let message: std.json.Value = member(v, "message")?
+        NodeKind.Message(message_from_value(message)?)
+    } else if kind == "checkpoint" {
+        NodeKind.Checkpoint(str_field(v, "label")?)
+    } else if kind == "rewind_note" {
+        NodeKind.RewindNote { from_head: str_field(v, "from_head")?, note: str_field(v, "note")? }
+    } else if kind == "compaction_summary" {
+        NodeKind.CompactionSummary {
+            summary: str_field(v, "summary")?,
+            dropped_nodes: u64_field(v, "dropped_nodes")?,
+            compact_epoch: u64_field(v, "compact_epoch")?,
+            summary_hash: hash_field(v, "summary_hash")?,
+            keep_from_node_id: opt_str_field(v, "keep_from_node_id")?,
+        }
+    } else {
+        fail JsonError.of("unknown variant `$kind`")
+    }
+}
+
+priv fn entry_from_line(text: str) -> JournalEntry fails { JsonError } {
+    let v: std.json.Value = parse_value(text)?
+    expect_object(v)?
+    let op: str = str_field(v, "op")?
+    if op == "node" {
+        let payload: std.json.Value = member(v, "payload")?
+        JournalEntry.Node(SessionNode {
+            id: str_field(v, "id")?,
+            parent: opt_str_field(v, "parent")?,
+            timestamp_ms: u64_field(v, "timestamp_ms")?,
+            payload: node_kind_from_value(payload)?,
+            masked: bool_field(v, "masked")?,
+            prefix_hash: hash_field(v, "prefix_hash")?,
+        })
+    } else if op == "set_head" {
+        JournalEntry.SetHead(str_field(v, "head")?)
+    } else if op == "mask" {
+        JournalEntry.Mask { node_id: str_field(v, "node_id")?, masked: bool_field(v, "masked")? }
+    } else if op == "compact_epoch" {
+        JournalEntry.CompactEpoch(u64_field(v, "epoch")?)
+    } else {
+        fail JsonError.of("unknown variant `$op`")
+    }
+}
+
+priv fn entry_from_bytes(line: [u8]) -> JournalEntry fails { JsonError } {
+    entry_from_line(line_text(line)?)?
+}
+
+priv fn is_blank(line: [u8]) -> bool {
+    for i in 0..line.len() {
+        let b: u8 = line[i]
+        if !(b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 12) { return false }
+    }
+    true
+}
+
+priv fn prefix_hash_of(parent_hash: [u8; 32], payload: NodeKind) -> [u8; 32] {
+    let w: std.json.Writer = std.json.Writer.new()
+    write_node_kind(mut w, payload)
+    let encoded: str = w.finish()
+    let hasher: std.hash.Blake3 = std.hash.Blake3.new()
+    hasher.update(parent_hash)
+    hasher.update(std.bytes.of_str(encoded))
+    hasher.finish()
+}
+
+pub fn SessionTree.in_memory(session_id: str, temp_path: str) -> SessionTree {
+    SessionTree {
+        id: session_id.clone(),
+        path: temp_path.clone(),
+        tail_checked: false,
+        nodes: [],
+        index: Map.new(),
+        order: [],
+        children: Map.new(),
+        labels: Map.new(),
+        head: .None,
+        epoch: 0,
+    }
+}
+
+priv fn session_file(sessions_dir: str, session_id: str) -> str {
+    std.path.join_in(std.path.host_flavor(), sessions_dir, "$session_id.jsonl")
+}
+
+priv fn read_journal(path: str) -> Vec<u8> needs { std.sys.Fs } fails { SessionError } {
+    try { std.sys.Fs.read(path)? } catch {
+        e => fail SessionError.Io(e)
+    }
+}
+
+pub fn SessionTree.open_or_create(sessions_dir: str, session_id: str) -> SessionTree
+    needs { std.sys.Fs }
+    fails { SessionError }
+{
+    validate_session_id(session_id)?
+    let path: str = session_file(sessions_dir, session_id)
+    let found: bool = try {
+        std.sys.Fs.make_dir_all(sessions_dir)?
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail SessionError.Io(e)
+    }
+    let tree: SessionTree = SessionTree.in_memory(session_id, path)
+    if found {
+        let data: Vec<u8> = read_journal(path)?
+        let spans: Vec<(u64, u64)> = split_lines_bytes(data)
+        for i in 0..spans.len() {
+            let (from, to) = spans[i]
+            let is_last: bool = i + 1 == spans.len()
+            let line: view [u8] = data[from..to]
+            if is_blank(line) { continue }
+            let parsed: Result<JournalEntry, JsonError> = try entry_from_bytes(line)
+            match parsed {
+                .Ok(entry) => tree.apply_entry(entry.clone()),
+                .Err(e) => {
+                    if is_last { break }
+                    fail SessionError.Json(e.message.clone())
+                },
+            }
+        }
+    }
+    let _ = tree.evict_before_compaction()
+    tree
+}
+
+pub fn SessionTree.open_read_only(sessions_dir: str, session_id: str) -> SessionTree
+    needs { std.sys.Fs }
+    fails { SessionError }
+{
+    validate_session_id(session_id)?
+    let data: Vec<u8> = read_journal(session_file(sessions_dir, session_id))?
+    let spans: Vec<(u64, u64)> = []
+    for span in split_lines_bytes(data) {
+        let (from, to) = span
+        if to < data.len() && !is_blank(data[from..to]) { spans.push((from, to)) }
+    }
+    let tree: SessionTree = SessionTree.in_memory(session_id, "")
+    for i in 0..spans.len() {
+        let (from, to) = spans[i]
+        let parsed: Result<JournalEntry, JsonError> = try entry_from_bytes(data[from..to])
+        match parsed {
+            .Ok(entry) => tree.apply_entry(entry.clone()),
+            .Err(e) => {
+                if i + 1 == spans.len() { break }
+                fail SessionError.Json(e.message.clone())
+            },
+        }
+    }
+    tree
+}
+
+pub fn SessionTree.open_or_create_locked(sessions_dir: str, session_id: str) -> (SessionTree, SessionWriteLock)
+    needs { std.sys.Fs }
+    fails { SessionError }
+{
+    let lock: SessionWriteLock = SessionWriteLock.acquire(sessions_dir, session_id)?
+    errdefer SessionWriteLock.release(move lock)
+    let tree: SessionTree = SessionTree.open_or_create(sessions_dir, session_id)?
+    (tree, lock)
+}
+
+pub fn SessionTree.export_active_chain(t: SessionTree) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in t.chain_indices() {
+        out.push_str(node_line(t.nodes[i]))
+        out.push_byte('\n')
+    }
+    if t.epoch > 0 {
+        out.push_str(entry_line(JournalEntry.CompactEpoch(t.epoch)))
+        out.push_byte('\n')
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn SessionTree.id(t: SessionTree) -> str { t.id.clone() }
+
+pub fn SessionTree.head(t: SessionTree) -> Option<str> { t.head.clone() }
+
+pub fn SessionTree.compact_epoch(t: SessionTree) -> u64 { t.epoch }
+
+pub fn SessionTree.node_count(t: SessionTree) -> u64 { t.index.len() }
+
+pub fn SessionTree.get(t: SessionTree, id: str) -> Option<SessionNode> {
+    if t.index.lookup(id) is .Some(i) { return .Some(t.nodes[i].clone()) }
+    .None
+}
+
+fn SessionTree.chain_indices(t: SessionTree) -> Vec<u64> {
+    let chain: Vec<u64> = []
+    let seen: Set<str> = Set.new()
+    let cursor: Option<str> = t.head.clone()
+    while cursor is .Some(id) {
+        if !seen.insert(id.clone()) { break }
+        let .Some(i) = t.index.lookup(id) else { break }
+        chain.push(i)
+        cursor = t.nodes[i].parent.clone()
+    }
+    chain.reverse()
+    chain
+}
+
+pub fn SessionTree.active_chain(t: SessionTree) -> Vec<SessionNode> {
+    let chain: Vec<SessionNode> = []
+    for i in t.chain_indices() {
+        chain.push(t.nodes[i].clone())
+    }
+    chain
+}
+
+pub fn SessionTree.append_message(mut t: SessionTree, move message: Message) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { SessionError }
+{
+    t.append_payload(NodeKind.Message(message))?
+}
+
+pub fn SessionTree.checkpoint(mut t: SessionTree, label: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { SessionError }
+{
+    t.append_payload(NodeKind.Checkpoint(label.clone()))?
+}
+
+priv fn SessionTree.hash_of(t: SessionTree, id: Option<str>) -> [u8; 32] {
+    if id is .Some(found) && t.index.lookup(found) is .Some(i) { return t.nodes[i].prefix_hash }
+    [0u8; 32]
+}
+
+priv fn SessionTree.add_node(mut t: SessionTree, move parent: Option<str>, move payload: NodeKind) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { SessionError }
+{
+    let id: str = t.next_node_id()?
+    let prefix_hash: [u8; 32] = prefix_hash_of(t.hash_of(parent), payload)
+    let node: SessionNode = SessionNode {
+        id: id.clone(),
+        parent,
+        timestamp_ms: now_ms(),
+        payload,
+        masked: false,
+        prefix_hash,
+    }
+    let entry: JournalEntry = JournalEntry.Node(node)
+    t.persist_entry(entry)?
+    t.apply_entry(entry)
+    id
+}
+
+priv fn SessionTree.append_payload(mut t: SessionTree, move payload: NodeKind) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { SessionError }
+{
+    t.add_node(t.head.clone(), payload)?
+}
+
+pub fn SessionTree.rewind(mut t: SessionTree, target: str, note: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { SessionError }
+{
+    let target_id: str = t.resolve_target(target)?
+    let from_head: str = t.head.clone() ?? target_id.clone()
+    t.add_node(.Some(target_id), NodeKind.RewindNote { from_head, note: note.clone() })?
+}
+
+pub fn SessionTree.set_head(mut t: SessionTree, target: str) -> str
+    needs { std.sys.Fs }
+    fails { SessionError }
+{
+    let target_id: str = t.resolve_target(target)?
+    let entry: JournalEntry = JournalEntry.SetHead(target_id.clone())
+    t.persist_entry(entry)?
+    t.apply_entry(entry)
+    target_id
+}
+
+pub fn SessionTree.mask_node(mut t: SessionTree, node_id: str, masked: bool)
+    needs { std.sys.Fs }
+    fails { SessionError }
+{
+    let resolved: str = t.resolve_target(node_id)?
+    let entry: JournalEntry = JournalEntry.Mask { node_id: resolved, masked }
+    t.persist_entry(entry)?
+    t.apply_entry(entry)
+}
+
+pub fn SessionTree.bump_compact_epoch(mut t: SessionTree) -> u64 needs { std.sys.Fs } {
+    let entry: JournalEntry = JournalEntry.CompactEpoch(t.epoch + 1)
+    let _ = try t.persist_entry(entry)
+    t.apply_entry(entry)
+    t.epoch
+}
+
+pub fn SessionTree.active_compaction_boundary(t: SessionTree) -> Option<(u64, SessionNode, Option<str>)> {
+    let chain: Vec<u64> = t.chain_indices()
+    let at: u64 = chain.len()
+    while at > 0 {
+        at -= 1
+        if t.nodes[chain[at]].payload is .CompactionSummary { keep_from_node_id, .. } {
+            return .Some((at, t.nodes[chain[at]].clone(), keep_from_node_id.clone()))
+        }
+    }
+    .None
+}
+
+pub fn SessionTree.is_ancestor_of_head(t: SessionTree, target_id: str) -> bool {
+    let seen: Set<str> = Set.new()
+    let cursor: Option<str> = t.head.clone()
+    while cursor is .Some(id) {
+        if id == target_id { return true }
+        if !seen.insert(id.clone()) { break }
+        let .Some(i) = t.index.lookup(id) else { break }
+        cursor = t.nodes[i].parent.clone()
+    }
+    false
+}
+
+priv fn is_emittable(n: SessionNode) -> bool {
+    match n.payload {
+        .Message { message } => !message.blocks.is_empty(),
+        .RewindNote { .. } => true,
+        .Checkpoint { .. } => false,
+        .CompactionSummary { .. } => false,
+    }
+}
+
+priv fn is_summary(n: SessionNode) -> bool {
+    n.payload is .CompactionSummary { .. }
+}
+
+priv fn chain_position(t: SessionTree, chain: Vec<u64>, upto: u64, id: str) -> Option<u64> {
+    for at in 0..upto {
+        if t.nodes[chain[at]].id == id { return .Some(at) }
+    }
+    .None
+}
+
+priv fn last_summary_position(t: SessionTree, chain: Vec<u64>) -> Option<u64> {
+    let at: u64 = chain.len()
+    while at > 0 {
+        at -= 1
+        if is_summary(t.nodes[chain[at]]) { return .Some(at) }
+    }
+    .None
+}
+
+priv fn push_emittable(t: SessionTree, chain: Vec<u64>, from: u64, to: u64, mut window: Vec<u64>) {
+    for at in from..to {
+        if is_emittable(t.nodes[chain[at]]) { window.push(chain[at]) }
+    }
+}
+
+priv fn compaction_window(t: SessionTree) -> Vec<u64> {
+    let chain: Vec<u64> = t.chain_indices()
+    let window: Vec<u64> = []
+    let .Some(ci) = last_summary_position(t, chain) else {
+        push_emittable(t, chain, 0, chain.len(), mut window)
+        return window
+    }
+    window.push(chain[ci])
+    if t.nodes[chain[ci]].payload is .CompactionSummary { keep_from_node_id, .. }
+        && keep_from_node_id is .Some(kid)
+        && chain_position(t, chain, ci, kid) is .Some(k_pos)
+    {
+        push_emittable(t, chain, k_pos, ci, mut window)
+    }
+    push_emittable(t, chain, ci + 1, chain.len(), mut window)
+    window
+}
+
+priv fn node_role_is_tool(n: SessionNode) -> bool {
+    match n.payload {
+        .Message { message } => message.role == .Tool,
+        _ => false,
+    }
+}
+
+priv fn earliest_tool_use(t: SessionTree, window: Vec<u64>, cut: u64) -> Option<u64> {
+    let needed: Set<str> = Set.new()
+    for at in cut..window.len() {
+        if t.nodes[window[at]].payload is .Message { message } {
+            for id in message.tool_result_ids() {
+                let _ = needed.insert(id.clone())
+            }
+        }
+    }
+    if needed.len() == 0 { return .None }
+    for at in 0..cut {
+        if t.nodes[window[at]].payload is .Message { message } {
+            for id in message.tool_use_ids() {
+                if needed.contains(id) { return .Some(at) }
+            }
+        }
+    }
+    .None
+}
+
+pub fn SessionTree.plan_compaction_cut(t: SessionTree, keep_recent_messages: u64)
+    -> Option<(Option<str>, u64, Vec<Message>)>
+{
+    let window: Vec<u64> = compaction_window(t)
+    let min_keep: u64 = std.num.max(keep_recent_messages, 1)
+    if window.len() <= std.u64.saturating_add(min_keep, 1) { return .None }
+    let cut: u64 = window.len() - min_keep
+    while cut > 0 {
+        if node_role_is_tool(t.nodes[window[cut]]) {
+            cut -= 1
+            continue
+        }
+        let .Some(earliest) = earliest_tool_use(t, window, cut) else { break }
+        cut = earliest
+    }
+    let min_drop: u64 = if is_summary(t.nodes[window[0]]) { 2 } else { 1 }
+    if cut < min_drop { return .None }
+    let keep_from: Option<str> = .Some(t.nodes[window[cut]].id.clone())
+    let dropped: Vec<Message> = []
+    for at in 0..cut {
+        match t.nodes[window[at]].payload {
+            .Message { message } => {
+                if !message.blocks.is_empty() { dropped.push(message.clone()) }
+            },
+            .CompactionSummary { summary, .. } => dropped.push(Message.user_text(summary)),
+            .RewindNote { from_head, note } => dropped.push(Message.user_text("[rewind from $from_head: $note]")),
+            .Checkpoint { .. } => {},
+        }
+    }
+    .Some((keep_from, cut, dropped))
+}
+
+pub fn SessionTree.prepare_compaction_snapshot(t: SessionTree, keep_recent_messages: u64, task_state: TaskState)
+    -> Option<CompactionSnapshot>
+{
+    let .Some(anchor) = t.head.clone() else { return .None }
+    let .Some(plan) = t.plan_compaction_cut(keep_recent_messages) else { return .None }
+    let (keep_from_node_id, dropped_nodes, dropped_messages) = plan
+    .Some(CompactionSnapshot {
+        anchor_head_id: anchor.clone(),
+        keep_from_node_id: keep_from_node_id.clone(),
+        dropped_nodes,
+        dropped_messages: dropped_messages.clone(),
+        task_state: task_state.clone(),
+    })
+}
+
+pub fn SessionTree.commit_prepared_compaction(
+    mut t: SessionTree,
+    prepared: PreparedCompaction,
+    current_conflict_count: u64,
+) -> Option<CompactionReport>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { SessionError }
+{
+    if prepared.conflict_count != current_conflict_count { return .None }
+    if !t.is_ancestor_of_head(prepared.anchor_head_id) { return .None }
+    if prepared.keep_from_node_id is .Some(kid) && !t.is_ancestor_of_head(kid) { return .None }
+    .Some(t.apply_compaction_commit(prepared.keep_from_node_id.clone(), prepared.dropped_nodes, prepared.summary)?)
+}
+
+pub fn SessionTree.compact_active_chain(mut t: SessionTree, keep_recent_messages: u64, summary: str) -> CompactionReport
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { SessionError }
+{
+    let .Some(plan) = t.plan_compaction_cut(keep_recent_messages) else {
+        return CompactionReport {
+            compact_epoch: t.epoch,
+            dropped_nodes: 0,
+            kept_nodes: t.chain_indices().len(),
+            summary_node_id: t.head.clone() ?? "",
+            evicted_media: 0,
+            evicted_in_memory: 0,
+        }
+    }
+    let (keep_from, dropped_nodes, _) = plan
+    t.apply_compaction_commit(keep_from.clone(), dropped_nodes, summary)?
+}
+
+priv fn SessionTree.apply_compaction_commit(
+    mut t: SessionTree,
+    move keep_from_node_id: Option<str>,
+    dropped_nodes: u64,
+    summary: str,
+) -> CompactionReport
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { SessionError }
+{
+    let next_epoch: u64 = t.epoch + 1
+    let summary_hash: [u8; 32] = std.hash.blake3(std.bytes.of_str(summary))
+    let evicted_media: u64 = t.evict_stale_media(keep_from_node_id)
+    let summary_node_id: str = t.append_payload(NodeKind.CompactionSummary {
+        summary: summary.clone(),
+        dropped_nodes,
+        compact_epoch: next_epoch,
+        summary_hash,
+        keep_from_node_id: keep_from_node_id.clone(),
+    })?
+    let entry: JournalEntry = JournalEntry.CompactEpoch(next_epoch)
+    t.persist_entry(entry)?
+    t.apply_entry(entry)
+    let kept_nodes: u64 = t.count_kept_nodes(keep_from_node_id, summary_node_id)
+    let evicted_in_memory: u64 = t.evict_before_compaction()
+    CompactionReport {
+        compact_epoch: next_epoch,
+        dropped_nodes,
+        kept_nodes,
+        summary_node_id,
+        evicted_media,
+        evicted_in_memory,
+    }
+}
+
+priv fn SessionTree.count_kept_nodes(t: SessionTree, keep_from: Option<str>, summary_id: str) -> u64 {
+    let chain: Vec<u64> = t.chain_indices()
+    let .Some(s_pos) = chain_position(t, chain, chain.len(), summary_id) else { return 0 }
+    let start: u64 = s_pos
+    if keep_from is .Some(kid) && chain_position(t, chain, s_pos, kid) is .Some(found) { start = found }
+    let count: u64 = 0
+    for at in start..s_pos {
+        if is_emittable(t.nodes[chain[at]]) { count += 1 }
+    }
+    count
+}
+
+priv fn strip_media(message: Message) -> (Message, u64) {
+    let blocks: Vec<ContentBlock> = []
+    let replaced: u64 = 0
+    for block in message.blocks {
+        if block is .Media { mime_type, data_base64 } {
+            blocks.push(ContentBlock.Text("[compacted media: $mime_type (${data_base64.len()}B)]"))
+            replaced += 1
+        } else {
+            blocks.push(block.clone())
+        }
+    }
+    (Message { role: message.role, blocks }, replaced)
+}
+
+priv fn SessionTree.evict_stale_media(mut t: SessionTree, keep_from: Option<str>) -> u64 {
+    let chain: Vec<u64> = t.chain_indices()
+    let start: u64 = 0
+    if keep_from is .Some(kid) && chain_position(t, chain, chain.len(), kid) is .Some(found) { start = found }
+    let user_positions: Vec<u64> = []
+    for at in start..chain.len() {
+        if t.nodes[chain[at]].payload is .Message { message } && message.role == .User {
+            user_positions.push(at)
+        }
+    }
+    let preserve_from: u64 = if user_positions.len() > 2 { user_positions[user_positions.len() - 2] } else { start }
+    let evicted: u64 = 0
+    for at in start..preserve_from {
+        let i: u64 = chain[at]
+        let rewritten: Option<NodeKind> = match t.nodes[i].payload {
+            .Message { message } => {
+                let (stripped, replaced) = strip_media(message)
+                evicted += replaced
+                if replaced > 0 { .Some(NodeKind.Message(stripped.clone())) } else { .None }
+            },
+            _ => .None,
+        }
+        if rewritten is .Some(payload) { t.nodes[i].payload = payload.clone() }
+    }
+    evicted
+}
+
+priv fn SessionTree.protected_ids(t: SessionTree) -> Set<str> {
+    let frontier: Vec<str> = []
+    for label in t.labels.keys_view() {
+        if t.labels.lookup(label) is .Some(id) { frontier.push(id.clone()) }
+    }
+    for n in t.nodes {
+        if n.payload is .Checkpoint { .. } { frontier.push(n.id.clone()) }
+    }
+    for parent in t.children.keys_view() {
+        if t.children.get_view(parent) is .Some(kids) && kids.len() > 1 { frontier.push(parent.clone()) }
+    }
+    let protected: Set<str> = Set.new()
+    while frontier.len() > 0 {
+        let id: str = frontier[frontier.len() - 1].clone()
+        frontier.truncate(frontier.len() - 1)
+        if !protected.insert(id.clone()) { continue }
+        if t.index.lookup(id) is .Some(i) && t.nodes[i].parent is .Some(parent) {
+            frontier.push(parent.clone())
+        }
+    }
+    protected
+}
+
+pub fn SessionTree.evict_before_compaction(mut t: SessionTree) -> u64 {
+    let chain: Vec<u64> = t.chain_indices()
+    let .Some(comp_idx) = last_summary_position(t, chain) else { return 0 }
+    let keep_idx: u64 = comp_idx
+    if t.nodes[chain[comp_idx]].payload is .CompactionSummary { keep_from_node_id, .. }
+        && keep_from_node_id is .Some(kid)
+        && chain_position(t, chain, comp_idx, kid) is .Some(found)
+    {
+        keep_idx = found
+    }
+    if keep_idx == 0 { return 0 }
+    let protected: Set<str> = t.protected_ids()
+    let evicted: u64 = 0
+    for at in 0..keep_idx {
+        let i: u64 = chain[at]
+        if protected.contains(t.nodes[i].id) { continue }
+        let cleared: Option<Role> = match t.nodes[i].payload {
+            .Message { message } => if message.blocks.is_empty() { .None } else { .Some(message.role) },
+            _ => .None,
+        }
+        if cleared is .Some(role) {
+            t.nodes[i].payload = NodeKind.Message(Message { role, blocks: [] })
+            evicted += 1
+        }
+    }
+    evicted
+}
+
+pub fn SessionTree.repair_dangling_tool_uses(mut t: SessionTree) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { SessionError }
+{
+    let chain: Vec<u64> = t.chain_indices()
+    let dangling: Vec<ToolResult> = []
+    let at: u64 = chain.len()
+    while at > 0 {
+        at -= 1
+        if t.nodes[chain[at]].payload is .Message { message } {
+            if message.role == .Assistant {
+                for block in message.blocks {
+                    if block is .ToolUse { call } {
+                        dangling.push(ToolResult {
+                            tool_call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            output: "previous run terminated before tool completion",
+                            is_error: true,
+                        })
+                    }
+                }
+            }
+            break
+        }
+    }
+    let count: u64 = dangling.len()
+    if count == 0 { return 0 }
+    let _ = t.append_message(Message.tool_results(move dangling))?
+    count
+}
+
+pub fn SessionTree.resolve_target(t: SessionTree, target: str) -> str fails { SessionError } {
+    if t.labels.lookup(target) is .Some(id) { return id.clone() }
+    if t.index.contains(target) { return target.clone() }
+    let matches: Vec<str> = []
+    for id in t.order {
+        if id.starts_with(target) { matches.push(id.clone()) }
+    }
+    if matches.len() != 1 { fail SessionError.TargetNotFound(target.clone()) }
+    matches[0].clone()
+}
+
+priv fn SessionTree.branch_of(t: SessionTree, leaf: str) -> BranchSummary {
+    let depth: u64 = 0
+    let last_label: Option<str> = .None
+    let cursor: Option<str> = .Some(leaf.clone())
+    while cursor is .Some(id) {
+        let .Some(i) = t.index.lookup(id) else { break }
+        depth += 1
+        if last_label is .None && t.nodes[i].payload is .Checkpoint { label } {
+            last_label = .Some(label.clone())
+        }
+        cursor = t.nodes[i].parent.clone()
+    }
+    BranchSummary { leaf_id: leaf.clone(), is_active: t.head == .Some(leaf.clone()), depth, last_label }
+}
+
+pub fn SessionTree.branches(t: SessionTree) -> Vec<BranchSummary> {
+    let out: Vec<BranchSummary> = []
+    for id in t.order {
+        if !t.children.contains(id) { out.push(t.branch_of(id)) }
+    }
+    out
+}
+
+priv fn repeated(piece: str, times: u64) -> str {
+    let out: str = ""
+    for _ in 0..times {
+        out.push(piece)
+    }
+    out
+}
+
+priv fn describe_node(n: SessionNode) -> str {
+    match n.payload {
+        .Message { message } => {
+            let preview: str = message.text_content().replace("\n", " ")
+            let short: str = take_chars(preview, 48)
+            "${message.role.label()}: $short"
+        },
+        .Checkpoint { label } => "checkpoint($label)",
+        .RewindNote { from_head, note } => {
+            let short: str = take_chars(from_head, 8)
+            "rewind(from=$short, note=$note)"
+        },
+        .CompactionSummary { dropped_nodes, compact_epoch, .. } => "compaction(epoch=$compact_epoch, dropped=$dropped_nodes)",
+    }
+}
+
+priv struct RenderItem {
+    id: str,
+    depth: u64,
+    is_last: bool,
+}
+
+pub fn SessionTree.render_tree(t: SessionTree) -> str {
+    if t.order.is_empty() { return "session ${t.id} (empty)" }
+    let head_name: str = t.head.clone() ?? "-"
+    let out: str = "session ${t.id} (nodes=${t.order.len()}, epoch=${t.epoch}, head=$head_name)\n"
+    let roots: Vec<str> = []
+    for id in t.order {
+        if t.index.lookup(id) is .Some(i) && t.nodes[i].parent is .Some(_) { continue }
+        roots.push(id.clone())
+    }
+    let stack: Vec<RenderItem> = []
+    let at: u64 = roots.len()
+    while at > 0 {
+        at -= 1
+        stack.push(RenderItem { id: roots[at].clone(), depth: 0, is_last: at + 1 == roots.len() })
+    }
+    let visited: Set<str> = Set.new()
+    let rendered: u64 = 0
+    while stack.len() > 0 {
+        let item: RenderItem = stack[stack.len() - 1].clone()
+        stack.truncate(stack.len() - 1)
+        if !visited.insert(item.id.clone()) { continue }
+        if rendered >= RENDER_NODE_LIMIT {
+            let more: u64 = std.u64.saturating_sub(t.order.len(), rendered)
+            out.push("... ($more more nodes)\n")
+            break
+        }
+        let .Some(i) = t.index.lookup(item.id) else { continue }
+        let indent: str = repeated("  ", std.num.min(item.depth, 24))
+        let connector: str = if item.is_last { "└── " } else { "├── " }
+        let head_mark: str = if t.head == .Some(item.id.clone()) { " *" } else { "" }
+        let masked_mark: str = if t.nodes[i].masked { " [masked]" } else { "" }
+        let nid: str = take_chars(t.nodes[i].id, 8)
+        let desc: str = describe_node(t.nodes[i])
+        out.push("$indent$connector$nid$head_mark$masked_mark $desc\n")
+        rendered += 1
+        if t.children.get_view(item.id) is .Some(kids) {
+            let k: u64 = kids.len()
+            while k > 0 {
+                k -= 1
+                stack.push(RenderItem { id: kids[k].clone(), depth: item.depth + 1, is_last: k + 1 == kids.len() })
+            }
+        }
+    }
+    out
+}
+
+priv fn SessionTree.apply_entry(mut t: SessionTree, move entry: JournalEntry) {
+    match entry {
+        .Node { node } => {
+            if node.payload is .Checkpoint { label } {
+                t.labels.insert(label.clone(), node.id.clone())
+            }
+            if node.parent is .Some(parent) {
+                let kids: Vec<str> = t.children.lookup(parent) ?? []
+                kids.push(node.id.clone())
+                t.children.insert(parent.clone(), kids)
+            }
+            t.head = .Some(node.id.clone())
+            t.order.push(node.id.clone())
+            if t.index.lookup(node.id) is .Some(i) {
+                t.nodes[i] = node.clone()
+            } else {
+                t.index.insert(node.id.clone(), t.nodes.len())
+                t.nodes.push(node.clone())
+            }
+        },
+        .SetHead { head } => {
+            if t.index.contains(head) { t.head = .Some(head.clone()) }
+        },
+        .Mask { node_id, masked } => {
+            if t.index.lookup(node_id) is .Some(i) { t.nodes[i].masked = masked }
+        },
+        .CompactEpoch { epoch } => {
+            if epoch > t.epoch { t.epoch = epoch }
+        },
+    }
+}
+
+priv fn repair_torn_tail(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return }
+    let data: Vec<u8> = std.sys.Fs.read(path)?
+    if data.is_empty() || data[data.len() - 1] == '\n' { return }
+    let keep: u64 = data.len()
+    while keep > 0 && data[keep - 1] != '\n' {
+        keep -= 1
+    }
+    let parsed: Result<JournalEntry, JsonError> = try entry_from_bytes(data[keep..data.len()])
+    if parsed.is_ok() {
+        append_durable(path, std.bytes.of_str("\n"))?
+        return
+    }
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, keep)?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
+
+priv fn SessionTree.persist_entry(mut t: SessionTree, entry: JournalEntry)
+    needs { std.sys.Fs }
+    fails { SessionError }
+{
+    if t.path.is_empty() { return }
+    let line: str = entry_line(entry)
+    line.push("\n")
+    try {
+        if !t.tail_checked { repair_torn_tail(t.path)? }
+        append_durable(t.path, std.bytes.of_str(line))?
+    } catch {
+        e => {
+            t.tail_checked = false
+            fail SessionError.Io(e)
+        }
+    }
+    t.tail_checked = true
+}
+
+priv fn SessionTree.next_node_id(t: SessionTree) -> str needs { std.sys.Random } fails { SessionError } {
+    let seq: u64 = t.order.len() + 1
+    let suffix: str = try { random_hex(8)? } catch {
+        e => fail SessionError.Io(e)
+    }
+    let number: str = std.text.show(seq)
+    let padded: str = ""
+    std.text.push_pad_start(mut padded, number, 4, std.text.Char('0'))
+    "n$padded-$suffix"
+}
+
+pub fn build_prepared_compaction(move snapshot: CompactionSnapshot) -> PreparedCompaction {
+    build_prepared_compaction_with_handoff(move snapshot, .None)
+}
+
+priv struct CompactionMemory {
+    user_notes: Vec<str> = [],
+    tool_counts: std.BTreeMap<str, u64>,
+    errors: Vec<str> = [],
+    prior_handoff: Option<str> = .None,
+    findings: Vec<str> = [],
+    actions: Vec<str> = [],
+}
+
+priv fn absorb(mut memory: CompactionMemory, msg: Message) {
+    match msg.role {
+        .User => {
+            let trimmed: str = trim_space(msg.text_content())
+            if trimmed.starts_with("[COMPACTED_CONTEXT]") {
+                let (handoff, findings, actions) = extract_prior_compaction_memory(trimmed)
+                if handoff is .Some(text) { memory.prior_handoff = .Some(text.clone()) }
+                for f in findings {
+                    memory.findings.push(f.clone())
+                }
+                for a in actions {
+                    memory.actions.push(a.clone())
+                }
+            } else if !trimmed.is_empty() {
+                memory.user_notes.push(take_chars(trimmed, 120))
+            }
+        },
+        .Assistant => {
+            for block in msg.blocks {
+                if block is .Text { text } {
+                    let clean: str = collapse_ws(text)
+                    if !clean.is_empty() { memory.findings.push(truncate_chars(clean, 200)) }
+                } else if block is .ToolUse { call } {
+                    let seen: u64 = memory.tool_counts.get_cloned(call.name) ?? 0
+                    memory.tool_counts.insert(call.name.clone(), seen + 1)
+                    if describe_tool_action(call) is .Some(desc) { memory.actions.push(desc.clone()) }
+                }
+            }
+        },
+        .Tool => {
+            for block in msg.blocks {
+                if block is .ToolResult { result } && result.is_error {
+                    let short: str = take_chars(result.output, 100)
+                    memory.errors.push("${result.name}: $short")
+                }
+            }
+        },
+        .System => {},
+    }
+}
+
+priv fn push_section(mut out: str, title: str, items: Vec<str>, keep: u64) {
+    if items.is_empty() { return }
+    out.push(title)
+    out.push(":\n")
+    for i in std.u64.saturating_sub(items.len(), keep)..items.len() {
+        out.push("- ")
+        out.push(items[i])
+        out.push("\n")
+    }
+}
+
+priv fn end_line(mut out: str) {
+    if !out.ends_with("\n") { out.push("\n") }
+}
+
+priv fn chosen_handoff(model_handoff: Option<str>, prior: Option<str>) -> Option<str> {
+    if model_handoff is .Some(raw) {
+        let trimmed: str = trim_space(raw)
+        if !trimmed.is_empty() { return .Some(truncate_chars(trimmed, 3200)) }
+    }
+    if prior is .Some(text) { return .Some(truncate_chars(text, 2400)) }
+    .None
+}
+
+pub fn build_prepared_compaction_with_handoff(move snapshot: CompactionSnapshot, model_handoff: Option<str>)
+    -> PreparedCompaction
+{
+    let memory: CompactionMemory = CompactionMemory { tool_counts: std.BTreeMap.new() }
+    for msg in snapshot.dropped_messages {
+        absorb(mut memory, msg)
+    }
+    let summary: str = "[COMPACTED_CONTEXT]\n"
+    summary.push(snapshot.task_state.render_handoff_capsule(1800))
+    end_line(mut summary)
+    if chosen_handoff(model_handoff, memory.prior_handoff) is .Some(handoff) {
+        summary.push("handoff_summary:\n")
+        summary.push(handoff)
+        end_line(mut summary)
+    }
+    let findings: Vec<str> = dedup_recent_bounded(memory.findings, 6, 700)
+    push_section(mut summary, "assistant_findings", findings, findings.len())
+    let actions: Vec<str> = dedup_recent_bounded(memory.actions, 16, 1100)
+    push_section(mut summary, "inspected_or_executed", actions, actions.len())
+    push_section(mut summary, "earlier_user_requests", memory.user_notes, 4)
+    let tools: Vec<str> = []
+    for (name, count) in memory.tool_counts.entries_cloned() {
+        tools.push("${name}x$count")
+    }
+    if !tools.is_empty() {
+        let joined: str = std.text.join(tools, ", ")
+        summary.push("compacted_tools: $joined\n")
+    }
+    push_section(mut summary, "compacted_errors", memory.errors, 3)
+    PreparedCompaction {
+        anchor_head_id: snapshot.anchor_head_id.clone(),
+        keep_from_node_id: snapshot.keep_from_node_id.clone(),
+        dropped_nodes: snapshot.dropped_nodes,
+        summary,
+        task_state_rev: snapshot.task_state.revision,
+        conflict_count: snapshot.task_state.active_conflicts.len(),
+    }
+}
+
+priv fn collapse_ws(raw: str) -> str {
+    let out: str = ""
+    let prev_ws: bool = false
+    for c in raw.chars() {
+        if is_space_char(c) {
+            if !prev_ws && !out.is_empty() { out.push(" ") }
+            prev_ws = true
+        } else {
+            out.push(std.text.from_scalar(c))
+            prev_ws = false
+        }
+    }
+    trim_space(out)
+}
+
+priv fn truncate_chars(s: str, max_chars: u64) -> str {
+    let out: str = take_chars(s, max_chars)
+    if out.len() < s.len() { out.push("...") }
+    out
+}
+
+priv fn text_arg(args: std.json.Value, key: str) -> Option<str> {
+    if args.get_view(key) is .Some(found) { return found.as_str() }
+    .None
+}
+
+priv fn number_arg(args: std.json.Value, key: str) -> Option<u64> {
+    if args.get_view(key) is .Some(found) { return found.as_u64() }
+    .None
+}
+
+priv fn describe_patch(args: std.json.Value) -> str {
+    let op: str = text_arg(args, "op") ?? "op"
+    let path: str = text_arg(args, "path") ?? "?"
+    if number_arg(args, "start_line") is .Some(s) {
+        if number_arg(args, "end_line") is .Some(e) { return "patch($op $path L$s..$e)" }
+        return "patch($op $path L$s)"
+    }
+    "patch($op $path)"
+}
+
+priv fn describe_ctx(args: std.json.Value) -> str {
+    let op: str = text_arg(args, "op") ?? "op"
+    let key: str = if args.get_view("label") is .Some(_) {
+        "label"
+    } else if args.get_view("blob") is .Some(_) {
+        "blob"
+    } else {
+        "target"
+    }
+    if text_arg(args, key) is .Some(v) && !v.is_empty() { return "ctx($op $v)" }
+    "ctx($op)"
+}
+
+priv fn describe_tool_action(call: ToolCall) -> Option<str> {
+    if call.name == "exec" || call.name == "sh" {
+        let .Some(cmd) = text_arg(call.arguments, "cmd") else { return .None }
+        let clean: str = collapse_ws(cmd)
+        if clean.is_empty() { return .None }
+        let short: str = truncate_chars(clean, 96)
+        return .Some("${call.name}: $short")
+    }
+    if call.name == "patch" { return .Some(describe_patch(call.arguments)) }
+    if call.name == "ctx" { return .Some(describe_ctx(call.arguments)) }
+    let short: str = truncate_chars(collapse_ws(encode_value(call.arguments)), 80)
+    .Some("${call.name}($short)")
+}
+
+priv fn dedup_recent_bounded(items: Vec<str>, max_items: u64, max_chars: u64) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let kept: Vec<str> = []
+    let used: u64 = 0
+    let at: u64 = items.len()
+    while at > 0 {
+        at -= 1
+        let trimmed: str = trim_space(items[at])
+        if trimmed.is_empty() || !seen.insert(trimmed.clone()) { continue }
+        let count: u64 = char_count(trimmed)
+        if !kept.is_empty() && (kept.len() >= max_items || used + count > max_chars) { break }
+        used += count
+        kept.push(trimmed)
+    }
+    kept.reverse()
+    kept
+}
+
+@derive(Copy)
+priv enum MemorySection {
+    None
+    Handoff
+    Findings
+    Actions
+}
+
+priv fn extract_prior_compaction_memory(text: str) -> (Option<str>, Vec<str>, Vec<str>) {
+    let section: MemorySection = .None
+    let handoff_lines: Vec<str> = []
+    let findings: Vec<str> = []
+    let actions: Vec<str> = []
+    for line in text.lines() {
+        if line == "handoff_summary:" {
+            section = .Handoff
+        } else if line == "assistant_findings:" {
+            section = .Findings
+        } else if line == "inspected_or_executed:" {
+            section = .Actions
+        } else if line == "earlier_user_requests:" || line.starts_with("compacted_tools:") || line == "compacted_errors:" {
+            section = .None
+        } else {
+            match section {
+                .None => {},
+                .Handoff => {
+                    if !trim_space(line).is_empty() || !handoff_lines.is_empty() { handoff_lines.push(line.clone()) }
+                },
+                .Findings => {
+                    if line.starts_with("- ") { findings.push(line[2..line.len()].clone()) }
+                },
+                .Actions => {
+                    if line.starts_with("- ") { actions.push(line[2..line.len()].clone()) }
+                },
+            }
+        }
+    }
+    let joined: str = trim_space(std.text.join(handoff_lines, "\n"))
+    let handoff: Option<str> = if joined.is_empty() { .None } else { .Some(joined.clone()) }
+    (handoff, findings, actions)
+}

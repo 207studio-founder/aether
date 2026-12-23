@@ -1,0 +1,5 @@
+namespace aether_agent
+
+pub fn close_temp_dir(move dir: std.r#test.TempDir) needs { std.sys.Fs, std.test.Asserts } {
+    try { dir.close()? } catch { std.sys.IoError { path, .. } => std.test.fail_msg("temp dir cleanup: $path") }
+}

@@ -1,0 +1,111 @@
+namespace aether_core
+
+@derive(Copy)
+pub struct ModelPricing {
+    pub input_per_mtok_usd: f64 = 3.0,
+    pub output_per_mtok_usd: f64 = 15.0,
+    pub cache_read_per_mtok_usd: f64 = 0.30,
+    pub cache_write_per_mtok_usd: f64 = 3.75,
+}
+
+pub struct Meter {
+    pub started_at_ns: u64,
+    pub turns: u64,
+    pub active_context_tokens: u64,
+    pub cumulative: Usage,
+    pub pricing: ModelPricing,
+}
+
+pub fn Meter.new(pricing: ModelPricing) -> Meter needs { std.sys.Clock } {
+    Meter {
+        started_at_ns: std.sys.Clock.now(),
+        turns: 0,
+        active_context_tokens: 0,
+        cumulative: Usage {},
+        pricing,
+    }
+}
+
+pub fn Meter.with_default_pricing() -> Meter needs { std.sys.Clock } {
+    Meter.new(ModelPricing {})
+}
+
+pub fn Meter.record_turn(mut m: Meter, active_context_tokens: u64, turn_usage: Usage) {
+    m.turns += 1
+    m.active_context_tokens = active_context_tokens
+    m.cumulative.add_assign(turn_usage)
+}
+
+pub fn Meter.cache_hit_ratio(m: Meter) -> f64 {
+    let total_input: u64 = m.cumulative.input_tokens + m.cumulative.cache_read_tokens
+    if total_input == 0 { return 0.0 }
+    m.cumulative.cache_read_tokens.to_f64() / total_input.to_f64()
+}
+
+pub fn Meter.estimated_cost_usd(m: Meter) -> f64 {
+    let u: Usage = m.cumulative
+    (u.input_tokens.to_f64() * m.pricing.input_per_mtok_usd
+        + u.output_tokens.to_f64() * m.pricing.output_per_mtok_usd
+        + u.cache_read_tokens.to_f64() * m.pricing.cache_read_per_mtok_usd
+        + u.cache_write_tokens.to_f64() * m.pricing.cache_write_per_mtok_usd)
+        / 1000000.0
+}
+
+pub fn Meter.elapsed_secs(m: Meter) -> f64 needs { std.sys.Clock } {
+    std.u64.saturating_sub(std.sys.Clock.now(), m.started_at_ns).to_f64() / 1000000000.0
+}
+
+pub fn Meter.format_line(m: Meter) -> str needs { std.sys.Clock } {
+    let cache_pct: u64 = std.f64.round(m.cache_hit_ratio() * 100.0).to_u64()
+    let out: str = "[turn="
+    out.push(std.text.show(m.turns))
+    out.push(" ctx=")
+    std.text.push_f64_ties_even(mut out, m.active_context_tokens.to_f64() / 1000.0, 1)
+    out.push("k cache=")
+    out.push(std.text.show(cache_pct))
+    out.push("% cost=$$")
+    std.text.push_f64_ties_even(mut out, m.estimated_cost_usd(), 4)
+    out.push(" rss=")
+    std.text.push_f64_ties_even(mut out, current_rss_bytes().to_f64() / (1024.0 * 1024.0), 1)
+    out.push("MB wall=")
+    std.text.push_f64_ties_even(mut out, m.elapsed_secs(), 2)
+    out.push("s]")
+    out
+}
+
+pub fn current_rss_bytes() -> u64 {
+    std.perf.peak_rss_bytes() ?? 0
+}
+
+priv fn proc_kib(raw: str, label: str) -> Option<u64> {
+    for line in raw.lines() {
+        if !line.starts_with(label) { continue }
+        let rest: str = trim_space(line[label.len()..line.len()])
+        let end: u64 = 0
+        while end < rest.len() && std.text.is_ascii_digit(rest.byte(end)) {
+            end += 1
+        }
+        let parsed: Option<u64> = try std.num.parse_u64(rest[0..end])
+        if parsed is .Some(kib) { return .Some(kib) }
+    }
+    .None
+}
+
+priv fn proc_bytes(path: str, label: str) -> Option<u64> needs { std.sys.Fs } {
+    let read = try { proc_kib(std.sys.Fs.read_text(path)?, label) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match read {
+        .Some(kib) => .Some(std.u64.saturating_mul(kib, 1024)),
+        .None => .None,
+    }
+}
+
+pub fn current_live_rss_bytes() -> u64 needs { std.sys.Fs } {
+    if std.os.target() is .Linux {
+        if proc_bytes("/proc/self/smaps_rollup", "Pss:") is .Some(bytes) { return bytes }
+        if proc_bytes("/proc/self/status", "VmRSS:") is .Some(bytes) { return bytes }
+    }
+    std.perf.rss_bytes() ?? current_rss_bytes()
+}

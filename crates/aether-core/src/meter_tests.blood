@@ -1,0 +1,19 @@
+namespace aether_core
+
+test "meter formats cost, cache ratio and wall time deterministically" {
+    provide { std.sys.Clock.Fixed } {
+        let meter: Meter = Meter.with_default_pricing()
+        meter.record_turn(4100, Usage { input_tokens: 400, output_tokens: 120, cache_read_tokens: 3600, cache_write_tokens: 0 })
+        let line: str = meter.format_line()
+        assert line.starts_with("[turn=1 ctx=4.1k cache=90% cost=$$0.0041 rss=")
+        assert line.ends_with("MB wall=0.00s]")
+    }
+}
+
+test "proc parsing reads kib values and live rss is non zero" {
+    assert proc_kib("Name: x\nVmRSS:\t  1234 kB\n", "VmRSS:") == .Some(1234)
+    assert proc_kib("Pss: 9 kB", "VmRSS:") is .None
+    provide { std.sys.Host } {
+        assert current_live_rss_bytes() > 0
+    }
+}

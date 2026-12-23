@@ -1,0 +1,152 @@
+namespace aether_mcp;
+
+priv const LEDGER_TASK_ID: str = "wrap-claude"
+priv const LEDGER_CAPSULE_TOKENS: u64 = 2000
+
+priv struct CancelSet {
+    ids: Vec<str> = [],
+}
+
+priv fn set_has(mut set: CancelSet, id: str) -> bool {
+    set.ids.contains(id)
+}
+
+priv fn set_add(mut set: CancelSet, id: str) {
+    if !set.ids.contains(id) {
+        set.ids.push(id.clone())
+    }
+}
+
+priv fn set_remove(mut set: CancelSet, id: str) {
+    let kept: Vec<str> = []
+    for known in set.ids {
+        if known != id {
+            kept.push(known.clone())
+        }
+    }
+    set.ids = move kept
+}
+
+priv layer aether_exec.shell.Cancellation.ForCall(move flags: std.sync.Shared<std.sync.Mutex<CancelSet>>, id: str): aether_exec.shell.Cancellation {
+    fn requested() -> bool {
+        std.sync.Shared.with_mutex(flags, { mut set => set_has(mut set, id) })
+    }
+}
+
+pub layer ToolHost.Live(move executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>>, sandbox_policy: aether_policy.SandboxPolicy): ToolHost needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.tasks.Tasks,
+    std.os.Libc,
+    std.sys.ProcSys,
+    aether_exec.supervisor.ProcInfo,
+    aether_exec.supervisor.Posix,
+    aether_exec.win32.Kernel32,
+    aether_exec.services.Seatbelt,
+    aether_exec.services.Approver,
+    aether_exec.services.SessionOps,
+    aether_exec.services.TaskJournal,
+    aether_exec.services.ReceiptLedger,
+} {
+    defer aether_agent.live.release_executor(move executor)
+    let flags: std.sync.Shared<std.sync.Mutex<CancelSet>> = std.sync.Shared.new_mutex<CancelSet>(CancelSet {})
+    fn execute(call: aether_core.ToolCall) -> aether_core.ToolResult {
+        let result = provide { aether_exec.shell.Cancellation.ForCall(flags.share(), call.id.clone()) } {
+            let own = std.sync.Shared.with_mutex(executor, { mut e => e.share() })
+            defer aether_exec.executor.ToolExecutor.release(move own)
+            own.execute_one(call)
+        }
+        std.sync.Shared.with_mutex(flags, { mut set => set_remove(mut set, call.id) })
+        result
+    }
+    fn read_only() -> bool {
+        sandbox_policy == .ReadOnly
+    }
+    fn is_mutating(cmd: str) -> bool {
+        aether_policy.is_mutating_shell_cmd(cmd)
+    }
+    fn diet(cmd: str, output: str) -> str {
+        aether_exec.compact.diet_tool_output(cmd, output)
+    }
+    fn output_log_path(output: str) -> str {
+        aether_exec.compact.output_log_path(output)
+    }
+    fn cancel(call_id: str) {
+        std.sync.Shared.with_mutex(flags, { mut set => set_add(mut set, call_id) })
+    }
+}
+
+pub layer ClaudeAccounts.Live(move pool: std.sync.Shared<std.sync.Mutex<aether_agent.substrate.ClaudeAccountPool>>): ClaudeAccounts needs { std.sys.Fs, std.sys.Clock } {
+    fn len() -> u64 {
+        std.sync.Shared.with_mutex(pool, { mut p => p.len() })
+    }
+    fn pick_next() -> Option<str> {
+        std.sync.Shared.with_mutex(pool, { mut p => p.pick_next() })
+    }
+    fn pick_next_healthy() -> Option<str> {
+        std.sync.Shared.with_mutex(pool, { mut p => p.pick_next_healthy() })
+    }
+    fn report_failure(dir: str, failure: aether_agent.substrate.ClaudeAccountFailure) {
+        std.sync.Shared.with_mutex(pool, { mut p => p.report_failure(dir, failure) })
+    }
+}
+
+pub layer DoneCheck.Live(move hook: std.sync.Shared<std.sync.Mutex<aether_agent.exit_hook.ExitHook>>, workspace: str): DoneCheck needs { aether_agent.exit_hook.Runner, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn enabled() -> bool {
+        std.sync.Shared.with_mutex(hook, { mut h => h.is_enabled() })
+    }
+    fn evaluate() -> aether_agent.exit_hook.ExitHookOutcome {
+        std.sync.Shared.with_mutex(hook, { mut h => h.evaluate(workspace) })
+    }
+    fn intercepts() -> u64 {
+        std.sync.Shared.with_mutex(hook, { mut h => h.intercepts() })
+    }
+}
+
+priv fn open_handoff_state(path: str, goal: str) -> Option<aether_core.TaskState> needs { std.sys.Fs } {
+    try {
+        .Some(aether_core.TaskState.load_or_create(path, LEDGER_TASK_ID, goal)?)
+    } catch {
+        aether_core.TaskStateError.Io { .. } => .None,
+        aether_core.TaskStateError.Json { .. } => .None,
+    }
+}
+
+priv fn merge_handoff(mut state: aether_core.TaskState, path: str, handoff: Handoff) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    for target in handoff.targets {
+        state.record_working_target(target.path, .None, target.blake3)
+    }
+    for end in handoff.dead_ends {
+        let _ = state.record_dead_end(end.text, .None, .Some(end.evidence_hash.clone()), .Harness)
+    }
+    try {
+        .Some(state.save_locked_merge(path)?.render_handoff_capsule(LEDGER_CAPSULE_TOKENS))
+    } catch {
+        aether_core.TaskStateError.Io { .. } => .None,
+        aether_core.TaskStateError.Json { .. } => .None,
+    }
+}
+
+pub layer TaskLedger.Live: TaskLedger needs { std.sys.Fs, std.sys.Clock } {
+    fn handoff_capsule(path: str, goal: str) -> Option<str> {
+        let .Some(state) = open_handoff_state(path, goal) else { return .None }
+        .Some(state.render_handoff_capsule(LEDGER_CAPSULE_TOKENS))
+    }
+    fn record_handoff(path: str, handoff: Handoff) -> Option<str> {
+        let .Some(state) = open_handoff_state(path, handoff.goal) else { return .None }
+        merge_handoff(mut state, path, handoff)
+    }
+}
+
+pub layer Substrate.Live(sink: Option<aether_agent.substrate.EventSink>): Substrate needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    fn emit(event: aether_agent.substrate.SubstrateEvent) {
+        if sink is .Some(events) {
+            events.emit(event)
+        } else if event is .ProgramStatus { state, reason, detail, .. } {
+            aether_agent.substrate.maybe_emit_osc_7501(state, reason, detail)
+        }
+    }
+}

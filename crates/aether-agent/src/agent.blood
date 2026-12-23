@@ -1,0 +1,1069 @@
+namespace aether_agent
+
+pub const TURN_CANCELLED_ERR: str = "turn cancelled"
+pub const TURN_CANCEL_UNCONFIRMED_PREFIX: str = "turn cancellation unconfirmed: "
+pub const TURN_LOOP_DETECTED_PREFIX: str = "loop_detected"
+pub const MAX_STREAM_RETRY_WAIT_MS: u64 = 600000
+
+const HANDOFF_TIMEOUT_S: u64 = 45
+const HANDOFF_LIMIT_BYTES: u64 = 12000
+const CRITIC_TIMEOUT_S: u64 = 30
+const CRITIC_LIMIT_BYTES: u64 = 1500
+const MAX_DIGEST_CHARS: u64 = 24000
+const HANDOFF_SYSTEM_PROMPT: str = "Write a concise working-memory handoff note in plain bullets covering: (1) inspected files and exact line ranges already read (do not re-read), (2) confirmed findings and decisions, (3) files already edited, and (4) the immediate next concrete step."
+const CRITIC_SYSTEM_PROMPT: str = "You are a strict verification critic. Reply with PASS if the agent completed the goal and observed verification, or FAIL: <concise reason>."
+
+pub struct TurnError {
+    pub message: str
+}
+
+pub struct SessionError {
+    pub message: str
+}
+
+@derive(std.Eq)
+pub enum AgentEvent {
+    TextDelta { delta: str }
+    ToolStart { name: str, id: str, arguments: std.json.Value }
+    ToolEnd { name: str, id: str, is_error: bool, output: str }
+    MeterLine { line: str }
+    Usage { provider: str, model: str, effort: Option<str>, route_reason: str, input_tokens: u64, output_tokens: u64, cache_read_tokens: u64, cache_write_tokens: u64, context_tokens: u64, cost_usd: f64 }
+    TurnDone { final_text: str, turns: u64, meter_line: str }
+    Steered { text: str, count: u64 }
+    ContextCompacted { before_tokens: u64, after_tokens: u64, compacted_count: u64 }
+    LoopFallback { kind: str, stage: u8, summary: str }
+    DoneCheck { passed: bool, attempt: u64, summary: str }
+    StreamRetry { attempt: u64, max_retries: u64, wait_ms: u64, failover: bool, reason: str }
+    KvCacheMiss { step: u64, provider: str, model: str, reason: str, expected_cached: u64, actual_cached: u64, missed_tokens: u64, prev_cached: u64 }
+    Error { message: str }
+}
+
+pub service Wire {
+    fn open(provider: str, move request: aether_wire.CompletionRequest, billing: aether_auth.BillingPolicy, idle_timeout_s: Option<Option<u64>>) -> u64 fails { aether_wire.WireError };
+    fn next_event(stream: u64) -> Option<aether_wire.StreamEvent> fails { aether_wire.WireError };
+    fn finished(stream: u64) -> bool;
+    fn close(stream: u64);
+    fn account_count(provider: str, billing: aether_auth.BillingPolicy) -> u64;
+    fn healthy_account_count(provider: str, billing: aether_auth.BillingPolicy) -> u64;
+    fn min_cooldown_remaining_ms(provider: str, billing: aether_auth.BillingPolicy) -> Option<u64>;
+}
+
+pub service Session {
+    fn base_system_prompt() -> str;
+    fn node_count() -> u64;
+    fn append(move message: aether_core.Message) fails { SessionError };
+    fn set_latest_instruction(text: str);
+    fn persist_task_state(path: str);
+    fn assemble(system_prompt: str) -> aether_core.AssembledContext;
+    fn auto_compact(system_prompt: str, threshold_tokens: u64, keep_recent: u64) -> Option<aether_core.CompactionResult> fails { SessionError };
+    fn prepare_compaction_snapshot(keep_recent: u64) -> Option<aether_core.CompactionSnapshot>;
+    fn commit_compaction(move snapshot: aether_core.CompactionSnapshot, handoff: Option<str>) -> Option<aether_core.CompactionReport>;
+    fn checkpoint(label: str) -> bool;
+    fn rewind(label: str, note: str) -> bool;
+}
+
+pub service Tools {
+    fn definitions() -> Vec<aether_core.ToolSpec>;
+    fn workspace() -> str;
+    fn can_write_workspace() -> bool;
+    fn set_turn_attempt(turn_id: str, attempt_id: str);
+    fn mark_completed_jobs_seen();
+    fn new_job_notices() -> Vec<str>;
+    fn is_mutating_shell_cmd(cmd: str) -> bool;
+    fn capture_snapshot(task_id: str, label: str) -> bool;
+    fn restore_snapshot(label: str) -> bool;
+    fn execute_batch(move calls: Vec<aether_core.ToolCall>) -> aether_exec.executor.BatchOutcome;
+}
+
+pub service Frontend {
+    fn is_cancelled() -> bool;
+    fn sleep_unless_cancelled(ms: u64) -> bool;
+    fn drain_steers() -> Vec<str>;
+    fn emit(move event: AgentEvent);
+}
+
+pub struct AgentConfig {
+    pub provider: str
+    pub model: str
+    pub billing_policy: aether_auth.BillingPolicy = .StrictIsolated
+    pub max_turns: Option<u64> = .None
+    pub max_tokens: Option<u32> = .None
+    pub reasoning_effort: Option<str> = .None
+    pub service_tier: Option<str> = .None
+    pub stream_idle_timeout_s: Option<Option<u64>> = .None
+    pub system_prompt: Option<str> = .None
+    pub turn_id: Option<str> = .None
+    pub compaction_threshold_tokens: Option<u64> = .None
+    pub compaction: aether_core.CompactionPolicy = aether_core.CompactionPolicy {}
+}
+
+@derive(std.Eq)
+pub struct CriticRoute {
+    pub provider: str
+    pub model: str
+}
+
+struct BackgroundCompaction {
+    stream: Option<u64>
+    handoff: Option<str> = .None
+    snapshot: aether_core.CompactionSnapshot
+}
+
+pub struct AgentLoop {
+    priv meter: aether_core.Meter
+    priv last_turn_usage: aether_core.Usage
+    priv last_cancel_scope: aether_policy.CancelScope
+    priv identity: aether_core.AttemptIdentity
+    priv task_state_path: Option<str>
+    priv bg_compaction: Option<BackgroundCompaction>
+    priv last_compaction_step: u64
+    priv effort_mode: EffortMode
+    priv route_orient: Option<ModelRoute>
+    priv route_escalate: Option<ModelRoute>
+    priv route_counts: Map<str, u64>
+    priv exit_hook: aether_agent.exit_hook.ExitHook
+    priv done_check_receipts: u64
+    priv cow_rollback_enabled: bool
+    priv usage_log_path: Option<str>
+    priv critic: Option<CriticRoute>
+    priv gearshift_counts: Map<str, u64>
+    priv branch_collapses: u64
+    priv contract_intercepts: u64
+    priv kv_cache_monitor: aether_agent.kv_cache.KvCacheMonitor
+}
+
+pub fn AgentLoop.new(move identity: aether_core.AttemptIdentity, move task_state_path: Option<str>) -> AgentLoop needs { std.sys.Clock } {
+    AgentLoop {
+        meter: aether_core.Meter.with_default_pricing(),
+        last_turn_usage: aether_core.Usage {},
+        last_cancel_scope: .NoSubprocess,
+        identity,
+        task_state_path,
+        bg_compaction: .None,
+        last_compaction_step: 0,
+        effort_mode: .Fixed,
+        route_orient: .None,
+        route_escalate: .None,
+        route_counts: Map.new(),
+        exit_hook: aether_agent.exit_hook.ExitHook.disabled(),
+        done_check_receipts: 0,
+        cow_rollback_enabled: true,
+        usage_log_path: .None,
+        critic: .None,
+        gearshift_counts: Map.new(),
+        branch_collapses: 0,
+        contract_intercepts: 0,
+        kv_cache_monitor: aether_agent.kv_cache.KvCacheMonitor.new(),
+    }
+}
+
+pub fn AgentLoop.with_effort_mode(move a: AgentLoop, mode: EffortMode) -> AgentLoop {
+    a.effort_mode = mode
+    a
+}
+
+pub fn AgentLoop.with_route_overrides(move a: AgentLoop, move orient: Option<ModelRoute>, move escalate: Option<ModelRoute>) -> AgentLoop {
+    a.route_orient = orient
+    a.route_escalate = escalate
+    a
+}
+
+pub fn AgentLoop.with_exit_hook(move a: AgentLoop, move hook: aether_agent.exit_hook.ExitHook) -> AgentLoop {
+    a.exit_hook = hook
+    a
+}
+
+pub fn AgentLoop.with_cow_rollback(move a: AgentLoop, enabled: bool) -> AgentLoop {
+    a.cow_rollback_enabled = enabled
+    a
+}
+
+pub fn AgentLoop.with_usage_log_path(move a: AgentLoop, path: str) -> AgentLoop {
+    a.usage_log_path = .Some(path.clone())
+    a
+}
+
+pub fn AgentLoop.with_critic(move a: AgentLoop, move critic: Option<CriticRoute>) -> AgentLoop {
+    a.critic = critic
+    a
+}
+
+pub fn AgentLoop.settle_background(mut a: AgentLoop) needs { Wire, std.sys.Clock } {
+    if std.mem.replace(mut a.bg_compaction, Option<BackgroundCompaction>.None) is .Some(job) {
+        let settled = job.clone()
+        if settled.stream is .Some(id) {
+            if Wire.finished(id) { settled.handoff = collect_text(id, HANDOFF_TIMEOUT_S, HANDOFF_LIMIT_BYTES) } else { Wire.close(id) }
+            settled.stream = .None
+        }
+        a.bg_compaction = .Some(settled)
+    }
+}
+
+pub fn AgentLoop.route_counts(a: AgentLoop) -> Map<str, u64> {
+    a.route_counts.clone()
+}
+
+pub fn AgentLoop.gearshift_counts(a: AgentLoop) -> Map<str, u64> {
+    a.gearshift_counts.clone()
+}
+
+pub fn AgentLoop.branch_collapses(a: AgentLoop) -> u64 {
+    a.branch_collapses
+}
+
+pub fn AgentLoop.contract_intercepts(a: AgentLoop) -> u64 {
+    a.contract_intercepts
+}
+
+pub fn AgentLoop.done_check_receipts(a: AgentLoop) -> u64 {
+    a.done_check_receipts
+}
+
+pub fn AgentLoop.cache_misses(a: AgentLoop) -> u64 {
+    a.kv_cache_monitor.misses()
+}
+
+pub fn AgentLoop.cache_missed_tokens(a: AgentLoop) -> u64 {
+    a.kv_cache_monitor.missed_tokens()
+}
+
+pub fn AgentLoop.meter(a: AgentLoop) -> aether_core.Meter {
+    a.meter
+}
+
+pub fn AgentLoop.last_turn_usage(a: AgentLoop) -> aether_core.Usage {
+    a.last_turn_usage
+}
+
+pub fn AgentLoop.last_cancel_scope(a: AgentLoop) -> aether_policy.CancelScope {
+    a.last_cancel_scope
+}
+
+struct TurnState {
+    step: u64
+    loop_guard: LoopGuard
+    gearshift: GearshiftController
+    last_feedback: Option<StepFeedback>
+    last_clean_checkpoint: Option<str>
+    mutations_since_checkpoint: bool
+    any_mutation: bool
+    critic_ran: bool
+    snapshots_enabled: bool
+    effective_system: str
+    tools: Vec<aether_core.ToolSpec>
+    max_turns: Option<u64>
+}
+
+struct StepContext {
+    provider: str
+    model: str
+    effort: Option<str>
+    route_reason: str
+    turn_id: str
+}
+
+struct StreamedStep {
+    text: str
+    tool_calls: Vec<aether_core.ToolCall>
+    blocks: Vec<aether_core.ContentBlock>
+    usage: aether_core.Usage
+    context_tokens: u64
+}
+
+pub fn AgentLoop.run_turn(mut a: AgentLoop, cfg: AgentConfig, user_prompt: str) -> str needs { Wire, Session, Tools, Frontend, aether_agent.exit_hook.Runner, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { TurnError } {
+    let media: Vec<MediaBlock> = []
+    a.run_turn_with_media(cfg, user_prompt, media)?
+}
+
+pub fn AgentLoop.run_turn_with_media(mut a: AgentLoop, cfg: AgentConfig, user_prompt: str, media: Vec<MediaBlock>) -> str needs { Wire, Session, Tools, Frontend, aether_agent.exit_hook.Runner, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { TurnError } {
+    let st = begin_turn(mut a, cfg, user_prompt, media)?
+    loop (done: bool = false) {
+        let answer = run_step(mut a, mut st, cfg, user_prompt)?
+        if answer is .Some(text) { return text.clone() }
+        st.step += 1
+        continue(done)
+    }
+}
+
+priv fn media_pairs(media: Vec<MediaBlock>) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    for m in media { pairs.push((m.mime_type.clone(), m.data_base64.clone())) }
+    pairs
+}
+
+priv fn fresh_identity(task_id: str, run_id: str, turn_id: str) -> aether_core.AttemptIdentity needs { std.sys.Random } fails { TurnError } {
+    try {
+        aether_core.AttemptIdentity.new(task_id, run_id, turn_id)?
+    } catch {
+        e => fail TurnError { message: e.message() },
+    }
+}
+
+priv fn begin_turn(mut a: AgentLoop, cfg: AgentConfig, user_prompt: str, media: Vec<MediaBlock>) -> TurnState needs { Session, Tools, Frontend, std.sys.Random, std.sys.Clock } fails { TurnError } {
+    if Frontend.is_cancelled() { fail TurnError { message: TURN_CANCELLED_ERR } }
+
+    let requested = if cfg.turn_id is .Some(id) { id.trim() } else { "" }
+    let base_turn_id = if requested.is_empty() {
+        let nodes = Session.node_count()
+        let short = random_hex(4)
+        "t$nodes-$short"
+    } else {
+        requested
+    }
+    a.identity = fresh_identity(a.identity.task_id, a.identity.run_id, base_turn_id)?
+    a.last_turn_usage = aether_core.Usage {}
+    a.last_cancel_scope = .NoSubprocess
+    a.gearshift_counts = Map.new()
+    a.route_counts = Map.new()
+    a.branch_collapses = 0
+    a.contract_intercepts = 0
+    a.done_check_receipts = 0
+
+    let message = if media.is_empty() { aether_core.Message.user_text(user_prompt) } else { aether_core.Message.user_with_media(user_prompt, media_pairs(media)) }
+    append_message(move message)?
+    Session.set_latest_instruction(user_prompt)
+
+    let base = Session.base_system_prompt()
+    let extra = if cfg.system_prompt is .Some(text) { text.trim() } else { "" }
+    let effective_system = if extra.is_empty() { base } else { "$base\n\n$extra" }
+    let max_turns: Option<u64> = if cfg.max_turns is .Some(n) && n > 0 { .Some(n) } else { .None }
+    let base_route = ModelRoute { provider: cfg.provider.clone(), model: cfg.model.clone(), effort: cfg.reasoning_effort.clone() }
+    let gearshift = GearshiftController.new(cfg.reasoning_effort.clone(), a.effort_mode).with_routes(move base_route, a.route_orient.clone(), a.route_escalate.clone())
+    let snapshots_enabled = a.cow_rollback_enabled && Tools.can_write_workspace()
+    Tools.mark_completed_jobs_seen()
+
+    TurnState {
+        step: 1,
+        loop_guard: LoopGuard.standard(),
+        gearshift,
+        last_feedback: .None,
+        last_clean_checkpoint: .None,
+        mutations_since_checkpoint: false,
+        any_mutation: false,
+        critic_ran: false,
+        snapshots_enabled,
+        effective_system,
+        tools: Tools.definitions(),
+        max_turns,
+    }
+}
+
+priv fn append_message(move message: aether_core.Message) needs { Session } fails { TurnError } {
+    try { Session.append(move message)? } catch {
+        SessionError { message: reason } => fail TurnError { message: reason.clone() },
+    }
+}
+
+priv fn record_cancelled_note(a: AgentLoop, note: str) needs { Session } {
+    try { Session.append(aether_core.Message.assistant_text(note))? } catch { SessionError { .. } => persist_task_state(a) }
+    persist_task_state(a)
+}
+
+priv fn cancel_note() -> str {
+    "[turn cancelled before completion]"
+}
+
+priv fn persist_task_state(a: AgentLoop) needs { Session } {
+    if a.task_state_path is .Some(path) { Session.persist_task_state(path) }
+}
+
+priv fn run_step(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, user_prompt: str) -> Option<str> needs { Wire, Session, Tools, Frontend, aether_agent.exit_hook.Runner, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { TurnError } {
+    if st.step > 1 {
+        let notices = Tools.new_job_notices()
+        if !notices.is_empty() {
+            let joined = std.text.join(notices, "\n\n")
+            append_message(aether_core.Message.user_text("[async jobs completed]\n$joined"))?
+        }
+    }
+    let route = st.gearshift.next_route(st.step, st.last_feedback)
+    a.gearshift_counts = st.gearshift.counts_by_effort()
+    a.route_counts = st.gearshift.counts_by_route()
+    if st.max_turns is .Some(limit) && st.step > limit {
+        record_cancelled_note(a, "[turn terminated: exceeded max_turns]")
+        fail TurnError { message: "exceeded max_turns ($limit)" }
+    }
+    if Frontend.is_cancelled() {
+        record_cancelled_note(a, cancel_note())
+        fail TurnError { message: TURN_CANCELLED_ERR }
+    }
+
+    let turn = a.identity.turn_id.clone()
+    let step_number = st.step
+    let step = StepContext {
+        provider: route.provider.clone(),
+        model: route.model.clone(),
+        effort: route.effort.clone(),
+        route_reason: route.reason.clone(),
+        turn_id: "$turn:s$step_number",
+    }
+    Tools.set_turn_attempt(step.turn_id, a.identity.attempt_id)
+
+    let assembled = prepare_context(mut a, st, cfg)?
+    let streamed = stream_step(mut a, st, cfg, step, move assembled)?
+    record_usage(mut a, st.step, step, streamed)
+
+    if streamed.tool_calls.is_empty() {
+        finish_answer(mut a, mut st, cfg, user_prompt, streamed)?
+    } else {
+        run_tools(mut a, mut st, streamed)?
+        .None
+    }
+}
+
+priv fn prepare_context(mut a: AgentLoop, st: TurnState, cfg: AgentConfig) -> aether_core.AssembledContext needs { Wire, Session, Frontend, std.sys.Clock } fails { TurnError } {
+    let keep = cfg.compaction.keep_recent_messages
+    if cfg.compaction_threshold_tokens is .Some(threshold) && threshold > 0 {
+        let compacted = try { Session.auto_compact(st.effective_system, threshold, 4)? } catch {
+            SessionError { message } => fail TurnError { message: message.clone() },
+        }
+        if compacted is .Some(report) {
+            a.last_compaction_step = st.step
+            a.kv_cache_monitor.reset_baseline()
+            Frontend.emit(AgentEvent.ContextCompacted { before_tokens: report.before_tokens, after_tokens: report.after_tokens, compacted_count: report.compacted_count })
+        }
+    }
+
+    let assembled = Session.assemble(st.effective_system)
+    let policy = cfg.compaction
+    if policy.high_water_tokens == 0 || st.step.saturating_sub(a.last_compaction_step) < policy.min_turns_between_compactions {
+        return assembled
+    }
+    let before = assembled.estimated_tokens
+    let long_enough = assembled.messages.len() > keep + 2
+    let ready = if a.bg_compaction is .Some(job) { if job.stream is .Some(id) { Wire.finished(id) } else { true } } else { false }
+    let idle = a.bg_compaction.is_none()
+
+    if ready && before >= policy.pre_compact_tokens {
+        if std.mem.replace(mut a.bg_compaction, Option<BackgroundCompaction>.None) is .Some(job) {
+            if commit_background(mut a, st, before, job) is .Some(next) { return next.clone() }
+        }
+    } else if idle && before >= policy.pre_compact_tokens && before < policy.high_water_tokens && long_enough {
+        if Session.prepare_compaction_snapshot(keep) is .Some(snapshot) {
+            let stream = start_handoff(cfg, snapshot)
+            a.bg_compaction = .Some(BackgroundCompaction { stream, snapshot: snapshot.clone() })
+        }
+    } else if before >= policy.high_water_tokens && long_enough {
+        if std.mem.replace(mut a.bg_compaction, Option<BackgroundCompaction>.None) is .Some(job) {
+            if commit_background(mut a, st, before, job) is .Some(next) { return next.clone() }
+        }
+        if sync_compaction(mut a, st, cfg, keep, before, true) is .Some(next) { return next.clone() }
+    }
+    assembled
+}
+
+priv fn commit_prepared(mut a: AgentLoop, st: TurnState, before_tokens: u64, move snapshot: aether_core.CompactionSnapshot, handoff: Option<str>) -> Option<aether_core.AssembledContext> needs { Session, Frontend } {
+    let .Some(report) = Session.commit_compaction(move snapshot, handoff) else { return .None }
+    let next = Session.assemble(st.effective_system)
+    Frontend.emit(AgentEvent.ContextCompacted { before_tokens, after_tokens: next.estimated_tokens, compacted_count: report.dropped_nodes })
+    a.last_compaction_step = st.step
+    a.kv_cache_monitor.reset_baseline()
+    .Some(next)
+}
+
+priv fn commit_background(mut a: AgentLoop, st: TurnState, before_tokens: u64, job: BackgroundCompaction) -> Option<aether_core.AssembledContext> needs { Wire, Session, Frontend, std.sys.Clock } {
+    let handoff: Option<str> = if job.stream is .Some(id) { collect_text(id, HANDOFF_TIMEOUT_S, HANDOFF_LIMIT_BYTES) } else { job.handoff.clone() }
+    commit_prepared(mut a, st, before_tokens, job.snapshot.clone(), handoff)
+}
+
+priv fn sync_compaction(mut a: AgentLoop, st: TurnState, cfg: AgentConfig, keep_recent: u64, before_tokens: u64, use_model_handoff: bool) -> Option<aether_core.AssembledContext> needs { Wire, Session, Frontend, std.sys.Clock } {
+    let .Some(snapshot) = Session.prepare_compaction_snapshot(keep_recent) else { return .None }
+    let handoff: Option<str> = .None
+    if use_model_handoff {
+        if start_handoff(cfg, snapshot) is .Some(id) { handoff = collect_text(id, HANDOFF_TIMEOUT_S, HANDOFF_LIMIT_BYTES) }
+    }
+    commit_prepared(mut a, st, before_tokens, snapshot.clone(), handoff)
+}
+
+priv fn side_request(model: str, system_prompt: str, body: str, max_tokens: u32, service_tier: Option<str>) -> aether_wire.CompletionRequest {
+    let tools: Vec<aether_core.ToolSpec> = []
+    aether_wire.CompletionRequest {
+        model: model.clone(),
+        system_prompt: system_prompt.clone(),
+        messages: [aether_core.Message.user_text(body)],
+        tools,
+        cache_anchor_index: .None,
+        cache_breakpoint_index: .None,
+        max_tokens: .Some(max_tokens),
+        reasoning_effort: .None,
+        prompt_cache_key: .None,
+        service_tier: service_tier.clone(),
+    }
+}
+
+priv fn open_side_stream(provider: str, move request: aether_wire.CompletionRequest, billing: aether_auth.BillingPolicy, timeout_s: u64) -> Option<u64> needs { Wire } {
+    let idle: Option<Option<u64>> = .Some(Option.Some(timeout_s))
+    let opened = try Wire.open(provider, move request, billing, idle)
+    match opened {
+        .Ok(id) => .Some(id),
+        .Err(_) => .None,
+    }
+}
+
+priv fn start_handoff(cfg: AgentConfig, snapshot: aether_core.CompactionSnapshot) -> Option<u64> needs { Wire, Frontend } {
+    if Frontend.is_cancelled() || snapshot.dropped_messages.is_empty() { return .None }
+    let request = side_request(cfg.model, HANDOFF_SYSTEM_PROMPT, build_compaction_digest(snapshot), 1500, cfg.service_tier)
+    open_side_stream(cfg.provider, move request, cfg.billing_policy, HANDOFF_TIMEOUT_S)
+}
+
+priv fn collect_text(stream: u64, timeout_s: u64, limit_bytes: u64) -> Option<str> needs { Wire, std.sys.Clock } {
+    defer Wire.close(stream)
+    let deadline = std.sys.Clock.now() + timeout_s * 1000000000
+    let collected = std.bytes.Bytes.new()
+    loop (more: bool = true) {
+        if !more { break () }
+        let next = try Wire.next_event(stream)
+        let event: Option<aether_wire.StreamEvent> = .None
+        match next {
+            .Ok(item) => { event = item.clone() }
+            .Err(_) => return .None,
+        }
+        if std.sys.Clock.now() > deadline { return .None }
+        let keep_going = true
+        if event is .Some(item) {
+            if item is .TextDelta { text } {
+                collected.push_str(text)
+                if collected.len() >= limit_bytes { keep_going = false }
+            }
+        } else {
+            keep_going = false
+        }
+        continue(keep_going)
+    }
+    let text = (collected.to_str() ?? "").trim()
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+pub fn build_compaction_digest(snapshot: aether_core.CompactionSnapshot) -> str {
+    let prior_compacted: Vec<str> = []
+    let tail_entries: Vec<str> = []
+    for msg in snapshot.dropped_messages {
+        let role_label = match msg.role { .User => "USER", .Assistant => "ASSISTANT", .Tool => "TOOL", .System => "SYSTEM" }
+        let parts: Vec<str> = []
+        for block in msg.blocks {
+            match block {
+                .Text { text } => {
+                    let trimmed = text.trim()
+                    if !trimmed.is_empty() {
+                        if msg.role == .User && trimmed.starts_with("[COMPACTED_CONTEXT]") {
+                            prior_compacted.push(take_chars(trimmed, 4000))
+                        } else {
+                            parts.push(take_chars(trimmed, 600))
+                        }
+                    }
+                }
+                .ToolUse { call } => {
+                    let short = take_chars(canonical_json(call.arguments), 240)
+                    let name = call.name.clone()
+                    parts.push("call $name($short)")
+                }
+                .ToolResult { result } => {
+                    let short = take_chars(result.output.trim(), 280)
+                    let status = if result.is_error { "ERR" } else { "OK" }
+                    let name = result.name.clone()
+                    parts.push("result $name[$status]: $short")
+                }
+                .Media { mime_type, .. } => parts.push("[media:$mime_type]"),
+                .Reasoning { .. } => {}
+            }
+        }
+        if !parts.is_empty() {
+            let joined = std.text.join(parts, " | ")
+            tail_entries.push("[$role_label] $joined")
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let capsule = snapshot.task_state.render_handoff_capsule(1800)
+    out.push_str(capsule)
+    if !capsule.ends_with("\n") { out.push_str("\n") }
+    if !prior_compacted.is_empty() {
+        out.push_str("\n[PRIOR_COMPACTED]\n")
+        out.push_str(prior_compacted[prior_compacted.len() - 1])
+        out.push_str("\n")
+    }
+    let remaining = MAX_DIGEST_CHARS.saturating_sub(out.len() + 32)
+    let first = tail_entries.len()
+    let used: u64 = 0
+    while first > 0 {
+        let len = tail_entries[first - 1].len() + 1
+        if first < tail_entries.len() && used + len > remaining { break }
+        used += len
+        first -= 1
+    }
+    if first < tail_entries.len() {
+        out.push_str("\n[DROPPED_STEPS]\n")
+        for i in first..tail_entries.len() {
+            out.push_str(tail_entries[i])
+            out.push_str("\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn run_critic_check(route: CriticRoute, cfg: AgentConfig, user_prompt: str, final_answer: str) -> Option<str> needs { Wire, Frontend, std.sys.Clock } {
+    if Frontend.is_cancelled() { return .None }
+    let goal = take_chars(user_prompt, 4000)
+    let answer = take_chars(final_answer, 4000)
+    let request = side_request(route.model, CRITIC_SYSTEM_PROMPT, "Goal:\n$goal\n\nAgent answer:\n$answer", 300, cfg.service_tier)
+    let .Some(stream) = open_side_stream(route.provider, move request, cfg.billing_policy, CRITIC_TIMEOUT_S) else { return .None }
+    collect_text(stream, CRITIC_TIMEOUT_S, CRITIC_LIMIT_BYTES)
+}
+
+@derive(Copy, std.Eq)
+pub struct StreamRetryPlan {
+    pub wait_ms: u64
+    pub failover: bool
+}
+
+pub fn stream_backoff_delay_ms(stream_try: u64) -> u64 {
+    let delay: u64 = 1500
+    let shift = if stream_try < 4 { stream_try } else { 4 }
+    for _ in 0..shift { delay *= 2 }
+    if delay < 30000 { delay } else { 30000 }
+}
+
+pub fn plan_stream_retry(stream_try: u64, err: aether_wire.WireError, account_count: u64, healthy_accounts: u64, min_cooldown_ms: Option<u64>) -> Option<StreamRetryPlan> {
+    if account_count > 1 && err.is_account_overload_or_rate_limit() {
+        if healthy_accounts > 0 { return .Some(StreamRetryPlan { wait_ms: 0, failover: true }) }
+        if min_cooldown_ms is .Some(cooldown) {
+            if cooldown > MAX_STREAM_RETRY_WAIT_MS { return .None }
+            let wait_ms: u64 = if cooldown == 0 { 0 } else { cooldown + 50 }
+            return .Some(StreamRetryPlan { wait_ms, failover: false })
+        }
+    }
+    let wait_ms = if err.retry_after() is .Some(delay) {
+        let after = delay.ns.to_u64() / 1000000
+        if after < MAX_STREAM_RETRY_WAIT_MS { after } else { MAX_STREAM_RETRY_WAIT_MS }
+    } else {
+        stream_backoff_delay_ms(stream_try)
+    }
+    .Some(StreamRetryPlan { wait_ms, failover: false })
+}
+
+priv fn truncate_chars(s: str, max: u64) -> str {
+    if char_count(s) <= max { return s.clone() }
+    let prefix = take_chars(s, max.saturating_sub(3))
+    "$prefix..."
+}
+
+priv fn empty_step(context_tokens: u64) -> StreamedStep {
+    let tool_calls: Vec<aether_core.ToolCall> = []
+    let blocks: Vec<aether_core.ContentBlock> = []
+    StreamedStep { text: "", tool_calls, blocks, usage: aether_core.Usage {}, context_tokens }
+}
+
+priv fn push_text_block(mut blocks: Vec<aether_core.ContentBlock>, delta: str) {
+    let extended: str = ""
+    let merge = false
+    if !blocks.is_empty() {
+        if blocks[blocks.len() - 1] is .Text { text } {
+            merge = true
+            extended = "$text$delta"
+        }
+    }
+    if merge {
+        let last = blocks.len() - 1
+        blocks[last] = aether_core.ContentBlock.Text { text: extended }
+    } else if !delta.is_empty() {
+        blocks.push(aether_core.ContentBlock.Text { text: delta.clone() })
+    }
+}
+
+@derive(std.Eq)
+enum StreamEnd {
+    Finished
+    Cancelled
+    Failed { error: aether_wire.WireError }
+}
+
+priv fn drain_stream(stream: u64, model: str, mut out: StreamedStep) -> StreamEnd needs { Wire, Frontend } {
+    defer Wire.close(stream)
+    loop (more: bool = true) {
+        if !more { break StreamEnd.Finished }
+        let next = try Wire.next_event(stream)
+        let event: Option<aether_wire.StreamEvent> = .None
+        match next {
+            .Ok(item) => { event = item.clone() }
+            .Err(error) => {
+                if error == .Cancelled { return .Cancelled }
+                return .Failed { error: error.clone() }
+            }
+        }
+        let keep_going = true
+        if event is .Some(item) {
+            match item {
+                .TextDelta { text } => {
+                    out.text.push(text)
+                    push_text_block(mut out.blocks, text)
+                    Frontend.emit(AgentEvent.TextDelta { delta: text.clone() })
+                }
+                .Reasoning { reasoning } => {
+                    let owned = reasoning.clone()
+                    if owned.model.is_none() { owned.model = .Some(model.clone()) }
+                    out.blocks.push(aether_core.ContentBlock.Reasoning { reasoning: owned })
+                }
+                .ToolCall { call } => {
+                    out.tool_calls.push(call.clone())
+                    out.blocks.push(aether_core.ContentBlock.ToolUse { call: call.clone() })
+                }
+                .Usage { usage } => { out.usage = usage }
+                .Done => { keep_going = false }
+            }
+        } else {
+            keep_going = false
+        }
+        continue(keep_going)
+    }
+}
+
+priv fn stream_step(mut a: AgentLoop, st: TurnState, cfg: AgentConfig, step: StepContext, move initial: aether_core.AssembledContext) -> StreamedStep needs { Wire, Session, Tools, Frontend, std.sys.Clock, std.sys.Random } fails { TurnError } {
+    let assembled = initial
+    let emergency_compacted = false
+    let account_count = Wire.account_count(step.provider, cfg.billing_policy)
+    if account_count < 1 { account_count = 1 }
+    let max_retries = std.num.clamp(account_count.saturating_add(2), 3, 8)
+
+    let stream_try: u64 = 0
+    while stream_try <= max_retries {
+        if Frontend.is_cancelled() {
+            record_cancelled_note(a, cancel_note())
+            fail TurnError { message: TURN_CANCELLED_ERR }
+        }
+        let out = empty_step(assembled.estimated_tokens)
+        let task = a.identity.task_id.clone()
+        let epoch = assembled.compact_epoch
+        let cache_key = "aether:$task:e$epoch"
+        a.kv_cache_monitor.begin_request(aether_agent.kv_cache.PromptShape.from_request(step.provider, step.model, .Some(cache_key.clone()), assembled.system_prompt, st.tools, assembled.messages))
+        let request = aether_wire.CompletionRequest {
+            model: step.model.clone(),
+            system_prompt: assembled.system_prompt.clone(),
+            messages: assembled.messages.clone(),
+            tools: st.tools.clone(),
+            cache_anchor_index: assembled.cache_anchor_index,
+            cache_breakpoint_index: assembled.cache_breakpoint_index,
+            max_tokens: cfg.max_tokens,
+            reasoning_effort: step.effort.clone(),
+            prompt_cache_key: .Some(cache_key),
+            service_tier: cfg.service_tier.clone(),
+        }
+        let opened = try Wire.open(step.provider, move request, cfg.billing_policy, cfg.stream_idle_timeout_s)
+        let stream: u64 = 0
+        match opened {
+            .Ok(id) => { stream = id }
+            .Err(error) => {
+                if error.is_context_overflow() && !emergency_compacted {
+                    emergency_compacted = true
+                    let keep = if cfg.compaction.keep_recent_messages > 2 { cfg.compaction.keep_recent_messages } else { 2 }
+                    if sync_compaction(mut a, st, cfg, keep, assembled.estimated_tokens, false) is .Some(next) {
+                        assembled = next.clone()
+                        stream_try += 1
+                        continue
+                    }
+                }
+                if error == .Cancelled {
+                    record_cancelled_note(a, cancel_note())
+                    fail TurnError { message: TURN_CANCELLED_ERR }
+                }
+                let message = "$error"
+                a.identity = fresh_identity(a.identity.task_id, a.identity.run_id, a.identity.turn_id)?
+                Tools.set_turn_attempt(step.turn_id, a.identity.attempt_id)
+                fail stream_failure(a, message)
+            }
+        }
+
+        let ended = drain_stream(stream, step.model, mut out)
+        match ended {
+            .Finished => return out,
+            .Cancelled => {
+                record_cancelled_note(a, cancel_note())
+                fail TurnError { message: TURN_CANCELLED_ERR }
+            }
+            .Failed { error } => {
+                let message = "$error"
+                let plan: Option<StreamRetryPlan> = .None
+                if error.is_retryable_mid_stream() && !Frontend.is_cancelled() && out.tool_calls.is_empty() && stream_try < max_retries {
+                    let healthy = Wire.healthy_account_count(step.provider, cfg.billing_policy)
+                    let cooldown = Wire.min_cooldown_remaining_ms(step.provider, cfg.billing_policy)
+                    plan = plan_stream_retry(stream_try, error, account_count, healthy, cooldown)
+                }
+                let .Some(retry) = plan else { fail stream_failure(a, message) }
+                Frontend.emit(AgentEvent.StreamRetry { attempt: stream_try + 1, max_retries, wait_ms: retry.wait_ms, failover: retry.failover, reason: truncate_chars(message, 240) })
+                a.identity = fresh_identity(a.identity.task_id, a.identity.run_id, a.identity.turn_id)?
+                Tools.set_turn_attempt(step.turn_id, a.identity.attempt_id)
+                if retry.wait_ms > 0 && !Frontend.sleep_unless_cancelled(retry.wait_ms) {
+                    record_cancelled_note(a, cancel_note())
+                    fail TurnError { message: TURN_CANCELLED_ERR }
+                }
+            }
+        }
+        stream_try += 1
+    }
+    fail stream_failure(a, "stream retries exhausted")
+}
+
+priv fn stream_failure(a: AgentLoop, message: str) -> TurnError needs { Session, Frontend } {
+    record_cancelled_note(a, "[turn error: $message]")
+    Frontend.emit(AgentEvent.Error { message: message.clone() })
+    TurnError { message: message.clone() }
+}
+
+priv fn record_usage(mut a: AgentLoop, step_number: u64, step: StepContext, streamed: StreamedStep) needs { Frontend, std.sys.Fs, std.sys.Clock } {
+    a.meter.record_turn(streamed.context_tokens, streamed.usage)
+    a.last_turn_usage.add_assign(streamed.usage)
+    if a.kv_cache_monitor.finish_request(step_number, streamed.usage) is .Some(miss) {
+        Frontend.emit(AgentEvent.KvCacheMiss { step: miss.step, provider: miss.provider.clone(), model: miss.model.clone(), reason: miss.reason.as_str(), expected_cached: miss.expected_cached, actual_cached: miss.actual_cached, missed_tokens: miss.missed_tokens, prev_cached: miss.prev_cached })
+    }
+    if a.usage_log_path is .Some(path) { append_usage_jsonl(path, step_number, step, streamed.usage) }
+    Frontend.emit(AgentEvent.MeterLine { line: a.meter.format_line() })
+    let usage = streamed.usage
+    Frontend.emit(AgentEvent.Usage {
+        provider: step.provider.clone(),
+        model: step.model.clone(),
+        effort: step.effort.clone(),
+        route_reason: step.route_reason.clone(),
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+        cache_write_tokens: usage.cache_write_tokens,
+        context_tokens: streamed.context_tokens,
+        cost_usd: a.meter.estimated_cost_usd(),
+    })
+}
+
+priv fn append_usage_jsonl(path: str, step_number: u64, step: StepContext, usage: aether_core.Usage) needs { std.sys.Fs } {
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    let provider = aether_core.encode_str(step.provider)
+    let model = aether_core.encode_str(step.model)
+    let effort = if step.effort is .Some(value) { aether_core.encode_str(value) } else { "null" }
+    let reason = aether_core.encode_str(step.route_reason)
+    let input = usage.input_tokens
+    let output = usage.output_tokens
+    let read = usage.cache_read_tokens
+    let write = usage.cache_write_tokens
+    try {
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+        aether_agent.substrate.append_text(path, "{\"step\":$step_number,\"provider\":$provider,\"model\":$model,\"effort\":$effort,\"route_reason\":$reason,\"input_tokens\":$input,\"output_tokens\":$output,\"cache_read_tokens\":$read,\"cache_write_tokens\":$write}\n")?
+    } catch { std.sys.IoError { .. } => return }
+}
+
+priv fn drain_queued_steers() -> Option<Vec<str>> needs { Frontend } {
+    let items: Vec<str> = []
+    for raw in Frontend.drain_steers() {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() { items.push(trimmed) }
+    }
+    if items.is_empty() { .None } else { .Some(items) }
+}
+
+priv fn apply_steer(a: AgentLoop, mut st: TurnState, items: Vec<str>) -> str needs { Session } fails { TurnError } {
+    let text = std.text.join(items, "\n")
+    append_message(aether_core.Message.user_text("[user steer]\n$text"))?
+    Session.set_latest_instruction(text)
+    persist_task_state(a)
+    st.loop_guard.reset()
+    st.last_feedback = .None
+    text
+}
+
+priv fn done_check_passed(mut a: AgentLoop, receipts: u64, state_hash: str) needs { Frontend } {
+    a.done_check_receipts = receipts
+    a.contract_intercepts = a.exit_hook.intercepts()
+    let short = if state_hash.len() > 12 { state_hash[0..12].clone() } else { state_hash.clone() }
+    Frontend.emit(AgentEvent.DoneCheck { passed: true, attempt: a.exit_hook.intercepts(), summary: "passed ($receipts checks, state=$short)" })
+}
+
+priv fn finish_answer(mut a: AgentLoop, mut st: TurnState, cfg: AgentConfig, user_prompt: str, streamed: StreamedStep) -> Option<str> needs { Wire, Session, Tools, Frontend, aether_agent.exit_hook.Runner, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { TurnError } {
+    if !streamed.blocks.is_empty() { append_message(aether_core.Message.assistant_blocks(streamed.blocks.clone()))? }
+    let below_limit = if st.max_turns is .Some(limit) { st.step < limit } else { true }
+    if !Frontend.is_cancelled() && below_limit {
+        if drain_queued_steers() is .Some(items) {
+            let count = items.len()
+            let text = apply_steer(a, mut st, items)?
+            Frontend.emit(AgentEvent.Steered { text, count })
+            return .None
+        }
+        if a.exit_hook.is_enabled() {
+            let outcome = a.exit_hook.evaluate(Tools.workspace())
+            match outcome {
+                .Pass { receipts, state_hash } => done_check_passed(mut a, receipts.len(), state_hash),
+                .Retry { feedback, attempt, max_retries, failed } => {
+                    a.contract_intercepts = a.exit_hook.intercepts()
+                    let briefs: Vec<str> = []
+                    for f in failed {
+                        let id = f.check_id.clone()
+                        let code = f.exit_code
+                        briefs.push("$id(exit=$code)")
+                    }
+                    let brief = std.text.join(briefs, ", ")
+                    Frontend.emit(AgentEvent.DoneCheck { passed: false, attempt, summary: "failed $attempt/$max_retries: $brief" })
+                    append_message(aether_core.Message.user_text(feedback))?
+                    persist_task_state(a)
+                    st.last_feedback = .Some(StepFeedback { contract_intercept: true })
+                    return .None
+                }
+                .Exhausted { reason, .. } => {
+                    a.contract_intercepts = a.exit_hook.intercepts()
+                    let message = "done_check_failed: $reason"
+                    Frontend.emit(AgentEvent.DoneCheck { passed: false, attempt: a.exit_hook.intercepts(), summary: reason.clone() })
+                    Frontend.emit(AgentEvent.Error { message: message.clone() })
+                    persist_task_state(a)
+                    fail TurnError { message }
+                }
+            }
+        }
+        if !st.critic_ran && st.any_mutation {
+            if a.critic is .Some(route) {
+                st.critic_ran = true
+                if run_critic_check(route, cfg, user_prompt, streamed.text) is .Some(critique) && !std.text.ascii_upper_str(critique).starts_with("PASS") {
+                    append_message(aether_core.Message.user_text("[critic review] $critique\nFix any concrete issue above and re-verify before answering."))?
+                    persist_task_state(a)
+                    st.last_feedback = .Some(StepFeedback { has_error: true })
+                    return .None
+                }
+            }
+        }
+    }
+    let at_limit = if st.max_turns is .Some(limit) { st.step >= limit } else { false }
+    if !Frontend.is_cancelled() && a.exit_hook.is_enabled() && at_limit {
+        let outcome = a.exit_hook.evaluate(Tools.workspace())
+        match outcome {
+            .Pass { receipts, state_hash } => done_check_passed(mut a, receipts.len(), state_hash),
+            .Retry { failed, .. } => fail done_check_at_limit(mut a, failed),
+            .Exhausted { failed, .. } => fail done_check_at_limit(mut a, failed),
+        }
+    }
+    a.contract_intercepts = a.exit_hook.intercepts()
+    persist_task_state(a)
+    Frontend.emit(AgentEvent.TurnDone { final_text: streamed.text.clone(), turns: a.meter.turns, meter_line: a.meter.format_line() })
+    .Some(streamed.text.clone())
+}
+
+priv fn done_check_at_limit(mut a: AgentLoop, failed: Vec<aether_agent.exit_hook.FailedCheck>) -> TurnError needs { Session, Frontend } {
+    a.contract_intercepts = a.exit_hook.intercepts()
+    let briefs: Vec<str> = []
+    for f in failed {
+        let id = f.check_id.clone()
+        let cmd = f.cmd.clone()
+        let code = f.exit_code
+        briefs.push("$id (`$cmd` exit=$code)")
+    }
+    let brief = std.text.join(briefs, ", ")
+    let message = "done_check_failed: max_turns reached before checks passed ($brief)"
+    Frontend.emit(AgentEvent.Error { message: message.clone() })
+    persist_task_state(a)
+    TurnError { message }
+}
+
+priv fn shell_cmd(call: aether_core.ToolCall) -> Option<str> {
+    if call.name != "exec" && call.name != "sh" { return .None }
+    let .Some(value) = call.arguments.get_view("cmd") else { return .None }
+    let .Some(cmd) = value.as_str() else { return .None }
+    .Some("$cmd")
+}
+
+priv fn batch_has_mutation(calls: Vec<aether_core.ToolCall>) -> bool needs { Tools } {
+    for call in calls {
+        if call.name == "patch" || call.name == "edit" || call.name == "write" { return true }
+        if shell_cmd(call) is .Some(cmd) && Tools.is_mutating_shell_cmd(cmd) { return true }
+    }
+    false
+}
+
+priv fn run_tools(mut a: AgentLoop, mut st: TurnState, streamed: StreamedStep) needs { Session, Tools, Frontend } fails { TurnError } {
+    for call in streamed.tool_calls {
+        Frontend.emit(AgentEvent.ToolStart { name: call.name.clone(), id: call.id.clone(), arguments: call.arguments.clone() })
+    }
+
+    let step_number = st.step
+    if batch_has_mutation(streamed.tool_calls) {
+        st.any_mutation = true
+        if st.snapshots_enabled && st.last_clean_checkpoint.is_none() {
+            let label = "cp_pre_mut_$step_number"
+            if Tools.capture_snapshot(a.identity.task_id, label) && Session.checkpoint(label) {
+                st.last_clean_checkpoint = .Some(label)
+            }
+        }
+        st.mutations_since_checkpoint = true
+    }
+
+    let batch = Tools.execute_batch(streamed.tool_calls.clone())
+    for r in batch.results {
+        Frontend.emit(AgentEvent.ToolEnd { name: r.name.clone(), id: r.tool_call_id.clone(), is_error: r.is_error, output: r.output.clone() })
+    }
+
+    let results: Vec<aether_core.ToolResult> = []
+    for i in 0..streamed.tool_calls.len() {
+        if i < batch.results.len() {
+            results.push(batch.results[i].clone())
+        } else {
+            results.push(aether_core.ToolResult { tool_call_id: streamed.tool_calls[i].id.clone(), name: streamed.tool_calls[i].name.clone(), output: "tool execution interrupted", is_error: true })
+        }
+    }
+
+    append_message(aether_core.Message.assistant_blocks(streamed.blocks.clone()))?
+    append_message(aether_core.Message.tool_results(results.clone()))?
+    persist_task_state(a)
+
+    let feedback = StepFeedback { prev_output_tokens: streamed.usage.output_tokens }
+    let saw_verify = false
+    for i in 0..streamed.tool_calls.len() {
+        if results[i].is_error { feedback.has_error = true }
+        if shell_cmd(streamed.tool_calls[i]) is .Some(cmd) && !Tools.is_mutating_shell_cmd(cmd) && st.any_mutation {
+            saw_verify = true
+            if results[i].is_error { feedback.is_test_failure = true }
+        }
+    }
+    if saw_verify && !feedback.has_error && st.mutations_since_checkpoint && st.snapshots_enabled {
+        let label = "cp_verified_$step_number"
+        if Tools.capture_snapshot(a.identity.task_id, label) && Session.checkpoint(label) {
+            st.last_clean_checkpoint = .Some(label)
+            st.mutations_since_checkpoint = false
+        }
+    }
+
+    if batch.cancelled || Frontend.is_cancelled() {
+        a.last_cancel_scope = batch.termination_scope
+        if batch.termination_confirmed { fail TurnError { message: TURN_CANCELLED_ERR } }
+        let detail = if batch.unconfirmed_reasons.is_empty() { "tool termination could not be verified" } else { std.text.join(batch.unconfirmed_reasons, "; ") }
+        let message = "$TURN_CANCEL_UNCONFIRMED_PREFIX$detail"
+        Frontend.emit(AgentEvent.Error { message: message.clone() })
+        fail TurnError { message }
+    }
+
+    if drain_queued_steers() is .Some(items) {
+        let count = items.len()
+        let text = apply_steer(a, mut st, items)?
+        Frontend.emit(AgentEvent.Steered { text, count })
+        return
+    }
+
+    let decision = st.loop_guard.record_step(streamed.tool_calls, results)
+    match decision {
+        .Continue => {}
+        .FallbackNudge { kind, summary, instruction } => {
+            let message = "$instruction"
+            if st.mutations_since_checkpoint && st.snapshots_enabled && st.last_clean_checkpoint is .Some(label) {
+                let kind_name = kind.as_str()
+                if Tools.restore_snapshot(label) && Session.rewind(label, "branch collapsed after $kind_name: $summary") {
+                    a.branch_collapses += 1
+                    a.kv_cache_monitor.reset_baseline()
+                    st.mutations_since_checkpoint = false
+                    message = "[loop guard fallback] [branch collapsed to verified checkpoint `$label`]\n$instruction"
+                }
+            }
+            append_message(aether_core.Message.user_text(message))?
+            feedback.loop_or_rollback = true
+            persist_task_state(a)
+            Frontend.emit(AgentEvent.LoopFallback { kind: kind.as_str(), stage: 1, summary: summary.clone() })
+        }
+        .Abort { kind, summary } => {
+            let kind_name = kind.as_str()
+            let message = "$TURN_LOOP_DETECTED_PREFIX ($kind_name): $summary"
+            record_cancelled_note(a, "[turn stopped: $message]")
+            Frontend.emit(AgentEvent.LoopFallback { kind: kind.as_str(), stage: 2, summary: summary.clone() })
+            Frontend.emit(AgentEvent.Error { message: message.clone() })
+            fail TurnError { message }
+        }
+    }
+    st.last_feedback = .Some(feedback)
+}

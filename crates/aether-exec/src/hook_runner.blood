@@ -1,0 +1,360 @@
+namespace aether_exec.hook_runner
+
+const HOOK_TIMEOUT_SECS: u64 = 10
+const HOOK_CANCEL_WAIT_MS: u64 = 3000
+const HOOK_HELPER_WAIT_MS: u64 = 2500
+const HOOK_MAX_STDERR_BYTES: u64 = 262144
+const HOOK_EOF_VERIFY_MS: u64 = 800
+
+pub struct HookRunner {
+    pub config: aether_policy.HooksConfig
+    pub workspace: Option<str>
+    pub supervisor: aether_exec.supervisor.SupervisorLauncher
+}
+
+pub fn HookRunner.disabled() -> HookRunner needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
+    HookRunner { config: aether_policy.HooksConfig { pre_tool: [], post_tool: [] }, workspace: .None, supervisor: aether_exec.supervisor.SupervisorLauncher.resolve_default() }
+}
+
+pub fn HookRunner.load_from_workspace(workspace: str, trust_workspace_hooks: bool) -> HookRunner needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } fails { aether_policy.HookError } {
+    let .Some(config) = aether_policy.HooksConfig.load_from_workspace(workspace, trust_workspace_hooks)? else { return HookRunner.disabled() }
+    HookRunner { config: config.clone(), workspace: .Some(workspace.clone()), supervisor: aether_exec.supervisor.SupervisorLauncher.resolve_default() }
+}
+
+pub fn HookRunner.from_config(move config: aether_policy.HooksConfig) -> HookRunner needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
+    HookRunner { config, workspace: .None, supervisor: aether_exec.supervisor.SupervisorLauncher.resolve_default() }
+}
+
+pub fn HookRunner.with_workspace(mut r: HookRunner, workspace: str) {
+    r.workspace = .Some(workspace.clone())
+}
+
+pub fn HookRunner.with_workspace_if_unset(mut r: HookRunner, workspace: str) {
+    if r.workspace.is_none() { r.workspace = .Some(workspace.clone()) }
+}
+
+pub fn HookRunner.with_supervisor(mut r: HookRunner, supervisor: aether_exec.supervisor.SupervisorLauncher) {
+    r.supervisor = supervisor.clone()
+}
+
+pub fn HookRunner.run_pre(r: HookRunner, payload: std.json.Value) needs { aether_exec.shell.Effects } fails { aether_policy.HookError } {
+    run_list(r, r.config.pre_tool, payload)?
+}
+
+pub fn HookRunner.run_post(r: HookRunner, payload: std.json.Value) needs { aether_exec.shell.Effects } fails { aether_policy.HookError } {
+    run_list(r, r.config.post_tool, payload)?
+}
+
+priv struct HookExit {
+    code: i32
+    stderr: str
+}
+
+priv fn run_list(r: HookRunner, cmds: Vec<str>, payload: std.json.Value) needs { aether_exec.shell.Effects } fails { aether_policy.HookError } {
+    if cmds.len() == 0 { return }
+    std.sys.Process.ignore_sigpipe()
+    let body = std.bytes.Bytes.new()
+    body.push_str(std.json.encode(payload))
+    let cwd: str = match r.workspace {
+        .Some(dir) => aether_exec.shell.native_path_string(dir),
+        .None => aether_exec.shell.native_path_string(aether_exec.services.canonical_or_same(".")),
+    }
+    for cmd in cmds {
+        if aether_exec.shell.Cancellation.requested() {
+            fail aether_policy.HookError.Cancelled(.NoSubprocess)
+        }
+        let exit = run_one(r.supervisor, cmd, cwd, body)?
+        if exit.code == 0 { continue }
+        let msg = exit.stderr.trim().clone()
+        if exit.code == 2 {
+            fail aether_policy.HookError.Blocked(if msg.is_empty() { "blocked by hook: $cmd" } else { msg })
+        }
+        fail aether_policy.HookError.Blocked("hook exited with Some(${exit.code}): $msg")
+    }
+}
+
+priv fn hook_spec(cmd: str, cwd: str) -> aether_exec.supervisor.SpawnSpec needs { std.sys.Env, std.sys.Fs } fails { aether_policy.HookError } {
+    let invocation = try {
+        aether_exec.shell.shell_invocation(cmd, .None)?
+    } catch {
+        e => fail aether_policy.HookError.Blocked("hook shell unavailable: ${e.message()}"),
+    }
+    let env: Vec<Vec<str>> = []
+    for entry in std.sys.Env.vars() {
+        let replaced = false
+        for extra in invocation.env {
+            if std.text.ascii_lower_str(entry.0) == std.text.ascii_lower_str(extra[0]) { replaced = true }
+        }
+        if !replaced { env.push([entry.0.clone(), entry.1.clone()]) }
+    }
+    for extra in invocation.env { env.push(extra.clone()) }
+    aether_exec.supervisor.SpawnSpec { program: invocation.program.clone(), args: invocation.args.clone(), cwd: cwd.clone(), env, timeout_ms: HOOK_TIMEOUT_SECS * 1000, cancel_grace_ms: 1500, drain_grace_ms: 500 }
+}
+
+priv fn feed_stdin(mut sup: aether_exec.supervisor.SupervisedProcess, body: std.bytes.Bytes, mut sent: u64) needs { std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+    if sup.stdin_fd < 0 { return }
+    let done = sent >= body.len()
+    if !done {
+        try {
+            let n = aether_exec.spawn.write_fd(sup.stdin_fd, body.view_of()[sent..])?
+            if n > 0 { sent += n.to_u64() }
+            done = sent >= body.len()
+        } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN && code != std.os.EINTR { done = true }
+            },
+        }
+    }
+    if done { close_stdin(mut sup) }
+}
+
+priv fn close_stdin(mut sup: aether_exec.supervisor.SupervisedProcess) needs { std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+    if sup.stdin_fd >= 0 {
+        aether_exec.spawn.close_fd(sup.stdin_fd)
+        sup.stdin_fd = 0 - 1
+    }
+}
+
+priv enum Step {
+    Got(aether_exec.supervisor.SupervisorEvent)
+    Nothing
+    Ended
+    Broke(str)
+}
+
+priv fn next_step(mut sup: aether_exec.supervisor.SupervisedProcess, wait_ms: u64) -> Step needs { aether_exec.shell.Effects } {
+    try {
+        match sup.next_event(wait_ms)? {
+            .Event(ev) => .Got(ev),
+            .Pending => .Nothing,
+            .Closed => .Ended,
+        }
+    } catch {
+        aether_exec.supervisor.SupervisorError { reason } => .Broke(reason.clone()),
+    }
+}
+
+priv struct Reap {
+    code: i32
+    signaled: bool
+    failure: str
+}
+
+priv fn reap_failed(reason: str) -> Reap {
+    Reap { code: 0, signaled: false, failure: reason.clone() }
+}
+
+priv fn await_reaped(mut sup: aether_exec.supervisor.SupervisedProcess) -> Reap needs { aether_exec.shell.Effects } {
+    let deadline = std.time.wall_ns() + HOOK_CANCEL_WAIT_MS.to_i64() * 1000000
+    loop {
+        if std.time.wall_ns() >= deadline { return reap_failed("timed out waiting for hook supervisor Reaped event") }
+        match next_step(mut sup, 50) {
+            .Got(event) => match event {
+                .Reaped { exit_code, pgid_signaled, .. } => return Reap { code: exit_code, signaled: pgid_signaled, failure: "" },
+                .ChildExited => continue,
+                .Spawned => continue,
+                .Unconfirmed { reason } => return reap_failed(reason),
+                _ => return reap_failed("unexpected supervisor event: ${std.json.encode(event)}"),
+            },
+            .Nothing => continue,
+            .Ended => return reap_failed("supervisor exited before confirming hook reap"),
+            .Broke(reason) => return reap_failed(reason),
+        }
+    }
+}
+
+priv fn send_error(mut sup: aether_exec.supervisor.SupervisedProcess, cmd: aether_exec.supervisor.ControlCmd) -> str needs { aether_exec.shell.Effects } {
+    try {
+        sup.send_cmd(cmd)?
+        ""
+    } catch {
+        aether_exec.supervisor.SupervisorError { reason } => reason.clone(),
+    }
+}
+
+priv fn eof_after_drain(mut sup: aether_exec.supervisor.SupervisedProcess, mut out: aether_exec.shell.ShellCapture, mut err: aether_exec.shell.ShellCapture, wait_ms: u64) -> bool needs { std.os.Libc, std.sys.Clock, aether_exec.win32.Kernel32 } {
+    aether_exec.shell.drain_pipes(sup.stdout_fd, sup.stderr_fd, mut out, mut err, wait_ms)
+    out.eof && err.eof
+}
+
+priv fn unconfirmed(reason: str) -> aether_policy.HookError {
+    .CancelUnconfirmed(reason.clone())
+}
+
+priv fn cancel_outcome(mut sup: aether_exec.supervisor.SupervisedProcess, mut out: aether_exec.shell.ShellCapture, mut err: aether_exec.shell.ShellCapture, scope: aether_policy.CancelScope, leak: str) -> aether_policy.HookError needs { aether_exec.shell.Effects } {
+    let eof = eof_after_drain(mut sup, mut out, mut err, HOOK_EOF_VERIFY_MS)
+    sup.wait_helper_exit(HOOK_HELPER_WAIT_MS)
+    if eof { .Cancelled(scope) } else { unconfirmed(leak) }
+}
+
+priv fn abandon(mut sup: aether_exec.supervisor.SupervisedProcess, reason: str) -> aether_policy.HookError needs { aether_exec.shell.Effects } {
+    sup.wait_helper_exit(HOOK_HELPER_WAIT_MS)
+    unconfirmed(reason)
+}
+
+priv fn finish_cancel(mut sup: aether_exec.supervisor.SupervisedProcess, mut out: aether_exec.shell.ShellCapture, mut err: aether_exec.shell.ShellCapture) -> aether_policy.HookError needs { aether_exec.shell.Effects } {
+    close_stdin(mut sup)
+    let send_failure: str = try {
+        sup.send_cancel_once()?
+        ""
+    } catch {
+        aether_exec.supervisor.SupervisorError { reason } => reason.clone(),
+    }
+    let deadline = std.time.wall_ns() + HOOK_CANCEL_WAIT_MS.to_i64() * 1000000
+    loop {
+        if std.time.wall_ns() >= deadline {
+            return abandon(mut sup, if send_failure.is_empty() { "timed out waiting for supervisor hook cancellation confirmation" } else { send_failure })
+        }
+        let _ = aether_exec.shell.pump_pipe(sup.stdout_fd, mut out)
+        let _ = aether_exec.shell.pump_pipe(sup.stderr_fd, mut err)
+        match next_step(mut sup, 20) {
+            .Got(event) => match event {
+                .ChildExited => continue,
+                .Spawned => continue,
+                .Cancelled { direct_child_reaped, pgid_signaled, scope, .. } if direct_child_reaped && pgid_signaled => {
+                    return cancel_outcome(mut sup, mut out, mut err, scope, "hook stdio pipe remained open after direct child exit; escaped descendant suspected")
+                },
+                .TimedOut { direct_child_reaped, pgid_signaled, scope, .. } if direct_child_reaped && pgid_signaled => {
+                    return cancel_outcome(mut sup, mut out, mut err, scope, "hook stdio pipe remained open after direct child exit; escaped descendant suspected")
+                },
+                .Reaped { pgid_signaled, .. } => {
+                    if pgid_signaled {
+                        return cancel_outcome(mut sup, mut out, mut err, aether_policy.CancelScope.after_reap(), "hook stdio pipe remained open after child reap; escaped descendant suspected")
+                    }
+                    return abandon(mut sup, "hook child exited and reaped before pinned process-group cancel signal was applied")
+                },
+                .Unconfirmed { reason } => return abandon(mut sup, reason),
+                _ => return abandon(mut sup, "unexpected supervisor hook event: ${std.json.encode(event)}"),
+            },
+            .Nothing => continue,
+            .Ended => return abandon(mut sup, if send_failure.is_empty() { "supervisor exited before confirming hook cancellation" } else { send_failure }),
+            .Broke(reason) => return abandon(mut sup, reason),
+        }
+    }
+}
+
+priv fn hook_exit(code: i32, err: aether_exec.shell.ShellCapture) -> HookExit {
+    HookExit { code, stderr: std.text.from_utf8_lossy(err.data.view_of()) }
+}
+
+priv fn run_one(launcher: aether_exec.supervisor.SupervisorLauncher, cmd: str, cwd: str, body: std.bytes.Bytes) -> HookExit needs { aether_exec.shell.Effects } fails { aether_policy.HookError } {
+    let spec = hook_spec(cmd, cwd)?
+    let sup = try {
+        aether_exec.supervisor.SupervisedProcess.spawn(launcher, move spec, true)?
+    } catch {
+        aether_exec.supervisor.SupervisorError { reason } => fail aether_policy.HookError.CancelUnconfirmed("supervisor start failed: $reason"),
+    }
+    defer sup.close()
+    if sup.stdin_fd >= 0 { aether_exec.supervisor.set_fd_nonblocking(sup.stdin_fd) }
+
+    let out = aether_exec.shell.ShellCapture.new()
+    out.limit = 0
+    let err = aether_exec.shell.ShellCapture.new()
+    err.limit = HOOK_MAX_STDERR_BYTES
+    let sent: u64 = 0
+
+    loop {
+        if aether_exec.shell.Cancellation.requested() {
+            let failure = finish_cancel(mut sup, mut out, mut err)
+            fail failure
+        }
+        feed_stdin(mut sup, body, mut sent)
+        let _ = aether_exec.shell.pump_pipe(sup.stdout_fd, mut out)
+        let _ = aether_exec.shell.pump_pipe(sup.stderr_fd, mut err)
+        match next_step(mut sup, 5) {
+            .Nothing => continue,
+            .Ended => {
+                let failure = abandon(mut sup, "supervisor exited prematurely during hook")
+                fail failure
+            },
+            .Broke(reason) => {
+                let failure = abandon(mut sup, reason)
+                fail failure
+            },
+            .Got(event) => match event {
+                .Spawned => continue,
+                .ChildExited => {
+                    if aether_exec.shell.Cancellation.requested() {
+                        let failure = finish_cancel(mut sup, mut out, mut err)
+                        fail failure
+                    }
+                    aether_exec.shell.drain_pipes(sup.stdout_fd, sup.stderr_fd, mut out, mut err, 100)
+                    let clean = !out.failed && !err.failed
+                    let pre_reaped: Option<Reap> = .None
+                    if !out.settled() || !err.settled() {
+                        let send_failure = send_error(mut sup, .KillGroup)
+                        if !send_failure.is_empty() {
+                            let early = await_reaped(mut sup)
+                            if !early.failure.is_empty() {
+                                let failure = abandon(mut sup, if early.failure.contains("before confirming hook reap") { send_failure } else { early.failure.clone() })
+                                fail failure
+                            }
+                            if !early.signaled {
+                                let failure = abandon(mut sup, "hook child reaped without pinned process-group cleanup signal")
+                                fail failure
+                            }
+                            pre_reaped = .Some(move early)
+                        }
+                        aether_exec.shell.drain_pipes(sup.stdout_fd, sup.stderr_fd, mut out, mut err, 250)
+                        if !out.eof || !err.eof { clean = false }
+                    }
+                    close_stdin(mut sup)
+                    if aether_exec.shell.Cancellation.requested() {
+                        if pre_reaped is .Some(early) {
+                            sup.wait_helper_exit(HOOK_HELPER_WAIT_MS)
+                            if early.signaled && clean { fail aether_policy.HookError.Cancelled(aether_policy.CancelScope.after_reap()) }
+                            fail aether_policy.HookError.CancelUnconfirmed("hook child reaped during cancellation with incomplete process-group cleanup")
+                        }
+                        let failure = finish_cancel(mut sup, mut out, mut err)
+                        fail failure
+                    }
+                    let exit_code: i32 = 0
+                    if pre_reaped is .Some(early) {
+                        sup.wait_helper_exit(HOOK_HELPER_WAIT_MS)
+                        exit_code = early.code
+                    } else {
+                        let send_failure = send_error(mut sup, .CleanupAndReap)
+                        let reaped = await_reaped(mut sup)
+                        sup.wait_helper_exit(HOOK_HELPER_WAIT_MS)
+                        if !reaped.failure.is_empty() {
+                            if !send_failure.is_empty() && reaped.failure.contains("before confirming hook reap") {
+                                fail aether_policy.HookError.CancelUnconfirmed(send_failure)
+                            }
+                            fail aether_policy.HookError.CancelUnconfirmed(reaped.failure.clone())
+                        }
+                        if !reaped.signaled { fail aether_policy.HookError.CancelUnconfirmed("hook child reaped without pinned process-group cleanup signal") }
+                        exit_code = reaped.code
+                    }
+                    if !clean {
+                        fail aether_policy.HookError.CancelUnconfirmed("hook child exited but stdio pipe remained open after process-group cleanup; escaped descendant suspected")
+                    }
+                    return hook_exit(exit_code, err)
+                },
+                .Reaped { exit_code, pgid_signaled, .. } => {
+                    close_stdin(mut sup)
+                    let eof = eof_after_drain(mut sup, mut out, mut err, 250)
+                    sup.wait_helper_exit(HOOK_HELPER_WAIT_MS)
+                    if !pgid_signaled { fail aether_policy.HookError.CancelUnconfirmed("hook child reaped without pinned process-group cleanup signal") }
+                    if !eof { fail aether_policy.HookError.CancelUnconfirmed("hook child reaped but stdio pipe remained open; escaped descendant suspected") }
+                    if aether_exec.shell.Cancellation.requested() { fail aether_policy.HookError.Cancelled(aether_policy.CancelScope.after_reap()) }
+                    return hook_exit(exit_code, err)
+                },
+                .TimedOut { direct_child_reaped, pgid_signaled, .. } if direct_child_reaped && pgid_signaled => {
+                    close_stdin(mut sup)
+                    let eof = eof_after_drain(mut sup, mut out, mut err, HOOK_EOF_VERIFY_MS)
+                    sup.wait_helper_exit(HOOK_HELPER_WAIT_MS)
+                    if eof { fail aether_policy.HookError.Blocked("hook timed out after ${HOOK_TIMEOUT_SECS}s: $cmd") }
+                    fail aether_policy.HookError.CancelUnconfirmed("hook timed out after ${HOOK_TIMEOUT_SECS}s and stdio pipe remained open: $cmd")
+                },
+                .Unconfirmed { reason } => {
+                    let failure = abandon(mut sup, reason)
+                    fail failure
+                },
+                _ => {
+                    let failure = abandon(mut sup, "unexpected supervisor hook event: ${std.json.encode(event)}")
+                    fail failure
+                },
+            },
+        }
+    }
+}

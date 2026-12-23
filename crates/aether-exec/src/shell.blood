@@ -1,0 +1,1460 @@
+namespace aether_exec.shell
+
+const MAX_RAM_CAPTURE_BYTES: u64 = 4194304
+const CANCEL_EVENT_WAIT_MS: u64 = 3000
+const HELPER_EXIT_WAIT_MS: u64 = 2500
+const STDIO_EOF_VERIFY_WAIT_MS: u64 = 800
+const EXEC_STATUS_TICK_NS: i64 = 1000000000
+const TIMEOUT_EXIT_CODE: i32 = 124
+const ENV_PASSTHROUGH_VAR: str = "AETHER_ENV_PASSTHROUGH"
+const SHIM_DIR_PREFIX: str = "aether-red-bin-"
+const SHELL_OVERRIDE_VAR: str = "AETHER_SHELL"
+const POSIX_SHELL_PATH: str = "/bin/sh"
+const WINDOWS_COMMAND_LINE_MAX: u64 = 32767
+const CMD_EXE_COMMAND_MAX: u64 = 8191
+const SH_COMMAND_ENV_VAR: str = "AETHER_SH_CMD"
+const SH_COMMAND_EVAL_SCRIPT: str = r#"_aether_cmd=$AETHER_SH_CMD; unset AETHER_SH_CMD; eval "$_aether_cmd""#
+const CMD_FALLBACK_NOTE: str = "[note: POSIX sh not found, command ran via cmd.exe; install Git for Windows or set AETHER_SHELL to an absolute sh.exe path for POSIX syntax]"
+const CMD_READONLY_REFUSAL: str = "ReadOnly cannot be enforced through cmd.exe because the static filter only validates POSIX syntax; install Git for Windows or set AETHER_SHELL to an absolute sh.exe or bash.exe path"
+const SESSION_TMP_PREFIX: str = "aether-tmp-"
+const HEREDOC_FAILURE_MARKER: str = "cannot create temp file for here document"
+const HEREDOC_HINT: str = "[hint: macOS /bin/sh heredocs ignore TMPDIR; use zsh -fc '...' or printf ... | cmd]"
+pub const AETHER_LEDGER_PATH_ENV: str = "AETHER_LEDGER_PATH"
+pub const AETHER_JOB_DIR_ENV: str = "AETHER_JOB_DIR"
+const RO_MKTEMP_SHIM: str = r#"#!/bin/sh
+real=/usr/bin/mktemp
+[ -x "$real" ] || real=/bin/mktemp
+[ -n "$TMPDIR" ] || exec "$real" "$@"
+bare=1
+skip=0
+ended=0
+for a in "$@"; do
+  if [ "$skip" -eq 1 ]; then
+    skip=0
+    continue
+  fi
+  if [ "$ended" -eq 1 ]; then
+    bare=0
+    continue
+  fi
+  case "$a" in
+    --) ended=1 ;;
+    --tmpdir|--tmpdir=*) exec "$real" "$@" ;;
+    --*) ;;
+    -*)
+      opts=${a#-}
+      while :; do
+        case "$opts" in
+          [dqu]*) opts=${opts#?} ;;
+          *) break ;;
+        esac
+      done
+      case "$opts" in
+        p*) exec "$real" "$@" ;;
+        t) skip=1 ;;
+      esac
+      ;;
+    *) bare=0 ;;
+  esac
+done
+if [ "$bare" -eq 1 ]; then
+  exec "$real" -p "$TMPDIR" "$@"
+fi
+exec "$real" "$@"
+"#
+
+pub shareable service Cancellation {
+    fn requested() -> bool;
+}
+
+pub layer Cancellation.Never: Cancellation {
+    fn requested() -> bool {
+        false
+    }
+}
+
+pub bundle Effects = {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+    std.sys.ProcSys,
+    aether_exec.supervisor.ProcInfo,
+    aether_exec.supervisor.Posix,
+    aether_exec.win32.Kernel32,
+    aether_exec.services.Seatbelt,
+    Cancellation,
+}
+
+pub enum ShellError {
+    Policy(aether_policy.PolicyError)
+    Sandbox(str)
+    SandboxUnavailable
+    Io(str)
+    TimedOut(u64)
+    TimedOutWithPartial { secs: u64, partial: str }
+    Cancelled(aether_policy.CancelScope)
+    CancelUnconfirmed(str)
+}
+
+pub fn ShellError.message(e: ShellError) -> str {
+    match e {
+        .Policy(p) => "policy error: $p",
+        .Sandbox(m) => "sandbox error: $m",
+        .SandboxUnavailable => "sandbox unavailable: --sandbox strict requires macOS Seatbelt, which is not usable on this host; refusing to run unsandboxed",
+        .Io(m) => "io error: $m",
+        .TimedOut(secs) => "command timed out after ${secs}s",
+        .TimedOutWithPartial { secs, partial } => "command timed out after ${secs}s\n$partial",
+        .Cancelled(scope) => "command cancelled ($scope)",
+        .CancelUnconfirmed(m) => "command cancellation unconfirmed: $m",
+    }
+}
+
+pub struct ShellOutcome {
+    pub exit_code: i32
+    pub output: str
+    pub elapsed_ms: u64
+    pub truncated_ram_cap: bool
+    pub reaped_background: u32
+}
+
+pub struct ShellSession {
+    pub launcher: Option<aether_exec.supervisor.SupervisorLauncher> = .None
+    pub note_shown: bool = false
+    pub session_tmp: Option<str> = .None
+    pub session_tmp_tried: bool = false
+    pub shim_dir: Option<str> = .None
+    pub shim_dir_tried: bool = false
+    pub ro_shim_dir: Option<str> = .None
+    pub ro_shim_tried: bool = false
+}
+
+pub fn ShellSession.new() -> ShellSession {
+    ShellSession {}
+}
+
+pub fn ShellSession.in_process() -> ShellSession {
+    ShellSession { launcher: .Some(.InProcess) }
+}
+
+pub fn ShellSession.close(s: ShellSession) needs { std.sys.Fs } {
+    if s.session_tmp is .Some(dir) { remove_tree_quiet(dir) }
+}
+
+pub struct ShellRequest {
+    pub cmd: str
+    pub cwd_override: Option<str> = .None
+    pub timeout_s: Option<u64> = .None
+    pub sandbox: aether_policy.SandboxConfig = .Auto
+    pub vault_dir: Option<str> = .None
+    pub launcher: aether_exec.supervisor.SupervisorLauncher
+    pub status_dir: Option<str> = .None
+    pub extra_env: Vec<Vec<str>>
+    pub extra_write_dirs: Vec<str>
+}
+
+pub fn ShellRequest.new(cmd: str, timeout_s: Option<u64>, sandbox: aether_policy.SandboxConfig, launcher: aether_exec.supervisor.SupervisorLauncher) -> ShellRequest {
+    ShellRequest { cmd: cmd.clone(), timeout_s: timeout_s, sandbox, launcher: launcher.clone(), extra_env: [], extra_write_dirs: [] }
+}
+
+priv fn session_launcher(session: ShellSession) -> aether_exec.supervisor.SupervisorLauncher needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
+    match session.launcher {
+        .Some(chosen) => chosen.clone(),
+        .None => aether_exec.supervisor.SupervisorLauncher.resolve_default(),
+    }
+}
+
+pub fn run_shell(cmd: str, gate: aether_policy.PolicyGate, timeout_s: u64, sandbox: aether_policy.SandboxConfig, blobs: aether_core.BlobStore, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
+    let request = ShellRequest.new(cmd, .Some(timeout_s), sandbox, session_launcher(session))
+    run_shell_request(request, gate, blobs, mut session)?
+}
+
+pub fn run_shell_with_vault(cmd: str, gate: aether_policy.PolicyGate, timeout_s: u64, sandbox: aether_policy.SandboxConfig, blobs: aether_core.BlobStore, vault_dir: Option<str>, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
+    let request = ShellRequest.new(cmd, .Some(timeout_s), sandbox, session_launcher(session))
+    request.vault_dir = vault_dir.clone()
+    run_shell_request(request, gate, blobs, mut session)?
+}
+
+pub fn run_shell_cancellable(cmd: str, gate: aether_policy.PolicyGate, timeout_s: u64, sandbox: aether_policy.SandboxConfig, blobs: aether_core.BlobStore, vault_dir: Option<str>, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
+    let request = ShellRequest.new(cmd, .Some(timeout_s), sandbox, session_launcher(session))
+    request.vault_dir = vault_dir.clone()
+    run_shell_request(request, gate, blobs, mut session)?
+}
+
+pub fn run_shell_with_options(cmd: str, gate: aether_policy.PolicyGate, timeout_s: Option<u64>, sandbox: aether_policy.SandboxConfig, blobs: aether_core.BlobStore, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
+    let request = ShellRequest.new(cmd, timeout_s, sandbox, session_launcher(session))
+    run_shell_request(request, gate, blobs, mut session)?
+}
+
+pub fn run_shell_supervised(cmd: str, gate: aether_policy.PolicyGate, timeout_s: u64, sandbox: aether_policy.SandboxConfig, blobs: aether_core.BlobStore, vault_dir: Option<str>, launcher: aether_exec.supervisor.SupervisorLauncher, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
+    let request = ShellRequest.new(cmd, .Some(timeout_s), sandbox, session_launcher(session))
+    request.vault_dir = vault_dir.clone()
+    request.launcher = launcher.clone()
+    run_shell_request(request, gate, blobs, mut session)?
+}
+
+pub fn run_shell_supervised_options(cmd: str, gate: aether_policy.PolicyGate, timeout_s: Option<u64>, sandbox: aether_policy.SandboxConfig, blobs: aether_core.BlobStore, vault_dir: Option<str>, launcher: aether_exec.supervisor.SupervisorLauncher, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
+    let request = ShellRequest.new(cmd, timeout_s, sandbox, session_launcher(session))
+    request.vault_dir = vault_dir.clone()
+    request.launcher = launcher.clone()
+    run_shell_request(request, gate, blobs, mut session)?
+}
+
+pub fn run_shell_supervised_in_cwd(cmd: str, gate: aether_policy.PolicyGate, cwd_override: Option<str>, timeout_s: Option<u64>, sandbox: aether_policy.SandboxConfig, blobs: aether_core.BlobStore, vault_dir: Option<str>, launcher: aether_exec.supervisor.SupervisorLauncher, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
+    let request = ShellRequest.new(cmd, timeout_s, sandbox, session_launcher(session))
+    request.cwd_override = cwd_override.clone()
+    request.vault_dir = vault_dir.clone()
+    request.launcher = launcher.clone()
+    run_shell_request(request, gate, blobs, mut session)?
+}
+
+pub fn run_shell_supervised_tracked(cmd: str, gate: aether_policy.PolicyGate, cwd_override: Option<str>, timeout_s: Option<u64>, sandbox: aether_policy.SandboxConfig, blobs: aether_core.BlobStore, vault_dir: Option<str>, launcher: aether_exec.supervisor.SupervisorLauncher, status_dir: Option<str>, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
+    let request = ShellRequest.new(cmd, timeout_s, sandbox, session_launcher(session))
+    request.cwd_override = cwd_override.clone()
+    request.vault_dir = vault_dir.clone()
+    request.launcher = launcher.clone()
+    request.status_dir = status_dir.clone()
+    run_shell_request(request, gate, blobs, mut session)?
+}
+
+pub fn run_shell_supervised_full(cmd: str, gate: aether_policy.PolicyGate, cwd_override: Option<str>, timeout_s: Option<u64>, sandbox: aether_policy.SandboxConfig, blobs: aether_core.BlobStore, vault_dir: Option<str>, launcher: aether_exec.supervisor.SupervisorLauncher, status_dir: Option<str>, extra_env: Vec<Vec<str>>, extra_write_dirs: Vec<str>, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
+    let request = ShellRequest.new(cmd, timeout_s, sandbox, session_launcher(session))
+    request.cwd_override = cwd_override.clone()
+    request.vault_dir = vault_dir.clone()
+    request.launcher = launcher.clone()
+    request.status_dir = status_dir.clone()
+    request.extra_env = extra_env.clone()
+    request.extra_write_dirs = extra_write_dirs.clone()
+    run_shell_request(request, gate, blobs, mut session)?
+}
+
+priv fn io_fail(e: std.sys.IoError) -> str {
+    "${aether_exec.io_copy(e)}"
+}
+
+priv fn env_get_index(env: Vec<Vec<str>>, key: str) -> Option<u64> {
+    for i in 0..env.len() {
+        if env[i][0] == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pair(key: str, value: str) -> Vec<str> {
+    [key.clone(), value.clone()]
+}
+
+priv fn env_remove(mut env: Vec<Vec<str>>, keys: [str]) {
+    let kept: Vec<Vec<str>> = []
+    for entry in env {
+        let drop_it = false
+        for key in keys {
+            if entry[0] == key { drop_it = true }
+        }
+        if !drop_it { kept.push(entry.clone()) }
+    }
+    env = kept
+}
+
+priv fn env_set(mut env: Vec<Vec<str>>, key: str, value: str) {
+    env_remove(mut env, [key.clone()])
+    env.push(pair(key, value))
+}
+
+priv fn base_env_allowlist() -> Vec<str> {
+    ["PATH", "HOME", "TERM", "LANG", "LC_ALL", "TMPDIR", "USER", "CARGO_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR", "GOCACHE", "GOPATH", "GOMODCACHE", "PYTHONDONTWRITEBYTECODE"]
+}
+
+priv fn windows_env_allowlist_all() -> Vec<str> {
+    ["SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "USERNAME", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"]
+}
+
+priv fn windows_env_allowlist() -> Vec<str> {
+    if std.os.windows() { windows_env_allowlist_all() } else { [] }
+}
+
+priv fn is_reserved_env(name: str) -> bool {
+    name == "AETHER_WORKSPACE" || name == "AETHER_SANDBOX_POLICY" || name == "AETHER_WRITE_SCRATCH" || name == "AETHER_LEDGER_PATH" || name == "AETHER_JOB_DIR"
+}
+
+priv fn base_environment() -> Vec<Vec<str>> needs { std.sys.Env } {
+    let env: Vec<Vec<str>> = []
+    let names = base_env_allowlist()
+    for name in windows_env_allowlist() { names.push(name.clone()) }
+    for name in names {
+        if std.sys.Env.var(name) is .Some(value) { env.push(pair(name, value)) }
+    }
+    if std.sys.Env.var(ENV_PASSTHROUGH_VAR) is .Some(extra) {
+        for raw in extra.split(",") {
+            let name = raw.trim()
+            if name.is_empty() || is_reserved_env(name) || env_get_index(env, name).is_some() { continue }
+            if std.sys.Env.var(name) is .Some(value) { env.push(pair(name, value)) }
+        }
+    }
+    env
+}
+
+priv fn temp_root() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows { return aether_exec.windows_temp_dir() }
+    let dir = std.sys.Env.var("TMPDIR") ?? ""
+    if dir.is_empty() { "/tmp" } else { dir }
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+}
+
+priv fn mode_bits(path: str) -> Option<u32> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        .Some((st.mode & 511).to_u32())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        .Some(st.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn chmod_path(path: str, mode: u32) -> bool needs { std.sys.Fs } {
+    if std.os.target() is .Windows { return true }
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, mode)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn owned_by_me(path: str) -> bool needs { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
+    aether_exec.supervisor.owned_by_current_user(path)
+}
+
+priv fn shim_dir_key(exe: str) -> str needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    data.push_str(exe)
+    try {
+        let real = std.sys.Fs.resolve(exe)?
+        let meta = std.sys.Fs.stat(real)?
+        data.push_u64_le(meta.len)
+        if meta.modified.ns >= 0 {
+            data.push_u64_le(meta.modified.ns.to_u64())
+            data.push_u64_le(0)
+        }
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+    let hex = aether_exec.blake3_hex(data.view_of())
+    hex[0..12].clone()
+}
+
+priv fn file_len(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        let meta = std.sys.Fs.stat(path)?
+        if meta.kind is .File { .Some(meta.len) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn ensure_shim_exe(dir: str, exe: str, stem: str) -> bool needs { std.sys.Fs, aether_exec.win32.Kernel32 } {
+    let link = std.path.join_in(std.path.host_flavor(), dir, "$stem.exe")
+    let current = file_len(link)
+    if current.is_some() && current == file_len(exe) { return true }
+    let seed = std.sys.Fs.temp_seed(stem)
+    let pid = seed.0
+    let n = seed.1
+    let staging = std.path.join_in(std.path.host_flavor(), dir, ".$stem-$pid-$n.exe")
+    let linked = aether_exec.win32.hard_link(exe, staging)
+    try {
+        errdefer aether_exec.unlink_quiet(staging)
+        if !linked { std.sys.Fs.write(staging, std.sys.Fs.read(exe)?)? }
+        std.sys.Fs.rename(staging, link)?
+        true
+    } catch {
+        std.sys.IoError { .. } => file_len(link) == file_len(exe),
+    }
+}
+
+priv fn ensure_shim_link(dir: str, exe: str, stem: str) -> bool needs { std.sys.Fs, aether_exec.win32.Kernel32 } {
+    if std.os.target() is .Windows { return ensure_shim_exe(dir, exe, stem) }
+    let link = std.path.join_in(std.path.host_flavor(), dir, stem)
+    try {
+        if kind_of(link) is .Some(.Symlink) {
+            if std.sys.Fs.read_link(link)? == exe { return true }
+        }
+        let seed = std.sys.Fs.temp_seed(stem)
+        let pid = seed.0
+        let n = seed.1
+        let staging = std.path.join_in(std.path.host_flavor(), dir, ".$stem-$pid-$n")
+        std.sys.Fs.symlink(exe, staging)?
+        errdefer aether_exec.unlink_quiet(staging)
+        std.sys.Fs.rename(staging, link)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn shim_dir_for_exe(base: str, exe: str) -> Option<str> needs { std.sys.Fs, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
+    let dir = std.path.join_in(std.path.host_flavor(), base, "$SHIM_DIR_PREFIX${shim_dir_key(exe)}")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !owned_by_me(dir) { return .None }
+    let _ = chmod_path(dir, 448)
+    for stem in ["apply_patch", "note", "bg"] {
+        if !ensure_shim_link(dir, exe, stem) { return .None }
+    }
+    .Some(dir)
+}
+
+priv fn ensure_apply_patch_shim(mut session: ShellSession) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
+    if !session.shim_dir_tried {
+        session.shim_dir_tried = true
+        try {
+            let exe = std.sys.Process.self_path()?
+            session.shim_dir = shim_dir_for_exe(temp_root(), exe)
+        } catch {
+            std.sys.IoError { .. } => {},
+        }
+    }
+    session.shim_dir.clone()
+}
+
+priv fn write_ro_mktemp_shim(shim_dir: str) -> Option<str> needs { std.sys.Fs, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
+    let dir = std.path.join_in(std.path.host_flavor(), shim_dir, "ro")
+    try {
+        std.sys.Fs.create_dir_mode(dir, 448)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .Exists) { return .None }
+        },
+    }
+    if !(kind_of(dir) is .Some(.Dir)) || !owned_by_me(dir) { return .None }
+    if !chmod_path(dir, 448) { return .None }
+    let target = std.path.join_in(std.path.host_flavor(), dir, "mktemp")
+    try {
+        if kind_of(target) is .Some(.File) && mode_bits(target) == .Some(493) {
+            if aether_exec.patch.read_utf8(target)? == RO_MKTEMP_SHIM { return .Some(dir) }
+        }
+        let seed = std.sys.Fs.temp_seed(".mktemp")
+        let pid = seed.0
+        let n = seed.1
+        let staging = std.path.join_in(std.path.host_flavor(), dir, ".mktemp-$pid-$n")
+        write_exclusive(staging, RO_MKTEMP_SHIM, 493)?
+        errdefer aether_exec.unlink_quiet(staging)
+        std.sys.Fs.rename(staging, target)?
+        .Some(dir)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn write_exclusive(path: str, content: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    errdefer aether_exec.unlink_quiet(path)
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+    std.sys.Fs.write_all(fd, content)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn ensure_ro_shim_dir(mut session: ShellSession) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
+    if !session.ro_shim_tried {
+        session.ro_shim_tried = true
+        if ensure_apply_patch_shim(mut session) is .Some(shim) {
+            session.ro_shim_dir = write_ro_mktemp_shim(shim)
+        }
+    }
+    session.ro_shim_dir.clone()
+}
+
+priv fn parse_session_tmp_pid(name: str) -> Option<i32> {
+    if !name.starts_with(SESSION_TMP_PREFIX) { return .None }
+    let rest = name[SESSION_TMP_PREFIX.len()..].clone()
+    let at = rest.find("-") catch { std.NotFound { .. } => return .None }
+    let token = rest[at + 1..].clone()
+    if token.len() != 8 || !aether_exec.is_hex(token) { return .None }
+    let pid = std.num.parse_u64(rest[0..at]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if pid == 0 || pid > 2147483647 { return .None }
+    .Some(pid.to_i64().to_i32())
+}
+
+priv fn pid_is_dead(pid: i32) -> bool needs { std.sys.Process } {
+    if pid <= 0 { return false }
+    try {
+        std.sys.Process.kill(pid.to_i64().to_u64(), 0)?
+        false
+    } catch {
+        std.os.Errno { code } => code == std.os.ESRCH,
+    }
+}
+
+priv fn sweep_stale_session_tmps(base: str, own_pid: i32) needs { std.sys.Fs, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
+    let names: Vec<str> = []
+    try {
+        for entry in std.sys.Fs.list(base)? { names.push(entry.name.clone()) }
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for name in names {
+        let .Some(pid) = parse_session_tmp_pid(name) else { continue }
+        if pid == own_pid || !pid_is_dead(pid) { continue }
+        let path = std.path.join_in(std.path.host_flavor(), base, name)
+        if kind_of(path) is .Some(.Dir) && owned_by_me(path) { remove_tree_quiet(path) }
+    }
+}
+
+priv fn create_session_tmp(base: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
+    let pid = std.sys.Process.pid()
+    sweep_stale_session_tmps(base, pid.to_i32())
+    for _ in 0..4 {
+        let seed = std.sys.Fs.temp_seed("aether-tmp")
+        let n = seed.1
+        let token = aether_exec.blake3_hex("${seed.0}-$n")[0..8].clone()
+        let dir = std.path.join_in(std.path.host_flavor(), base, "$SESSION_TMP_PREFIX$pid-$token")
+        try {
+            std.sys.Fs.create_dir_mode(dir, 448)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Exists { continue }
+                return .None
+            },
+        }
+        let vetted: Option<str> = if kind_of(dir) is .Some(.Dir) && owned_by_me(dir) && chmod_path(dir, 448) {
+            aether_exec.services.canonical_path(dir)
+        } else {
+            .None
+        }
+        if vetted.is_none() { remove_tree_quiet(dir) }
+        return vetted
+    }
+    .None
+}
+
+priv fn ensure_session_tmp(mut session: ShellSession) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
+    if std.os.windows() { return .None }
+    if !session.session_tmp_tried {
+        session.session_tmp_tried = true
+        session.session_tmp = create_session_tmp(temp_root())
+    }
+    session.session_tmp.clone()
+}
+
+priv fn paths_overlap(a: str, b: str) -> bool {
+    aether_exec.services.path_under(a, b) || aether_exec.services.path_under(b, a)
+}
+
+priv fn is_sbpl_safe(path: str) -> bool {
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '"' || c == '\\' || c == '(' || c == ')' || c == ';' || c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+priv fn path_list_separator() -> str {
+    if std.os.windows() { ";" } else { ":" }
+}
+
+priv fn prepend_path_entry_with(mut env: Vec<Vec<str>>, entry: str, separator: str) {
+    if env_get_index(env, "PATH") is .Some(i) {
+        env[i] = pair("PATH", "$entry$separator${env[i][1]}")
+    } else {
+        env.push(pair("PATH", entry))
+    }
+}
+
+priv fn prepend_path_entry(mut env: Vec<Vec<str>>, dir: str) {
+    prepend_path_entry_with(mut env, native_path_string(dir), path_list_separator())
+}
+
+priv fn is_windows_apps_path_entry(entry: str) -> bool {
+    let t = std.text.trim_matches(entry.trim(), "\"").clone()
+    let normalized = t.replace("/", "\\")
+    while normalized.ends_with("\\") {
+        let shorter = normalized[0..normalized.len() - 1].clone()
+        normalized = shorter
+    }
+    let lower = std.text.ascii_lower_str(normalized).clone()
+    let hit = lower.ends_with("\\microsoft\\windowsapps")
+    hit
+}
+
+pub fn demote_windows_apps_path_entries(path_val: str, separator: str) -> str {
+    let normal: Vec<str> = []
+    let demoted: Vec<str> = []
+    for segment in path_val.split(separator) {
+        if segment.is_empty() { continue }
+        if is_windows_apps_path_entry(segment) { demoted.push(segment.clone()) } else { normal.push(segment.clone()) }
+    }
+    if demoted.len() == 0 { return path_val.clone() }
+    for d in demoted { normal.push(d.clone()) }
+    std.text.join(normal, separator)
+}
+
+pub fn windows_apps_precedes_native_in_path(path_val: str, separator: str) -> bool {
+    let saw = false
+    for segment in path_val.split(separator) {
+        if segment.is_empty() { continue }
+        if is_windows_apps_path_entry(segment) {
+            saw = true
+        } else if saw {
+            return true
+        }
+    }
+    false
+}
+
+priv fn strip_verbatim_prefix(raw: str) -> str {
+    if raw.starts_with(r"\\?\UNC\") { return "\\\\${raw[8..]}" }
+    if raw.starts_with(r"\\?\") {
+        let rest = raw[4..].clone()
+        if rest.len() >= 2 && is_alpha(rest.byte(0)) && rest.byte(1) == ':' { return rest }
+    }
+    raw.clone()
+}
+
+pub fn native_path_string(path: str) -> str {
+    if std.os.windows() { strip_verbatim_prefix(path) } else { path.clone() }
+}
+
+priv fn is_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+@derive(Copy, Eq)
+pub enum ShellKind {
+    PosixSh
+    CmdExe
+}
+
+priv fn shell_kind_label(k: ShellKind) -> str {
+    match k {
+        .PosixSh => "posix_sh",
+        .CmdExe => "cmd",
+    }
+}
+
+pub struct ResolvedShell {
+    pub kind: ShellKind
+    pub path: str
+    pub explicit: bool
+}
+
+pub struct WindowsShellEnv {
+    pub aether_shell: Option<str> = .None
+    pub path: Option<str> = .None
+    pub system_root: Option<str> = .None
+    pub program_files: Vec<str>
+    pub local_app_data: Option<str> = .None
+    pub comspec: Option<str> = .None
+}
+
+priv fn nonblank_var(name: str) -> Option<str> needs { std.sys.Env } {
+    let value = std.sys.Env.var(name) ?? ""
+    if value.trim().is_empty() { .None } else { .Some(value) }
+}
+
+priv fn windows_shell_env() -> WindowsShellEnv needs { std.sys.Env } {
+    let program_files: Vec<str> = []
+    for name in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+        if nonblank_var(name) is .Some(value) {
+            if !program_files.contains(value) { program_files.push(value.clone()) }
+        }
+    }
+    WindowsShellEnv { aether_shell: nonblank_var(SHELL_OVERRIDE_VAR), path: nonblank_var("PATH"), system_root: nonblank_var("SystemRoot"), program_files, local_app_data: nonblank_var("LOCALAPPDATA"), comspec: nonblank_var("ComSpec") }
+}
+
+priv fn is_sep(c: u8) -> bool {
+    c == '\\' || c == '/'
+}
+
+priv fn win_is_absolute(path: str) -> bool {
+    if path.len() >= 2 && is_sep(path.byte(0)) && is_sep(path.byte(1)) { return true }
+    path.len() >= 3 && is_alpha(path.byte(0)) && path.byte(1) == ':' && is_sep(path.byte(2))
+}
+
+priv fn win_basename(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if is_sep(path.byte(i)) { start = i + 1 }
+    }
+    path[start..].clone()
+}
+
+priv fn trim_seps(dir: str) -> str {
+    let end = dir.len()
+    while end > 0 && is_sep(dir.byte(end - 1)) { end -= 1 }
+    dir[0..end].clone()
+}
+
+priv fn win_join(dir: str, name: str) -> str {
+    "${trim_seps(dir)}\\$name"
+}
+
+priv fn win_norm(path: str) -> str {
+    let swapped = path.replace("/", "\\")
+    std.text.ascii_lower_str(trim_seps(swapped))
+}
+
+priv fn win_file_stem(path: str) -> str {
+    let base = std.text.ascii_lower_str(win_basename(path))
+    if base.ends_with(".exe") { base[0..base.len() - 4].clone() } else { base }
+}
+
+priv fn explicit_windows_shell(raw: str, files_exist: str -> bool) -> ResolvedShell fails { ShellResolveError } {
+    if !win_is_absolute(raw) {
+        fail ShellResolveError { reason: "AETHER_SHELL must be an absolute path to sh.exe, bash.exe or cmd.exe: $raw" }
+    }
+    let stem = win_file_stem(raw)
+    let kind: ShellKind = if stem == "sh" || stem == "bash" {
+        .PosixSh
+    } else if stem == "cmd" {
+        .CmdExe
+    } else {
+        fail ShellResolveError { reason: "AETHER_SHELL names unsupported shell `$stem`; use sh.exe, bash.exe or cmd.exe (PowerShell is not supported)" }
+    }
+    if !files_exist(raw) { fail ShellResolveError { reason: "AETHER_SHELL points to a missing file: $raw" } }
+    ResolvedShell { kind, path: raw.clone(), explicit: true }
+}
+
+pub struct ShellResolveError {
+    pub reason: str
+}
+
+pub fn resolve_windows_shell(env: WindowsShellEnv, files_exist: str -> bool) -> ResolvedShell fails { ShellResolveError } {
+    let override_path = (env.aether_shell.clone() ?? "").trim()
+    if !override_path.is_empty() {
+        return explicit_windows_shell(std.text.trim_matches(override_path, "\""), files_exist)?
+    }
+    let system32: str = match env.system_root {
+        .Some(root) => win_norm(win_join(root, "System32")),
+        .None => "",
+    }
+    if env.path is .Some(path_var) {
+        for raw_dir in path_var.split(";") {
+            let dir = std.text.trim_matches(raw_dir.trim(), "\"")
+            if dir.is_empty() || !win_is_absolute(dir) { continue }
+            let norm = win_norm(dir)
+            if (!system32.is_empty() && system32 == norm) || norm.ends_with("\\windows\\system32") { continue }
+            let candidate = win_join(dir, "sh.exe")
+            if files_exist(candidate) { return ResolvedShell { kind: .PosixSh, path: candidate, explicit: false } }
+        }
+    }
+    let git_roots: Vec<str> = []
+    for pf in env.program_files { git_roots.push(win_join(pf, "Git")) }
+    if env.local_app_data is .Some(local) { git_roots.push(win_join(win_join(local, "Programs"), "Git")) }
+    for root in git_roots {
+        for rel in ["bin\\sh.exe", "usr\\bin\\sh.exe"] {
+            let candidate = win_join(root, rel)
+            if files_exist(candidate) { return ResolvedShell { kind: .PosixSh, path: candidate, explicit: false } }
+        }
+    }
+    let comspec = env.comspec.clone() ?? ""
+    let cmd_path = if !comspec.is_empty() && win_is_absolute(comspec) && files_exist(comspec) { comspec } else { "cmd.exe" }
+    ResolvedShell { kind: .CmdExe, path: cmd_path, explicit: false }
+}
+
+priv fn is_existing_file(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(real) = aether_exec.services.canonical_path(path) else { return false }
+    kind_of(real) is .Some(.File)
+}
+
+pub fn resolve_host_shell() -> ResolvedShell needs { std.sys.Env, std.sys.Fs } fails { ShellResolveError } {
+    if std.os.windows() {
+        let env = windows_shell_env()
+        let found: Vec<str> = []
+        let candidates = windows_candidates(env)
+        for c in candidates {
+            if is_existing_file(c) { found.push(c.clone()) }
+        }
+        return resolve_windows_shell(env, { p => found.contains(p.clone()) })?
+    }
+    ResolvedShell { kind: .PosixSh, path: POSIX_SHELL_PATH.clone(), explicit: false }
+}
+
+priv fn windows_candidates(env: WindowsShellEnv) -> Vec<str> {
+    let out: Vec<str> = []
+    if env.aether_shell is .Some(raw) { out.push(std.text.trim_matches(raw.trim(), "\"")) }
+    if env.path is .Some(path_var) {
+        for raw_dir in path_var.split(";") { out.push(win_join(std.text.trim_matches(raw_dir.trim(), "\""), "sh.exe")) }
+    }
+    let roots: Vec<str> = []
+    for pf in env.program_files { roots.push(win_join(pf, "Git")) }
+    if env.local_app_data is .Some(local) { roots.push(win_join(win_join(local, "Programs"), "Git")) }
+    for root in roots {
+        out.push(win_join(root, "bin\\sh.exe"))
+        out.push(win_join(root, "usr\\bin\\sh.exe"))
+    }
+    if env.comspec is .Some(comspec) { out.push(comspec.clone()) }
+    out
+}
+
+pub struct HostShellProbe {
+    pub kind: str
+    pub path: Option<str>
+    pub readonly_supported: bool
+}
+
+priv fn probe_from(resolved: Option<ResolvedShell>, host_has_shell: bool) -> HostShellProbe {
+    if resolved is .Some(shell) && host_has_shell {
+        return HostShellProbe { kind: shell_kind_label(shell.kind), path: .Some(shell.path.clone()), readonly_supported: shell.kind == .PosixSh }
+    }
+    HostShellProbe { kind: "unavailable", path: .None, readonly_supported: false }
+}
+
+pub fn probe_host_shell() -> HostShellProbe needs { std.sys.Env, std.sys.Fs } {
+    let resolved: Option<ResolvedShell> = try {
+        .Some(resolve_host_shell()?)
+    } catch {
+        ShellResolveError { .. } => .None,
+    }
+    let host_has_shell = std.os.windows() || kind_of(POSIX_SHELL_PATH).is_some()
+    probe_from(resolved, host_has_shell)
+}
+
+@derive(Copy, Eq)
+pub enum ArgStyle {
+    Plain
+    PosixSh
+    CmdExe
+}
+
+pub fn arg_style_for_program(program: str) -> ArgStyle {
+    let stem = win_file_stem(program)
+    if stem == "sh" || stem == "bash" { .PosixSh } else if stem == "cmd" { .CmdExe } else { .Plain }
+}
+
+priv fn push_backslashes(mut out: std.bytes.Bytes, n: u64) {
+    for _ in 0..n { out.push_byte('\\') }
+}
+
+pub fn quote_msvcrt_always(arg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(arg.len() + 2)
+    out.push_byte('"')
+    let backslashes: u64 = 0
+    for i in 0..arg.len() {
+        let c = arg.byte(i)
+        if c == '\\' {
+            backslashes += 1
+        } else if c == '"' {
+            push_backslashes(mut out, backslashes * 2 + 1)
+            out.push_byte('"')
+            backslashes = 0
+        } else {
+            push_backslashes(mut out, backslashes)
+            out.push_byte(c)
+            backslashes = 0
+        }
+    }
+    push_backslashes(mut out, backslashes * 2)
+    out.push_byte('"')
+    out.to_str() ?? ""
+}
+
+pub fn windows_raw_args(program: str, args: Vec<str>) -> Option<Vec<str>> {
+    match arg_style_for_program(program) {
+        .Plain => .None,
+        .PosixSh => {
+            let out: Vec<str> = []
+            for a in args { out.push(quote_msvcrt_always(a)) }
+            .Some(out)
+        },
+        .CmdExe => .Some(args.clone()),
+    }
+}
+
+priv fn utf16_len(s: str) -> u64 {
+    let units: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c & 192) != 128 {
+            units += if c >= 240 { 2 } else { 1 }
+        }
+    }
+    units
+}
+
+priv fn windows_command_line_units(program: str, args: Vec<str>) -> u64 {
+    let rendered: Vec<str> = []
+    if windows_raw_args(program, args) is .Some(raw) {
+        for a in raw { rendered.push(a.clone()) }
+    } else {
+        for a in args { rendered.push(quote_msvcrt_always(a)) }
+    }
+    let total = utf16_len(program) + 2
+    for a in rendered { total += utf16_len(a) + 1 }
+    total
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 { return true }
+    }
+    false
+}
+
+priv fn validate_windows_command(program: str, args: Vec<str>, cmd: str) fails { ShellResolveError } {
+    if has_nul(cmd) {
+        fail ShellResolveError { reason: "command contains a NUL byte, which Windows cannot pass to a process; hint: remove it or move the data into a file" }
+    }
+    let length = utf16_len(cmd)
+    if arg_style_for_program(program) == .PosixSh && length >= WINDOWS_COMMAND_LINE_MAX {
+        fail ShellResolveError { reason: "command is $length characters, over the Windows environment value limit of $WINDOWS_COMMAND_LINE_MAX; hint: write the script to a file in the workspace and run that file, or split the command" }
+    }
+    if arg_style_for_program(program) == .CmdExe && length > CMD_EXE_COMMAND_MAX {
+        fail ShellResolveError { reason: "command is $length characters, over the cmd.exe limit of $CMD_EXE_COMMAND_MAX; hint: write it to a script file in the workspace and run that file" }
+    }
+    let units = windows_command_line_units(program, args)
+    if units >= WINDOWS_COMMAND_LINE_MAX {
+        fail ShellResolveError { reason: "command line is $units characters, over the Windows limit of $WINDOWS_COMMAND_LINE_MAX; hint: write the script to a file in the workspace and run that file, or split the command" }
+    }
+}
+
+pub struct ShellInvocation {
+    pub program: str
+    pub args: Vec<str>
+    pub env: Vec<Vec<str>>
+    pub note: Option<str>
+}
+
+pub fn invocation_for(shell: ResolvedShell, cmd: str, policy: Option<aether_policy.SandboxPolicy>, windows_limits: bool) -> ShellInvocation fails { ShellError } {
+    if shell.kind == .CmdExe && policy == .Some(.ReadOnly) {
+        fail ShellError.Policy(.ReadOnlyViolation(CMD_READONLY_REFUSAL.clone()))
+    }
+    let args: Vec<str> = []
+    let env: Vec<Vec<str>> = []
+    match shell.kind {
+        .PosixSh => {
+            args.push("-c")
+            if windows_limits {
+                args.push(SH_COMMAND_EVAL_SCRIPT.clone())
+                env.push(pair(SH_COMMAND_ENV_VAR, cmd))
+            } else {
+                args.push(cmd.clone())
+            }
+        },
+        .CmdExe => {
+            args.push("/D")
+            args.push("/S")
+            args.push("/C")
+            args.push("\"$cmd\"")
+        },
+    }
+    if windows_limits {
+        try {
+            validate_windows_command(shell.path, args, cmd)?
+        } catch {
+            ShellResolveError { reason } => fail ShellError.Io(reason.clone()),
+        }
+    }
+    let note: Option<str> = if shell.kind == .CmdExe && !shell.explicit { .Some(CMD_FALLBACK_NOTE.clone()) } else { .None }
+    ShellInvocation { program: shell.path.clone(), args, env, note }
+}
+
+pub fn shell_invocation(cmd: str, policy: Option<aether_policy.SandboxPolicy>) -> ShellInvocation needs { std.sys.Env, std.sys.Fs } fails { ShellError } {
+    let shell = try {
+        resolve_host_shell()?
+    } catch {
+        ShellResolveError { reason } => fail ShellError.Io(reason.clone()),
+    }
+    invocation_for(shell, cmd, policy, std.os.windows())?
+}
+
+pub struct ShellCapture {
+    pub data: std.bytes.Bytes
+    pub limit: u64 = MAX_RAM_CAPTURE_BYTES
+    pub capped: bool = false
+    pub eof: bool = false
+    pub failed: bool = false
+}
+
+pub fn ShellCapture.new() -> ShellCapture {
+    ShellCapture { data: std.bytes.Bytes.new() }
+}
+
+pub fn ShellCapture.settled(c: ShellCapture) -> bool {
+    c.eof || c.failed
+}
+
+pub fn pump_pipe(fd: i32, mut sink: ShellCapture) -> bool needs { std.os.Libc, aether_exec.win32.Kernel32 } {
+    if fd < 0 {
+        sink.eof = true
+        return false
+    }
+    let got = false
+    let chunk: [u8; 8192] = [0u8; 8192]
+    for _ in 0..64 {
+        if sink.settled() { break }
+        try {
+            let n = aether_exec.spawn.read_fd(fd, mut chunk)?
+            if n <= 0 {
+                sink.eof = true
+            } else {
+                got = true
+                let count = n.to_u64()
+                let room = if sink.data.len() < sink.limit { sink.limit - sink.data.len() } else { 0 }
+                let take = std.num.min(room, count)
+                if take > 0 { sink.data.push_bytes(chunk[0..take]) }
+                if take < count { sink.capped = true }
+            }
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN { break }
+                if code != std.os.EINTR { sink.failed = true }
+            },
+        }
+    }
+    got
+}
+
+pub fn drain_pipes(out_fd: i32, err_fd: i32, mut out: ShellCapture, mut err: ShellCapture, wait_ms: u64) needs { std.os.Libc, std.sys.Clock, aether_exec.win32.Kernel32 } {
+    let deadline = std.time.wall_ns() + wait_ms.to_i64() * 1000000
+    loop {
+        let _ = pump_pipe(out_fd, mut out)
+        let _ = pump_pipe(err_fd, mut err)
+        if out.settled() && err.settled() { break }
+        if std.time.wall_ns() >= deadline { break }
+        std.time.sleep(std.time.millis(2))
+    }
+}
+
+priv fn append_shell_note(outcome: ShellOutcome, note: Option<str>, mut shown: bool) -> ShellOutcome {
+    let result = ShellOutcome { exit_code: outcome.exit_code, output: outcome.output.clone(), elapsed_ms: outcome.elapsed_ms, truncated_ram_cap: outcome.truncated_ram_cap, reaped_background: outcome.reaped_background }
+    if note is .Some(text) {
+        if !shown {
+            shown = true
+            if !result.output.ends_with("\n") { result.output.push("\n") }
+            result.output.push(text)
+        }
+    }
+    result
+}
+
+priv fn combine_streams(out_bytes: [u8], err_bytes: [u8]) -> std.bytes.Bytes {
+    let combined = std.bytes.Bytes.with_capacity(out_bytes.len() + err_bytes.len() + 1)
+    combined.push_bytes(out_bytes)
+    if err_bytes.len() > 0 {
+        if combined.len() > 0 && out_bytes[out_bytes.len() - 1] != '\n' { combined.push_byte('\n') }
+        combined.push_bytes(err_bytes)
+    }
+    combined
+}
+
+priv fn format_shell_outcome(cmd: str, out_bytes: [u8], out_capped: bool, err_bytes: [u8], err_capped: bool, exit_code: i32, reaped_background: u32, ro_seatbelt: bool, blobs: aether_core.BlobStore, started_ns: i64) -> ShellOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let combined = combine_streams(out_bytes, err_bytes)
+    let compacted = aether_exec.compact.compact_shell_output(cmd, combined.view_of(), exit_code, blobs)
+    let elapsed_ns = std.time.wall_ns() - started_ns
+    let elapsed_ms: u64 = if elapsed_ns < 0 { 0 } else { (elapsed_ns / 1000000).to_u64() }
+    let body: str = if exit_code == 0 {
+        if compacted.is_empty() { "[exit=0, ${elapsed_ms}ms]" } else { compacted }
+    } else {
+        "[exit=$exit_code, ${elapsed_ms}ms]\n$compacted"
+    }
+    if ro_seatbelt && body.contains(HEREDOC_FAILURE_MARKER) {
+        if !body.ends_with("\n") { body.push("\n") }
+        body.push(HEREDOC_HINT)
+    }
+    if reaped_background > 0 {
+        if !body.ends_with("\n") { body.push("\n") }
+        body.push("[reaped: killed $reaped_background background process(es) still running at command exit; exec is foreground-only]")
+    }
+    ShellOutcome { exit_code, output: body, elapsed_ms, truncated_ram_cap: out_capped || err_capped, reaped_background }
+}
+
+priv fn timed_out_error(cmd: str, secs: u64, out: ShellCapture, err: ShellCapture, blobs: aether_core.BlobStore) -> ShellError needs { std.sys.Fs, std.sys.Env } {
+    let combined = combine_streams(out.data.view_of(), err.data.view_of())
+    if combined.len() == 0 { return .TimedOut(secs) }
+    let folded = aether_exec.compact.compact_shell_output(cmd, combined.view_of(), TIMEOUT_EXIT_CODE, blobs)
+    let partial = std.text.trim_end(folded)
+    if partial.is_empty() { return .TimedOut(secs) }
+    .TimedOutWithPartial { secs, partial }
+}
+
+priv enum Step {
+    Got(aether_exec.supervisor.SupervisorEvent)
+    Nothing
+    Ended
+    Broke(str)
+}
+
+priv fn next_step(mut sup: aether_exec.supervisor.SupervisedProcess, wait_ms: u64) -> Step needs { Effects } {
+    try {
+        match sup.next_event(wait_ms)? {
+            .Event(ev) => .Got(ev),
+            .Pending => .Nothing,
+            .Closed => .Ended,
+        }
+    } catch {
+        aether_exec.supervisor.SupervisorError { reason } => .Broke(reason.clone()),
+    }
+}
+
+priv struct Reap {
+    code: i32
+    signaled: bool
+    lingering: u32
+    failure: str
+}
+
+priv fn reap_failed(reason: str) -> Reap {
+    Reap { code: 0, signaled: false, lingering: 0, failure: reason.clone() }
+}
+
+priv fn await_reaped(mut sup: aether_exec.supervisor.SupervisedProcess) -> Reap needs { Effects } {
+    let deadline = std.time.wall_ns() + CANCEL_EVENT_WAIT_MS.to_i64() * 1000000
+    loop {
+        if std.time.wall_ns() >= deadline { return reap_failed("timed out waiting for supervisor Reaped event") }
+        match next_step(mut sup, 50) {
+            .Got(event) => match event {
+                .Reaped { exit_code, pgid_signaled, lingering } => return Reap { code: exit_code, signaled: pgid_signaled, lingering, failure: "" },
+                .ChildExited => continue,
+                .Spawned => continue,
+                .Unconfirmed { reason } => return reap_failed(reason),
+                _ => return reap_failed("unexpected supervisor event: ${std.json.encode(event)}"),
+            },
+            .Nothing => continue,
+            .Ended => return reap_failed("supervisor exited before confirming reap"),
+            .Broke(reason) => return reap_failed(reason),
+        }
+    }
+}
+
+priv fn send_error(mut sup: aether_exec.supervisor.SupervisedProcess, cmd: aether_exec.supervisor.ControlCmd) -> str needs { Effects } {
+    try {
+        sup.send_cmd(cmd)?
+        ""
+    } catch {
+        aether_exec.supervisor.SupervisorError { reason } => reason.clone(),
+    }
+}
+
+priv fn eof_after_drain(mut sup: aether_exec.supervisor.SupervisedProcess, mut out: ShellCapture, mut err: ShellCapture) -> bool needs { std.os.Libc, std.sys.Clock, aether_exec.win32.Kernel32 } {
+    drain_pipes(sup.stdout_fd, sup.stderr_fd, mut out, mut err, STDIO_EOF_VERIFY_WAIT_MS)
+    out.eof && err.eof
+}
+
+priv fn finish_cancel_wait(mut sup: aether_exec.supervisor.SupervisedProcess, mut out: ShellCapture, mut err: ShellCapture) -> ShellError needs { Effects } {
+    let send_failure: str = try {
+        sup.send_cancel_once()?
+        ""
+    } catch {
+        aether_exec.supervisor.SupervisorError { reason } => reason.clone(),
+    }
+    let deadline = std.time.wall_ns() + CANCEL_EVENT_WAIT_MS.to_i64() * 1000000
+    loop {
+        if std.time.wall_ns() >= deadline {
+            sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+            return .CancelUnconfirmed(if send_failure.is_empty() { "timed out waiting for supervisor cancellation confirmation" } else { send_failure })
+        }
+        let _ = pump_pipe(sup.stdout_fd, mut out)
+        let _ = pump_pipe(sup.stderr_fd, mut err)
+        match next_step(mut sup, 20) {
+            .Got(event) => match event {
+                .ChildExited => continue,
+                .Spawned => continue,
+                .Cancelled { direct_child_reaped, pgid_signaled, scope, .. } if direct_child_reaped && pgid_signaled => {
+                    return cancel_outcome(mut sup, mut out, mut err, scope, "stdio pipe remained open after direct child exit; escaped descendant suspected")
+                },
+                .TimedOut { direct_child_reaped, pgid_signaled, scope, .. } if direct_child_reaped && pgid_signaled => {
+                    return cancel_outcome(mut sup, mut out, mut err, scope, "stdio pipe remained open after direct child exit; escaped descendant suspected")
+                },
+                .Reaped { pgid_signaled, .. } => {
+                    if pgid_signaled {
+                        return cancel_outcome(mut sup, mut out, mut err, aether_policy.CancelScope.after_reap(), "stdio pipe remained open after child reap; escaped descendant suspected")
+                    }
+                    sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+                    return .CancelUnconfirmed("child exited and reaped before pinned process-group cancel signal was applied")
+                },
+                .Unconfirmed { reason } => {
+                    sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+                    return .CancelUnconfirmed(reason.clone())
+                },
+                _ => {
+                    sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+                    return .CancelUnconfirmed("unexpected supervisor cancel event: ${std.json.encode(event)}")
+                },
+            },
+            .Nothing => continue,
+            .Ended => {
+                sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+                return .CancelUnconfirmed(if send_failure.is_empty() { "supervisor exited before confirming cancellation" } else { send_failure })
+            },
+            .Broke(reason) => {
+                sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+                return .CancelUnconfirmed(reason.clone())
+            },
+        }
+    }
+}
+
+priv fn cancel_outcome(mut sup: aether_exec.supervisor.SupervisedProcess, mut out: ShellCapture, mut err: ShellCapture, scope: aether_policy.CancelScope, leak: str) -> ShellError needs { Effects } {
+    let eof = eof_after_drain(mut sup, mut out, mut err)
+    sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+    if eof { .Cancelled(scope) } else { .CancelUnconfirmed(leak.clone()) }
+}
+
+pub fn run_shell_request(req: ShellRequest, gate: aether_policy.PolicyGate, blobs: aether_core.BlobStore, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
+    if Cancellation.requested() { fail ShellError.Cancelled(.NoSubprocess) }
+    let started_ns = std.time.wall_ns()
+    let timeout_s: u64 = req.timeout_s ?? 0
+
+    let use_seatbelt = match req.sandbox {
+        .None => false,
+        .MacOsSeatbelt => {
+            if !aether_exec.services.Seatbelt.available() { fail ShellError.SandboxUnavailable }
+            true
+        },
+        .Auto => aether_exec.services.Seatbelt.available(),
+    }
+    let macos = std.os.target() is .MacOs
+    try {
+        gate.check_shell_with_seatbelt(req.cmd, use_seatbelt && macos)?
+    } catch {
+        e => fail ShellError.Policy(move e),
+    }
+
+    let seatbelt_on = use_seatbelt && macos
+    let ro_seatbelt = seatbelt_on && gate.policy() == .ReadOnly
+    let ro_scratch: Option<str> = .None
+    if ro_seatbelt {
+        if ensure_session_tmp(mut session) is .Some(dir) {
+            if aether_policy.readonly_scratch_is_isolated(gate.workspace(), req.vault_dir, dir) { ro_scratch = .Some(dir.clone()) }
+        }
+    }
+
+    let shell_note: Option<str> = .None
+    let shell_env: Vec<Vec<str>> = []
+    let program: str = ""
+    let args: Vec<str> = []
+    if seatbelt_on {
+        let profile = try {
+            aether_policy.build_macos_sbpl_with_extras(gate.workspace(), gate.policy(), req.vault_dir, ro_scratch, gate.read_roots(), gate.write_scratch(), req.extra_write_dirs)?
+        } catch {
+            e => fail ShellError.Sandbox("$e"),
+        }
+        program = "/usr/bin/sandbox-exec"
+        args = ["-p", profile, "/bin/sh", "-c", req.cmd.clone()]
+    } else {
+        let invocation = shell_invocation(req.cmd, .Some(gate.policy()))?
+        shell_note = invocation.note.clone()
+        for e in invocation.env { shell_env.push(e.clone()) }
+        program = invocation.program.clone()
+        args = invocation.args.clone()
+    }
+
+    let env = base_environment()
+    if seatbelt_on {
+        env_remove(mut env, ["TMPDIR", "GOCACHE", "GOPATH"])
+        if ro_scratch is .Some(dir) {
+            env_remove(mut env, ["TMPPREFIX"])
+            env.push(pair("TMPDIR", dir))
+            env.push(pair("TMPPREFIX", "$dir/zsh"))
+            env.push(pair("GOCACHE", "$dir/gocache"))
+            env.push(pair("GOPATH", "$dir/gopath"))
+        } else {
+            env.push(pair("TMPDIR", "/tmp"))
+            env.push(pair("GOCACHE", "/tmp/aether-gocache"))
+            env.push(pair("GOPATH", "/tmp/aether-gopath"))
+        }
+    }
+    if ensure_apply_patch_shim(mut session) is .Some(shim_dir) { prepend_path_entry(mut env, shim_dir) }
+    if ro_scratch.is_some() {
+        if ensure_ro_shim_dir(mut session) is .Some(ro_dir) { prepend_path_entry(mut env, ro_dir) }
+    }
+    for e in shell_env { env_set(mut env, e[0], e[1]) }
+    let effective_cwd = req.cwd_override.clone() ?? gate.workspace().clone()
+    env.push(pair("AETHER_WORKSPACE", native_path_string(gate.workspace())))
+    env.push(pair("AETHER_SANDBOX_POLICY", gate.policy().wire_name()))
+    if gate.write_scratch() is .Some(dir) { env.push(pair("AETHER_WRITE_SCRATCH", native_path_string(dir))) }
+    for e in req.extra_env {
+        if e.len() == 2 { env_set(mut env, e[0], e[1]) }
+    }
+    if std.os.windows() {
+        for i in 0..env.len() {
+            if std.text.ascii_lower_str(env[i][0]) == "path" {
+                env[i] = pair(env[i][0], demote_windows_apps_path_entries(env[i][1], ";"))
+            }
+        }
+    }
+
+    let spec = aether_exec.supervisor.SpawnSpec { program, args, cwd: native_path_string(effective_cwd), env, timeout_ms: if timeout_s > std.u64.MAX / 1000 { std.u64.MAX } else { timeout_s * 1000 }, cancel_grace_ms: 1500, drain_grace_ms: 500 }
+
+    let sup = try {
+        aether_exec.supervisor.SupervisedProcess.spawn(req.launcher, move spec, false)?
+    } catch {
+        aether_exec.supervisor.SupervisorError { reason } => fail ShellError.CancelUnconfirmed("supervisor start failed: $reason"),
+    }
+    defer sup.close()
+
+    let status: Option<aether_exec.status.ExecStatusFile> = .None
+    if req.status_dir is .Some(dir) { status = aether_exec.status.ExecStatusFile.start(dir, req.cmd) }
+    defer remove_status(status)
+
+    let out = ShellCapture.new()
+    let err = ShellCapture.new()
+    let last_output_ms: u64 = 0
+    let next_tick = std.time.wall_ns()
+
+    loop {
+        if Cancellation.requested() {
+            mark(mut status, .Reaping)
+            let failure = finish_cancel_wait(mut sup, mut out, mut err)
+            fail failure
+        }
+        let got_out = pump_pipe(sup.stdout_fd, mut out)
+        let got_err = pump_pipe(sup.stderr_fd, mut err)
+        if (got_out || got_err) && status.is_some() { last_output_ms = aether_exec.status.unix_ms_now() }
+        if status.is_some() && std.time.wall_ns() >= next_tick {
+            next_tick = std.time.wall_ns() + EXEC_STATUS_TICK_NS
+            note_output(mut status, last_output_ms)
+        }
+        match next_step(mut sup, 5) {
+            .Nothing => continue,
+            .Ended => {
+                sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+                fail ShellError.CancelUnconfirmed("supervisor exited prematurely without terminal status")
+            },
+            .Broke(reason) => {
+                sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+                fail ShellError.CancelUnconfirmed(reason.clone())
+            },
+            .Got(event) => match event {
+                .Spawned => continue,
+                .ChildExited => {
+                    mark(mut status, .Draining)
+                    if Cancellation.requested() {
+                        mark(mut status, .Reaping)
+                        let failure = finish_cancel_wait(mut sup, mut out, mut err)
+                        fail failure
+                    }
+                    drain_pipes(sup.stdout_fd, sup.stderr_fd, mut out, mut err, 100)
+                    let clean = !out.failed && !err.failed
+                    let pre_reaped: Option<Reap> = .None
+                    if !out.settled() || !err.settled() {
+                        mark(mut status, .Reaping)
+                        let send_failure = send_error(mut sup, .KillGroup)
+                        if !send_failure.is_empty() {
+                            let early = await_reaped(mut sup)
+                            if !early.failure.is_empty() {
+                                sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+                                let reason = if early.failure.contains("before confirming reap") { send_failure } else { early.failure.clone() }
+                                fail ShellError.CancelUnconfirmed(reason)
+                            }
+                            if !early.signaled {
+                                sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+                                fail ShellError.CancelUnconfirmed("child reaped without pinned process-group cleanup signal")
+                            }
+                            pre_reaped = .Some(move early)
+                        }
+                        drain_pipes(sup.stdout_fd, sup.stderr_fd, mut out, mut err, 250)
+                        if !out.eof || !err.eof { clean = false }
+                    }
+                    if Cancellation.requested() {
+                        if pre_reaped is .Some(early) {
+                            sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+                            if early.signaled && clean { fail ShellError.Cancelled(aether_policy.CancelScope.after_reap()) }
+                            fail ShellError.CancelUnconfirmed("child reaped during cancellation with incomplete process-group cleanup")
+                        }
+                        let failure = finish_cancel_wait(mut sup, mut out, mut err)
+                        fail failure
+                    }
+                    let exit_code: i32 = 0
+                    let lingering: u32 = 0
+                    if pre_reaped is .Some(early) {
+                        sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+                        exit_code = early.code
+                        lingering = early.lingering
+                    } else {
+                        mark(mut status, .Reaping)
+                        let send_failure = send_error(mut sup, .CleanupAndReap)
+                        let reaped = await_reaped(mut sup)
+                        sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+                        if !reaped.failure.is_empty() {
+                            if !send_failure.is_empty() && reaped.failure.contains("before confirming reap") {
+                                fail ShellError.CancelUnconfirmed(send_failure)
+                            }
+                            fail ShellError.CancelUnconfirmed(reaped.failure.clone())
+                        }
+                        if !reaped.signaled { fail ShellError.CancelUnconfirmed("child reaped without pinned process-group cleanup signal") }
+                        exit_code = reaped.code
+                        lingering = reaped.lingering
+                    }
+                    drain_pipes(sup.stdout_fd, sup.stderr_fd, mut out, mut err, 50)
+                    if !clean {
+                        fail ShellError.CancelUnconfirmed("direct child exited but stdio pipe remained open after process-group cleanup; escaped descendant suspected")
+                    }
+                    let outcome = format_shell_outcome(req.cmd, out.data.view_of(), out.capped, err.data.view_of(), err.capped, exit_code, lingering, ro_seatbelt, blobs, started_ns)
+                    return append_shell_note(outcome, shell_note, mut session.note_shown)
+                },
+                .Reaped { exit_code, pgid_signaled, lingering } => {
+                    mark(mut status, .Reaping)
+                    let eof = eof_after_drain(mut sup, mut out, mut err)
+                    sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+                    if !pgid_signaled { fail ShellError.CancelUnconfirmed("child reaped without pinned process-group cleanup signal") }
+                    if !eof { fail ShellError.CancelUnconfirmed("child reaped but stdio pipe remained open; escaped descendant suspected") }
+                    if Cancellation.requested() { fail ShellError.Cancelled(aether_policy.CancelScope.after_reap()) }
+                    let outcome = format_shell_outcome(req.cmd, out.data.view_of(), out.capped, err.data.view_of(), err.capped, exit_code, lingering, ro_seatbelt, blobs, started_ns)
+                    return append_shell_note(outcome, shell_note, mut session.note_shown)
+                },
+                .TimedOut { direct_child_reaped, pgid_signaled, .. } if direct_child_reaped && pgid_signaled => {
+                    let eof = eof_after_drain(mut sup, mut out, mut err)
+                    sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+                    if eof {
+                        let failure = timed_out_error(req.cmd, timeout_s, out, err, blobs)
+                        fail failure
+                    }
+                    fail ShellError.CancelUnconfirmed("command timed out after ${timeout_s}s and stdio pipe remained open; escaped descendant suspected")
+                },
+                .Cancelled { direct_child_reaped, pgid_signaled, scope, .. } if direct_child_reaped && pgid_signaled => {
+                    let failure = cancel_outcome(mut sup, mut out, mut err, scope, "stdio pipe remained open after cancellation; escaped descendant suspected")
+                    fail failure
+                },
+                .Unconfirmed { reason } => {
+                    sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+                    fail ShellError.CancelUnconfirmed(reason.clone())
+                },
+                _ => {
+                    sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+                    fail ShellError.CancelUnconfirmed("unexpected supervisor terminal state")
+                },
+            },
+        }
+    }
+}
+
+priv fn mark(mut status: Option<aether_exec.status.ExecStatusFile>, phase: aether_exec.status.ExecPhase) needs { std.sys.Fs } {
+    if status is .Some(file) {
+        let updated = aether_exec.status.ExecStatusFile { path: file.path.clone(), record: file.record.clone() }
+        updated.mark_phase(phase)
+        status = .Some(move updated)
+    }
+}
+
+priv fn note_output(mut status: Option<aether_exec.status.ExecStatusFile>, unix_ms: u64) needs { std.sys.Fs } {
+    if status is .Some(file) {
+        let updated = aether_exec.status.ExecStatusFile { path: file.path.clone(), record: file.record.clone() }
+        updated.note_output_at(unix_ms)
+        status = .Some(move updated)
+    }
+}
+
+priv fn remove_status(status: Option<aether_exec.status.ExecStatusFile>) needs { std.sys.Fs } {
+    if status is .Some(file) { file.remove() }
+}

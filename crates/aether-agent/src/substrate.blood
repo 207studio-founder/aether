@@ -1,0 +1,622 @@
+namespace aether_agent.substrate
+
+pub const AETHER_CLAUDE_ACCOUNT_DIRS_ENV: str = "AETHER_CLAUDE_ACCOUNT_DIRS"
+const OSC_7501_PREFIX: str = "\x1b]7501;"
+const OSC_DETAIL_MAX_CHARS: u64 = 120
+
+pub struct SubstrateError {
+    pub message: str
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ProgramState {
+    Idle
+    Working
+    Waiting
+    Finished
+    Failed
+}
+
+pub fn ProgramState.as_str(s: ProgramState) -> str {
+    match s {
+        .Idle => "idle",
+        .Working => "working",
+        .Waiting => "waiting",
+        .Finished => "finished",
+        .Failed => "failed",
+    }
+}
+
+pub fn ProgramState.from_name(name: str) -> Option<ProgramState> {
+    let all: Vec<ProgramState> = [ProgramState.Idle, ProgramState.Working, ProgramState.Waiting, ProgramState.Finished, ProgramState.Failed]
+    for s in all {
+        if s.as_str() == name { return .Some(s) }
+    }
+    .None
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum WaitingReason {
+    Permission
+    Auth
+    Question
+}
+
+pub fn WaitingReason.as_str(r: WaitingReason) -> str {
+    match r {
+        .Permission => "permission",
+        .Auth => "auth",
+        .Question => "question",
+    }
+}
+
+pub fn WaitingReason.from_name(name: str) -> Option<WaitingReason> {
+    let all: Vec<WaitingReason> = [WaitingReason.Permission, WaitingReason.Auth, WaitingReason.Question]
+    for r in all {
+        if r.as_str() == name { return .Some(r) }
+    }
+    .None
+}
+
+priv fn osc_detail(detail: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let chars: u64 = 0
+    let i: u64 = 0
+    while i < detail.len() {
+        let b = detail.byte(i)
+        let width: u64 = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+        let c1 = b == 194 && i + 1 < detail.len() && detail.byte(i + 1) < 160
+        if !(b < 32 || b == 127 || b == 59 || c1) {
+            if chars >= OSC_DETAIL_MAX_CHARS { break }
+            for j in i..i + width { out.push_byte(detail.byte(j)) }
+            chars += 1
+        }
+        i += width
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_osc_7501(state: ProgramState, reason: Option<WaitingReason>, detail: Option<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(OSC_7501_PREFIX)
+    out.push_str("state=")
+    out.push_str(state.as_str())
+    if state == .Waiting && reason is .Some(why) {
+        out.push_str(";reason=")
+        out.push_str(why.as_str())
+    }
+    let kept = if detail is .Some(text) { osc_detail(text) } else { "" }
+    if !kept.is_empty() {
+        out.push_str(";detail=")
+        out.push_str(kept)
+    }
+    out.push_byte(7)
+    out.to_str() ?? ""
+}
+
+@derive(std.Eq)
+pub struct OscStatus {
+    pub state: ProgramState
+    pub reason: Option<WaitingReason>
+    pub detail: Option<str>
+}
+
+priv fn has_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return true }
+        if b == 194 && i + 1 < s.len() && s.byte(i + 1) < 160 { return true }
+    }
+    false
+}
+
+pub fn parse_osc_7501(raw: str) -> Option<OscStatus> {
+    if !raw.starts_with(OSC_7501_PREFIX) { return .None }
+    let rest = raw[OSC_7501_PREFIX.len()..raw.len()].clone()
+    let end: u64 = 0
+    if rest.ends_with("\x07") {
+        end = rest.len() - 1
+    } else if rest.ends_with("\x1b\\") {
+        end = rest.len() - 2
+    } else {
+        return .None
+    }
+    let body = rest[0..end].clone()
+    if has_control(body) { return .None }
+    let state: Option<ProgramState> = .None
+    let reason: Option<WaitingReason> = .None
+    let detail: Option<str> = .None
+    for field in body.split(";") {
+        let at = try { field.find("=")? } catch { std.NotFound => return .None }
+        let key = field[0..at].clone()
+        let value = field[at + 1..field.len()].clone()
+        if key == "state" {
+            let .Some(found) = ProgramState.from_name(value) else { return .None }
+            state = .Some(found)
+        } else if key == "reason" {
+            let .Some(found) = WaitingReason.from_name(value) else { return .None }
+            reason = .Some(found)
+        } else if key == "detail" {
+            detail = .Some(value)
+        }
+    }
+    let .Some(found) = state else { return .None }
+    .Some(OscStatus { state: found, reason, detail })
+}
+
+priv fn osc_status_enabled_from(aether_env: Option<str>, rex_env: Option<str>) -> bool {
+    let aether = aether_env ?? ""
+    if aether == "1" || aether == "true" || aether == "yes" { return true }
+    if aether == "0" { return false }
+    if rex_env is .Some(value) { !value.is_empty() } else { false }
+}
+
+pub fn osc_status_enabled() -> bool needs { std.sys.Env } {
+    osc_status_enabled_from(std.sys.Env.var("AETHER_OSC_STATUS"), std.sys.Env.var("REX_SESSION"))
+}
+
+pub fn maybe_emit_osc_7501(state: ProgramState, reason: Option<WaitingReason>, detail: Option<str>) needs { std.sys.Env, std.sys.Stdio } {
+    if osc_status_enabled() {
+        let seq = std.bytes.of_str(format_osc_7501(state, reason, detail))
+        try { std.sys.Stdio.write_err_bytes(seq.view_of())? } catch { std.sys.IoError { .. } => return }
+    }
+}
+
+pub enum SubstrateEvent {
+    SessionStart { engine: str, provider: str, model: str, workspace: str, ledger_path: str, job_dir: str, ts_ms: u64 }
+    TurnUsage { engine: str, step: u64, provider: str, model: str, effort: Option<str>, route_reason: Option<str>, input_tokens: u64, output_tokens: u64, cache_read_tokens: u64, cache_write_tokens: u64, context_tokens: u64, wall_s: f64, ts_ms: u64 }
+    ToolStart { engine: str, name: str, id: str, cmd_preview: str, ts_ms: u64 }
+    ToolEnd { engine: str, name: str, id: str, is_error: bool, ts_ms: u64 }
+    Heartbeat { engine: str, phase: str, elapsed_s: u64, detail: str, ts_ms: u64 }
+    DoneCheck { engine: str, passed: bool, attempt: u64, summary: str, ts_ms: u64 }
+    Baton { engine: str, ordinal: u32, ctx_tokens: u64, ts_ms: u64 }
+    AccountFailover { engine: str, provider: str, from_account: str, to_account: str, reason: str, ts_ms: u64 }
+    KvCacheMiss { engine: str, step: u64, provider: str, model: str, reason: str, expected_cached: u64, actual_cached: u64, missed_tokens: u64, prev_cached: u64, ts_ms: u64 }
+    SessionEnd { engine: str, ok: bool, turns: u64, wall_s: f64, error: Option<str>, ts_ms: u64 }
+    ProgramStatus { engine: str, state: ProgramState, reason: Option<WaitingReason>, detail: Option<str>, ts_ms: u64 }
+}
+
+priv fn put_str(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_str(",\"$key\":")
+    out.push_str(aether_core.encode_str(value))
+}
+
+priv fn put_num(mut out: std.bytes.Bytes, key: str, value: u64) {
+    out.push_str(",\"$key\":$value")
+}
+
+priv fn put_bool(mut out: std.bytes.Bytes, key: str, value: bool) {
+    out.push_str(",\"$key\":$value")
+}
+
+priv fn put_opt(mut out: std.bytes.Bytes, key: str, value: Option<str>) {
+    if value is .Some(text) { put_str(mut out, key, text) } else { out.push_str(",\"$key\":null") }
+}
+
+priv fn put_float(mut out: std.bytes.Bytes, key: str, value: f64) {
+    let text = std.json.Value.from_f64(value).encode()
+    out.push_str(",\"$key\":$text")
+    if text != "null" && !text.contains(".") && !text.contains("e") { out.push_str(".0") }
+}
+
+priv fn begin_event(mut out: std.bytes.Bytes, event: str, engine: str) {
+    out.push_str("{\"event\":\"$event\"")
+    put_str(mut out, "engine", engine)
+}
+
+pub fn SubstrateEvent.to_json(e: SubstrateEvent) -> str {
+    let out = std.bytes.Bytes.new()
+    match e {
+        .SessionStart { engine, provider, model, workspace, ledger_path, job_dir, ts_ms } => {
+            begin_event(mut out, "session_start", engine)
+            put_str(mut out, "provider", provider)
+            put_str(mut out, "model", model)
+            put_str(mut out, "workspace", workspace)
+            put_str(mut out, "ledger_path", ledger_path)
+            put_str(mut out, "job_dir", job_dir)
+            put_num(mut out, "ts_ms", ts_ms)
+        }
+        .TurnUsage { engine, step, provider, model, effort, route_reason, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, context_tokens, wall_s, ts_ms } => {
+            begin_event(mut out, "turn_usage", engine)
+            put_num(mut out, "step", step)
+            put_str(mut out, "provider", provider)
+            put_str(mut out, "model", model)
+            put_opt(mut out, "effort", effort)
+            put_opt(mut out, "route_reason", route_reason)
+            put_num(mut out, "input_tokens", input_tokens)
+            put_num(mut out, "output_tokens", output_tokens)
+            put_num(mut out, "cache_read_tokens", cache_read_tokens)
+            put_num(mut out, "cache_write_tokens", cache_write_tokens)
+            put_num(mut out, "context_tokens", context_tokens)
+            put_float(mut out, "wall_s", wall_s)
+            put_num(mut out, "ts_ms", ts_ms)
+        }
+        .ToolStart { engine, name, id, cmd_preview, ts_ms } => {
+            begin_event(mut out, "tool_start", engine)
+            put_str(mut out, "name", name)
+            put_str(mut out, "id", id)
+            put_str(mut out, "cmd_preview", cmd_preview)
+            put_num(mut out, "ts_ms", ts_ms)
+        }
+        .ToolEnd { engine, name, id, is_error, ts_ms } => {
+            begin_event(mut out, "tool_end", engine)
+            put_str(mut out, "name", name)
+            put_str(mut out, "id", id)
+            put_bool(mut out, "is_error", is_error)
+            put_num(mut out, "ts_ms", ts_ms)
+        }
+        .Heartbeat { engine, phase, elapsed_s, detail, ts_ms } => {
+            begin_event(mut out, "heartbeat", engine)
+            put_str(mut out, "phase", phase)
+            put_num(mut out, "elapsed_s", elapsed_s)
+            put_str(mut out, "detail", detail)
+            put_num(mut out, "ts_ms", ts_ms)
+        }
+        .DoneCheck { engine, passed, attempt, summary, ts_ms } => {
+            begin_event(mut out, "done_check", engine)
+            put_bool(mut out, "passed", passed)
+            put_num(mut out, "attempt", attempt)
+            put_str(mut out, "summary", summary)
+            put_num(mut out, "ts_ms", ts_ms)
+        }
+        .Baton { engine, ordinal, ctx_tokens, ts_ms } => {
+            begin_event(mut out, "baton", engine)
+            put_num(mut out, "ordinal", ordinal.to_u64())
+            put_num(mut out, "ctx_tokens", ctx_tokens)
+            put_num(mut out, "ts_ms", ts_ms)
+        }
+        .AccountFailover { engine, provider, from_account, to_account, reason, ts_ms } => {
+            begin_event(mut out, "account_failover", engine)
+            put_str(mut out, "provider", provider)
+            put_str(mut out, "from_account", from_account)
+            put_str(mut out, "to_account", to_account)
+            put_str(mut out, "reason", reason)
+            put_num(mut out, "ts_ms", ts_ms)
+        }
+        .KvCacheMiss { engine, step, provider, model, reason, expected_cached, actual_cached, missed_tokens, prev_cached, ts_ms } => {
+            begin_event(mut out, "kv_cache_miss", engine)
+            put_num(mut out, "step", step)
+            put_str(mut out, "provider", provider)
+            put_str(mut out, "model", model)
+            put_str(mut out, "reason", reason)
+            put_num(mut out, "expected_cached", expected_cached)
+            put_num(mut out, "actual_cached", actual_cached)
+            put_num(mut out, "missed_tokens", missed_tokens)
+            put_num(mut out, "prev_cached", prev_cached)
+            put_num(mut out, "ts_ms", ts_ms)
+        }
+        .SessionEnd { engine, ok, turns, wall_s, error, ts_ms } => {
+            begin_event(mut out, "session_end", engine)
+            put_bool(mut out, "ok", ok)
+            put_num(mut out, "turns", turns)
+            put_float(mut out, "wall_s", wall_s)
+            put_opt(mut out, "error", error)
+            put_num(mut out, "ts_ms", ts_ms)
+        }
+        .ProgramStatus { engine, state, reason, detail, ts_ms } => {
+            begin_event(mut out, "program_status", engine)
+            put_str(mut out, "state", state.as_str())
+            if reason is .Some(why) { put_str(mut out, "reason", why.as_str()) }
+            if detail is .Some(text) { put_str(mut out, "detail", text) }
+            put_num(mut out, "ts_ms", ts_ms)
+        }
+    }
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+@derive(std.Eq)
+pub struct EventSink {
+    pub path: str
+}
+
+pub fn EventSink.open(path: str) -> EventSink needs { std.sys.Fs } fails { SubstrateError } {
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            std.sys.IoError { kind, .. } => fail SubstrateError { message: "create events dir: $kind" },
+        }
+    }
+    try { append_text(path, "")? } catch {
+        std.sys.IoError { kind, .. } => fail SubstrateError { message: "open events file $path: $kind" },
+    }
+    EventSink { path: path.clone() }
+}
+
+pub fn append_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+}
+
+pub fn EventSink.emit(sink: EventSink, event: SubstrateEvent) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if event is .ProgramStatus { state, reason, detail, .. } {
+        maybe_emit_osc_7501(state, reason, detail)
+    }
+    let line = event.to_json()
+    try { append_text(sink.path, "$line\n")? } catch { std.sys.IoError { .. } => return }
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1000000).to_u64()
+}
+
+pub linear struct ProgramStatusGuard {
+    priv engine: str
+    priv sink: Option<EventSink>
+}
+
+pub fn ProgramStatusGuard.start(engine: str, move sink: Option<EventSink>) -> ProgramStatusGuard needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let guard = ProgramStatusGuard { engine: engine.clone(), sink }
+    guard.working()
+    guard
+}
+
+pub fn ProgramStatusGuard.working(g: ProgramStatusGuard) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    report_status(g, .Working, .None, .None)
+}
+
+pub fn ProgramStatusGuard.waiting_auth(g: ProgramStatusGuard, detail: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    report_status(g, .Waiting, .Some(WaitingReason.Auth), .Some(detail.clone()))
+}
+
+pub fn ProgramStatusGuard.finish(move g: ProgramStatusGuard, ok: bool, detail: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let state: ProgramState = if ok { .Finished } else { .Failed }
+    report_status(g, state, .None, detail)
+    let ProgramStatusGuard { engine: _, sink: _ } = g
+}
+
+pub fn ProgramStatusGuard.abandon(move g: ProgramStatusGuard) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    g.finish(false, .None)
+}
+
+priv fn report_status(g: ProgramStatusGuard, state: ProgramState, reason: Option<WaitingReason>, detail: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    if g.sink is .Some(sink) {
+        sink.emit(SubstrateEvent.ProgramStatus { engine: g.engine.clone(), state, reason, detail: detail.clone(), ts_ms: now_ms() })
+    } else {
+        maybe_emit_osc_7501(state, reason, detail)
+    }
+}
+
+pub const CLAUDE_RATE_LIMIT_COOLDOWN_S: u64 = 60
+pub const CLAUDE_AUTH_BILLING_COOLDOWN_S: u64 = 3600
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ClaudeAccountFailure {
+    RateLimit
+    AuthOrBilling
+}
+
+pub fn ClaudeAccountFailure.cooldown_s(f: ClaudeAccountFailure) -> u64 {
+    match f {
+        .RateLimit => CLAUDE_RATE_LIMIT_COOLDOWN_S,
+        .AuthOrBilling => CLAUDE_AUTH_BILLING_COOLDOWN_S,
+    }
+}
+
+pub fn ClaudeAccountFailure.reason(f: ClaudeAccountFailure) -> str {
+    match f {
+        .RateLimit => "rate_limit",
+        .AuthOrBilling => "auth_or_billing",
+    }
+}
+
+pub struct ClaudeAccountPool {
+    priv dirs: Vec<str>
+    priv cooldown_path: str
+    priv cursor: u64
+}
+
+pub fn ClaudeAccountPool.from_dirs(dirs: Vec<str>, cooldown_path: str) -> ClaudeAccountPool needs { std.sys.Process } {
+    let clean: Vec<str> = []
+    for d in dirs {
+        if !d.is_empty() && !clean.contains(d) { clean.push(d.clone()) }
+    }
+    let seed: u64 = if clean.is_empty() { 0 } else { std.sys.Process.pid().to_u64() % clean.len() }
+    ClaudeAccountPool { dirs: clean, cooldown_path: cooldown_path.clone(), cursor: seed }
+}
+
+pub fn ClaudeAccountPool.from_cli_or_env(cli_dirs: Vec<str>, cooldown_path: str) -> ClaudeAccountPool needs { std.sys.Process, std.sys.Env } {
+    if !cli_dirs.is_empty() { return ClaudeAccountPool.from_dirs(cli_dirs, cooldown_path) }
+    let dirs: Vec<str> = []
+    if std.sys.Env.var(AETHER_CLAUDE_ACCOUNT_DIRS_ENV) is .Some(raw) {
+        for part in raw.replace(":", ",").split(",") {
+            let trimmed = part.trim()
+            if !trimmed.is_empty() { dirs.push(trimmed) }
+        }
+    }
+    ClaudeAccountPool.from_dirs(dirs, cooldown_path)
+}
+
+pub fn ClaudeAccountPool.len(p: ClaudeAccountPool) -> u64 {
+    p.dirs.len()
+}
+
+pub fn ClaudeAccountPool.is_empty(p: ClaudeAccountPool) -> bool {
+    p.dirs.is_empty()
+}
+
+pub fn ClaudeAccountPool.pick_next_healthy(mut p: ClaudeAccountPool) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if p.dirs.is_empty() { return .None }
+    let now = now_epoch_s()
+    let cooldowns = read_cooldowns(p.cooldown_path)
+    let n = p.dirs.len()
+    for offset in 0..n {
+        let idx = (p.cursor + offset) % n
+        if (cooldowns.lookup(account_key(p.dirs[idx])) ?? 0) <= now {
+            p.cursor = (idx + 1) % n
+            return .Some(p.dirs[idx].clone())
+        }
+    }
+    .None
+}
+
+pub fn ClaudeAccountPool.pick_next(mut p: ClaudeAccountPool) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if p.pick_next_healthy() is .Some(healthy) { return .Some(healthy.clone()) }
+    if p.dirs.is_empty() { return .None }
+    let cooldowns = read_cooldowns(p.cooldown_path)
+    let n = p.dirs.len()
+    let best = p.cursor % n
+    let best_until = cooldowns.lookup(account_key(p.dirs[best])) ?? 0
+    for offset in 1..n {
+        let idx = (p.cursor + offset) % n
+        let until = cooldowns.lookup(account_key(p.dirs[idx])) ?? 0
+        if until < best_until {
+            best = idx
+            best_until = until
+        }
+    }
+    p.cursor = (best + 1) % n
+    .Some(p.dirs[best].clone())
+}
+
+pub fn ClaudeAccountPool.report_rate_limit(p: ClaudeAccountPool, dir: str, cooldown_s: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let now = now_epoch_s()
+    let until = now.saturating_add(if cooldown_s < 1 { 1 } else { cooldown_s })
+    let map = read_cooldowns(p.cooldown_path)
+    let kept = Map.new<str, u64>()
+    for key in map.keys_view() {
+        let value = map.lookup(key) ?? 0
+        if value > now { kept.insert(key.clone(), value) }
+    }
+    kept.insert(account_key(dir), until)
+    write_cooldowns(p.cooldown_path, kept)
+}
+
+pub fn ClaudeAccountPool.report_failure(p: ClaudeAccountPool, dir: str, failure: ClaudeAccountFailure) needs { std.sys.Fs, std.sys.Clock } {
+    p.report_rate_limit(dir, failure.cooldown_s())
+}
+
+priv fn account_key(dir: str) -> str {
+    "claude-dir:$dir"
+}
+
+priv fn now_epoch_s() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1000000000).to_u64()
+}
+
+priv fn read_cooldowns(path: str) -> Map<str, u64> needs { std.sys.Fs } {
+    let empty = Map.new<str, u64>()
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return empty,
+        std.Malformed { .. } => return empty,
+    }
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return empty }
+    let .Object { keys, values } = parsed else { return empty }
+    let out = Map.new<str, u64>()
+    for i in 0..keys.len() {
+        let .Some(until) = values[i].as_u64() else { return empty }
+        out.insert(keys[i].clone(), until)
+    }
+    out
+}
+
+priv fn write_cooldowns(path: str, map: Map<str, u64>) needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    let first = true
+    for key in map.keys_view() {
+        if !first { out.push_str(",") }
+        first = false
+        out.push_str(aether_core.encode_str(key))
+        let value = map.lookup(key) ?? 0
+        out.push_str(":$value")
+    }
+    out.push_str("}")
+    let text = try { std.json.format_pretty(out.to_str()?)? } catch {
+        std.json.Bad { .. } => return,
+        std.Malformed { .. } => return,
+    }
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    try {
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+        let bytes = std.bytes.of_str(text)
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch { std.sys.IoError { .. } => return }
+}
+
+priv fn parse_status_code(v: std.json.Value) -> Option<u64> {
+    let found: Option<u64> = match v {
+        .Number { .. } => v.as_u64(),
+        .Str { value } => try { .Some(std.num.parse_u64(value.trim())?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        },
+        _ => .None,
+    }
+    let .Some(code) = found else { return .None }
+    if code > 65535 { .None } else { .Some(code) }
+}
+
+priv fn status_boundary(b: u8) -> bool {
+    !std.text.is_ascii_alnum(b) && b != 95
+}
+
+priv fn contains_status_token(haystack: str, code: str) -> bool {
+    let start: u64 = 0
+    while start < haystack.len() {
+        let idx = try { haystack.find_from(code, start)? } catch { std.NotFound => return false }
+        let before_ok = idx == 0 || (status_boundary(haystack.byte(idx - 1)) && haystack.byte(idx - 1) != 46)
+        let end = idx + code.len()
+        let after_ok = end == haystack.len() || status_boundary(haystack.byte(end))
+        if before_ok && after_ok { return true }
+        start = idx + 1
+    }
+    false
+}
+
+priv fn contains_any(haystack: str, needles: Vec<str>) -> bool {
+    for needle in needles {
+        if haystack.contains(needle) { return true }
+    }
+    false
+}
+
+pub fn classify_claude_account_failure(result: Option<std.json.Value>, stderr: str) -> Option<ClaudeAccountFailure> {
+    if result is .Some(r) && r.get_view("api_error_status") is .Some(raw) && parse_status_code(raw) is .Some(status) {
+        if status == 429 || status == 529 { return .Some(ClaudeAccountFailure.RateLimit) }
+        if status == 401 || status == 403 { return .Some(ClaudeAccountFailure.AuthOrBilling) }
+    }
+    let haystack = claude_failure_text(result, stderr)
+    let auth_or_billing: Vec<str> = ["plan has ended", "past due", "past_due", "billing", "invalid_grant", "authentication_error", "permission_error", "oauth token has expired", "token has expired", "token expired", "not logged in", "please run /login", "credit balance", "subscription has ended", "subscription expired", "account disabled", "account suspended"]
+    if contains_any(haystack, auth_or_billing) || contains_status_token(haystack, "401") || contains_status_token(haystack, "403") {
+        return .Some(ClaudeAccountFailure.AuthOrBilling)
+    }
+    let rate_limit: Vec<str> = ["rate_limit", "rate limit", "too many requests", "overloaded", "quota exceeded"]
+    if contains_any(haystack, rate_limit) || contains_status_token(haystack, "429") || contains_status_token(haystack, "529") {
+        return .Some(ClaudeAccountFailure.RateLimit)
+    }
+    .None
+}
+
+pub fn is_claude_auth_failure(result: Option<std.json.Value>, stderr: str) -> bool {
+    classify_claude_account_failure(result, stderr) == .Some(ClaudeAccountFailure.AuthOrBilling) || is_auth_failure_text(claude_failure_text(result, stderr))
+}
+
+pub fn is_auth_failure_text(text: str) -> bool {
+    let lower = std.text.ascii_lower_str(text)
+    let needles: Vec<str> = ["auth error:", "http 401", "http 403", "authentication_error", "invalid api key", "invalid x-api-key", "oauth token has expired", "please run /login", "rate limited across all accounts"]
+    contains_any(lower, needles)
+}
+
+priv fn push_lower(mut haystack: std.bytes.Bytes, text: str) {
+    haystack.push_str(" ")
+    haystack.push_str(std.text.ascii_lower_str(text))
+}
+
+priv fn claude_failure_text(result: Option<std.json.Value>, stderr: str) -> str {
+    let haystack = std.bytes.Bytes.new()
+    haystack.push_str(std.text.ascii_lower_str(stderr))
+    if result is .Some(r) {
+        if r.get_view("subtype") is .Some(sub) && sub.as_str() is .Some(text) { push_lower(mut haystack, text) }
+        if r.get_view("result") is .Some(value) && value.as_str() is .Some(text) { push_lower(mut haystack, text) }
+        if r.get_view("error") is .Some(err) { push_lower(mut haystack, aether_agent.canonical_json(err)) }
+        if r.get_view("errors") is .Some(errors) && errors.is_array() {
+            for i in 0..errors.len() {
+                if errors.at_view(i) is .Some(item) { push_lower(mut haystack, aether_agent.canonical_json(item)) }
+            }
+        }
+    }
+    haystack.to_str() ?? ""
+}

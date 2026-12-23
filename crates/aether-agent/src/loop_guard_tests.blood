@@ -1,0 +1,147 @@
+namespace aether_agent
+
+priv fn args(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn tc(id: str, name: str, arguments: str) -> aether_core.ToolCall {
+    aether_core.ToolCall { id: id.clone(), name: name.clone(), arguments: args(arguments) }
+}
+
+priv fn tr(id: str, name: str, output: str, is_error: bool) -> aether_core.ToolResult {
+    aether_core.ToolResult { tool_call_id: id.clone(), name: name.clone(), output: output.clone(), is_error }
+}
+
+priv fn expect_nudge(d: LoopDecision, kind: LoopKind) needs { std.test.Asserts } {
+    if d is .FallbackNudge { kind: got, instruction, .. } {
+        assert got == kind
+        assert instruction.starts_with("[loop guard fallback]")
+    } else {
+        std.test.fail_msg("expected FallbackNudge")
+    }
+}
+
+priv fn expect_abort(d: LoopDecision, kind: LoopKind) needs { std.test.Asserts } {
+    if d is .Abort { kind: got, .. } {
+        assert got == kind
+    } else {
+        std.test.fail_msg("expected Abort")
+    }
+}
+
+test "stale repeat fires from third identical observation" {
+    let stale = StaleRepeat.new()
+    let sig = call_signature("exec", args("{\"cmd\": \"make\", \"cwd\": \".\"}"))
+    assert !stale.observe(sig, "[exit=1, 5ms]\nboom")
+    assert !stale.observe(sig, "[exit=1, 5ms]\nboom")
+    assert stale.observe(sig, "[exit=1, 5ms]\nboom")
+    assert stale.observe(sig, "[exit=1, 5ms]\nboom")
+}
+
+test "stale repeat resets on changed output or call" {
+    let stale = StaleRepeat.new()
+    let sig = call_signature("exec", args("{\"cmd\": \"tail log\"}"))
+    assert !stale.observe(sig, "a")
+    assert !stale.observe(sig, "a")
+    assert !stale.observe(sig, "b")
+    assert !stale.observe(sig, "b")
+    assert stale.observe(sig, "b")
+    let other = call_signature("exec", args("{\"cmd\": \"ls\"}"))
+    assert !stale.observe(other, "b")
+    assert !stale.observe(sig, "b")
+}
+
+test "stale repeat ignores exit header millis only" {
+    let stale = StaleRepeat.new()
+    let sig = "exec:{}"
+    assert !stale.observe(sig, "[exit=0, 123ms]")
+    assert !stale.observe(sig, "[exit=0, 456ms]")
+    assert stale.observe(sig, "[exit=0, 9ms]")
+    let other = StaleRepeat.new()
+    assert !other.observe(sig, "[exit=0, 1ms]\nok")
+    assert !other.observe(sig, "[exit=2, 1ms]\nok")
+    assert !other.observe(sig, "[exit=2, 1ms]\nok")
+    assert other.observe(sig, "[exit=2, 7ms]\nok")
+    assert strip_exit_timing("plain 12ms") == "plain 12ms"
+    assert strip_exit_timing("[exit=0, 12ms]\nx") == "[exit=0]\nx"
+    assert strip_exit_timing("[exit=0") == "[exit=0"
+}
+
+test "stale repeat signature is key order independent" {
+    let a = call_signature("exec", args("{\"cmd\": \"x\", \"cwd\": \"/w\"}"))
+    let b = call_signature("exec", args("{\"cwd\": \"/w\", \"cmd\": \"x\"}"))
+    assert a == b
+}
+
+test "direct repeat nudges first then aborts on second repeat" {
+    let guard = LoopGuard.standard()
+    let c: Vec<aether_core.ToolCall> = [tc("1", "sh", "{\"cmd\": \"cargo check\"}")]
+    let r: Vec<aether_core.ToolResult> = [tr("1", "sh", "ok", false)]
+    assert guard.record_step(c, r) == .Continue
+    assert guard.record_step(c, r) == .Continue
+    expect_nudge(guard.record_step(c, r), .DirectRepeat)
+
+    let diff: Vec<aether_core.ToolCall> = [tc("2", "read_file", "{\"path\": \"src/main.rs\"}")]
+    let diff_r: Vec<aether_core.ToolResult> = [tr("2", "read_file", "fn main() {}", false)]
+    assert guard.record_step(diff, diff_r) == .Continue
+
+    assert guard.record_step(c, r) == .Continue
+    assert guard.record_step(c, r) == .Continue
+    expect_abort(guard.record_step(c, r), .DirectRepeat)
+}
+
+test "ping pong abab nudges then aborts on second cycle" {
+    let guard = LoopGuard.standard()
+    let a: Vec<aether_core.ToolCall> = [tc("a", "edit_file", "{\"path\": \"x.rs\", \"step\": 1}")]
+    let b: Vec<aether_core.ToolCall> = [tc("b", "sh", "{\"cmd\": \"cargo test\"}")]
+    let ar: Vec<aether_core.ToolResult> = [tr("a", "edit_file", "ok", false)]
+    let br: Vec<aether_core.ToolResult> = [tr("b", "sh", "failed", true)]
+
+    assert guard.record_step(a, ar) == .Continue
+    assert guard.record_step(b, br) == .Continue
+    assert guard.record_step(a, ar) == .Continue
+    expect_nudge(guard.record_step(b, br), .PingPong)
+
+    assert guard.record_step(a, ar) == .Continue
+    assert guard.record_step(b, br) == .Continue
+    assert guard.record_step(a, ar) == .Continue
+    expect_abort(guard.record_step(b, br), .PingPong)
+}
+
+test "repeated error detects across different commands and resets on success or new error" {
+    let guard = LoopGuard.standard()
+    let edit1: Vec<aether_core.ToolCall> = [tc("e1", "edit_file", "{\"path\": \"a.rs\", \"v\": 1}")]
+    let edit2: Vec<aether_core.ToolCall> = [tc("e2", "edit_file", "{\"path\": \"a.rs\", \"v\": 2}")]
+    let sh1: Vec<aether_core.ToolCall> = [tc("s1", "sh", "{\"cmd\": \"cargo test --a\"}")]
+    let sh2: Vec<aether_core.ToolCall> = [tc("s2", "sh", "{\"cmd\": \"cargo test --b\"}")]
+    let sh3: Vec<aether_core.ToolCall> = [tc("s3", "sh", "{\"cmd\": \"cargo test --c\"}")]
+
+    assert guard.record_step(sh1, [tr("s1", "sh", "error[E0599]: missing method", true)]) == .Continue
+    assert guard.record_step(edit1, [tr("e1", "edit_file", "ok", false)]) == .Continue
+    assert guard.record_step(sh2, [tr("s2", "sh", "error[E0599]:\n  missing\tmethod", true)]) == .Continue
+    assert guard.record_step(edit2, [tr("e2", "edit_file", "ok", false)]) == .Continue
+    expect_nudge(guard.record_step(sh3, [tr("s3", "sh", "error[E0599]: missing method", true)]), .RepeatedError)
+
+    assert guard.record_step(sh1, [tr("s1", "sh", "error A", true)]) == .Continue
+    assert guard.record_step(sh2, [tr("s2", "sh", "error B", true)]) == .Continue
+    assert guard.record_step(sh3, [tr("s3", "sh", "ok", false)]) == .Continue
+    assert guard.record_step(sh1, [tr("s1", "sh", "error A", true)]) == .Continue
+    assert guard.record_step(sh2, [tr("s2", "sh", "error A", true)]) == .Continue
+}
+
+test "json key order is canonicalized and reset restores nudge budget" {
+    let guard = LoopGuard.standard()
+    let c1: Vec<aether_core.ToolCall> = [tc("1", "sh", "{\"a\": 1, \"b\": {\"y\": 2, \"x\": 1}}")]
+    let c2: Vec<aether_core.ToolCall> = [tc("2", "sh", "{\"b\": {\"x\": 1, \"y\": 2}, \"a\": 1}")]
+    let c3: Vec<aether_core.ToolCall> = [tc("3", "sh", "{\"a\": 1, \"b\": {\"x\": 1, \"y\": 2}}")]
+    let ok: Vec<aether_core.ToolResult> = [tr("x", "sh", "ok", false)]
+
+    assert guard.record_step(c1, ok) == .Continue
+    assert guard.record_step(c2, ok) == .Continue
+    expect_nudge(guard.record_step(c3, ok), .DirectRepeat)
+
+    guard.reset()
+    assert guard.record_step(c1, ok) == .Continue
+    assert guard.record_step(c2, ok) == .Continue
+    expect_nudge(guard.record_step(c3, ok), .DirectRepeat)
+}

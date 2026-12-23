@@ -1,0 +1,70 @@
+namespace aether_exec.services
+
+test "session ops layer drives a real session tree" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("svc-session")?
+        defer std.test.TempDir.close_quiet(move t)
+        let tree = std.sync.Shared.new_mutex(aether_core.SessionTree.open_or_create(t.path(), "s1")?)
+        defer std.sync.Shared.release_mutex(move tree)
+        provide { SessionOps.Tree(std.sync.Shared.share(tree)) } {
+            let first = SessionOps.checkpoint("start")?
+            let _ = SessionOps.checkpoint("later")?
+            let rewound = SessionOps.rewind("start", "try again")?
+            assert rewound != first
+            assert SessionOps.mask(first)? >= 1
+            assert SessionOps.render_tree().contains("start")
+            let failure = try {
+                SessionOps.rewind("missing-node", "x")?
+            } catch {
+                SessionError { message } => message,
+            }
+            assert failure.contains("missing-node")
+        }
+    }
+}
+
+test "task journal layer records and persists ledger entries" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("svc-journal")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = std.path.join(t.path(), "ledger.json")
+        let state = std.sync.Shared.new_mutex(aether_core.TaskState.new("task", "goal"))
+        defer std.sync.Shared.release_mutex(move state)
+        provide { TaskJournal.Ledger(std.sync.Shared.share(state)) } {
+            TaskJournal.changed_file("src/a.txt", "abc")
+            TaskJournal.working_target("src/a.txt", .Some("abc"))
+            TaskJournal.verified_fact("make -> exit=0 (90ms)", "make", "h1")
+            TaskJournal.dead_end("make lint", "exit=2", "h2")
+            TaskJournal.persist(path)
+        }
+        let saved = aether_core.TaskState.load(path)?
+        assert saved.changed_files.len() == 1
+        assert saved.working_targets[0].path == "src/a.txt"
+        assert saved.verified_facts[0].command == .Some("make")
+        assert saved.dead_ends[0].reason == .Some("exit=2")
+    }
+}
+
+test "durable receipts survive reopening the ledger file" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("svc-receipts")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = std.path.join(t.path(), "receipts.jsonl")
+        let args = std.json.Value.parse("{\"cmd\":\"touch x\"}")?
+        let result = aether_core.ToolResult { tool_call_id: "c1", name: "exec", output: "ok", is_error: false }
+        let key = aether_core.ToolReceiptLedger.compute_key("t1", "exec", args, 0)
+        let first = std.sync.Shared.new_mutex(aether_core.ToolReceiptLedger.open_or_create(path)?)
+        defer std.sync.Shared.release_mutex(move first)
+        provide { ReceiptLedger.Durable(std.sync.Shared.share(first)) } {
+            assert ReceiptLedger.compute_key("t1", "exec", args, 0) == key
+            assert ReceiptLedger.lookup(key).is_none()
+            ReceiptLedger.record(key, "a1", result)
+        }
+        let second = std.sync.Shared.new_mutex(aether_core.ToolReceiptLedger.open_or_create(path)?)
+        defer std.sync.Shared.release_mutex(move second)
+        provide { ReceiptLedger.Durable(std.sync.Shared.share(second)) } {
+            assert ReceiptLedger.len() == 1
+            assert ReceiptLedger.lookup(key) == .Some(result)
+        }
+    }
+}

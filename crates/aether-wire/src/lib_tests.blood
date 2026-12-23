@@ -1,0 +1,55 @@
+namespace aether_wire
+
+test "multimodal_blocks_and_anthropic_tool_cache_serialize_cleanly" {
+    let messages: Vec<aether_core.Message> = [aether_core.Message.user_with_media("look", [("image/png", "AAAA")])]
+    let req = CompletionRequest {
+        model: "test-model",
+        system_prompt: "sys",
+        messages,
+        tools: test_exec_tools(),
+        cache_breakpoint_index: .Some(0),
+        max_tokens: .Some(256),
+    }
+
+    let responses = aether_wire.openai_responses.build_body(req)
+    assert test_str(responses, "input.0.content.0.type") == "input_text"
+    assert test_str(responses, "input.0.content.1.image_url") == "data:image/png;base64,AAAA"
+
+    let ant = aether_wire.anthropic.build_body(req)
+    let last_tool = test_len(ant, "tools") - 1
+    assert test_str(ant, "tools.$last_tool.cache_control.type") == "ephemeral"
+    assert test_str(ant, "messages.0.content.1.type") == "image"
+    assert test_str(ant, "messages.0.content.1.source.data") == "AAAA"
+    assert test_str(ant, "messages.0.content.1.cache_control.type") == "ephemeral"
+
+    let goog = aether_wire.google.build_body(req)
+    assert test_str(goog, "contents.0.parts.1.inlineData.mimeType") == "image/png"
+    assert test_str(goog, "contents.0.parts.1.inlineData.data") == "AAAA"
+
+    let chat = aether_wire.openai_chat.build_body(req)
+    assert test_str(chat, "messages.1.content.1.type") == "image_url"
+    assert test_str(chat, "messages.1.content.1.image_url.url") == "data:image/png;base64,AAAA"
+
+    let incomplete = aether_wire.openai_responses.OpenAiResponsesStream.new()
+    let added = test_frame("response.output_item.added", r#"{"item":{"id":"fc_inc","type":"function_call","call_id":"c_inc","name":"sh"}}"#)
+    let inc = test_frame("response.incomplete", r#"{"response":{"usage":{"input_tokens":100,"output_tokens":40,"input_tokens_details":{"cached_tokens":20}}}}"#)
+    assert incomplete.decode(added)?.len() == 0
+    let events = incomplete.decode(inc)?
+    assert events.contains(StreamEvent.Done)
+    assert incomplete.is_complete()
+}
+
+test "wire_builders_omit_or_forward_unclamped_max_tokens_correctly" {
+    let unbounded = test_req(.None)
+    assert !test_has(aether_wire.openai_chat.build_body(unbounded), "max_tokens")
+    assert !test_has(aether_wire.openai_responses.build_body(unbounded), "max_output_tokens")
+    assert !test_has(aether_wire.google.build_body(unbounded), "generationConfig")
+    let ant = aether_wire.anthropic.build_body(unbounded)
+    assert test_at(ant, "max_tokens").as_u64() == .Some(aether_wire.anthropic.ANTHROPIC_REQUIRED_DEFAULT_MAX_TOKENS.to_u64())
+
+    let large = test_req(.Some(250_000))
+    assert test_at(aether_wire.openai_chat.build_body(large), "max_tokens").as_u64() == .Some(250_000)
+    assert test_at(aether_wire.openai_responses.build_body(large), "max_output_tokens").as_u64() == .Some(250_000)
+    assert test_at(aether_wire.google.build_body(large), "generationConfig.maxOutputTokens").as_u64() == .Some(250_000)
+    assert test_at(aether_wire.anthropic.build_body(large), "max_tokens").as_u64() == .Some(250_000)
+}

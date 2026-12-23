@@ -1,0 +1,76 @@
+namespace aether_rpc;
+
+priv fn bg(args: Vec<str>, dir: str, runner: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 }
+{
+    try { run_bg_cli_with_runner(args, .Some(dir.clone()), runner)? } catch {
+        CliError { message } => "error: $message",
+    }
+}
+
+priv fn ticket_id(ticket: str) -> str {
+    let after: str = ticket["[async job=".len()..ticket.len()].clone()
+    let end: u64 = after.find(" ") ?? after.len()
+    after[0..end].clone()
+}
+
+test "bg_cli_parses_subcommands_and_reports_usage" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+        let t = std.r#test.TempDir.with_prefix("bg-usage-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path()
+        assert bg([], dir, "/usr/bin/true") == BG_USAGE
+        assert bg(["help"], dir, "/usr/bin/true") == BG_USAGE
+        assert bg(["start"], dir, "/usr/bin/true") == "error: usage: bg start [--timeout SECS] [--cwd DIR] <cmd...>"
+        assert bg(["start", "--timeout", "x", "ls"], dir, "/usr/bin/true") == "error: invalid --timeout `x`"
+        assert bg(["start", "--cwd"], dir, "/usr/bin/true") == "error: missing value for --cwd"
+        assert bg(["list"], dir, "/usr/bin/true") == "(no background jobs)"
+        assert bg(["status"], dir, "/usr/bin/true") == "(no background jobs)"
+        assert bg(["status", "j-00000000"], dir, "/usr/bin/true").starts_with("error: job `j-00000000` not found: ")
+        assert bg(["wait"], dir, "/usr/bin/true") == "error: usage: bg wait <job-id> [--timeout SECS]"
+        assert bg(["tail"], dir, "/usr/bin/true") == "error: usage: bg tail <job-id> [lines]"
+        assert bg(["kill"], dir, "/usr/bin/true") == "error: usage: bg kill <job-id>"
+        assert bg(["kill", "../x"], dir, "/usr/bin/true") == "error: invalid job id `../x`"
+        assert bg(["nope"], dir, "/usr/bin/true").starts_with("error: unknown subcommand `nope`\n")
+    }
+}
+
+test "bg_cli_runs_a_job_through_the_real_runner_and_formats_it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+        let t = std.r#test.TempDir.with_prefix("bg-run-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = std.path.join(t.path(), "jobs")
+
+        let started: str = bg(
+            ["start", "--timeout", "9", "--cwd", t.path(), "--", "printf", "'BG_OK\\n'"], dir, "/usr/bin/true",
+        )
+        let id: str = ticket_id(started)
+        assert started == "[async job=$id state=running elapsed=0s cmd=`printf 'BG_OK\\n'`]\nInspect/await with: bg status $id | bg wait $id | bg tail $id | bg kill $id"
+        let spec: str = std.sys.Fs.read_text(aether_exec.job_client.spec_path(dir, id))?
+        assert spec.contains("\"sandbox_policy\": \"workspace_write\"")
+        assert spec.contains("\"sandbox\": \"none\"")
+        assert spec.contains("\"timeout_s\": 9")
+
+        assert aether_supervisor.run_bg_runner_main(dir, id) == 0u8
+
+        let done: str = bg(["status", id.clone()], dir, "/usr/bin/true")
+        assert done.starts_with("[async job=$id state=done exit=0 ")
+        assert done.ends_with("BG_OK")
+        assert bg(["wait", id.clone(), "--timeout", "5"], dir, "/usr/bin/true") == done
+        assert bg(["tail", id.clone(), "3"], dir, "/usr/bin/true").contains("BG_OK")
+        assert bg(["status"], dir, "/usr/bin/true") == "$id state=done"
+        assert bg(["list"], dir, "/usr/bin/true") == "$id  done    exit=0  printf 'BG_OK\\n'"
+    }
+}
+
+test "bg_cli_kill_stops_a_running_job" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+        let t = std.r#test.TempDir.with_prefix("bg-kill-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = t.path()
+        let id: str = ticket_id(bg(["start", "sleep", "30"], dir, "/usr/bin/yes"))
+        assert bg(["wait", id.clone(), "--timeout", "1"], dir, "/usr/bin/yes").starts_with("[async job=$id state=running elapsed=")
+        assert bg(["kill", id.clone()], dir, "/usr/bin/yes") == "killed $id (state=killed)"
+        assert bg(["status", id.clone()], dir, "/usr/bin/yes").starts_with("[async job=$id state=killed exit=137 ")
+    }
+}

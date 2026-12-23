@@ -1,0 +1,18 @@
+namespace aether_wire
+
+test "google_stream_decodes_function_calls_and_cached_tokens" {
+    provide { std.sys.Random.Live } {
+        let stream = aether_wire.google.GoogleStream.new()
+        let f = test_data(r#"{"candidates":[{"content":{"parts":[{"text":"Done"},{"functionCall":{"name":"sh","args":{"cmd":"echo 1"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":300,"candidatesTokenCount":12,"cachedContentTokenCount":250}}"#)
+        let events = stream.decode(f)?
+        let saw_text = false
+        let saw_call = false
+        for e in events {
+            if e is .TextDelta { text } && text == "Done" { saw_text = true }
+            if e is .ToolCall { call } && call.name == "sh" { saw_call = true }
+        }
+        assert saw_text
+        assert saw_call
+        assert events.contains(test_usage(50, 12, 250, 0))
+    }
+}

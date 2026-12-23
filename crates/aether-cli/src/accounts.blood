@@ -1,0 +1,295 @@
+namespace aether_cli
+
+pub bundle AccountHost = {
+    http.Client,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+}
+
+const STDIN_LINE_MAX_BYTES: u64 = 65536
+
+struct OAuthOutcome {
+    token: aether_auth.TokenSet,
+    issued_client_id: Option<str>,
+}
+
+priv fn auth_failure(e: aether_auth.AuthError) -> CliError {
+    CliError { message: e.message() }
+}
+
+pub fn load_provider_specs(paths: aether_rpc.AppPaths) -> Map<str, aether_auth.ProviderAuthSpec> needs { std.sys.Fs } fails { CliError } {
+    try { aether_auth.ProviderAuthSpec.load_with_overrides(.Some(paths.providers_toml.clone()))? } catch {
+        e => fail auth_failure(e),
+    }
+}
+
+pub fn open_account_pool(paths: aether_rpc.AppPaths, specs: Map<str, aether_auth.ProviderAuthSpec>) -> aether_auth.AccountPool needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { CliError } {
+    let pool: aether_auth.AccountPool = try { aether_auth.AccountPool.load(aether_auth.CredentialVault.new(paths.vault_dir), specs)? } catch {
+        e => fail auth_failure(e),
+    }
+    aether_auth.AccountPool.with_cooldown_store(move pool, std.path.join_in(std.path.host_flavor(), paths.state_dir, "pool-cooldowns.json"))
+}
+
+priv fn provider_spec(specs: Map<str, aether_auth.ProviderAuthSpec>, provider: str) -> aether_auth.ProviderAuthSpec fails { CliError } {
+    let .Some(spec) = specs.lookup(provider) else { fail CliError { message: "unknown provider: $provider" } }
+    spec.clone()
+}
+
+pub fn short_hex(chars: u64) -> str needs { std.sys.Random } fails { CliError } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes((chars + 1) / 2)? } catch {
+        std.os.Errno { .. } => fail CliError { message: "system randomness is unavailable" },
+    }
+    aether_exec.hex_encode(raw)[0..chars].clone()
+}
+
+priv fn save_account(pool: aether_auth.AccountPool, provider: str, label: str, method: aether_auth.AuthMethod, token: Option<aether_auth.TokenSet>, external_cmd: Option<str>, client_id: Option<str>) -> str needs { std.sys.Fs, std.sys.Random } fails { CliError } {
+    let id: str = "$provider-${short_hex(6)?}"
+    let record: aether_auth.AccountRecord = aether_auth.AccountRecord {
+        id: id.clone(),
+        provider: provider.clone(),
+        label: label.clone(),
+        method,
+        token: token.clone(),
+        external_cmd: external_cmd.clone(),
+        model_override: .None,
+        oauth_client_id: client_id.clone(),
+    }
+    try { pool.add_or_update(record)? } catch {
+        e => fail auth_failure(e),
+    }
+    id
+}
+
+priv fn bearer_token(key: str) -> aether_auth.TokenSet {
+    aether_auth.TokenSet {
+        access_token: aether_auth.SecretText.new(key),
+        refresh_token: .None,
+        expires_at_epoch_s: .None,
+        token_type: .Some("Bearer"),
+        scope: .None,
+    }
+}
+
+priv fn open_browser(url: str) needs { std.sys.Process } {
+    let opener: str = match std.os.target() {
+        .MacOs => "open",
+        .Linux => "xdg-open",
+        .Windows => "rundll32",
+        _ => return,
+    }
+    let cmd: std.sys.Command = std.sys.command(opener)
+    if std.os.windows() { cmd.args.push("url.dll,FileProtocolHandler") }
+    cmd.args.push(url.clone())
+    let opened: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    if opened.is_err() { return }
+}
+
+priv fn oauth_login(spec: aether_auth.ProviderAuthSpec, vault_dir: str, callback_path: str, no_browser: bool) -> OAuthOutcome needs { AccountHost } fails { CliError } {
+    let host_id: str = try { aether_auth.CredentialVault.new(vault_dir).load_or_create_host_id()? } catch {
+        e => fail auth_failure(e),
+    }
+    let pkce: aether_auth.PkcePair = try { aether_auth.PkcePair.generate()? } catch {
+        e => fail auth_failure(e),
+    }
+    let server: aether_auth.LoopbackServer = try { aether_auth.LoopbackServer.bind(callback_path)? } catch {
+        e => fail auth_failure(e),
+    }
+    let redirect: str = server.redirect_uri.clone()
+    let prepared: Result<(), CliError> = try announce_login(spec, pkce, redirect, host_id, no_browser)
+    if prepared is .Err(e) {
+        aether_auth.LoopbackServer.close(move server)
+        fail e.clone()
+    }
+    let expected: str = if spec.id == "openrouter" { "" } else { pkce.state.clone() }
+    try {
+        let callback: aether_auth.CallbackResult = aether_auth.LoopbackServer.wait_for_code(move server, expected)?
+        if spec.client_id == .Some("dynamic_agent_client") && callback.issued_client_id.is_none() {
+            fail aether_auth.AuthError.OAuth { message: "callback did not return issued client_id for dynamic_agent_client registration" }
+        }
+        let token: aether_auth.TokenSet = aether_auth.exchange_code(spec, callback.code.expose(), pkce.code_verifier.expose(), redirect, callback.issued_client_id)?
+        OAuthOutcome { token, issued_client_id: callback.issued_client_id.clone() }
+    } catch {
+        e => fail auth_failure(e),
+    }
+}
+
+priv fn announce_login(spec: aether_auth.ProviderAuthSpec, pkce: aether_auth.PkcePair, redirect: str, host_id: str, no_browser: bool) needs { std.sys.Process, std.sys.Stdio } fails { CliError } {
+    let url: str = try { aether_auth.build_authorize_url(spec, pkce, redirect, .Some(host_id.clone()))? } catch {
+        e => fail auth_failure(e),
+    }
+    print_line("Open this URL to authenticate:\n$url")?
+    if !no_browser { open_browser(url) }
+}
+
+priv fn stdin_text(limit: u64) -> str needs { std.sys.Stdio } fails { CliError } {
+    try {
+        std.sys.Stdio.read_all_bytes(limit)?.to_str()?
+    } catch {
+        std.sys.IoError { kind, path } => fail CliError { message: io_text(kind, path) },
+        std.Malformed { .. } => fail CliError { message: "stream did not contain valid UTF-8" },
+    }
+}
+
+priv fn stdin_line() -> str needs { std.sys.Stdio } fails { CliError } {
+    let line: std.bytes.Bytes = std.bytes.Bytes.new()
+    try {
+        while line.len() < STDIN_LINE_MAX_BYTES {
+            if std.sys.Stdio.read_in_max(mut line, 1)? == 0 { break }
+            if line.view_of()[line.len() - 1] == 10u8 { break }
+        }
+        line.to_str()?.trim().clone()
+    } catch {
+        std.sys.IoError { kind, path } => fail CliError { message: io_text(kind, path) },
+        std.Malformed { .. } => fail CliError { message: "stream did not contain valid UTF-8" },
+    }
+}
+
+priv fn prompt_text(text: str) needs { std.sys.Stdio } fails { CliError } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())? } catch {
+        std.sys.IoError { kind, path } => fail CliError { message: "write stdout: ${io_text(kind, path)}" },
+    }
+}
+
+pub fn method_name(method: aether_auth.AuthMethod) -> str {
+    match method {
+        .ApiKey => "ApiKey",
+        .OAuthPkce => "OAuthPkce",
+        .OAuthDevice => "OAuthDevice",
+        .ExternalCmd => "ExternalCmd",
+    }
+}
+
+priv fn account_line(s: aether_auth.AccountStatus) -> str {
+    let expiry: str = format_expiry_status(s.expires_in_s, s.method)
+    "${s.id} | provider=${s.provider} | label=${s.label} | method=${method_name(s.method)} | cooldown=${s.cooldown_remaining_s}s | expires_in=$expiry"
+}
+
+priv fn device_login(spec: aether_auth.ProviderAuthSpec) -> aether_auth.TokenSet needs { AccountHost } fails { CliError } {
+    let device: aether_auth.DeviceCodeResponse = try { aether_auth.request_device_code(spec)? } catch {
+        e => fail auth_failure(e),
+    }
+    print_line("Visit ${device.verification_uri_complete.clone() ?? device.verification_uri.clone()} and enter code: ${device.user_code}")?
+    try { aether_auth.poll_device_token(spec, device, .None)? } catch {
+        e => fail auth_failure(e),
+    }
+}
+
+priv fn supplied_key(key: Option<str>, key_stdin: bool) -> str needs { std.sys.Stdio } fails { CliError } {
+    if key_stdin {
+        let piped: str = stdin_text(STDIN_LINE_MAX_BYTES)?.trim().clone()
+        if piped.is_empty() { fail CliError { message: "empty key on stdin" } }
+        return piped
+    }
+    let .Some(given) = key else { fail CliError { message: "provide --key or --key-stdin" } }
+    given.clone()
+}
+
+priv fn auth_with_pool(paths: aether_rpc.AppPaths, specs: Map<str, aether_auth.ProviderAuthSpec>, pool: aether_auth.AccountPool, sub: AuthCmd) needs { AccountHost } fails { CliError } {
+    match sub {
+        .Login { provider, label, auth_url, token_url, client_id, callback_path, no_browser } => {
+            let spec: aether_auth.ProviderAuthSpec = provider_spec(specs, provider)?
+            if auth_url.is_some() { spec.auth_url = auth_url.clone() }
+            if token_url.is_some() { spec.token_url = token_url.clone() }
+            if client_id.is_some() { spec.client_id = client_id.clone() }
+            let out: OAuthOutcome = oauth_login(spec, paths.vault_dir, callback_path, no_browser)?
+            let id: str = save_account(pool, provider, label, .OAuthPkce, .Some(out.token), .None, out.issued_client_id)?
+            print_line("Saved PKCE OAuth account: $id")?
+        }
+        .Device { provider, label, device_url, token_url, client_id } => {
+            let spec: aether_auth.ProviderAuthSpec = provider_spec(specs, provider)?
+            if device_url.is_some() { spec.device_url = device_url.clone() }
+            if token_url.is_some() { spec.token_url = token_url.clone() }
+            if client_id.is_some() { spec.client_id = client_id.clone() }
+            let id: str = save_account(pool, provider, label, .OAuthDevice, .Some(device_login(spec)?), .None, .None)?
+            print_line("Saved Device OAuth account: $id")?
+        }
+        .AddKey { provider, key, key_stdin, label } => {
+            let token: aether_auth.TokenSet = bearer_token(supplied_key(key, key_stdin)?)
+            let id: str = save_account(pool, provider, label, .ApiKey, .Some(token), .None, .None)?
+            print_line("Saved API key account: $id")?
+        }
+        .AddCmd { provider, cmd, label } => {
+            let id: str = save_account(pool, provider, label, .ExternalCmd, .None, .Some(cmd.clone()), .None)?
+            print_line("Saved external command bridge account: $id")?
+        }
+        .Status => {
+            let accounts: Vec<aether_auth.AccountStatus> = pool.list_status()
+            if accounts.is_empty() { print_line("No accounts configured.")? }
+            for s in accounts {
+                print_line(account_line(s))?
+            }
+        }
+        .Logout { id } => {
+            let removed: bool = try { pool.remove(id)? } catch {
+                e => fail auth_failure(e),
+            }
+            print_line("removed=$removed")?
+        }
+    }
+}
+
+pub fn run_auth(paths: aether_rpc.AppPaths, sub: AuthCmd) needs { AccountHost } fails { CliError } {
+    let specs: Map<str, aether_auth.ProviderAuthSpec> = load_provider_specs(paths)?
+    let pool: aether_auth.AccountPool = open_account_pool(paths, specs)?
+    defer aether_auth.AccountPool.close(move pool)
+    auth_with_pool(paths, specs, pool, sub)?
+}
+
+priv fn setup_oauth(ui: Ui, paths: aether_rpc.AppPaths, specs: Map<str, aether_auth.ProviderAuthSpec>, pool: aether_auth.AccountPool, provider: str) needs { AccountHost } fails { CliError } {
+    let out: OAuthOutcome = oauth_login(provider_spec(specs, provider)?, paths.vault_dir, "/callback", false)?
+    let id: str = save_account(pool, provider, "default", .OAuthPkce, .Some(out.token), .None, out.issued_client_id)?
+    print_line("${ui.ok_badge()} Saved $provider OAuth account: $id")?
+    print_line("Try: aether run --provider $provider \"Inspect this repo and report status\"")?
+}
+
+priv fn setup_api_key(ui: Ui, specs: Map<str, aether_auth.ProviderAuthSpec>, pool: aether_auth.AccountPool) needs { AccountHost } fails { CliError } {
+    prompt_text("Provider (openai / anthropic / google / openrouter) [openai]: ")?
+    let typed: str = stdin_line()?
+    let provider: str = if typed.is_empty() { "openai" } else { typed.clone() }
+    let _ = provider_spec(specs, provider)?
+    prompt_text("Paste API key for $provider: ")?
+    let key: str = stdin_line()?
+    if key.is_empty() { fail CliError { message: "empty API key" } }
+    let id: str = save_account(pool, provider, "default", .ApiKey, .Some(bearer_token(key)), .None, .None)?
+    print_line("${ui.ok_badge()} Saved API key account: $id")?
+}
+
+pub fn run_setup(paths: aether_rpc.AppPaths) needs { AccountHost } fails { CliError } {
+    let specs: Map<str, aether_auth.ProviderAuthSpec> = load_provider_specs(paths)?
+    let pool: aether_auth.AccountPool = open_account_pool(paths, specs)?
+    defer aether_auth.AccountPool.close(move pool)
+    let ui: Ui = Ui.detect()
+    ui.print_banner(AETHER_VERSION, "setup", "interactive")
+    print_line("Current accounts: ${pool.list_status().len()}")?
+    print_line("\nChoose a provider to connect:")?
+    print_line("  [1] OpenAI ChatGPT Plus/Pro OAuth (Sign in with ChatGPT - no API key needed)")?
+    print_line("  [2] OpenRouter OAuth")?
+    print_line("  [3] API Key (openai / anthropic / google / openrouter)")?
+    print_line("  [4] Local Ollama info (http://127.0.0.1:11434/v1)")?
+    print_line("  [q] Quit")?
+    prompt_text("\nSelection [1]: ")?
+    let choice: str = stdin_line()?
+    match choice {
+        "q" | "Q" => return,
+        "" | "1" => setup_oauth(ui, paths, specs, pool, "openai")?,
+        "2" => setup_oauth(ui, paths, specs, pool, "openrouter")?,
+        "3" => setup_api_key(ui, specs, pool)?,
+        "4" => {
+            print_line("Ollama runs locally with zero auth. Run:")?
+            print_line("  printf '%s' 'ollama' | aether auth add-key --provider ollama --key-stdin")?
+            print_line("  aether run --provider ollama \"Hello\"")?
+        }
+        other => fail CliError { message: "invalid setup option: $other" },
+    }
+}
+
+pub fn account_statuses(paths: aether_rpc.AppPaths) -> Vec<aether_auth.AccountStatus> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { CliError } {
+    let pool: aether_auth.AccountPool = open_account_pool(paths, load_provider_specs(paths)?)?
+    defer aether_auth.AccountPool.close(move pool)
+    pool.list_status()
+}

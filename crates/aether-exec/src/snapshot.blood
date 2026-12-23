@@ -1,0 +1,181 @@
+namespace aether_exec.snapshot
+
+const SNAPSHOT_MAX_BYTES: u64 = 536870912
+
+pub enum SnapshotError {
+    Missing(str)
+    Io(std.sys.IoError)
+}
+
+pub fn SnapshotError.message(e: SnapshotError) -> str {
+    match e {
+        .Missing(label) => "missing snapshot: $label",
+        .Io(io) => "$io",
+    }
+}
+
+pub struct WorkspaceSnapshotter {
+    pub root: str
+    pub snapshots: Vec<str>
+}
+
+pub fn WorkspaceSnapshotter.new(session_id: str) -> WorkspaceSnapshotter needs { std.sys.Env, std.sys.Fs } {
+    let safe = std.bytes.Bytes.new()
+    for i in 0..session_id.len() {
+        let c = session_id.byte(i)
+        if (c & 192) == 128 { continue }
+        let lower = c >= 'a' && c <= 'z'
+        let upper = c >= 'A' && c <= 'Z'
+        let digit = c >= '0' && c <= '9'
+        if lower || upper || digit || c == '-' || c == '_' { safe.push_byte(c) } else { safe.push_byte('_') }
+    }
+    let name = safe.to_str() ?? ""
+    let seed = std.sys.Fs.temp_seed("aether-red-snap")
+    let pid = seed.0
+    let seq = seed.1
+    let tmp = std.sys.Env.var("TMPDIR") ?? ""
+    let base = if std.os.windows() { aether_exec.windows_temp_dir() } else if tmp.is_empty() { "/tmp" } else { tmp }
+    WorkspaceSnapshotter { root: std.path.join_in(std.path.host_flavor(), base, "aether-red-snap-$name-$pid-$seq"), snapshots: [] }
+}
+
+pub fn WorkspaceSnapshotter.capture(mut s: WorkspaceSnapshotter, workspace: str, label: str) -> bool needs { std.sys.Fs } fails { SnapshotError } {
+    try {
+        let total: u64 = 0
+        if !measure_tree(workspace, mut total, SNAPSHOT_MAX_BYTES)? { return false }
+        let dest = std.path.join_in(std.path.host_flavor(), s.root, label)
+        if lstat_kind(dest).is_some() { remove_any(dest) }
+        copy_tree(workspace, dest, std.os.windows())?
+    } catch {
+        std.sys.IoError { kind, path } => fail SnapshotError.Io(std.sys.io(kind, std.text.from_utf8_lossy(path))),
+    }
+    if !s.snapshots.contains(label) { s.snapshots.push(label.clone()) }
+    true
+}
+
+pub fn WorkspaceSnapshotter.restore(s: WorkspaceSnapshotter, workspace: str, label: str) needs { std.sys.Fs } fails { SnapshotError } {
+    let src = std.path.join_in(std.path.host_flavor(), s.root, label)
+    if !(lstat_kind(src) is .Some(.Dir)) { fail SnapshotError.Missing(label.clone()) }
+    try {
+        sync_restore(src, workspace, std.os.windows())?
+    } catch {
+        std.sys.IoError { kind, path } => fail SnapshotError.Io(std.sys.io(kind, std.text.from_utf8_lossy(path))),
+    }
+}
+
+pub fn WorkspaceSnapshotter.close(s: WorkspaceSnapshotter) needs { std.sys.Fs } {
+    if lstat_kind(s.root).is_some() { remove_any(s.root) }
+}
+
+priv fn lstat_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        .Some(st.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn remove_any(path: str) needs { std.sys.Fs } {
+    try {
+        if lstat_kind(path) is .Some(.Dir) {
+            std.sys.Fs.remove_tree(path)?
+        } else {
+            std.sys.Fs.remove(path)?
+        }
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+}
+
+priv fn is_excluded(name: str) -> bool {
+    for dir in [".git", ".aether", "target", ".bench-target", "node_modules", ".venv", "__pycache__", ".pytest_cache"] {
+        if name == dir { return true }
+    }
+    false
+}
+
+priv fn measure_tree(dir: str, mut total: u64, limit: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pending: Vec<str> = [dir.clone()]
+    while pending.len() > 0 {
+        let current = pending[pending.len() - 1].clone()
+        let _ = pending.pop() catch { std.NotFound { .. } => break }
+        for entry in std.sys.Fs.list(current)? {
+            if is_excluded(entry.name) { continue }
+            let path = std.path.join_in(std.path.host_flavor(), current, entry.name)
+            let st = std.sys.Fs.stat(path)?
+            if st.kind is .Symlink { continue }
+            if st.kind is .Dir {
+                pending.push(path)
+            } else {
+                total = if total > std.u64.MAX - st.len { std.u64.MAX } else { total + st.len }
+                if total > limit { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn copy_tree(src: str, dst: str, skip_links: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    for entry in std.sys.Fs.list(src)? {
+        if is_excluded(entry.name) { continue }
+        let src_path = std.path.join_in(std.path.host_flavor(), src, entry.name)
+        let dst_path = std.path.join_in(std.path.host_flavor(), dst, entry.name)
+        let st = std.sys.Fs.stat(src_path)?
+        if st.kind is .Symlink {
+            if !skip_links { copy_symlink(src_path, dst_path)? }
+        } else if st.kind is .Dir {
+            copy_tree(src_path, dst_path, skip_links)?
+        } else {
+            let _ = std.sys.Fs.copy_file(src_path, dst_path)?
+        }
+    }
+}
+
+priv fn copy_symlink(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = std.sys.Fs.read_link(src)?
+    std.sys.Fs.symlink(target, dst)?
+}
+
+priv fn sync_restore(src: str, dst: str, preserve_links: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    let keep_names: Set<str> = Set.new()
+    for entry in std.sys.Fs.list(src)? {
+        if is_excluded(entry.name) { continue }
+        let _ = keep_names.insert(entry.name.clone())
+        let src_path = std.path.join_in(std.path.host_flavor(), src, entry.name)
+        let dst_path = std.path.join_in(std.path.host_flavor(), dst, entry.name)
+        if preserve_links && lstat_kind(dst_path) is .Some(.Symlink) { continue }
+        let st = std.sys.Fs.stat(src_path)?
+        if st.kind is .Symlink {
+            if preserve_links { continue }
+            if lstat_kind(dst_path).is_some() { remove_any(dst_path) }
+            copy_symlink(src_path, dst_path)?
+        } else if st.kind is .Dir {
+            if lstat_kind(dst_path) is .Some(kind) {
+                if !(kind is .Dir) { std.sys.Fs.remove(dst_path)? }
+            }
+            sync_restore(src_path, dst_path, preserve_links)?
+        } else {
+            if lstat_kind(dst_path) is .Some(kind) {
+                if kind is .Symlink {
+                    std.sys.Fs.remove(dst_path)?
+                } else if kind is .Dir {
+                    std.sys.Fs.remove_tree(dst_path)?
+                }
+            }
+            let _ = std.sys.Fs.copy_file(src_path, dst_path)?
+        }
+    }
+    for entry in std.sys.Fs.list(dst)? {
+        if is_excluded(entry.name) || keep_names.contains(entry.name) { continue }
+        let path = std.path.join_in(std.path.host_flavor(), dst, entry.name)
+        let st = std.sys.Fs.stat(path)?
+        if preserve_links && st.kind is .Symlink { continue }
+        if st.kind is .Dir {
+            std.sys.Fs.remove_tree(path)?
+        } else {
+            std.sys.Fs.remove(path)?
+        }
+    }
+}

@@ -1,0 +1,788 @@
+namespace aether_exec.compact
+
+const DEFAULT_FOLD_CHAR_LIMIT: u64 = 12000
+const DEFAULT_FOLD_LINE_LIMIT: u64 = 240
+const FOLD_RUN_MIN: u64 = 4
+const FOLD_CHAR_LIMIT_ENV: str = "AETHER_FOLD_MAX_CHARS"
+const FOLD_LINE_LIMIT_ENV: str = "AETHER_FOLD_MAX_LINES"
+const HEAD_KEEP_DIVISOR: u64 = 3
+const TAIL_KEEP_DIVISOR: u64 = 4
+const LINE_CAP_DIVISOR: u64 = 4
+const CARGO_BLOCK_MAX: u64 = 40
+const DIET_RUN_MIN: u64 = 3
+
+priv fn parse_positive_limit(raw: Option<str>, default: u64) -> u64 {
+    let .Some(text) = raw else { return default }
+    let n = std.num.parse_u64(text.trim()) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    if n > 0 { n } else { default }
+}
+
+pub fn fold_char_limit() -> u64 needs { std.sys.Env } {
+    parse_positive_limit(std.sys.Env.var(FOLD_CHAR_LIMIT_ENV), DEFAULT_FOLD_CHAR_LIMIT)
+}
+
+pub fn fold_line_limit() -> u64 needs { std.sys.Env } {
+    parse_positive_limit(std.sys.Env.var(FOLD_LINE_LIMIT_ENV), DEFAULT_FOLD_LINE_LIMIT)
+}
+
+priv fn shell_safe_path_text(path: str, windows: bool) -> str {
+    if windows { path.replace("\\", "/") } else { path.clone() }
+}
+
+priv fn overflow_handle(raw: [u8]) -> str needs { std.sys.Fs, std.sys.Env } {
+    match write_overflow_log(raw) {
+        .Some(p) => shell_safe_path_text(p, std.os.windows()),
+        .None => "unavailable",
+    }
+}
+
+priv fn heavy_spill_threshold() -> u64 needs { std.sys.Env } {
+    parse_positive_limit(std.sys.Env.var(FOLD_CHAR_LIMIT_ENV), aether_core.DEFAULT_SPILL_THRESHOLD)
+}
+
+priv fn is_unpiped_git_diff(trimmed: str) -> bool {
+    if trimmed.contains("|") { return false }
+    trimmed == "git diff" || trimmed.starts_with("git diff ") || (trimmed.starts_with("git ") && trimmed.contains(" diff") && !trimmed.contains("grep"))
+}
+
+priv fn is_operator(tok: str) -> bool {
+    tok == "|" || tok == "&&" || tok == "||" || tok == ";"
+}
+
+priv fn strip_openers(tok: str) -> str {
+    let at: u64 = 0
+    while at < tok.len() && (tok.byte(at) == '(' || tok.byte(at) == '{') { at += 1 }
+    tok[at..].clone()
+}
+
+priv fn basename_token(tok: str) -> str {
+    let at = std.text.rfind(tok, "/") catch { std.NotFound { .. } => return tok.clone() }
+    tok[at + 1..].clone()
+}
+
+priv fn is_env_wrapper(bin: str) -> bool {
+    bin == "env" || bin == "command" || bin == "time" || bin == "nice"
+}
+
+priv fn is_assignment(bin: str) -> bool {
+    bin.contains("=") && !bin.starts_with("=")
+}
+
+priv fn is_audit_bin(bin: str) -> bool {
+    for name in ["sed", "cat", "nl", "head", "tail", "awk", "grep", "rg", "uniq", "diff", "wc"] {
+        if bin == name { return true }
+    }
+    false
+}
+
+priv fn is_exact_audit_command(cmd: str) -> bool {
+    let segment_start = true
+    for raw_tok in std.text.split_whitespace(cmd) {
+        if is_operator(raw_tok) {
+            segment_start = true
+            continue
+        }
+        let bin = basename_token(strip_openers(raw_tok))
+        if segment_start {
+            if is_assignment(bin) { continue }
+            if is_env_wrapper(bin) { continue }
+            if is_audit_bin(bin) { return true }
+            if bin == "git" && (cmd.contains(" diff") || cmd.contains(" show")) { return true }
+            segment_start = false
+        }
+        if raw_tok.ends_with(";") || raw_tok.ends_with("|") { segment_start = true }
+    }
+    false
+}
+
+pub fn compact_shell_output(cmd: str, raw: [u8], exit_code: i32, blobs: aether_core.BlobStore) -> str needs { std.sys.Fs, std.sys.Env } {
+    let trimmed = cmd.trim()
+    if raw.len() > heavy_spill_threshold() {
+        let piped = trimmed.contains("|")
+        if !piped && (trimmed.contains("cargo test") || trimmed.contains("cargo check") || trimmed.contains("cargo build")) {
+            let text = std.text.from_utf8_lossy(raw)
+            let handle = overflow_handle(raw)
+            return compact_cargo_text(text, raw.len(), exit_code, handle)
+        }
+        if is_unpiped_git_diff(trimmed) {
+            let text = std.text.from_utf8_lossy(raw)
+            let handle = overflow_handle(raw)
+            return compact_git_diff_text(text, raw.len(), handle)
+        }
+        if !piped && (trimmed.starts_with("rg ") || trimmed.contains(" rg ")) {
+            let text = std.text.from_utf8_lossy(raw)
+            let handle = overflow_handle(raw)
+            return compact_rg_text(text, raw.len(), handle)
+        }
+    }
+    fold_output_with_mode(raw, is_exact_audit_command(trimmed))
+}
+
+pub fn fold_output_lossless(raw: [u8], blobs: aether_core.BlobStore) -> str needs { std.sys.Fs, std.sys.Env } {
+    fold_output_with_mode(raw, false)
+}
+
+priv fn fold_output_with_mode(raw: [u8], preserve_similar_lines: bool) -> str needs { std.sys.Fs, std.sys.Env } {
+    fold_output_with_limits(raw, preserve_similar_lines, fold_char_limit(), fold_line_limit())
+}
+
+priv fn split_newlines_keep(text: str) -> Vec<str> {
+    text.split("\n")
+}
+
+priv fn fold_output_with_limits(raw: [u8], preserve_similar_lines: bool, char_limit: u64, line_limit: u64) -> str needs { std.sys.Fs, std.sys.Env } {
+    let raw_text = std.text.from_utf8_lossy(raw)
+    let cleaned = normalize_terminal_frames(raw_text)
+    let lines = cleaned.lines()
+    if lines.len() == 0 { return "" }
+
+    let folded_lines: Vec<str> = if preserve_similar_lines { lines.clone() } else { fold_repetitive_runs(lines) }
+    let did_inline_fold = !preserve_similar_lines && folded_lines.len() < lines.len()
+    let folded_text = std.text.join(folded_lines, "\n")
+
+    if folded_text.len() <= char_limit && folded_lines.len() <= line_limit {
+        if did_inline_fold {
+            let path_note = overflow_handle(raw)
+            return "[folded: raw ${raw.len()}B/${lines.len()} lines -> full output at $path_note]\n$folded_text"
+        }
+        return folded_text
+    }
+
+    let overflow_path = write_overflow_log(raw)
+    let total_folded = folded_lines.len()
+    let head_keep = std.num.max(line_limit / HEAD_KEEP_DIVISOR, 1)
+    let tail_keep = std.num.max(line_limit / TAIL_KEEP_DIVISOR, 1)
+    let head_end = std.num.min(head_keep, total_folded)
+    let tail_start = std.num.max(if total_folded > tail_keep { total_folded - tail_keep } else { 0 }, head_end)
+
+    let emitted: Vec<bool> = []
+    for i in 0..total_folded { emitted.push(i < head_end || i >= tail_start) }
+    mark_anchor_window(folded_lines, mut emitted)
+
+    let sorted: Vec<u64> = []
+    for i in 0..total_folded {
+        if emitted[i] { sorted.push(i) }
+    }
+
+    let preview = render_selection(folded_lines, sorted, std.u64.MAX)
+    if preview.len() > char_limit {
+        preview = fit_selection_to_budget(folded_lines, sorted, head_end, tail_start, char_limit)
+    }
+    let path_note = match overflow_path {
+        .Some(p) => shell_safe_path_text(p, std.os.windows()),
+        .None => "unavailable",
+    }
+    "[folded: raw ${raw.len()}B/${lines.len()} lines -> full output at $path_note]\n$preview"
+}
+
+priv fn temp_root() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows { return aether_exec.windows_temp_dir() }
+    let dir = std.sys.Env.var("TMPDIR") ?? ""
+    if dir.is_empty() { "/tmp" } else { dir }
+}
+
+priv fn write_overflow_log(raw: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let hash = aether_exec.blake3_hex(raw)
+    let dir = std.path.join_in(std.path.host_flavor(), temp_root(), "aether-out")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        restrict_dir(dir)
+        let target = std.path.join_in(std.path.host_flavor(), dir, "${hash[0..12]}.log")
+        if std.sys.Fs.exists(target)? { return .Some(target) }
+        std.sys.Fs.write_durable(target, raw, .Stable)?
+        .Some(target)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn restrict_dir(dir: str) needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(dir, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 448)?
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+}
+
+priv fn normalize_terminal_frames(input: str) -> str {
+    let stripped = strip_ansi(input)
+    let out: Vec<str> = []
+    for raw_line in stripped.split("\n") {
+        if raw_line.contains("\r") {
+            let clean: str = ""
+            for seg in raw_line.split("\r") {
+                if !seg.is_empty() { clean = seg.clone() }
+            }
+            out.push(clean)
+        } else {
+            out.push(raw_line.clone())
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn strip_ansi(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    while i < input.len() {
+        let c = input.byte(i)
+        if c == 27 && i + 1 < input.len() && input.byte(i + 1) == '[' {
+            i += 2
+            while i < input.len() {
+                let nc = input.byte(i)
+                i += 1
+                if (nc >= 'a' && nc <= 'z') || (nc >= 'A' && nc <= 'Z') || nc == '@' || nc == '`' { break }
+            }
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn is_diagnostic_anchor(line: str) -> bool {
+    let lower = std.text.ascii_lower_str(line)
+    for needle in ["error", "failed", "traceback", "assertion", "panic", "exception", "fatal", "reward", "exit="] {
+        if lower.contains(needle) { return true }
+    }
+    line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("@@ ")
+}
+
+priv fn mark_anchor_window(lines: Vec<str>, mut emitted: Vec<bool>) {
+    for idx in 0..lines.len() {
+        if is_diagnostic_anchor(lines[idx]) {
+            let start = if idx > 2 { idx - 2 } else { 0 }
+            let end = std.num.min(idx + 3, lines.len())
+            for j in start..end { emitted[j] = true }
+        }
+    }
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn structural_template(line: str) -> str {
+    let t = line.trim()
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    let in_digits = false
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if is_digit(c) {
+            if !in_digits {
+                out.push_byte('#')
+                in_digits = true
+            }
+        } else {
+            in_digits = false
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn fold_repetitive_runs(lines: Vec<str>) -> Vec<str> {
+    let templates: Vec<str> = []
+    for line in lines { templates.push(structural_template(line)) }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let j = i + 1
+        if !is_diagnostic_anchor(lines[i]) && !templates[i].is_empty() {
+            while j < lines.len() && !is_diagnostic_anchor(lines[j]) && templates[j] == templates[i] { j += 1 }
+        }
+        let run_len = j - i
+        if run_len >= FOLD_RUN_MIN {
+            out.push(lines[i].clone())
+            out.push("  [... ×${run_len - 2} similar lines folded ...]")
+            out.push(lines[j - 1].clone())
+        } else {
+            for k in i..j { out.push(lines[k].clone()) }
+        }
+        i = j
+    }
+    out
+}
+
+priv fn omitted_marker(count: u64) -> str {
+    "  [... $count lines omitted ...]"
+}
+
+priv fn cap_line(line: str, cap: u64) -> str {
+    if line.len() <= cap { return line.clone() }
+    let end = line.floor_char_boundary(cap)
+    "${line[0..end]} [... +${line.len() - end}B truncated ...]"
+}
+
+priv fn render_selection(lines: Vec<str>, kept: Vec<u64>, line_cap: u64) -> str {
+    let out: Vec<str> = []
+    for k in 0..kept.len() {
+        let idx = kept[k]
+        if k > 0 {
+            let p = kept[k - 1]
+            if idx > p + 1 { out.push(omitted_marker(idx - p - 1)) }
+        }
+        out.push(cap_line(lines[idx], line_cap))
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn gap_cost(left: Option<u64>, right: Option<u64>) -> u64 {
+    let .Some(a) = left else { return 0 }
+    let .Some(b) = right else { return 0 }
+    if b > a + 1 { omitted_marker(b - a - 1).len() + 1 } else { 0 }
+}
+
+priv fn try_keep(mut kept: Vec<bool>, mut used: u64, idx: u64, cost: u64, limit: u64) -> bool {
+    let prev: Option<u64> = .None
+    let back = idx
+    while back > 0 {
+        back -= 1
+        if kept[back] {
+            prev = .Some(back)
+            break
+        }
+    }
+    let next: Option<u64> = .None
+    for i in idx + 1..kept.len() {
+        if kept[i] {
+            next = .Some(i)
+            break
+        }
+    }
+    let added = used + cost + gap_cost(prev, .Some(idx)) + gap_cost(.Some(idx), next)
+    let removed = gap_cost(prev, next)
+    let total = if added > removed { added - removed } else { 0 }
+    if total > limit { return false }
+    used = total
+    kept[idx] = true
+    true
+}
+
+priv fn fit_selection_to_budget(lines: Vec<str>, selected: Vec<u64>, head_end: u64, tail_start: u64, char_limit: u64) -> str {
+    let line_cap = std.num.max(char_limit / LINE_CAP_DIVISOR, 1)
+    let anchors: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for idx in selected {
+        if is_diagnostic_anchor(lines[idx]) { anchors.push(idx) } else { rest.push(idx) }
+    }
+    let kept: Vec<bool> = []
+    for _ in 0..lines.len() { kept.push(false) }
+    let used: u64 = 0
+    let elided: u64 = 0
+    for idx in anchors {
+        let cost = cap_line(lines[idx], line_cap).len() + 1
+        if !try_keep(mut kept, mut used, idx, cost, char_limit) { elided += 1 }
+    }
+    let r = rest.len()
+    while r > 0 {
+        r -= 1
+        let idx = rest[r]
+        if idx < tail_start { continue }
+        let cost = cap_line(lines[idx], line_cap).len() + 1
+        if !try_keep(mut kept, mut used, idx, cost, char_limit) { break }
+    }
+    for idx in rest {
+        if idx >= head_end { continue }
+        let cost = cap_line(lines[idx], line_cap).len() + 1
+        if !try_keep(mut kept, mut used, idx, cost, char_limit) { break }
+    }
+    for idx in rest {
+        if idx < head_end || idx >= tail_start { continue }
+        let cost = cap_line(lines[idx], line_cap).len() + 1
+        let _ = try_keep(mut kept, mut used, idx, cost, char_limit)
+    }
+    let order: Vec<u64> = []
+    for i in 0..kept.len() {
+        if kept[i] { order.push(i) }
+    }
+    let out = render_selection(lines, order, line_cap)
+    if elided > 0 {
+        out.push("\n  [... $elided more diagnostic lines exceed the $char_limit-char budget; read them in the full output ...]")
+    }
+    out
+}
+
+priv fn is_cargo_item_start(trimmed: str) -> bool {
+    for prefix in ["error", "warning", "test ", "---- ", "failures:", "For more information"] {
+        if trimmed.starts_with(prefix) { return true }
+    }
+    progress_kind(trimmed).is_some()
+}
+
+priv fn budget_cargo_keep(keep: Vec<str>, budget: u64, mut kept: Vec<str>) -> u64 {
+    let chosen: Vec<bool> = []
+    for _ in 0..keep.len() { chosen.push(false) }
+    let used: u64 = 0
+    let dropped: u64 = 0
+    for pass in 0..2 {
+        for i in 0..keep.len() {
+            if is_diagnostic_anchor(keep[i]) != (pass == 0) { continue }
+            let cost = keep[i].len() + 1
+            if used + cost > budget {
+                dropped += 1
+                continue
+            }
+            used += cost
+            chosen[i] = true
+        }
+    }
+    for i in 0..keep.len() {
+        if chosen[i] { kept.push(keep[i].clone()) }
+    }
+    dropped
+}
+
+pub fn compact_cargo_text(text: str, total_bytes: u64, exit_code: i32, handle: str) -> str needs { std.sys.Env } {
+    let lines = text.lines()
+    let keep: Vec<str> = []
+    let i: u64 = 0
+    let summaries: Vec<str> = []
+    let failure_mode = false
+
+    while i < lines.len() {
+        let trimmed = std.text.trim_start(lines[i])
+        if trimmed.starts_with("error[") || trimmed.starts_with("error:") {
+            keep.push(lines[i].clone())
+            let j = i + 1
+            while j < lines.len() && j - i <= CARGO_BLOCK_MAX && !lines[j].trim().is_empty() && !is_cargo_item_start(std.text.trim_start(lines[j])) {
+                keep.push(lines[j].clone())
+                j += 1
+            }
+            i = j
+            continue
+        }
+        if trimmed.starts_with("---- ") && trimmed.ends_with(" ----") {
+            failure_mode = true
+            keep.push(lines[i].clone())
+            i += 1
+            continue
+        }
+        if failure_mode {
+            if trimmed.is_empty() || trimmed.starts_with("failures:") {
+                failure_mode = false
+            } else {
+                keep.push(lines[i].clone())
+            }
+        }
+        if trimmed.starts_with("test result:") || trimmed.starts_with("Finished ") {
+            summaries.push(lines[i].clone())
+        }
+        if trimmed.starts_with("FAILED") || trimmed.contains("... FAILED") {
+            keep.push(lines[i].clone())
+        }
+        i += 1
+    }
+
+    let out = "[cargo compacted: exit=$exit_code, raw=${total_bytes}B/${lines.len()} lines -> $handle]\n"
+    for s in summaries { out.push("$s\n") }
+    if keep.len() == 0 {
+        let from = if lines.len() > 12 { lines.len() - 12 } else { 0 }
+        for k in from..lines.len() { out.push("${lines[k]}\n") }
+    } else {
+        let kept: Vec<str> = []
+        let dropped = budget_cargo_keep(keep, fold_char_limit(), mut kept)
+        for k in kept { out.push("$k\n") }
+        if dropped > 0 { out.push("[... $dropped more lines -> $handle]\n") }
+    }
+    out
+}
+
+pub fn compact_git_diff_text(text: str, total_bytes: u64, handle: str) -> str {
+    let lines = text.lines()
+    let files: Vec<str> = []
+    let hunks: Vec<str> = []
+    let cur_file: str = ""
+    let add: u64 = 0
+    let del: u64 = 0
+
+    for line in lines {
+        if line.starts_with("diff --git ") {
+            if !cur_file.is_empty() { files.push("$cur_file (+$add/-$del)") }
+            let words = std.text.split_whitespace(line[11..])
+            cur_file = if words.len() > 0 { words[words.len() - 1].clone() } else { line[11..].clone() }
+            add = 0
+            del = 0
+        } else if line.starts_with("@@ ") {
+            hunks.push("$cur_file: $line")
+        } else if line.starts_with("+") && !line.starts_with("+++") {
+            add += 1
+        } else if line.starts_with("-") && !line.starts_with("---") {
+            del += 1
+        }
+    }
+    if !cur_file.is_empty() { files.push("$cur_file (+$add/-$del)") }
+
+    let out = "[git diff compacted: ${files.len()} files, raw=${total_bytes}B/${lines.len()} lines -> $handle]\n"
+    for i in 0..std.num.min(files.len(), 40) { out.push("- ${files[i]}\n") }
+    for i in 0..std.num.min(hunks.len(), 30) { out.push("  ${hunks[i]}\n") }
+    out
+}
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if !is_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn rg_row(line: str, mut file: str, mut row: str) -> bool {
+    let first = line.find(":") catch { std.NotFound { .. } => return false }
+    let second = line.find_from(":", first + 1) catch { std.NotFound { .. } => return false }
+    let lno = line[first + 1..second].clone()
+    if !all_digits(lno) { return false }
+    file = line[0..first].clone()
+    row = "$lno:${line[second + 1..].trim()}"
+    true
+}
+
+pub fn compact_rg_text(text: str, total_bytes: u64, handle: str) -> str {
+    let lines = text.lines()
+    let by_file: Map<str, Vec<str>> = Map.new()
+    let names: Vec<str> = []
+    for line in lines {
+        let file: str = ""
+        let row: str = ""
+        if !rg_row(line, mut file, mut row) {
+            file = "_other"
+            row = line.clone()
+        }
+        let rows: Vec<str> = []
+        if by_file.remove(file) is .Some(existing) {
+            rows = existing
+        } else {
+            names.push(file.clone())
+        }
+        rows.push(row)
+        by_file.insert(move file, move rows)
+    }
+    names.sort()
+
+    let out = "[rg compacted: ${names.len()} files, ${lines.len()} matches, raw=${total_bytes}B -> $handle]\n"
+    for i in 0..std.num.min(names.len(), 30) {
+        if by_file.get_view(names[i]) is .Some(matches) {
+            out.push("${names[i]} (${matches.len()} hits):\n")
+            for k in 0..std.num.min(matches.len(), 5) { out.push("  ${matches[k]}\n") }
+        }
+    }
+    out
+}
+
+priv fn is_file_reader(bin: str) -> bool {
+    is_audit_bin(bin) || bin == "less" || bin == "bat"
+}
+
+priv fn is_segment_prelude(bin: str) -> bool {
+    bin == "cd" || bin == "pushd" || bin == "export" || bin == "set" || bin == "source"
+}
+
+priv fn trim_end_semicolons(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == ';' { end -= 1 }
+    s[0..end].clone()
+}
+
+priv fn leads_with_file_reader(cmd: str) -> bool {
+    let segment_start = true
+    let tokens = std.text.split_whitespace(cmd)
+    let at: u64 = 0
+    while at < tokens.len() {
+        let raw_tok = tokens[at].clone()
+        at += 1
+        if is_operator(raw_tok) {
+            segment_start = true
+            continue
+        }
+        if segment_start {
+            let bin = basename_token(trim_end_semicolons(strip_openers(raw_tok)))
+            let is_prefix = bin.is_empty() || is_assignment(bin) || is_env_wrapper(bin)
+            if !is_prefix {
+                if bin == "git" {
+                    return at < tokens.len() && (tokens[at] == "show" || tokens[at] == "diff")
+                }
+                if !is_segment_prelude(bin) { return is_file_reader(bin) }
+                segment_start = false
+            }
+        }
+        if raw_tok.ends_with(";") { segment_start = true }
+    }
+    false
+}
+
+priv fn is_version_token(word: str) -> bool {
+    word.len() > 1 && word.byte(0) == 'v' && is_digit(word.byte(1))
+}
+
+priv fn is_cmake_progress(t: str) -> bool {
+    t.starts_with("[") && (t.contains("%] Building ") || t.contains("%] Linking ") || t.contains("%] Built target ") || t.contains("%] Scanning dependencies"))
+}
+
+priv fn is_pytest_progress(words: Vec<str>, t: str) -> bool {
+    if words.len() < 3 || !t.ends_with("%]") { return false }
+    let dots = words[1].clone()
+    if dots.is_empty() { return false }
+    for i in 0..dots.len() {
+        let c = dots.byte(i)
+        if !(c == '.' || c == 's' || c == 'x') { return false }
+    }
+    true
+}
+
+priv fn progress_kind(line: str) -> Option<str> {
+    let t = line.trim()
+    let all = std.text.split_whitespace(t)
+    let words: Vec<str> = []
+    for i in 0..std.num.min(all.len(), 4) { words.push(all[i].clone()) }
+    if words.len() == 0 { return .None }
+    let first = words[0].clone()
+    let second = if words.len() > 1 { words[1].clone() } else { "" }
+    let versioned = words.len() > 2 && is_version_token(words[2])
+    if versioned && (first == "Compiling" || first == "Checking" || first == "Downloaded" || first == "Fresh" || first == "Documenting") {
+        return .Some(first)
+    }
+    if first == "Running" && (t.contains("unittests ") || t.contains("(target")) { return .Some("Running") }
+    if first == "Doc-tests" && words.len() == 2 { return .Some("Doc-tests") }
+    if first == "Blocking" && t.starts_with("Blocking waiting for file lock") { return .Some("Blocking") }
+    if first == "Downloading" && (t.starts_with("Downloading crates") || t.ends_with(" MB)") || t.ends_with(" kB)")) { return .Some("Downloading") }
+    if first == "Updating" && t.ends_with(" index") { return .Some("Updating") }
+    if first == "running" && words.len() == 3 && all_digits(second) && (words[2] == "test" || words[2] == "tests") { return .Some("running") }
+    if first == "test" && (t.ends_with(" ... ok") || t.ends_with(" ... ignored") || t.contains(" ... ignored, ")) { return .Some("test ok") }
+    if first == "===" && (second == "RUN" || second == "PAUSE" || second == "CONT") { return .Some("=== RUN") }
+    if first == "---" && (second == "PASS:" || second == "SKIP:") { return .Some("--- PASS") }
+    if first == "PASS" && words.len() >= 2 { return .Some("PASS") }
+    if first == "✓" || first == "✔" || first == "√" { return .Some("✓") }
+    if first == "Collecting" { return .Some("pip") }
+    if first == "Requirement" && second == "already" { return .Some("pip") }
+    if first == "Using" && second == "cached" { return .Some("pip") }
+    if first.starts_with("make") && (second == "Entering" || second == "Leaving") { return .Some("make") }
+    if is_cmake_progress(t) { return .Some("cmake") }
+    if is_pytest_progress(words, t) { return .Some("pytest") }
+    if t.contains("::") && t.contains(" PASSED") && !t.contains("FAILED") && !t.contains("ERROR") { return .Some("PASSED") }
+    .None
+}
+
+priv fn similar_fold_count(line: str) -> Option<u64> {
+    let t = line.trim()
+    let inner = std.text.strip_prefix(t, "[... ×") catch { std.NotFound { .. } => return .None }
+    let digits = std.text.strip_suffix(inner, " similar lines folded ...]") catch { std.NotFound { .. } => return .None }
+    try {
+        .Some(std.num.parse_u64(digits)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn fold_progress_runs(lines: Vec<str>, mut out: Vec<str>) -> u64 {
+    let kinds: Vec<str> = []
+    for line in lines { kinds.push(progress_kind(line) ?? "") }
+    let folded: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        if kinds[i].is_empty() {
+            out.push(lines[i].clone())
+            i += 1
+            continue
+        }
+        let end = i
+        let j = i + 1
+        while j < lines.len() {
+            if !kinds[j].is_empty() {
+                end = j
+            } else if !lines[j].trim().is_empty() && similar_fold_count(lines[j]).is_none() {
+                break
+            }
+            j += 1
+        }
+        let names: Vec<str> = []
+        let totals: Vec<u64> = []
+        let last_kind: str = ""
+        for idx in i..=end {
+            let kind: str = ""
+            let n: u64 = 1
+            if !kinds[idx].is_empty() {
+                kind = kinds[idx].clone()
+            } else {
+                if last_kind.is_empty() { continue }
+                let .Some(count) = similar_fold_count(lines[idx]) else { continue }
+                kind = last_kind.clone()
+                n = count
+            }
+            last_kind = kind.clone()
+            let found = false
+            for k in 0..names.len() {
+                if names[k] == kind {
+                    totals[k] = totals[k] + n
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                names.push(kind)
+                totals.push(n)
+            }
+        }
+        let progress: u64 = 0
+        for n in totals { progress += n }
+        if progress >= DIET_RUN_MIN {
+            let parts: Vec<str> = []
+            for k in 0..names.len() { parts.push("${names[k]} ×${totals[k]}") }
+            out.push("  [... $progress progress lines folded: ${std.text.join(parts, ", ")} ...]")
+            folded += progress
+        } else {
+            for idx in i..=end { out.push(lines[idx].clone()) }
+        }
+        i = end + 1
+    }
+    folded
+}
+
+priv fn is_overflow_header(line: str) -> bool {
+    for prefix in ["[folded: ", "[cargo compacted: ", "[git diff compacted: ", "[rg compacted: "] {
+        if line.starts_with(prefix) { return true }
+    }
+    false
+}
+
+pub fn overflow_path_in_header(output: str) -> Option<str> {
+    let lines = output.lines()
+    for i in 0..std.num.min(lines.len(), 2) {
+        if !is_overflow_header(lines[i]) { continue }
+        let at = std.text.rfind(lines[i], "-> ") catch { std.NotFound { .. } => continue }
+        let rest = lines[i][at + 3..].clone()
+        if !rest.ends_with("]") { continue }
+        let tail = rest[0..rest.len() - 1].clone()
+        let path = if tail.starts_with("full output at ") { tail[15..].clone() } else { tail }
+        if path == "unavailable" { continue }
+        return .Some(path)
+    }
+    .None
+}
+
+pub fn output_log_path(output: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    match overflow_path_in_header(output) {
+        .Some(path) => path,
+        .None => overflow_handle(output),
+    }
+}
+
+pub fn diet_tool_output(cmd: str, output: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if leads_with_file_reader(cmd) { return output.clone() }
+    let lines = output.lines()
+    let dieted: Vec<str> = []
+    let folded = fold_progress_runs(lines, mut dieted)
+    if folded == 0 { return output.clone() }
+    if overflow_path_in_header(output).is_none() {
+        let at: u64 = if lines.len() > 0 && lines[0].starts_with("[exit=") { 1 } else { 0 }
+        let note = "[folded: $folded build/test progress lines -> full output at ${overflow_handle(output)}]"
+        let with_note: Vec<str> = []
+        for i in 0..at { with_note.push(dieted[i].clone()) }
+        with_note.push(note)
+        for i in at..dieted.len() { with_note.push(dieted[i].clone()) }
+        dieted = with_note
+    }
+    std.text.join(dieted, "\n")
+}

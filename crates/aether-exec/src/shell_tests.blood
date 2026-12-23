@@ -1,0 +1,824 @@
+namespace aether_exec.shell
+
+service CancelControl {
+    fn watch(path: str);
+}
+
+priv fn set_marker(mut slot: str, path: str) {
+    slot = path.clone()
+}
+
+layer CancelWhenFile: Cancellation, CancelControl needs { std.sys.Fs } {
+    let marker: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("/nonexistent/cancel-marker")
+    fn requested() -> bool {
+        let path = std.sync.Shared.with_mutex(marker, { mut slot => slot.clone() })
+        try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    fn watch(path: str) {
+        std.sync.Shared.with_mutex(marker, { mut slot => set_marker(mut slot, path) })
+    }
+}
+
+priv fn gone(pid: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..300 {
+        if pid_is_dead(pid.to_i64().to_i32()) { return true }
+        std.time.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn read_pids(path: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let out: Vec<u64> = []
+    let text = aether_exec.patch.read_utf8(path)?
+    for line in text.lines() {
+        out.push(std.num.parse_u64(line.trim())?)
+    }
+    out
+}
+
+priv fn error_text(e: ShellError) -> str {
+    e.message()
+}
+
+test "timeout returns folded partial stdout and stderr" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off, Cancellation.Never, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("sh")?
+        defer std.test.TempDir.close_quiet(move t)
+        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+        let session = ShellSession.in_process()
+        defer session.close()
+
+        let text = ""
+        let partial_ok = false
+        try {
+            let _ = run_shell_with_options("echo PARTIAL_TIMEOUT_OK; sleep 5", gate, .Some(1), .None, blobs, mut session)?
+        } catch {
+            e => {
+                text = e.message()
+                if e is .TimedOutWithPartial { secs, partial } {
+                    partial_ok = secs == 1 && partial.contains("PARTIAL_TIMEOUT_OK")
+                }
+            },
+        }
+        assert partial_ok
+        assert text.starts_with("command timed out after 1s\n")
+        assert text.contains("PARTIAL_TIMEOUT_OK")
+
+        let both = ""
+        try {
+            let _ = run_shell_with_options("echo OUT_PARTIAL; echo ERR_PARTIAL >&2; sleep 5", gate, .Some(1), .None, blobs, mut session)?
+        } catch {
+            e => both = e.message(),
+        }
+        assert both.contains("OUT_PARTIAL") && both.contains("ERR_PARTIAL")
+
+        let silent = ""
+        let silent_secs: u64 = 0
+        try {
+            let _ = run_shell_with_options("sleep 5", gate, .Some(1), .None, blobs, mut session)?
+        } catch {
+            e => {
+                silent = e.message()
+                if e is .TimedOut(secs) { silent_secs = secs }
+            },
+        }
+        assert silent_secs == 1
+        assert silent == "command timed out after 1s"
+    }
+}
+
+test "timeout kills the whole child tree with no survivors" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off, Cancellation.Never, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("sh")?
+        defer std.test.TempDir.close_quiet(move t)
+        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+        let session = ShellSession.in_process()
+        defer session.close()
+        let timed_out = false
+        try {
+            let _ = run_shell("sleep 30 & echo $$! > pids; sh -c 'sleep 30 & echo $$! >> pids; echo $$$$ >> pids; wait' & wait", gate, 1, .None, blobs, mut session)?
+        } catch {
+            e => timed_out = e is .TimedOut(_) || e is .TimedOutWithPartial { .. },
+        }
+        assert timed_out
+        let pids = read_pids(std.path.join(t.path(), "pids"))?
+        assert pids.len() == 3
+        for pid in pids { assert gone(pid) }
+    }
+}
+
+test "cancellation kills the whole child tree with no survivors" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off, CancelWhenFile, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("sh")?
+        defer std.test.TempDir.close_quiet(move t)
+        CancelControl.watch(std.path.join(t.path(), "ready"))
+        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+        let session = ShellSession.in_process()
+        defer session.close()
+        let text = ""
+        let tree = false
+        try {
+            let _ = run_shell("sleep 30 & echo $$! > pids; sleep 30 & echo $$! >> pids; : > ready; wait", gate, 20, .None, blobs, mut session)?
+        } catch {
+            e => {
+                text = e.message()
+                tree = e is .Cancelled(_)
+            },
+        }
+        assert tree
+        assert text == "command cancelled (${aether_policy.CancelScope.after_reap()})"
+        let pids = read_pids(std.path.join(t.path(), "pids"))?
+        assert pids.len() == 2
+        for pid in pids { assert gone(pid) }
+
+        let refused = ""
+        try {
+            let _ = run_shell("echo never", gate, 5, .None, blobs, mut session)?
+        } catch {
+            e => refused = e.message(),
+        }
+        assert refused == "command cancelled (cancelled before subprocess launch)"
+    }
+}
+
+test "background children are reaped and reported after a foreground exit" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off, Cancellation.Never, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("sh")?
+        defer std.test.TempDir.close_quiet(move t)
+        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+        let session = ShellSession.in_process()
+        defer session.close()
+        let out = run_shell("sleep 30 & echo $$! > pids; echo done; exit 3", gate, 20, .None, blobs, mut session)?
+        assert out.exit_code == 3
+        assert out.output.starts_with("[exit=3, ")
+        assert out.output.contains("done")
+        assert out.reaped_background >= 1
+        assert out.output.contains("[reaped: killed ")
+        let pids = read_pids(std.path.join(t.path(), "pids"))?
+        for pid in pids { assert gone(pid) }
+    }
+}
+
+test "apply patch shim dir is stable and keyed by exe identity" {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("shim")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.sys.Fs.resolve(t.path())?
+        let exe = std.path.join(base, "fake-aether")
+        std.sys.write_text(exe, "bin")?
+        let first = shim_dir_for_exe(base, exe) ?? ""
+        let second = shim_dir_for_exe(base, exe) ?? ""
+        assert !first.is_empty()
+        assert first == second
+        let name = first[base.len() + 1..].clone()
+        assert name.starts_with("aether-red-bin-")
+        let key = name["aether-red-bin-".len()..].clone()
+        assert key.len() == 12
+        assert aether_exec.is_hex(key)
+        assert std.sys.Fs.read_link(std.path.join(first, "apply_patch"))? == exe
+
+        let shim_dirs: u64 = 0
+        for entry in std.sys.Fs.list(base)? {
+            if entry.name.starts_with("aether-red-bin-") { shim_dirs += 1 }
+        }
+        assert shim_dirs == 1
+
+        let other = std.path.join(base, "other-aether")
+        std.sys.write_text(other, "bin")?
+        assert (shim_dir_for_exe(base, other) ?? "") != first
+        std.sys.write_text(exe, "a much longer binary image")?
+        assert (shim_dir_for_exe(base, exe) ?? "") != first
+
+        let session = ShellSession.in_process()
+        let live_a = ensure_apply_patch_shim(mut session)
+        let live_b = ensure_apply_patch_shim(mut session)
+        assert live_a == live_b
+        if live_a is .Some(dir) { assert dir.contains("aether-red-bin-") }
+    }
+}
+
+test "env passthrough is opt in and trims names" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off, Cancellation.Never, std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess } {
+            std.sys.Env.TestControl.set("AETHER_PT_ALPHA", "alpha-ok")
+            std.sys.Env.TestControl.set("AETHER_PT_BETA", "beta-ok")
+            std.sys.Env.TestControl.set("AETHER_PT_HIDDEN", "hidden-leak")
+            let t = std.test.TempDir.with_prefix("sh")?
+            defer std.test.TempDir.close_quiet(move t)
+            let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+            let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+            let session = ShellSession.in_process()
+            defer session.close()
+            let probe = "echo \"A=$$AETHER_PT_ALPHA B=$$AETHER_PT_BETA H=$$AETHER_PT_HIDDEN\""
+
+            let off = run_shell(probe, gate, 10, .None, blobs, mut session)?
+            assert off.output.trim() == "A= B= H="
+
+            std.sys.Env.TestControl.set("AETHER_ENV_PASSTHROUGH", " AETHER_PT_ALPHA , ,AETHER_PT_BETA,AETHER_PT_MISSING,")
+            let on = run_shell(probe, gate, 10, .None, blobs, mut session)?
+            assert on.output.trim() == "A=alpha-ok B=beta-ok H="
+            assert !on.output.contains("hidden-leak")
+    }
+}
+
+test "session tmp is private owned canonical and sweeps only dead siblings" {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("tmp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let o = std.test.TempDir.with_prefix("outside")?
+        defer std.test.TempDir.close_quiet(move o)
+        let base = std.sys.Fs.resolve(t.path())?
+        std.sys.write_text(std.path.join(o.path(), "keep.txt"), "keep")?
+
+        let dead_pid: u64 = 2000000000
+        let stale = std.path.join(base, "aether-tmp-$dead_pid-deadbeef")
+        std.sys.Fs.make_dir_all(std.path.join(stale, "nested"))?
+        std.sys.write_text(std.path.join(stale, "nested/f"), "x")?
+        let live_parent = std.path.join(base, "aether-tmp-${aether_exec.supervisor.Posix.getppid()}-cafef00d")
+        std.sys.Fs.make_dir_all(live_parent)?
+        let malformed = std.path.join(base, "aether-tmp-notapid-deadbeef")
+        std.sys.Fs.make_dir_all(malformed)?
+        let short_token = std.path.join(base, "aether-tmp-$dead_pid-beef")
+        std.sys.Fs.make_dir_all(short_token)?
+        let unrelated = std.path.join(base, "other-dir")
+        std.sys.Fs.make_dir_all(unrelated)?
+        let symlinked = std.path.join(base, "aether-tmp-$dead_pid-0badc0de")
+        std.sys.Fs.symlink(o.path(), symlinked)?
+
+        let dir = create_session_tmp(base) ?? ""
+        assert dir.starts_with("/")
+        assert std.sys.Fs.resolve(dir)? == dir
+        assert dir.starts_with("$base/")
+        let name = dir[base.len() + 1..].clone()
+        assert name.starts_with("aether-tmp-${std.sys.Process.pid()}-")
+        let token = name[name.len() - 8..].clone()
+        assert aether_exec.is_hex(token)
+        assert parse_session_tmp_pid(name) == .Some(std.sys.Process.pid().to_i32())
+        assert mode_bits(dir) == .Some(448)
+        assert owned_by_me(dir)
+
+        assert !std.sys.Fs.exists(stale)?
+        assert std.sys.Fs.exists(live_parent)?
+        assert std.sys.Fs.exists(malformed)?
+        assert std.sys.Fs.exists(short_token)?
+        assert std.sys.Fs.exists(unrelated)?
+        assert kind_of(symlinked) is .Some(.Symlink)
+        assert std.sys.Fs.exists(std.path.join(o.path(), "keep.txt"))?
+
+        let second = create_session_tmp(base) ?? ""
+        assert !second.is_empty() && second != dir
+        assert std.sys.Fs.exists(dir)? && std.sys.Fs.exists(second)?
+    }
+}
+
+test "session tmp refuses missing base and the session singleton is stable and real" {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("tmp")?
+        defer std.test.TempDir.close_quiet(move t)
+        assert create_session_tmp(std.path.join(t.path(), "absent/deeper")).is_none()
+        let session = ShellSession.in_process()
+        defer session.close()
+        let first = ensure_session_tmp(mut session)
+        let second = ensure_session_tmp(mut session)
+        assert first == second
+        assert session.session_tmp == first
+        let dir = first ?? ""
+        assert kind_of(dir) is .Some(.Dir)
+        assert std.sys.Fs.resolve(dir)? == dir
+    }
+}
+
+priv fn outcome_with(stderr: str, exit_code: i32, ro_seatbelt: bool, reaped_background: u32) -> ShellOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, aether_core.BlobError } {
+    let t = std.test.TempDir.with_prefix("out")?
+    defer std.test.TempDir.close_quiet(move t)
+    let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+    let none = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    err.push_str(stderr)
+    format_shell_outcome("cat <<EOF", none.view_of(), false, err.view_of(), false, exit_code, reaped_background, ro_seatbelt, blobs, std.time.wall_ns())
+}
+
+test "heredoc hint is appended once only for readonly seatbelt heredoc failures" {
+    provide { std.sys.Host } {
+        let failure = "sh: cannot create temp file for here document: Operation not permitted"
+        let hinted = outcome_with(failure, 1, true, 0)?
+        assert hinted.output.split(HEREDOC_HINT).clone().len() == 2
+        assert hinted.output.ends_with(HEREDOC_HINT)
+        assert HEREDOC_HINT == "[hint: macOS /bin/sh heredocs ignore TMPDIR; use zsh -fc '...' or printf ... | cmd]"
+        assert !outcome_with(failure, 1, false, 0)?.output.contains("[hint:")
+        assert !outcome_with("sh: other failure", 1, true, 0)?.output.contains("[hint:")
+        assert !outcome_with("", 0, true, 0)?.output.contains("[hint:")
+        let with_reap = outcome_with(failure, 1, true, 2)?
+        let hint_at = with_reap.output.find(HEREDOC_HINT)?
+        let reap_at = with_reap.output.find("[reaped:")?
+        assert hint_at < reap_at
+    }
+}
+
+test "session tmp pid parser requires exact shape" {
+    assert parse_session_tmp_pid("aether-tmp-123-deadbeef") == .Some(123)
+    assert parse_session_tmp_pid("aether-tmp-0-deadbeef").is_none()
+    assert parse_session_tmp_pid("aether-tmp--5-deadbeef").is_none()
+    assert parse_session_tmp_pid("aether-tmp-12-deadbee").is_none()
+    assert parse_session_tmp_pid("aether-tmp-12-deadbeeg").is_none()
+    assert parse_session_tmp_pid("aether-tmp-12-deadbeef9").is_none()
+    assert parse_session_tmp_pid("aether-red-bin-12-deadbeef").is_none()
+    assert parse_session_tmp_pid("aether-tmp-x-deadbeef").is_none()
+}
+
+priv fn count_entries(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for _ in std.sys.Fs.list(dir)? { n += 1 }
+    n
+}
+
+test "ro mktemp shim is executable idempotent and self healing" {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ro")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ro = write_ro_mktemp_shim(t.path()) ?? ""
+        assert ro == std.path.join(t.path(), "ro")
+        assert mode_bits(ro) == .Some(448)
+        let shim = std.path.join(ro, "mktemp")
+        assert kind_of(shim) is .Some(.File)
+        assert mode_bits(shim) == .Some(493)
+        assert aether_exec.patch.read_utf8(shim)? == RO_MKTEMP_SHIM
+        assert write_ro_mktemp_shim(t.path()) == .Some(ro.clone())
+        assert count_entries(ro)? == 1
+        std.sys.write_text(shim, "#!/bin/sh\necho tampered\n")?
+        assert write_ro_mktemp_shim(t.path()) == .Some(ro.clone())
+        assert aether_exec.patch.read_utf8(shim)? == RO_MKTEMP_SHIM
+        assert count_entries(ro)? == 1
+    }
+}
+
+priv struct ShimRun {
+    ok: bool
+    path: str
+}
+
+priv fn run_ro_shim(shim: str, tmpdir: str, cwd: str, args: Vec<str>) -> ShimRun needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("/bin/sh")
+    command.args.push(shim.clone())
+    for a in args { command.args.push(a.clone()) }
+    command.cwd = cwd.clone()
+    command.env = .Some(["PATH=/usr/bin:/bin", "TMPDIR=$tmpdir"])
+    let out = std.sys.Process.run_status(command)?
+    ShimRun { ok: out.status == .Code(0), path: out.stdout.trim() }
+}
+
+test "ro mktemp shim redirects bare calls and delegates explicit ones" {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.Host } {
+        let b = std.test.TempDir.with_prefix("base")?
+        defer std.test.TempDir.close_quiet(move b)
+        let s = std.test.TempDir.with_prefix("scratch")?
+        defer std.test.TempDir.close_quiet(move s)
+        let o = std.test.TempDir.with_prefix("other")?
+        defer std.test.TempDir.close_quiet(move o)
+        let c = std.test.TempDir.with_prefix("cwd")?
+        defer std.test.TempDir.close_quiet(move c)
+        let ro = write_ro_mktemp_shim(b.path()) ?? ""
+        let shim = std.path.join(ro, "mktemp")
+        let scratch = std.sys.Fs.resolve(s.path())?
+        let other = std.sys.Fs.resolve(o.path())?
+        let cwd = c.path().clone()
+        let in_scratch = "$scratch/"
+        let in_other = "$other/"
+
+        let bare: Vec<Vec<str>> = [[], ["-d"], ["-u"], ["-q"], ["-d", "-q"], ["-dq"]]
+        for args in bare {
+            let run = run_ro_shim(shim, scratch, cwd, args)?
+            assert run.ok
+            assert run.path.starts_with(in_scratch)
+        }
+        let made = run_ro_shim(shim, scratch, cwd, ["-d"])?
+        assert kind_of(made.path) is .Some(.Dir)
+
+        let explicit = run_ro_shim(shim, scratch, cwd, ["$other/explicit.XXXXXX"])?
+        assert explicit.ok
+        assert explicit.path.starts_with(in_other)
+
+        let rel = run_ro_shim(shim, scratch, cwd, ["rel.XXXXXX"])?
+        assert rel.ok
+        assert !rel.path.starts_with(in_scratch)
+        assert count_entries(cwd)? == 1
+
+        let dashed = run_ro_shim(shim, scratch, cwd, ["--", "dashed.XXXXXX"])?
+        assert dashed.ok
+        assert !dashed.path.starts_with(in_scratch)
+
+        let redirected: Vec<Vec<str>> = [["-p", other.clone()], ["-d", "-p", other.clone()], ["-dp", other.clone()], ["--tmpdir=$other"]]
+        for args in redirected {
+            let run = run_ro_shim(shim, scratch, cwd, args)?
+            assert run.ok
+            assert run.path.starts_with(in_other)
+        }
+        let plain_tmpdir = run_ro_shim(shim, scratch, cwd, ["--tmpdir"])?
+        assert plain_tmpdir.ok
+        assert plain_tmpdir.path.starts_with(in_scratch)
+
+        let unset = run_ro_shim(shim, "", cwd, ["-u"])?
+        assert unset.ok
+        assert !unset.path.starts_with(in_scratch)
+    }
+}
+
+priv fn win_files(files: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in files { out.push(std.text.ascii_lower_str(f)) }
+    out
+}
+
+priv fn win_env() -> WindowsShellEnv {
+    WindowsShellEnv { path: .Some(r"C:\Windows\System32;C:\Windows;C:\Tools\bin"), system_root: .Some(r"C:\Windows"), program_files: [r"C:\Program Files", r"C:\Program Files (x86)"], local_app_data: .Some(r"C:\Users\dev\AppData\Local"), comspec: .Some(r"C:\Windows\System32\cmd.exe") }
+}
+
+priv fn resolve_in(env: WindowsShellEnv, files: Vec<str>) -> ResolvedShell fails { ShellResolveError } {
+    let owned = win_files(files)
+    resolve_windows_shell(env.clone(), { p => owned.contains(std.text.ascii_lower_str(p)) })?
+}
+
+priv fn override_in(raw: str, files: Vec<str>) -> str {
+    let env = win_env()
+    env.aether_shell = .Some(raw.clone())
+    try {
+        let got = resolve_in(env, files)?
+        "${shell_kind_label(got.kind)} ${got.explicit} ${got.path}"
+    } catch {
+        ShellResolveError { reason } => reason.clone(),
+    }
+}
+
+test "windows shell override maps kinds and rejects everything else" {
+    let exists: Vec<str> = [r"C:\Git\usr\bin\bash.exe", r"C:\Git\bin\sh.exe", r"C:\Windows\System32\cmd.exe", r"C:\ps\pwsh.exe", r"C:\ps\powershell.exe", r"C:\Tools\bin\sh.exe"]
+    assert override_in(r"C:\Git\usr\bin\bash.exe", exists) == r"posix_sh true C:\Git\usr\bin\bash.exe"
+    assert override_in(r"C:\Git\bin\SH.EXE", exists).starts_with("posix_sh true ")
+    assert override_in(r"C:\Windows\System32\cmd.exe", exists).starts_with("cmd true ")
+    assert override_in(r#""C:\Git\bin\sh.exe""#, exists) == r"posix_sh true C:\Git\bin\sh.exe"
+    for ps in [r"C:\ps\pwsh.exe", r"C:\ps\powershell.exe"] {
+        let err = override_in(ps, exists)
+        assert err.contains("unsupported shell") && err.contains("PowerShell")
+    }
+    assert override_in("sh.exe", exists).contains("absolute")
+    assert override_in(r"C:\Nowhere\sh.exe", exists).contains("missing file")
+}
+
+test "windows shell path search skips system32 relative and quoted junk" {
+    let env = win_env()
+    env.path = .Some(r#"C:\Windows\System32;.;relative\bin;;"C:\Tools\bin";C:\Later"#)
+    let exists: Vec<str> = [r"C:\Windows\System32\sh.exe", r"relative\bin\sh.exe", r".\sh.exe", r"C:\Tools\bin\sh.exe", r"C:\Later\sh.exe"]
+    let got = resolve_in(env, exists)?
+    assert got.path == r"C:\Tools\bin\sh.exe"
+    assert got.kind == .PosixSh && !got.explicit
+
+    let only_stub: Vec<str> = [r"C:\Windows\System32\sh.exe", r"c:\windows\system32\sh.exe"]
+    assert resolve_in(env, only_stub)?.kind == .CmdExe
+
+    env.system_root = .None
+    env.path = .Some(r"C:\WINDOWS\system32;C:\WINDOWS\System32\")
+    assert resolve_in(env, only_stub)?.kind == .CmdExe
+}
+
+test "windows shell falls back to git defaults then cmd" {
+    let env = win_env()
+    env.path = .Some(r"C:\Windows\System32")
+    assert resolve_in(env, [r"C:\Program Files\Git\bin\sh.exe", r"C:\Program Files\Git\usr\bin\sh.exe"])?.path == r"C:\Program Files\Git\bin\sh.exe"
+    assert resolve_in(env, [r"C:\Program Files\Git\usr\bin\sh.exe"])?.path == r"C:\Program Files\Git\usr\bin\sh.exe"
+    assert resolve_in(env, [r"C:\Program Files (x86)\Git\bin\sh.exe"])?.path == r"C:\Program Files (x86)\Git\bin\sh.exe"
+    assert resolve_in(env, [r"C:\Users\dev\AppData\Local\Programs\Git\bin\sh.exe"])?.path == r"C:\Users\dev\AppData\Local\Programs\Git\bin\sh.exe"
+
+    let none: Vec<str> = [r"C:\Windows\System32\cmd.exe"]
+    let cmd = resolve_in(env, none)?
+    assert cmd.kind == .CmdExe && !cmd.explicit
+    assert cmd.path == r"C:\Windows\System32\cmd.exe"
+    env.comspec = .None
+    assert resolve_in(env, none)?.path == "cmd.exe"
+    env.comspec = .Some("cmd.exe")
+    assert resolve_in(env, none)?.path == "cmd.exe"
+}
+
+priv fn posix(path: str) -> ResolvedShell {
+    ResolvedShell { kind: .PosixSh, path: path.clone(), explicit: false }
+}
+
+priv fn cmd_shell(explicit: bool) -> ResolvedShell {
+    ResolvedShell { kind: .CmdExe, path: r"C:\Windows\System32\cmd.exe", explicit }
+}
+
+test "invocation posix is dash c and cmd uses d s c quoted entry" {
+    let sh = invocation_for(posix("/bin/sh"), "echo hi", .Some(.ReadOnly), false)?
+    assert sh.program == "/bin/sh"
+    assert sh.args == ["-c", "echo hi"]
+    assert sh.note.is_none()
+
+    let cmd = invocation_for(cmd_shell(false), r#"echo "a b" & dir"#, .Some(.WorkspaceWrite), true)?
+    assert cmd.program == r"C:\Windows\System32\cmd.exe"
+    assert cmd.args == ["/D", "/S", "/C", r#""echo "a b" & dir""#]
+    assert cmd.note == .Some(CMD_FALLBACK_NOTE.clone())
+    assert CMD_FALLBACK_NOTE.contains("POSIX sh not found")
+    assert !CMD_FALLBACK_NOTE.contains("\n")
+
+    assert invocation_for(cmd_shell(false), "dir", .Some(.FullAccess), true)?.note == .Some(CMD_FALLBACK_NOTE.clone())
+    let hook = invocation_for(cmd_shell(false), "dir", .None, true)?
+    assert hook.args[3] == "\"dir\""
+    assert invocation_for(cmd_shell(true), "dir", .Some(.FullAccess), true)?.note.is_none()
+}
+
+priv fn refusal(shell: ResolvedShell, cmd: str, policy: Option<aether_policy.SandboxPolicy>, windows_limits: bool) -> str {
+    try {
+        let _ = invocation_for(shell, cmd, policy, windows_limits)?
+        ""
+    } catch {
+        e => e.message(),
+    }
+}
+
+test "invocation refuses read only on cmd and never fakes it" {
+    for explicit in [false, true] {
+        let text = refusal(cmd_shell(explicit), "dir", .Some(.ReadOnly), true)
+        assert text.starts_with("policy error: ")
+        assert text.contains("cmd.exe") && text.contains("AETHER_SHELL")
+    }
+    assert refusal(posix(r"C:\Git\bin\sh.exe"), "dir", .Some(.ReadOnly), true) == ""
+}
+
+test "invocation rejects nul and oversized commands only under windows limits" {
+    let sh = posix(r"C:\Git\bin\sh.exe")
+    let nul = refusal(sh, "echo a\0b", .None, true)
+    assert nul.starts_with("io error: ") && nul.contains("NUL byte") && nul.contains("hint")
+    let huge = "x".repeat(40000)
+    let too_big = refusal(sh, huge, .None, true)
+    assert too_big.contains("32767") && too_big.contains("hint")
+    assert refusal(sh, "x".repeat(32700), .None, true) == ""
+    assert refusal(sh, "\"".repeat(20000), .None, true) == ""
+    assert refusal(sh, "x".repeat(32767), .None, true) != ""
+
+    let cmd_long = "y".repeat(9000)
+    assert refusal(cmd_shell(true), cmd_long, .None, true).contains("8191")
+    assert refusal(sh, cmd_long, .None, true) == ""
+    assert refusal(sh, huge, .None, false) == ""
+    assert refusal(sh, "echo a\0b", .None, false) == ""
+    assert refusal(sh, "한".repeat(10000), .None, true) == ""
+    assert refusal(sh, "😀".repeat(16400), .None, true) != ""
+}
+
+priv fn parse_msvcrt_arg(quoted: str) -> Option<str> {
+    if quoted.is_empty() || quoted.byte(0) != '"' { return .None }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1
+    loop {
+        let backslashes: u64 = 0
+        while i < quoted.len() && quoted.byte(i) == '\\' {
+            backslashes += 1
+            i += 1
+        }
+        if i >= quoted.len() { return .None }
+        let c = quoted.byte(i)
+        if c == '"' && backslashes % 2 == 1 {
+            push_backslashes(mut out, backslashes / 2)
+            out.push_byte('"')
+            i += 1
+        } else if c == '"' {
+            push_backslashes(mut out, backslashes / 2)
+            if i + 1 != quoted.len() { return .None }
+            return .Some(out.to_str() ?? "")
+        } else {
+            push_backslashes(mut out, backslashes)
+            out.push_byte(c)
+            i += 1
+        }
+    }
+}
+
+test "msvcrt always quote escaper round trips hostile arguments" {
+    assert quote_msvcrt_always("abc") == "\"abc\""
+    assert quote_msvcrt_always("") == "\"\""
+    assert quote_msvcrt_always("a b") == "\"a b\""
+    assert quote_msvcrt_always("a\"b") == "\"a\\\"b\""
+    assert quote_msvcrt_always("a\\b") == "\"a\\b\""
+    assert quote_msvcrt_always("a\\\"b") == "\"a\\\\\\\"b\""
+    assert quote_msvcrt_always("C:\\dir\\") == "\"C:\\dir\\\\\""
+    assert quote_msvcrt_always("*@%") == "\"*@%\""
+    let hostile: Vec<str> = ["echo \"quoted\" and \\back\\slash", "trailing backslashes\\\\", "\\\\\"", "glob * ? [a-z] @file %PATH% ^ & | < >", "line1\nline2\r\nline3", "한국어 \"인용\" 테스트\\", "", " ", "\"", "\\", "\\\\server\\share\\x y"]
+    for raw in hostile {
+        assert parse_msvcrt_arg(quote_msvcrt_always(raw)) == .Some(raw.clone())
+    }
+}
+
+test "windows arg style follows program stem and raw args match" {
+    assert arg_style_for_program(r"C:\Git\bin\SH.EXE") == .PosixSh
+    assert arg_style_for_program("/bin/sh") == .PosixSh
+    assert arg_style_for_program(r"C:\Git\usr\bin\bash.exe") == .PosixSh
+    assert arg_style_for_program(r"C:\WINDOWS\system32\CMD.EXE") == .CmdExe
+    assert arg_style_for_program("cmd") == .CmdExe
+    assert arg_style_for_program(r"C:\bin\claude.exe") == .Plain
+    assert arg_style_for_program("shell.exe") == .Plain
+
+    let args: Vec<str> = ["-c", "echo \"x\" *"]
+    let want: Vec<str> = ["\"-c\"", "\"echo \\\"x\\\" *\""]
+    assert windows_raw_args(r"C:\Git\bin\sh.exe", args) == .Some(move want)
+    let cmd_args: Vec<str> = ["/D", "/S", "/C", "\"dir\""]
+    assert windows_raw_args("cmd.exe", cmd_args) == .Some(cmd_args.clone())
+    assert windows_raw_args("tool.exe", args).is_none()
+}
+
+test "verbatim prefix is stripped only for drive and unc forms" {
+    assert strip_verbatim_prefix(r"\\?\C:\Users\dev\ws") == r"C:\Users\dev\ws"
+    assert strip_verbatim_prefix(r"\\?\UNC\srv\share\ws") == r"\\srv\share\ws"
+    assert strip_verbatim_prefix(r"C:\Users\dev\ws") == r"C:\Users\dev\ws"
+    assert strip_verbatim_prefix(r"\\?\Volume{1234}\ws") == r"\\?\Volume{1234}\ws"
+    assert strip_verbatim_prefix(r"\\srv\share") == r"\\srv\share"
+    assert strip_verbatim_prefix("/tmp/ws") == "/tmp/ws"
+    assert native_path_string("/tmp/ws") == "/tmp/ws"
+}
+
+test "path entries are prepended with the platform separator" {
+    let env: Vec<Vec<str>> = [["PATH", "/usr/bin"]]
+    prepend_path_entry_with(mut env, "/shim", ":")
+    assert env[0][1] == "/shim:/usr/bin"
+    let win: Vec<Vec<str>> = [["PATH", r"C:\Windows"]]
+    prepend_path_entry_with(mut win, r"C:\shim", ";")
+    assert win[0][1] == r"C:\shim;C:\Windows"
+    let empty: Vec<Vec<str>> = []
+    prepend_path_entry_with(mut empty, r"C:\shim", ";")
+    assert empty.len() == 1 && empty[0][0] == "PATH" && empty[0][1] == r"C:\shim"
+    assert path_list_separator() == if std.os.windows() { ";" } else { ":" }
+    let live: Vec<Vec<str>> = [["PATH", "base"]]
+    prepend_path_entry(mut live, "shim")
+    assert live[0][1] == "shim${path_list_separator()}base"
+}
+
+test "windows env allowlist is exact and inert off windows" {
+    let want: Vec<str> = ["SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "USERNAME", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"]
+    assert windows_env_allowlist_all() == want
+    assert (windows_env_allowlist().len() == 0) == !std.os.windows()
+    assert base_env_allowlist().contains("PATH")
+}
+
+test "host shell probe reports kind path and readonly support" {
+    provide { std.sys.Host } {
+        let ok = probe_from(.Some(posix("/bin/sh")), true)
+        assert ok.kind == "posix_sh" && ok.path == .Some("/bin/sh") && ok.readonly_supported
+        let cmd = probe_from(.Some(cmd_shell(false)), true)
+        assert cmd.kind == "cmd" && !cmd.readonly_supported
+        assert cmd.path == .Some(r"C:\Windows\System32\cmd.exe")
+        let unresolved = probe_from(.None, true)
+        assert unresolved.kind == "unavailable" && unresolved.path.is_none() && !unresolved.readonly_supported
+        let missing = probe_from(.Some(posix("/bin/sh")), false)
+        assert missing.kind == "unavailable" && missing.path.is_none() && !missing.readonly_supported
+        if !std.os.windows() {
+            let live = probe_host_shell()
+            assert live.kind == "posix_sh" && live.path == .Some("/bin/sh") && live.readonly_supported
+        }
+    }
+}
+
+priv fn outcome(output: str) -> ShellOutcome {
+    ShellOutcome { exit_code: 0, output: output.clone(), elapsed_ms: 1, truncated_ram_cap: false, reaped_background: 0 }
+}
+
+test "shell note is appended on its own line only when present" {
+    let shown = false
+    assert append_shell_note(outcome("out"), .None, mut shown).output == "out"
+    assert !shown
+    assert append_shell_note(outcome("out"), .Some("[n]"), mut shown).output == "out\n[n]"
+    assert shown
+    let fresh = false
+    assert append_shell_note(outcome("out\n"), .Some("[n]"), mut fresh).output == "out\n[n]"
+}
+
+test "shell note is emitted once per session then suppressed" {
+    let shown = false
+    let first = append_shell_note(outcome("one"), .Some(CMD_FALLBACK_NOTE.clone()), mut shown)
+    assert first.output.ends_with(CMD_FALLBACK_NOTE)
+    for _ in 0..3 {
+        let later = append_shell_note(outcome("next"), .Some(CMD_FALLBACK_NOTE.clone()), mut shown)
+        assert later.output == "next"
+    }
+}
+
+test "windows posix sh gets the command through env not argv" {
+    let sh = posix(r"C:\Program Files\Git\bin\sh.exe")
+    let payloads: Vec<str> = [r"echo a\\b", r"echo \\srv\share", r#"printf '%s' "a\\b" \\\\srv\share"#, "echo one\n echo two", r"echo 'C:\Users\x' \\", ""]
+    for payload in payloads {
+        let inv = invocation_for(sh, payload, .Some(.WorkspaceWrite), true)?
+        assert inv.program == r"C:\Program Files\Git\bin\sh.exe"
+        assert inv.args == ["-c", SH_COMMAND_EVAL_SCRIPT.clone()]
+        assert inv.env.len() == 1 && inv.env[0][0] == SH_COMMAND_ENV_VAR && inv.env[0][1] == payload
+        assert inv.note.is_none()
+        let raw = windows_raw_args(inv.program, inv.args) ?? []
+        assert raw[0] == "\"-c\""
+        assert parse_msvcrt_arg(raw[1]) == .Some(SH_COMMAND_EVAL_SCRIPT.clone())
+        assert !raw[1].replace("\\\"", "").contains("\\")
+    }
+    let hook = invocation_for(sh, r"echo \\srv\share", .None, true)?
+    assert hook.args == ["-c", SH_COMMAND_EVAL_SCRIPT.clone()]
+    assert hook.env.len() == 1
+}
+
+test "non windows posix and cmd exe keep clean argv without env" {
+    let unix = invocation_for(posix("/bin/sh"), r"echo a\\b", .None, false)?
+    assert unix.args == ["-c", r"echo a\\b"]
+    assert unix.env.len() == 0
+    let cmd = invocation_for(cmd_shell(true), r"echo a\\b \\srv\share", .None, true)?
+    assert cmd.args == ["/D", "/S", "/C", r#""echo a\\b \\srv\share""#]
+    assert cmd.env.len() == 0
+}
+
+priv fn eval_wrapped(payload: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("/bin/sh")
+    command.args.push("-c")
+    command.args.push(SH_COMMAND_EVAL_SCRIPT.clone())
+    command.env = .Some(["$SH_COMMAND_ENV_VAR=$payload"])
+    std.sys.Process.run_status(command)?
+}
+
+test "env eval wrapper runs the exact command and hides its own env var" {
+    provide { std.sys.Host } {
+        assert eval_wrapped(r"printf '%s' 'a\\b'")?.stdout == r"a\\b"
+        assert eval_wrapped(r"printf '%s' '\\srv\share'")?.stdout == r"\\srv\share"
+        assert eval_wrapped(r#"printf '%s' "x\\y""#)?.stdout == r"x\y"
+        assert eval_wrapped("printf '%s' \"$$AETHER_SH_CMD\"")?.stdout == ""
+        let exited = eval_wrapped("printf 'a\\nb'; exit 3")?
+        assert exited.stdout == "a\nb"
+        assert exited.status == .Code(3)
+        assert !eval_wrapped("env")?.stdout.contains(SH_COMMAND_ENV_VAR)
+    }
+}
+
+test "strict seatbelt fails closed when seatbelt is unavailable" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off, Cancellation.Never, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("sh")?
+        defer std.test.TempDir.close_quiet(move t)
+        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+        let session = ShellSession.in_process()
+        let unavailable = false
+        try {
+            let _ = run_shell_with_options("echo hi", gate, .Some(5), .MacOsSeatbelt, blobs, mut session)?
+        } catch {
+            e => unavailable = e is .SandboxUnavailable,
+        }
+        assert unavailable
+    }
+}
+
+test "windows apps path demotion moves alias dirs to tail" {
+    let raw = r"C:\Users\dev\AppData\Local\Microsoft\WindowsApps;C:\Python312;C:\Program Files\Git\usr\bin"
+    let demoted = demote_windows_apps_path_entries(raw, ";")
+    assert demoted == r"C:\Python312;C:\Program Files\Git\usr\bin;C:\Users\dev\AppData\Local\Microsoft\WindowsApps"
+    assert windows_apps_precedes_native_in_path(raw, ";")
+    assert !windows_apps_precedes_native_in_path(demoted, ";")
+
+    let quoted_and_slash = r#""C:\Users\dev\AppData\Local\Microsoft\WindowsApps\";/c/Users/dev/AppData/Local/Microsoft/WindowsApps;C:\Tools"#
+    assert demote_windows_apps_path_entries(quoted_and_slash, ";") == r#"C:\Tools;"C:\Users\dev\AppData\Local\Microsoft\WindowsApps\";/c/Users/dev/AppData/Local/Microsoft/WindowsApps"#
+
+    let only_apps = r"C:\Users\dev\AppData\Local\Microsoft\WindowsApps"
+    assert demote_windows_apps_path_entries(only_apps, ";") == only_apps
+    assert !windows_apps_precedes_native_in_path(only_apps, ";")
+
+    let untouched = "/usr/local/bin:/usr/bin:/bin"
+    assert demote_windows_apps_path_entries(untouched, ":") == untouched
+    assert !windows_apps_precedes_native_in_path(untouched, ":")
+}
+
+test "ro mktemp shim falls back to bin mktemp for busybox layouts" {
+    let lines: Vec<str> = []
+    for line in RO_MKTEMP_SHIM.lines() {
+        if lines.len() < 3 { lines.push(line.clone()) }
+    }
+    let want: Vec<str> = ["#!/bin/sh", "real=/usr/bin/mktemp", "[ -x \"$$real\" ] || real=/bin/mktemp"]
+    assert lines == want
+}
+
+test "live seatbelt blocks writes under read only and outside the workspace" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Live, Cancellation.Never, std.sys.Host } {
+        if !aether_exec.services.Seatbelt.available() { return }
+        let t = std.test.TempDir.with_prefix("sb")?
+        defer std.test.TempDir.close_quiet(move t)
+        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+        let ws = std.path.join(t.path(), "ws")
+        std.sys.Fs.make_dir_all(ws)?
+        let outside = std.path.join(t.path(), "outside.txt")
+        let session = ShellSession.in_process()
+        defer session.close()
+
+        let read_only = aether_policy.PolicyGate.new(ws, .ReadOnly)
+        let denied = run_shell("echo hi > inside.txt; echo done", read_only, 20, .MacOsSeatbelt, blobs, mut session)?
+        assert denied.output.contains("done")
+        assert !std.sys.Fs.exists(std.path.join(ws, "inside.txt"))?
+
+        let writable = aether_policy.PolicyGate.new(ws, .WorkspaceWrite)
+        let mixed = run_shell("echo hi > inside.txt; echo hi > '$outside'; echo done", writable, 20, .MacOsSeatbelt, blobs, mut session)?
+        assert mixed.output.contains("done")
+        assert std.sys.Fs.exists(std.path.join(ws, "inside.txt"))?
+        assert !std.sys.Fs.exists(outside)?
+    }
+}

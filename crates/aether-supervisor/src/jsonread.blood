@@ -1,0 +1,48 @@
+namespace aether_supervisor
+
+priv fn parse_object(text: str) -> std.json.Value fails { aether_exec.supervisor.SupervisorError } {
+    let doc: std.json.Value = try { std.json.Value.parse(text)? } catch {
+        e => fail aether_exec.supervisor.SupervisorError { reason: e.format() }
+    }
+    if !doc.is_object() { fail aether_exec.supervisor.SupervisorError { reason: "invalid type: expected an object" } }
+    doc
+}
+
+priv fn member(v: std.json.Value, key: str) -> std.json.Value fails { aether_exec.supervisor.SupervisorError } {
+    match v.get_view(key) {
+        .Some(found) => found.to_owned(),
+        .None => fail aether_exec.supervisor.SupervisorError { reason: "missing field `$key`" },
+    }
+}
+
+priv fn string_of(v: std.json.Value, key: str) -> str fails { aether_exec.supervisor.SupervisorError } {
+    match v.as_str() {
+        .Some(s) => s.clone(),
+        .None => fail aether_exec.supervisor.SupervisorError { reason: "invalid type for `$key`: expected a string" },
+    }
+}
+
+priv fn str_member(v: std.json.Value, key: str) -> str fails { aether_exec.supervisor.SupervisorError } {
+    let found: std.json.Value = member(v, key)?
+    string_of(found, key)?
+}
+
+priv fn u64_member(v: std.json.Value, key: str) -> u64 fails { aether_exec.supervisor.SupervisorError } {
+    let found: std.json.Value = member(v, key)?
+    match found.as_u64() {
+        .Some(n) => n,
+        .None => fail aether_exec.supervisor.SupervisorError { reason: "invalid type for `$key`: expected u64" },
+    }
+}
+
+priv fn i32_member(v: std.json.Value, key: str) -> i32 fails { aether_exec.supervisor.SupervisorError } {
+    let found: std.json.Value = member(v, key)?
+    let n: i64 = match found.as_i64() {
+        .Some(n) => n,
+        .None => fail aether_exec.supervisor.SupervisorError { reason: "invalid type for `$key`: expected i32" },
+    }
+    if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() {
+        fail aether_exec.supervisor.SupervisorError { reason: "`$key` out of range" }
+    }
+    n.to_i32()
+}

@@ -1,0 +1,75 @@
+namespace aether_wire
+
+test "anthropic_request_sets_cache_breakpoints_and_decodes_stream" {
+    let messages: Vec<aether_core.Message> = [aether_core.Message.user_text("u1"), aether_core.Message.assistant_text("a1"), aether_core.Message.user_text("u2")]
+    let req = CompletionRequest {
+        model: "claude-sonnet-4-5",
+        system_prompt: "sys",
+        messages,
+        cache_breakpoint_index: .Some(1),
+        max_tokens: .Some(1024),
+    }
+    let body = aether_wire.anthropic.build_body(req)
+    assert test_str(body, "system.0.cache_control.type") == "ephemeral"
+    assert test_str(body, "messages.1.content.0.cache_control.type") == "ephemeral"
+
+    let stream = aether_wire.anthropic.AnthropicStream.new()
+    let frames: Vec<SseFrame> = [
+        test_frame("message_start", r#"{"message":{"usage":{"input_tokens":10,"cache_read_input_tokens":200,"cache_creation_input_tokens":50}}}"#),
+        test_frame("content_block_start", r#"{"index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"sh"}}"#),
+        test_frame("content_block_delta", r#"{"index":0,"delta":{"type":"input_json_delta","partial_json":"{\"cmd\":\"pwd\"}"}}"#),
+        test_frame("content_block_stop", r#"{"index":0}"#),
+        test_frame("message_delta", r#"{"usage":{"output_tokens":15}}"#),
+        test_frame("message_stop", "{}"),
+    ]
+    let out: Vec<StreamEvent> = []
+    for f in frames {
+        for e in stream.decode(f)? {
+            out.push(e.clone())
+        }
+    }
+    assert out.contains(test_tool_call("tu_1", "sh", r#"{"cmd":"pwd"}"#))
+    assert out.contains(test_usage(10, 15, 200, 50))
+}
+
+test "anthropic_merges_consecutive_user_roles_after_compaction_and_steer" {
+    let call: Vec<aether_core.ContentBlock> = [aether_core.ContentBlock.ToolUse { call: aether_core.ToolCall { id: "c1", name: "sh", arguments: test_json(r#"{"cmd":"ls"}"#) } }]
+    let results: Vec<aether_core.ToolResult> = [aether_core.ToolResult { tool_call_id: "c1", name: "sh", output: "ok", is_error: false }]
+    let messages: Vec<aether_core.Message> = [
+        aether_core.Message.user_text("[COMPACTED_CONTEXT]\nsummary"),
+        aether_core.Message.user_text("kept user msg"),
+        aether_core.Message.assistant_blocks(move call),
+        aether_core.Message.tool_results(results),
+        aether_core.Message.user_text("[Additional guidance]\ncheck edge cases"),
+    ]
+    let req = CompletionRequest {
+        model: "claude-sonnet-5-5",
+        system_prompt: "sys",
+        messages,
+        tools: test_exec_tools(),
+        cache_anchor_index: .Some(0),
+        cache_breakpoint_index: .Some(4),
+        max_tokens: .Some(1024),
+    }
+    let body = aether_wire.anthropic.build_body(req)
+    assert test_len(body, "messages") == 3
+    assert test_str(body, "messages.0.role") == "user"
+    assert test_len(body, "messages.0.content") == 2
+    assert test_str(body, "messages.0.content.0.cache_control.type") == "ephemeral"
+    assert test_str(body, "messages.1.role") == "assistant"
+    assert test_str(body, "messages.2.role") == "user"
+    assert test_len(body, "messages.2.content") == 2
+    assert test_str(body, "messages.2.content.1.cache_control.type") == "ephemeral"
+
+    let total: u64 = 0
+    if test_has(body, "system.0.cache_control") { total += 1 }
+    for i in 0..test_len(body, "tools") {
+        if test_has(body, "tools.$i.cache_control") { total += 1 }
+    }
+    for m in 0..test_len(body, "messages") {
+        for b in 0..test_len(body, "messages.$m.content") {
+            if test_has(body, "messages.$m.content.$b.cache_control") { total += 1 }
+        }
+    }
+    assert total <= 4
+}

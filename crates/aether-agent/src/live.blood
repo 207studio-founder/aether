@@ -1,0 +1,316 @@
+namespace aether_agent.live
+
+struct Snapshots {
+    current: Option<aether_exec.snapshot.WorkspaceSnapshotter>
+}
+
+pub layer Session.Tree(move tree: std.sync.Shared<std.sync.Mutex<aether_core.SessionTree>>, move state: std.sync.Shared<std.sync.Mutex<aether_core.TaskState>>): aether_agent.Session needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let assembler: std.sync.Shared<std.sync.Mutex<aether_core.ContextAssembler>> = std.sync.Shared.new_mutex<aether_core.ContextAssembler>(aether_core.ContextAssembler.new())
+    fn base_system_prompt() -> str {
+        aether_core.SYSTEM_PROMPT.clone()
+    }
+    fn node_count() -> u64 {
+        std.sync.Shared.with_mutex(tree, { mut t => t.node_count() })
+    }
+    fn append(move message: aether_core.Message) fails { aether_agent.SessionError } {
+        try {
+            let _ = std.sync.Shared.with_mutex(tree, { mut t => t.append_message(message.clone())? })
+        } catch {
+            e => fail aether_agent.SessionError { message: e.message() },
+        }
+    }
+    fn set_latest_instruction(text: str) {
+        std.sync.Shared.with_mutex(state, { mut s => s.latest_instruction = text.clone() })
+    }
+    fn persist_task_state(path: str) {
+        std.sync.Shared.with_mutex(state, { mut s => merge_state(mut s, path) })
+    }
+    fn assemble(system_prompt: str) -> aether_core.AssembledContext {
+        assemble_context(tree, assembler, system_prompt)
+    }
+    fn auto_compact(system_prompt: str, threshold_tokens: u64, keep_recent: u64) -> Option<aether_core.CompactionResult> fails { aether_agent.SessionError } {
+        let snapshot = copy_state(state)
+        try {
+            std.sync.Shared.with_mutex(tree, { mut t => aether_core.auto_compact_conversation(mut t, system_prompt, .Some(snapshot.clone()), threshold_tokens, keep_recent)? })
+        } catch {
+            e => fail aether_agent.SessionError { message: e.message() },
+        }
+    }
+    fn prepare_compaction_snapshot(keep_recent: u64) -> Option<aether_core.CompactionSnapshot> {
+        let snapshot = copy_state(state)
+        std.sync.Shared.with_mutex(tree, { mut t => t.prepare_compaction_snapshot(keep_recent, snapshot) })
+    }
+    fn commit_compaction(move snapshot: aether_core.CompactionSnapshot, handoff: Option<str>) -> Option<aether_core.CompactionReport> {
+        let conflicts = std.sync.Shared.with_mutex(state, { mut s => s.active_conflicts.len() })
+        let prepared = prepare(move snapshot, handoff)
+        std.sync.Shared.with_mutex(tree, { mut t => commit_prepared(mut t, prepared, conflicts) })
+    }
+    fn checkpoint(label: str) -> bool {
+        std.sync.Shared.with_mutex(tree, { mut t => checkpoint_tree(mut t, label) })
+    }
+    fn rewind(label: str, note: str) -> bool {
+        std.sync.Shared.with_mutex(tree, { mut t => rewind_tree(mut t, label, note) })
+    }
+}
+
+priv fn merge_state(mut s: aether_core.TaskState, path: str) needs { std.sys.Fs, std.sys.Clock } {
+    let merged: Result<aether_core.TaskState, aether_core.TaskStateError> = try s.save_locked_merge(path)
+    if merged is .Ok(next) { s = next.clone() }
+}
+
+priv fn copy_state(state: std.sync.Shared<std.sync.Mutex<aether_core.TaskState>>) -> aether_core.TaskState {
+    std.sync.Shared.with_mutex(state, { mut s => s.clone() })
+}
+
+priv fn assemble_context(tree: std.sync.Shared<std.sync.Mutex<aether_core.SessionTree>>, assembler: std.sync.Shared<std.sync.Mutex<aether_core.ContextAssembler>>, system_prompt: str) -> aether_core.AssembledContext {
+    std.sync.Shared.with_mutex(tree, { mut t => assemble_locked(t, assembler, system_prompt) })
+}
+
+priv fn assemble_locked(t: aether_core.SessionTree, assembler: std.sync.Shared<std.sync.Mutex<aether_core.ContextAssembler>>, system_prompt: str) -> aether_core.AssembledContext {
+    std.sync.Shared.with_mutex(assembler, { mut a => a.assemble_with_system(t, system_prompt) })
+}
+
+priv fn prepare(move snapshot: aether_core.CompactionSnapshot, handoff: Option<str>) -> aether_core.PreparedCompaction {
+    match handoff {
+        .Some(text) => aether_core.build_prepared_compaction_with_handoff(move snapshot, .Some(text.clone())),
+        .None => aether_core.build_prepared_compaction(move snapshot),
+    }
+}
+
+priv fn commit_prepared(mut t: aether_core.SessionTree, prepared: aether_core.PreparedCompaction, conflicts: u64) -> Option<aether_core.CompactionReport> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let committed = try t.commit_prepared_compaction(prepared, conflicts)
+    match committed {
+        .Ok(report) => report.clone(),
+        .Err(_) => .None,
+    }
+}
+
+priv fn checkpoint_tree(mut t: aether_core.SessionTree, label: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let marked = try t.checkpoint(label)
+    marked.is_ok()
+}
+
+priv fn rewind_tree(mut t: aether_core.SessionTree, label: str, note: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let rewound = try t.rewind(label, note)
+    rewound.is_ok()
+}
+
+priv fn capture(mut s: Snapshots, workspace: str, task_id: str, label: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if s.current.is_none() { s.current = .Some(aether_exec.snapshot.WorkspaceSnapshotter.new(task_id)) }
+    let .Some(found) = s.current.clone() else { return false }
+    let snapshotter = found
+    let captured = try snapshotter.capture(workspace, label)
+    s.current = .Some(snapshotter.clone())
+    match captured {
+        .Ok(done) => done,
+        .Err(_) => false,
+    }
+}
+
+priv fn restore(s: Snapshots, workspace: str, label: str) -> bool needs { std.sys.Fs } {
+    let .Some(snapshotter) = s.current.clone() else { return false }
+    let restored = try snapshotter.restore(workspace, label)
+    restored.is_ok()
+}
+
+priv fn close_snapshots(snapshots: std.sync.Shared<std.sync.Mutex<Snapshots>>) needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(snapshots, { mut s => close_current(s) })
+}
+
+priv fn close_current(s: Snapshots) needs { std.sys.Fs } {
+    if s.current is .Some(snapshotter) { snapshotter.close() }
+}
+
+priv fn mark_seen(job_dir: str, seen: std.sync.Shared<std.sync.Mutex<Set<str>>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+    for job in aether_supervisor.list_jobs(job_dir) {
+        if job.state.is_terminal() {
+            let id = job.id.clone()
+            std.sync.Shared.with_mutex(seen, { mut s => insert_seen(mut s, id) })
+        }
+    }
+}
+
+priv fn insert_seen(mut seen: Set<str>, id: str) {
+    let _ = seen.insert(id.clone())
+}
+
+priv fn completed_notices(job_dir: str, mut seen: Set<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+    let notices: Vec<str> = []
+    for job in aether_supervisor.collect_newly_completed_jobs(job_dir, mut seen) {
+        notices.push(aether_exec.job_client.format_job_completion(job))
+    }
+    notices
+}
+
+pub fn share_executor(move executor: aether_exec.executor.ToolExecutor) -> std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>> {
+    std.sync.Shared.new_mutex<aether_exec.executor.ToolExecutor>(move executor)
+}
+
+pub fn release_executor(move executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move executor) { move e => aether_exec.executor.ToolExecutor.close(move e) }
+}
+
+priv fn workspace_of(executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>>) -> str {
+    std.sync.Shared.with_mutex(executor, { mut e => e.settings.gate.workspace().clone() })
+}
+
+priv fn job_dir_of(executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>>) -> Option<str> {
+    std.sync.Shared.with_mutex(executor, { mut e => e.settings.job_dir.clone() })
+}
+
+pub layer Tools.Exec(move executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>>): aether_agent.Tools needs { aether_exec.executor.Services } {
+    let seen: std.sync.Shared<std.sync.Mutex<Set<str>>> = std.sync.Shared.new_mutex<Set<str>>(Set.new())
+    let snapshots: std.sync.Shared<std.sync.Mutex<Snapshots>> = std.sync.Shared.new_mutex<Snapshots>(Snapshots { current: .None })
+    defer close_snapshots(snapshots)
+    defer release_executor(move executor)
+    fn definitions() -> Vec<aether_core.ToolSpec> {
+        aether_core.builtin_tools()
+    }
+    fn workspace() -> str {
+        workspace_of(executor)
+    }
+    fn can_write_workspace() -> bool {
+        std.sync.Shared.with_mutex(executor, { mut e => e.settings.gate.policy() != .ReadOnly })
+    }
+    fn set_turn_attempt(turn_id: str, attempt_id: str) {
+        std.sync.Shared.with_mutex(executor, { mut e => e.set_turn_attempt(turn_id, attempt_id) })
+    }
+    fn mark_completed_jobs_seen() {
+        if job_dir_of(executor) is .Some(dir) { mark_seen(dir, seen) }
+    }
+    fn new_job_notices() -> Vec<str> {
+        let .Some(dir) = job_dir_of(executor) else { return [] }
+        std.sync.Shared.with_mutex(seen, { mut s => completed_notices(dir, mut s) })
+    }
+    fn is_mutating_shell_cmd(cmd: str) -> bool {
+        aether_policy.is_mutating_shell_cmd(cmd)
+    }
+    fn capture_snapshot(task_id: str, label: str) -> bool {
+        let workspace = workspace_of(executor)
+        std.sync.Shared.with_mutex(snapshots, { mut s => capture(mut s, workspace, task_id, label) })
+    }
+    fn restore_snapshot(label: str) -> bool {
+        let workspace = workspace_of(executor)
+        std.sync.Shared.with_mutex(snapshots, { mut s => restore(s, workspace, label) })
+    }
+    fn execute_batch(move calls: Vec<aether_core.ToolCall>) -> aether_exec.executor.BatchOutcome {
+        std.sync.Shared.with_mutex(executor, { mut e => e.execute_batch_cancellable(calls) })
+    }
+}
+
+priv fn run_check(executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>>, cmd: str, cwd: Option<str>, timeout_s: Option<u64>) -> aether_exec.shell.ShellOutcome needs { aether_exec.shell.Effects } fails { aether_exec.shell.ShellError } {
+    let settings = std.sync.Shared.with_mutex(executor, { mut e => e.settings.clone() })
+    let session = aether_exec.shell.ShellSession.new()
+    defer aether_exec.shell.ShellSession.close(session)
+    aether_exec.shell.run_shell_supervised_tracked(cmd, settings.gate, cwd, timeout_s, settings.sandbox, settings.blobs, settings.vault_dir, settings.supervisor, settings.exec_status_dir, mut session)?
+}
+
+priv fn record_line(mut s: aether_core.TaskState, line: str) {
+    s.record_verification(line)
+}
+
+priv fn record_fact(mut s: aether_core.TaskState, summary: str, cmd: str, output_hash: str, state_hash: str, ledger_path: Option<str>) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = s.record_verified_fact(summary, .Some(cmd.clone()), .Some(output_hash.clone()), .Some(state_hash.clone()), .Harness)
+    if ledger_path is .Some(path) { merge_state(mut s, path) }
+}
+
+pub layer Runner.Live(move executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>>, move state: std.sync.Shared<std.sync.Mutex<aether_core.TaskState>>, cache: Option<aether_supervisor.ReceiptCacheClient>): aether_agent.exit_hook.Runner needs { aether_exec.shell.Effects, std.sys.Unix } {
+    defer release_executor(move executor)
+    fn run_shell(cmd: str, cwd: Option<str>, timeout_s: Option<u64>) -> aether_exec.shell.ShellOutcome fails { aether_exec.shell.ShellError } {
+        run_check(executor, cmd, cwd, timeout_s)?
+    }
+    fn default_shell_timeout_s() -> Option<u64> {
+        std.sync.Shared.with_mutex(executor, { mut e => e.default_shell_timeout() })
+    }
+    fn claim_receipt(key: str) -> Option<aether_supervisor.CachedReceipt> {
+        let .Some(client) = cache else { return .None }
+        client.claim_or_lookup(key)
+    }
+    fn store_receipt(move receipt: aether_supervisor.CachedReceipt) {
+        if cache is .Some(client) {
+            let _ = try client.store(receipt)
+        }
+    }
+    fn release_receipt(key: str) {
+        if cache is .Some(client) { client.release(key) }
+    }
+    fn record_verification(line: str) {
+        std.sync.Shared.with_mutex(state, { mut s => record_line(mut s, line) })
+    }
+    fn record_verified_fact(summary: str, cmd: str, output_hash: str, state_hash: str) {
+        let ledger_path = std.sync.Shared.with_mutex(executor, { mut e => e.settings.ledger_path.clone() })
+        std.sync.Shared.with_mutex(state, { mut s => record_fact(mut s, summary, cmd, output_hash, state_hash, ledger_path) })
+    }
+}
+
+pub struct HostedTurn {
+    pub client: aether_wire.WireClient
+    pub config: aether_agent.AgentConfig
+    pub prompt: str
+    pub media: Vec<aether_agent.MediaBlock>
+    pub receipt_cache: Option<aether_supervisor.ReceiptCacheClient> = .None
+}
+
+pub bundle HostedEffects = {
+    aether_agent.Frontend,
+    aether_exec.services.Approver,
+    aether_exec.shell.Cancellation,
+    aether_wire.AccountPool,
+    http.Client,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Random,
+    std.sys.Unix,
+    std.os.Libc,
+    aether_exec.supervisor.ProcInfo,
+    aether_exec.supervisor.Posix,
+    aether_exec.win32.Kernel32,
+    std.tasks.Tasks,
+}
+
+pub fn run_hosted_turn(
+    mut agent: aether_agent.AgentLoop,
+    turn: HostedTurn,
+    tree: std.sync.Shared<std.sync.Mutex<aether_core.SessionTree>>,
+    task_state: std.sync.Shared<std.sync.Mutex<aether_core.TaskState>>,
+    receipts: std.sync.Shared<std.sync.Mutex<aether_core.ToolReceiptLedger>>,
+    executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>>,
+) -> str needs { HostedEffects } fails { aether_agent.TurnError } {
+    let hub = WireHub.new()
+    defer std.sync.Shared.release_mutex(move hub)
+    let outcome = provide {
+        Wire.Live(std.sync.Shared.share(hub), turn.client),
+        Session.Tree(std.sync.Shared.share(tree), std.sync.Shared.share(task_state)),
+        Tools.Exec(std.sync.Shared.share(executor)),
+        Runner.Live(std.sync.Shared.share(executor), std.sync.Shared.share(task_state), turn.receipt_cache),
+        aether_exec.services.SessionOps.Tree(std.sync.Shared.share(tree)),
+        aether_exec.services.TaskJournal.Ledger(std.sync.Shared.share(task_state)),
+        aether_exec.services.ReceiptLedger.Durable(std.sync.Shared.share(receipts)),
+        aether_exec.services.Seatbelt.Live,
+    } {
+        drive_wired(mut agent, turn, hub)
+    }
+    match outcome {
+        .Ok(answer) => answer.clone(),
+        .Err(error) => fail aether_agent.TurnError { message: error.message.clone() },
+    }
+}
+
+priv fn drive_wired(mut agent: aether_agent.AgentLoop, turn: HostedTurn, hub: std.sync.Shared<std.sync.Mutex<WireHub>>) -> Result<str, aether_agent.TurnError> needs { aether_agent.Wire, aether_agent.Session, aether_agent.Tools, aether_agent.Frontend, aether_agent.exit_hook.Runner, http.Client, aether_wire.AccountPool, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    scope {
+        let workers = fork { run_wire_workers(hub, turn.client) }
+        let outcome = drive(mut agent, turn)
+        shutdown_wire(hub)
+        std.tasks.Task.join_ok(move workers)
+        outcome
+    }
+}
+
+priv fn drive(mut agent: aether_agent.AgentLoop, turn: HostedTurn) -> Result<str, aether_agent.TurnError> needs { aether_agent.Wire, aether_agent.Session, aether_agent.Tools, aether_agent.Frontend, aether_agent.exit_hook.Runner, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let outcome: Result<str, aether_agent.TurnError> = try agent.run_turn_with_media(turn.config, turn.prompt, turn.media)
+    agent.settle_background()
+    outcome
+}

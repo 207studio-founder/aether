@@ -1,0 +1,83 @@
+namespace aether_rpc;
+
+priv fn note(args: Vec<str>, ledger: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { CliError }
+{
+    run_note_cli(args, .Some(ledger.clone()))?
+}
+
+priv fn note_error(args: Vec<str>, ledger: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    try { note(args, ledger)? } catch {
+        CliError { message } => message.clone(),
+    }
+}
+
+test "note_cli_records_facts_dead_ends_hypotheses_targets_and_shows_capsule" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("note-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ledger: str = std.path.join(dir.path(), "ledger.json")
+        let target: str = std.path.join(dir.path(), "demo.txt")
+        std.sys.write_text(target, "hello\n")?
+
+        let r1: str = note(
+            ["fact", "api", "returns", "200", "--cmd", "curl -s /healthz", "--hash", "aabbccddeeff"],
+            ledger,
+        )?
+        assert r1.contains("fact_")
+
+        let r2: str = note(["dead-end", "retry", "loop", "--reason", "hits 429"], ledger)?
+        assert r2.contains("dead_")
+
+        let r3: str = note(["hyp", "cache", "stale"], ledger)?
+        let hyp_id: str = r3.replace("recorded ", "")
+
+        let r4: str = note(["target", target.clone(), "entry file"], ledger)?
+        assert r4 == "recorded target $target"
+
+        let shown: str = note(["show"], ledger)?
+        assert shown.contains("api returns 200")
+        assert shown.contains("ev:aabbccddee")
+        assert shown.contains("retry loop (hits 429)")
+        assert shown.contains(hyp_id)
+        assert shown.contains("entry file")
+
+        let resolved: str = note(["resolve", hyp_id.clone(), "fixed"], ledger)?
+        assert resolved == "resolved `$hyp_id`"
+        let shown2: str = note(["show"], ledger)?
+        assert !shown2.contains(hyp_id)
+    }
+}
+
+test "note_cli_usage_errors_and_ledger_format" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("note-errors-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ledger: str = std.path.join(dir.path(), "ledger.json")
+        assert note(["--help"], ledger)? == NOTE_USAGE
+        assert note([], ledger)? == NOTE_USAGE
+        assert note_error(["fact"], ledger) == "usage: note fact <text...> [--cmd CMD] [--hash HASH]"
+        assert note_error(["fact", "x", "--cmd"], ledger) == "missing value for --cmd"
+        assert note_error(["resolve", "nothing"], ledger) == "no active hypothesis matching `nothing`"
+        assert note_error(["zap"], ledger).starts_with("unknown subcommand `zap`\n")
+
+        assert note(["fact", "first"], ledger)? == "recorded fact_2_1"
+        assert note(["fact", "first"], ledger)? == "recorded fact_2_1"
+        let raw: str = std.sys.Fs.read_text(ledger)?
+        assert raw.starts_with("{\n  \"task_id\": \"ledger\",")
+        assert raw.contains("\"source\": \"agent\"")
+        assert raw.contains("\"command\": null")
+
+        std.sys.write_text(ledger, "not json")?
+        assert note_error(["show"], ledger).starts_with("failed to load ledger ")
+    }
+}
+
+test "shim_names_match_file_stem_case_insensitively" {
+    assert is_note_shim_name("/usr/local/bin/NOTE")
+    assert is_note_shim_name("note.exe")
+    assert !is_note_shim_name("/opt/note/aether")
+    assert is_bg_shim_name("bin/bg")
+    assert !is_bg_shim_name("bgx")
+}

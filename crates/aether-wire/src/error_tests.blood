@@ -1,0 +1,54 @@
+namespace aether_wire
+
+priv fn test_status(status: u16, body: str) -> WireError {
+    .ApiStatus { status, body: body.clone() }
+}
+
+test "wire_error_detects_context_overflow" {
+    assert test_status(400, r#"{"error":{"code":"context_length_exceeded"}}"#).is_context_overflow()
+    assert !test_status(500, "internal").is_context_overflow()
+}
+
+test "wire_error_parses_retry_after_from_sse_payloads_and_anthropic_error_frames" {
+    let astra = test_status(503, r#"{"type":"error","sequence_number":3550,"error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","param":null,"code":"server_is_overloaded","headers":{"retry-after":"374","retry-after-ms":"374000"}}}"#)
+    assert astra.retry_after() == .Some(std.time.seconds(374))
+    assert astra.is_retryable_mid_stream()
+    assert astra.is_account_overload_or_rate_limit()
+
+    let ms_only = test_status(503, r#"{"response":{"error":{"headers":{"Retry-After-Ms":"250"}}}}"#)
+    assert ms_only.retry_after() == .Some(std.time.millis(250))
+
+    let clamped = test_status(429, r#"{"error":{"retry_after":999999}}"#)
+    assert clamped.retry_after() == .Some(std.time.seconds(3600))
+
+    let zero = test_status(503, r#"{"error":{"headers":{"retry-after":"0","retry-after-ms":"0"}}}"#)
+    assert zero.retry_after() == .None
+
+    let bad_request = test_status(400, r#"{"error":{"type":"invalid_request_error"}}"#)
+    assert !bad_request.is_retryable_mid_stream()
+
+    let ant = aether_wire.anthropic.AnthropicStream.new()
+    let result = try ant.decode(test_frame("error", r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#))
+    assert result is .Err(WireError.ApiStatus { status: 503, .. })
+}
+
+test "retry_after_header_accepts_delta_seconds_and_http_date" {
+    let now = std.time.Timestamp { ns: 784111777 * 1_000_000_000 }
+    assert parse_retry_after_header(" 7 ", now) == .Some(std.time.seconds(7))
+    assert parse_retry_after_header("1.5", now) == .Some(std.time.millis(1500))
+    assert parse_retry_after_header("Sun, 06 Nov 1994 08:50:07 GMT", now) == .Some(std.time.seconds(30))
+    assert parse_retry_after_header("Mon, 07 Nov 1994 08:49:37 GMT", now) == .Some(std.time.seconds(3600))
+    assert parse_retry_after_header("Sun, 06 Nov 1994 08:49:07 GMT", now) == .None
+    assert parse_retry_after_header("soon", now) == .None
+    assert parse_retry_after_header("99999999999999999999999", now) == .Some(std.time.seconds(3600))
+}
+
+test "auth_failures_are_classified_and_not_retried" {
+    assert test_status(401, "no").is_auth_failure()
+    assert test_status(403, "no").is_auth_failure()
+    assert !test_status(429, "slow").is_auth_failure()
+    assert !test_status(401, "no").is_retryable_mid_stream()
+    let missing = WireError.Auth { source: aether_auth.AuthError.ProviderNotFound { provider: "x" } }
+    assert missing.is_auth_failure()
+    assert "${missing}" == "auth error: provider not configured: x"
+}

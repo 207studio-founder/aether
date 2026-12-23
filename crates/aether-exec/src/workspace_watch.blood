@@ -1,0 +1,224 @@
+namespace aether_exec.workspace_watch
+
+const MAX_TRACKED_FILES: u64 = 256
+const MAX_HASHED_FILE_BYTES: u64 = 4194304
+const ALWAYS_HASH_UNDER_BYTES: u64 = 262144
+const RACY_MTIME_WINDOW_NS: i64 = 2000000000
+const MAX_CMD_PATH_CANDIDATES: u64 = 24
+
+@derive(Copy, Eq)
+pub enum ExternalConflictKind {
+    Modified
+    Deleted
+}
+
+pub fn ExternalConflictKind.as_str(k: ExternalConflictKind) -> str {
+    match k {
+        .Modified => "modified",
+        .Deleted => "deleted",
+    }
+}
+
+pub struct ExternalFileConflict {
+    pub rel_path: str
+    pub kind: ExternalConflictKind
+}
+
+struct FileFingerprint {
+    len: u64
+    modified_ns: i64
+    recorded_at_ns: i64
+    blake3: str
+}
+
+pub struct WorkspaceFileWatch {
+    priv tracked: Map<str, FileFingerprint>
+    priv order: Vec<str>
+}
+
+pub fn WorkspaceFileWatch.new() -> WorkspaceFileWatch {
+    WorkspaceFileWatch { tracked: Map.new(), order: [] }
+}
+
+pub fn WorkspaceFileWatch.tracked_len(w: WorkspaceFileWatch) -> u64 {
+    w.tracked.len()
+}
+
+priv fn ignored_component(name: str) -> bool {
+    name == ".git" || name == ".aether" || name == "target" || name == "node_modules" || name == ".venv" || name == "__pycache__"
+}
+
+priv fn workspace_rel_key(workspace: str, abs_path: str) -> Option<str> needs { std.sys.Fs } {
+    let ws = aether_exec.services.canonical_or_same(workspace)
+    let target = aether_exec.services.canonical_or_same(abs_path)
+    if !aether_exec.services.path_under(target, ws) { return .None }
+    let parts: Vec<str> = []
+    let rest = target[ws.len()..].clone()
+    for seg in rest.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." || ignored_component(seg) { return .None }
+        parts.push(seg.clone())
+    }
+    if parts.len() == 0 { return .None }
+    .Some(std.text.join(parts, "/"))
+}
+
+priv fn follow_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let .Some(real) = aether_exec.services.canonical_path(path) else { return .None }
+    try {
+        .Some(std.sys.Fs.stat(real)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn fingerprint_file(path: str) -> Option<FileFingerprint> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(meta) = follow_stat(path) else { return .None }
+    if !(meta.kind is .File) || meta.len > MAX_HASHED_FILE_BYTES { return .None }
+    let recorded_at_ns = std.time.wall_ns()
+    try {
+        let bytes = std.sys.Fs.read(path)?
+        .Some(FileFingerprint { len: meta.len, modified_ns: meta.modified.ns, recorded_at_ns, blake3: aether_exec.blake3_hex(bytes) })
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn fast_meta_matches(path: str, prev: FileFingerprint) -> Option<bool> needs { std.sys.Fs } {
+    let .Some(meta) = follow_stat(path) else { return .None }
+    if !(meta.kind is .File) { return .None }
+    if meta.len <= ALWAYS_HASH_UNDER_BYTES { return .Some(false) }
+    let safe_old = prev.recorded_at_ns - prev.modified_ns >= RACY_MTIME_WINDOW_NS
+    .Some(safe_old && meta.len == prev.len && meta.modified.ns == prev.modified_ns)
+}
+
+priv fn is_quote_char(c: u8) -> bool {
+    c == '"' || c == '\'' || c == '`' || c == ',' || c == ';' || c == '(' || c == ')' || c == '[' || c == ']'
+}
+
+priv fn clean_shell_token(raw: str) -> str {
+    let trimmed = raw.trim()
+    let start: u64 = 0
+    let end = trimmed.len()
+    while start < end && is_quote_char(trimmed.byte(start)) { start += 1 }
+    while end > start && is_quote_char(trimmed.byte(end - 1)) { end -= 1 }
+    let inner = trimmed[start..end].clone()
+    if inner.starts_with("./") || inner.starts_with(".\\") { return inner[2..].clone() }
+    inner
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(meta) = follow_stat(path) else { return false }
+    meta.kind is .File
+}
+
+pub fn WorkspaceFileWatch.record_file(mut w: WorkspaceFileWatch, workspace: str, abs_path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    w.record_file_key(workspace, abs_path).is_some()
+}
+
+pub fn WorkspaceFileWatch.record_files_from_cmd(mut w: WorkspaceFileWatch, workspace: str, cwd: str, cmd: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let recorded: Vec<str> = []
+    for raw_tok in std.text.split_whitespace(cmd) {
+        if recorded.len() >= MAX_CMD_PATH_CANDIDATES { break }
+        let tok = clean_shell_token(raw_tok)
+        if tok.is_empty() || tok.starts_with("-") || tok.contains("://") || tok.contains("*") || tok.contains("?") || tok.contains("$") { continue }
+        let abs = if std.path.is_abs_in(std.path.host_flavor(), tok) { tok } else { std.path.join_in(std.path.host_flavor(), cwd, tok) }
+        if is_file(abs) {
+            if w.record_file_key(workspace, abs) is .Some(key) { recorded.push(key) }
+        }
+    }
+    recorded
+}
+
+pub fn WorkspaceFileWatch.record_file_key(mut w: WorkspaceFileWatch, workspace: str, abs_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(key) = workspace_rel_key(workspace, abs_path) else { return .None }
+    let .Some(fp) = fingerprint_file(abs_path) else { return .None }
+    w.insert_fingerprint(key, move fp)
+    .Some(key)
+}
+
+pub fn WorkspaceFileWatch.workspace_key_for(w: WorkspaceFileWatch, workspace: str, abs_path: str) -> Option<str> needs { std.sys.Fs } {
+    workspace_rel_key(workspace, abs_path)
+}
+
+pub fn filter_conflicts_excluding(conflicts: Vec<ExternalFileConflict>, reread_keys: Set<str>) -> Vec<ExternalFileConflict> {
+    let out: Vec<ExternalFileConflict> = []
+    for c in conflicts {
+        if !reread_keys.contains(c.rel_path) { out.push(c.clone()) }
+    }
+    out
+}
+
+priv fn sorted_keys(w: WorkspaceFileWatch) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in w.order { keys.push(k.clone()) }
+    keys.sort()
+    keys
+}
+
+pub fn WorkspaceFileWatch.check_external_conflicts(mut w: WorkspaceFileWatch, workspace: str) -> Vec<ExternalFileConflict> needs { std.sys.Fs, std.sys.Clock } {
+    let conflicts: Vec<ExternalFileConflict> = []
+    for key in sorted_keys(w) {
+        let .Some(prev) = w.tracked.get_cloned(key) else { continue }
+        let full = std.path.join_in(std.path.host_flavor(), workspace, key)
+        match fast_meta_matches(full, prev) {
+            .Some(true) => {},
+            .Some(false) => {
+                if fingerprint_file(full) is .Some(next_fp) {
+                    if next_fp.blake3 != prev.blake3 {
+                        conflicts.push(ExternalFileConflict { rel_path: key.clone(), kind: .Modified })
+                    }
+                    w.tracked.insert(key.clone(), move next_fp)
+                }
+            },
+            .None => {
+                if aether_exec.services.canonical_path(full).is_none() {
+                    conflicts.push(ExternalFileConflict { rel_path: key.clone(), kind: .Deleted })
+                    w.forget(key)
+                }
+            },
+        }
+    }
+    conflicts
+}
+
+pub fn WorkspaceFileWatch.refresh_after_self_mutation(mut w: WorkspaceFileWatch, workspace: str) needs { std.sys.Fs, std.sys.Clock } {
+    for key in sorted_keys(w) {
+        let full = std.path.join_in(std.path.host_flavor(), workspace, key)
+        if fingerprint_file(full) is .Some(fp) {
+            w.tracked.insert(key.clone(), move fp)
+        } else if aether_exec.services.canonical_path(full).is_none() {
+            w.forget(key)
+        }
+    }
+}
+
+priv fn WorkspaceFileWatch.forget(mut w: WorkspaceFileWatch, key: str) {
+    let _ = w.tracked.remove(key)
+    let rest: Vec<str> = []
+    for item in w.order {
+        if item != key { rest.push(item.clone()) }
+    }
+    w.order = rest
+}
+
+priv fn WorkspaceFileWatch.insert_fingerprint(mut w: WorkspaceFileWatch, key: str, move fp: FileFingerprint) {
+    if !w.tracked.contains(key) {
+        while w.tracked.len() >= MAX_TRACKED_FILES && w.order.len() > 0 {
+            let oldest = w.order[0].clone()
+            w.forget(oldest)
+        }
+        w.order.push(key.clone())
+    }
+    w.tracked.insert(key.clone(), move fp)
+}
+
+pub fn format_conflict_advisory(conflicts: [ExternalFileConflict]) -> Option<str> {
+    if conflicts.len() == 0 { return .None }
+    let summary: Vec<str> = []
+    for i in 0..std.num.min(conflicts.len(), 8) {
+        summary.push("${conflicts[i].rel_path} (${conflicts[i].kind.as_str()})")
+    }
+    let suffix = if conflicts.len() > 8 { " +${conflicts.len() - 8} more" } else { "" }
+    .Some("[workspace-conflict] external change detected since last read: ${std.text.join(summary, ", ")}$suffix; re-read before editing")
+}

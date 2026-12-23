@@ -1,0 +1,64 @@
+namespace aether_exec.apply_patch_cli
+
+priv fn outcome(root: str, input: str) -> str needs { std.sys.Fs } {
+    try {
+        run_apply_patch_stdin(root, .WorkspaceWrite, input)?
+    } catch {
+        ApplyPatchError { message } => message.clone(),
+    }
+}
+
+test "codex patch adds updates moves and deletes" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("apc")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.write_text(std.path.join(t.path(), "a.txt"), "one\ntwo\nthree\n")?
+        std.sys.write_text(std.path.join(t.path(), "gone.txt"), "x\n")?
+        let summary = outcome(t.path(), "*** Begin Patch\n*** Add File: new/b.txt\n+hello\n+world\n*** Update File: a.txt\n*** Move to: c.txt\n@@\n one\n-two\n+TWO\n*** Delete File: gone.txt\n*** End Patch\n")
+        assert summary == "Success. Updated the following files:\nA new/b.txt\nM a.txt -> c.txt\nD gone.txt"
+        assert aether_exec.patch.read_utf8(std.path.join(t.path(), "new/b.txt"))? == "hello\nworld\n"
+        assert aether_exec.patch.read_utf8(std.path.join(t.path(), "c.txt"))? == "one\nTWO\nthree\n"
+        assert !std.sys.Fs.exists(std.path.join(t.path(), "a.txt"))?
+        assert !std.sys.Fs.exists(std.path.join(t.path(), "gone.txt"))?
+    }
+}
+
+test "unified diff uses the hunk hint and keeps a missing trailing newline" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("apc")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = std.path.join(t.path(), "d.txt")
+        std.sys.write_text(path, "k\nv\nk\nv")?
+        let summary = outcome(t.path(), "--- a/d.txt\n+++ b/d.txt\n@@ -3,2 +3,2 @@\n k\n-v\n+w\n")
+        assert summary == "Success. Updated the following files:\nM d.txt"
+        assert aether_exec.patch.read_utf8(path)? == "k\nv\nk\nw"
+    }
+}
+
+test "errors keep the rust wording" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("apc")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.write_text(std.path.join(t.path(), "a.txt"), "one\n")?
+        assert outcome(t.path(), "") == "empty patch: no file operations found"
+        assert outcome(t.path(), "*** Begin Patch\n*** Delete File: nope\n*** End Patch") == "cannot delete missing file: nope"
+        assert outcome(t.path(), "*** Begin Patch\n*** Add File: z\nbad\n*** End Patch") == "invalid Add File line in z: bad"
+        assert outcome(t.path(), "*** Begin Patch\n*** Update File: a.txt\n?bad\n*** End Patch") == "invalid hunk line in a.txt: ?bad"
+        assert outcome(t.path(), "*** Begin Patch\nwhat\n*** End Patch") == "unexpected patch directive: what"
+        assert outcome(t.path(), "*** Begin Patch\n*** Add File: z\n+a") == "missing *** End Patch"
+        assert outcome(t.path(), "--- a/a.txt\nnot a header") == "unified diff missing +++ header"
+        assert outcome(t.path(), "*** Begin Patch\n*** Update File: a.txt\n-absent\n*** End Patch") == "failed to find hunk #1 context in a.txt"
+        assert outcome(t.path(), "*** Begin Patch\n*** Update File: missing\n-a\n*** End Patch").starts_with("failed to read missing: ")
+        assert outcome(t.path(), "*** Begin Patch\n*** Add File: ../escape\n+x\n*** End Patch").contains("escape")
+    }
+}
+
+test "loose matching needs a unique candidate" {
+    let hay: Vec<str> = ["  a  b", "x", "\ta b"]
+    assert find_match_position(hay, ["a  b"], .None) == .Some(0)
+    assert find_match_position(hay, ["a   b"], .None) == .None
+    assert find_match_position(hay, ["  a  b   "], .None) == .Some(0)
+    assert find_match_position(["x", "   y"], ["y"], .None) == .Some(1)
+    assert candidate_order(4, .Some(2)) == [2, 1, 3, 0, 4]
+    assert candidate_order(2, .Some(99)) == [2, 1, 0]
+}

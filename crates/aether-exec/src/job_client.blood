@@ -1,0 +1,310 @@
+namespace aether_exec.job_client
+
+pub const BG_RUNNER_SUBCOMMAND: str = "__aether_bg_runner"
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AsyncJobState {
+    Running
+    Done
+    Failed
+    Killed
+}
+
+pub fn AsyncJobState.is_terminal(s: AsyncJobState) -> bool {
+    s != .Running
+}
+
+pub fn AsyncJobState.as_str(s: AsyncJobState) -> str {
+    match s {
+        .Running => "running",
+        .Done => "done",
+        .Failed => "failed",
+        .Killed => "killed",
+    }
+}
+
+@derive(std.Json)
+pub struct AsyncJobSpec {
+    pub id: str
+    pub cmd: str
+    pub cwd: str
+    pub workspace: str
+    pub sandbox_policy: aether_policy.SandboxPolicy
+    pub sandbox: aether_policy.SandboxConfig = .Auto
+    pub timeout_s: Option<u64> = .None
+    pub ledger_path: Option<str> = .None
+    pub blobs_dir: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct AsyncJobRecord {
+    pub id: str
+    pub cmd: str
+    pub cwd: str
+    pub state: AsyncJobState
+    pub pid: Option<u32> = .None
+    pub pgid: Option<i32> = .None
+    pub started_unix_ms: u64
+    pub finished_unix_ms: Option<u64> = .None
+    pub exit_code: Option<i32> = .None
+    pub elapsed_ms: Option<u64> = .None
+    pub log_path: str
+    pub folded_summary: str = ""
+    pub output_hash: Option<str> = .None
+}
+
+pub struct JobError {
+    pub message: str
+}
+
+pub fn new_job_id() -> str needs { std.sys.Random, std.sys.Fs } {
+    let bytes = try {
+        std.sys.Random.bytes(4)?
+    } catch {
+        std.os.Errno { .. } => {
+            let seed = std.sys.Fs.temp_seed("job")
+            let n = seed.1
+            return "j-${aether_exec.blake3_hex("${seed.0}-$n")[0..8]}"
+        },
+    }
+    "j-${aether_exec.hex_encode(bytes)}"
+}
+
+pub fn validate_job_id(id: str) fails { JobError } {
+    let ok = !id.is_empty() && id.len() <= 64
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let lower = c >= 'a' && c <= 'z'
+        let upper = c >= 'A' && c <= 'Z'
+        let digit = c >= '0' && c <= '9'
+        if !(lower || upper || digit || c == '-' || c == '_') { ok = false }
+    }
+    if !ok { fail JobError { message: "invalid job id `$id`" } }
+}
+
+pub fn spec_path(job_dir: str, job_id: str) -> str {
+    std.path.join_in(std.path.host_flavor(), job_dir, "$job_id.spec.json")
+}
+
+priv fn record_path(job_dir: str, job_id: str) -> str {
+    std.path.join_in(std.path.host_flavor(), job_dir, "$job_id.json")
+}
+
+pub fn log_path(job_dir: str, job_id: str) -> str {
+    std.path.join_in(std.path.host_flavor(), job_dir, "$job_id.log")
+}
+
+priv fn write_json_file(path: str, body: str) needs { std.sys.Fs } fails { JobError } {
+    try {
+        let parent = std.path.parent_in(std.path.host_flavor(), path) ?? "."
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.write_durable(path, body, .Stable)?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail JobError { message: "${std.sys.io(kind, std.text.from_utf8_lossy(at))}" },
+    }
+}
+
+priv fn pretty(compact: str) -> str {
+    std.json.format_pretty(compact) ?? compact.clone()
+}
+
+pub fn save_job_record(job_dir: str, job_id: str, record: AsyncJobRecord) needs { std.sys.Fs } fails { JobError } {
+    validate_job_id(job_id)?
+    write_json_file(record_path(job_dir, job_id), pretty(std.json.encode(record)))?
+}
+
+pub fn save_job_spec(job_dir: str, spec: AsyncJobSpec) needs { std.sys.Fs } fails { JobError } {
+    validate_job_id(spec.id)?
+    write_json_file(spec_path(job_dir, spec.id), pretty(std.json.encode(spec)))?
+}
+
+pub fn start_detached_job(job_dir: str, spec: AsyncJobSpec, runner_exe: str) -> AsyncJobRecord needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } fails { JobError } {
+    validate_job_id(spec.id)?
+    try {
+        std.sys.Fs.make_dir_all(job_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail JobError { message: "create job dir: $job_dir" },
+    }
+    let log = log_path(job_dir, spec.id)
+    touch_append(log)
+    save_job_spec(job_dir, spec)?
+
+    let initial = AsyncJobRecord { id: spec.id.clone(), cmd: spec.cmd.clone(), cwd: spec.cwd.clone(), state: .Running, started_unix_ms: aether_exec.status.unix_ms_now(), log_path: log }
+    save_job_record(job_dir, spec.id, initial)?
+
+    let overrides: Vec<str> = ["AETHER_JOB_DIR=$job_dir", "AETHER_WORKSPACE=${spec.workspace}"]
+    if spec.ledger_path is .Some(ledger) { overrides.push("AETHER_LEDGER_PATH=$ledger") }
+    let pid = spawn_runner(job_dir, spec.id, runner_exe, aether_exec.spawn.env_entries(overrides))?
+    initial.pid = .Some(pid.to_u32())
+    if !std.os.windows() { initial.pgid = .Some(pid) }
+    try {
+        let existing = load_job_raw(job_dir, spec.id)?
+        if existing.state.is_terminal() { return existing }
+    } catch {
+        JobError { .. } => {},
+    }
+    try {
+        save_job_record(job_dir, spec.id, initial)?
+    } catch {
+        JobError { .. } => {},
+    }
+    initial
+}
+
+priv fn touch_append(path: str) needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Append)?
+        std.sys.Fs.close_quiet(move fd)
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+}
+
+priv fn spawn_detached_runner(job_dir: str, job_id: str, runner_exe: str, env: Vec<str>) -> i32 needs { std.sys.Env, aether_exec.win32.Kernel32 } fails { JobError } {
+    try {
+        let null_in = aether_exec.win32.open_nul(false)?
+        defer aether_exec.win32.close_fd(null_in)
+        let null_out = aether_exec.win32.open_nul(true)?
+        defer aether_exec.win32.close_fd(null_out)
+        let started = aether_exec.win32.launch(aether_exec.win32.Launch {
+            program: runner_exe.clone(),
+            command_line: std.sys.win_build_command_line(runner_exe, [BG_RUNNER_SUBCOMMAND.clone(), job_dir.clone(), job_id.clone()]),
+            env: env.clone(),
+            stdin: null_in,
+            stdout: null_out,
+            stderr: null_out,
+            detached: true,
+            host: std.sys.Env.var(aether_exec.win32.AETHER_HOST_PROCESS_ENV) ?? "",
+        })?
+        aether_exec.win32.close(started.process)
+        started.pid.to_i32()
+    } catch {
+        std.sys.IoError { kind, path } => fail JobError { message: "failed to spawn detached job runner: ${std.sys.io(kind, std.text.from_utf8_lossy(path))}" },
+    }
+}
+
+priv fn spawn_runner(job_dir: str, job_id: str, runner_exe: str, move env: Vec<str>) -> i32 needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } fails { JobError } {
+    if std.os.target() is .Windows { return spawn_detached_runner(job_dir, job_id, runner_exe, env)? }
+    try {
+        let null_in = aether_exec.spawn.null_fd(false)?
+        defer aether_exec.spawn.close_fd(null_in)
+        let null_out = aether_exec.spawn.null_fd(true)?
+        defer aether_exec.spawn.close_fd(null_out)
+        let fds: Vec<aether_exec.spawn.FdMap> = [
+            aether_exec.spawn.FdMap { parent: null_in, child: 0 },
+            aether_exec.spawn.FdMap { parent: null_out, child: 1 },
+            aether_exec.spawn.FdMap { parent: null_out, child: 2 },
+        ]
+        let request = aether_exec.spawn.SpawnRequest {
+            program: runner_exe.clone(),
+            argv: [runner_exe.clone(), BG_RUNNER_SUBCOMMAND.clone(), job_dir.clone(), job_id.clone()],
+            env: move env,
+            fds: move fds,
+            new_session: true,
+        }
+        aether_exec.spawn.spawn(request)?
+    } catch {
+        std.sys.IoError { kind, path } => fail JobError { message: "failed to spawn detached job runner: ${std.sys.io(kind, std.text.from_utf8_lossy(path))}" },
+    }
+}
+
+pub fn load_job_raw(job_dir: str, job_id: str) -> AsyncJobRecord needs { std.sys.Fs } fails { JobError } {
+    validate_job_id(job_id)?
+    let raw = try {
+        aether_exec.patch.read_utf8(record_path(job_dir, job_id))?
+    } catch {
+        std.sys.IoError { kind, path } => fail JobError { message: "job `$job_id` not found: ${std.sys.io(kind, std.text.from_utf8_lossy(path))}" },
+    }
+    try {
+        std.json.decode<AsyncJobRecord>(raw)?
+    } catch {
+        std.json.Bad { .. } => fail JobError { message: "corrupt job record `$job_id`" },
+    }
+}
+
+priv fn process_is_alive(pid: u32) -> bool needs { std.sys.Process } {
+    try {
+        std.sys.Process.kill(pid.to_u64(), 0)?
+        true
+    } catch {
+        std.os.Errno { code } => code == std.os.EPERM,
+    }
+}
+
+pub fn load_job(job_dir: str, job_id: str) -> AsyncJobRecord needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { JobError } {
+    let rec = load_job_raw(job_dir, job_id)?
+    if rec.state != .Running { return rec }
+    let .Some(pid) = rec.pid else { return rec }
+    if process_is_alive(pid) { return rec }
+    try {
+        let recheck = load_job_raw(job_dir, job_id)?
+        if recheck.state != .Running { return recheck }
+    } catch {
+        JobError { .. } => {},
+    }
+    let now = aether_exec.status.unix_ms_now()
+    rec.state = .Failed
+    rec.exit_code = .Some(0 - 1)
+    rec.finished_unix_ms = .Some(now)
+    rec.elapsed_ms = .Some(if now > rec.started_unix_ms { now - rec.started_unix_ms } else { 0 })
+    if rec.folded_summary.is_empty() {
+        try {
+            rec.folded_summary = tail_job_log(job_dir, job_id, 40)?
+        } catch {
+            JobError { .. } => {},
+        }
+    }
+    try {
+        save_job_record(job_dir, job_id, rec)?
+    } catch {
+        JobError { .. } => {},
+    }
+    rec
+}
+
+pub fn wait_job(job_dir: str, job_id: str, timeout_ms: Option<u64>) -> AsyncJobRecord needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { JobError } {
+    let started = std.time.Timer.start()
+    loop {
+        let rec = load_job(job_dir, job_id)?
+        if rec.state.is_terminal() { return rec }
+        if timeout_ms is .Some(limit) {
+            if started.elapsed_ms() >= limit { return rec }
+        }
+        std.time.sleep(std.time.millis(50))
+        continue
+    }
+}
+
+pub fn tail_job_log(job_dir: str, job_id: str, max_lines: u64) -> str needs { std.sys.Fs } fails { JobError } {
+    validate_job_id(job_id)?
+    let raw = try {
+        aether_exec.patch.read_utf8(log_path(job_dir, job_id))?
+    } catch {
+        std.sys.IoError { kind, path } => fail JobError { message: "failed to read log for `$job_id`: ${std.sys.io(kind, std.text.from_utf8_lossy(path))}" },
+    }
+    let lines = raw.lines()
+    let keep = std.num.max(max_lines, 1)
+    let start = if lines.len() > keep { lines.len() - keep } else { 0 }
+    let out: Vec<str> = []
+    for i in start..lines.len() { out.push(lines[i].clone()) }
+    std.text.join(out, "\n")
+}
+
+pub fn format_job_ticket(rec: AsyncJobRecord, elapsed_s: u64) -> str {
+    let lines = rec.cmd.lines()
+    let first = if lines.len() > 0 { lines[0].clone() } else { "" }
+    let preview = first[0..aether_exec.char_end(first, 100)].clone()
+    "[async job=${rec.id} state=${rec.state.as_str()} elapsed=${elapsed_s}s cmd=`$preview`]\nInspect/await with: bg status ${rec.id} | bg wait ${rec.id} | bg tail ${rec.id} | bg kill ${rec.id}"
+}
+
+pub fn format_job_completion(rec: AsyncJobRecord) -> str {
+    let exit = rec.exit_code ?? (0 - 1)
+    let ms = rec.elapsed_ms ?? 0
+    let out = "[async job=${rec.id} state=${rec.state.as_str()} exit=$exit ${ms}ms log=${rec.log_path}]"
+    if !rec.folded_summary.trim().is_empty() {
+        out.push("\n")
+        out.push(std.text.trim_end(rec.folded_summary))
+    }
+    out
+}

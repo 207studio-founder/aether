@@ -1,0 +1,57 @@
+namespace aether_policy
+
+priv fn load(ws: str, trust: bool) -> str needs { std.sys.Fs } {
+    let outcome = try HooksConfig.load_from_workspace(ws, trust)
+    match outcome {
+        .Ok(loaded) => {
+            let .Some(config) = loaded else { return "none" }
+            std.json.encode(config)
+        },
+        .Err(e) => "$e",
+    }
+}
+
+test "hooks_load_only_from_a_trusted_workspace" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let ws = std.sys.Fs.resolve(t.path())?
+        assert load(ws, true) == "none"
+        std.sys.Fs.make_dir_all("$ws/.aether")?
+        let path = "$ws/.aether/hooks.toml"
+        std.sys.write_text(path, "pre_tool = [\"a\", \"b\"]\nextra = 1\n")?
+        assert load(ws, false) == "none"
+        assert load(ws, true) == "{\"pre_tool\":[\"a\",\"b\"],\"post_tool\":[]}"
+        std.sys.write_text(path, "pre_tool = \"a\"\n")?
+        assert load(ws, true).starts_with("toml error:")
+        assert load(ws, false) == "none"
+        std.sys.write_text(path, "post_tool = [1]\n")?
+        assert load(ws, true).starts_with("toml error:")
+        std.sys.write_text(path, "pre_tool = [\n")?
+        assert load(ws, true).starts_with("toml error:")
+        std.sys.Fs.write(path, [255u8, 254u8])?
+        assert load(ws, true).starts_with("io error:")
+    }
+}
+
+test "hooks_config_fields_default_when_absent" {
+    let config: HooksConfig = std.json.decode("{}")?
+    assert config.pre_tool.len() == 0
+    assert config.post_tool.len() == 0
+}
+
+test "cancel_scope_names_and_messages" {
+    assert CancelScope.NoSubprocess.as_str() == "no_subprocess"
+    assert CancelScope.ProcessTree.as_str() == "process_tree"
+    assert CancelScope.DirectChildAndPinnedPgid.as_str() == "direct_child_and_pinned_pgid"
+    assert std.json.encode(CancelScope.DirectChildAndPinnedPgid) == "\"direct_child_and_pinned_pgid\""
+    assert CancelScope.NoSubprocess.full_tree_verified()
+    assert CancelScope.ProcessTree.full_tree_verified()
+    assert !CancelScope.DirectChildAndPinnedPgid.full_tree_verified()
+    if std.os.target() != std.os.Os.Windows {
+        assert CancelScope.after_reap() == CancelScope.DirectChildAndPinnedPgid
+    }
+    assert "${HookError.Cancelled(CancelScope.NoSubprocess)}" == "hook cancelled (cancelled before subprocess launch)"
+    assert "${HookError.Blocked("x")}" == "hook blocked execution: x"
+    assert "${HookError.CancelUnconfirmed("x")}" == "hook cancellation unconfirmed: x"
+}

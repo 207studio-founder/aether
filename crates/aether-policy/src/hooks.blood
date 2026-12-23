@@ -1,0 +1,105 @@
+namespace aether_policy
+
+@derive(Copy, std.Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum CancelScope {
+    NoSubprocess,
+    ProcessTree,
+    DirectChildAndPinnedPgid,
+}
+
+pub fn CancelScope.as_str(scope: CancelScope) -> str {
+    match scope {
+        CancelScope.NoSubprocess => "no_subprocess",
+        CancelScope.ProcessTree => "process_tree",
+        CancelScope.DirectChildAndPinnedPgid => "direct_child_and_pinned_pgid",
+    }
+}
+
+pub fn CancelScope.full_tree_verified(scope: CancelScope) -> bool {
+    match scope {
+        CancelScope.NoSubprocess => true,
+        CancelScope.ProcessTree => true,
+        CancelScope.DirectChildAndPinnedPgid => false,
+    }
+}
+
+pub fn CancelScope.after_reap() -> CancelScope {
+    if std.os.target() == std.os.Os.Windows { CancelScope.ProcessTree } else { CancelScope.DirectChildAndPinnedPgid }
+}
+
+impl std.Show for CancelScope {
+    fn show(x: Self, mut s: str) {
+        match x {
+            CancelScope.NoSubprocess => s.push("cancelled before subprocess launch"),
+            CancelScope.ProcessTree => s.push("full process tree verified terminated"),
+            CancelScope.DirectChildAndPinnedPgid => s.push("direct child reaped, pinned PGID signaled, stdio EOF verified; detached setsid descendants unverified"),
+        }
+    }
+}
+
+pub enum HookError {
+    Io(std.sys.IoError),
+    Toml(str),
+    Blocked(str),
+    Cancelled(CancelScope),
+    CancelUnconfirmed(str),
+}
+
+impl std.Show for HookError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            HookError.Io(e) => s.push("io error: ${e.kind.message()}: ${e.path}"),
+            HookError.Toml(d) => s.push("toml error: $d"),
+            HookError.Blocked(d) => s.push("hook blocked execution: $d"),
+            HookError.Cancelled(scope) => s.push("hook cancelled ($scope)"),
+            HookError.CancelUnconfirmed(d) => s.push("hook cancellation unconfirmed: $d"),
+        }
+    }
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct HooksConfig {
+    @std.Json(default)
+    pub pre_tool: Vec<str>,
+    @std.Json(default)
+    pub post_tool: Vec<str>,
+}
+
+priv fn hook_list(doc: toml.Value, key: str) -> Vec<str> fails { HookError } {
+    let out: Vec<str> = []
+    let .Some(value) = doc.get(key) else {
+        return out
+    }
+    let .Array { items } = value else {
+        fail HookError.Toml("invalid type for `$key`: expected an array of strings")
+    }
+    for item in items {
+        let .Str { v } = item else {
+            fail HookError.Toml("invalid type in `$key`: expected a string")
+        }
+        out.push(v.clone())
+    }
+    out
+}
+
+pub fn HooksConfig.load_from_workspace(workspace: str, trust_workspace_hooks: bool) -> Option<HooksConfig> needs { std.sys.Fs } fails { HookError } {
+    if !trust_workspace_hooks {
+        return .None
+    }
+    let path = child_path(child_path(workspace, ".aether"), "hooks.toml")
+    let raw = try {
+        let real = std.sys.Fs.resolve(path)?
+        std.sys.Fs.read_text(real)?
+    } catch {
+        std.sys.IoError { kind, path: at } => {
+            if kind == std.sys.IoKind.NotFound || kind == std.sys.IoKind.NotDir {
+                return .None
+            }
+            fail HookError.Io(std.sys.IoError { kind, path: at.clone() })
+        },
+        std.Malformed { .. } => fail HookError.Io(std.sys.IoError { kind: std.sys.IoKind.Invalid, path: path.clone() }),
+    }
+    let doc = try { toml.parse(raw)? } catch { toml.Error { line, col, msg, .. } => fail HookError.Toml("line $line, column $col: $msg") }
+    .Some(HooksConfig { pre_tool: hook_list(doc, "pre_tool")?, post_tool: hook_list(doc, "post_tool")? })
+}

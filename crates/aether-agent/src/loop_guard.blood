@@ -1,0 +1,250 @@
+namespace aether_agent
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LoopKind {
+    DirectRepeat
+    PingPong
+    RepeatedError
+}
+
+pub fn LoopKind.as_str(k: LoopKind) -> str {
+    match k {
+        .DirectRepeat => "direct_repeat",
+        .PingPong => "ping_pong",
+        .RepeatedError => "repeated_error",
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum LoopDecision {
+    Continue
+    FallbackNudge { kind: LoopKind, summary: str, instruction: str }
+    Abort { kind: LoopKind, summary: str }
+}
+
+struct StepFingerprint {
+    call_sig: str
+    tool_names: Vec<str>
+}
+
+struct ErrorStreak {
+    tool: str
+    key: str
+    count: u64
+}
+
+struct LoopHit {
+    kind: LoopKind
+    summary: str
+}
+
+const HISTORY_CAP: u64 = 12
+
+pub struct LoopGuard {
+    priv history: Vec<StepFingerprint>
+    priv streaks: Vec<ErrorStreak>
+    priv nudges_sent: u64
+    priv max_nudges: u64
+    priv repeat_threshold: u64
+}
+
+pub fn LoopGuard.new(repeat_threshold: u64, max_nudges: u64) -> LoopGuard {
+    let threshold = if repeat_threshold < 2 { 2 } else { repeat_threshold }
+    LoopGuard { history: [], streaks: [], nudges_sent: 0, max_nudges, repeat_threshold: threshold }
+}
+
+pub fn LoopGuard.standard() -> LoopGuard {
+    LoopGuard.new(3, 1)
+}
+
+pub fn LoopGuard.reset(mut g: LoopGuard) {
+    g.history = []
+    g.streaks = []
+    g.nudges_sent = 0
+}
+
+pub fn LoopGuard.record_step(mut g: LoopGuard, calls: Vec<aether_core.ToolCall>, results: Vec<aether_core.ToolResult>) -> LoopDecision {
+    if g.history.len() >= HISTORY_CAP {
+        g.history = g.history.slice(1, g.history.len())
+    }
+    let tool_names: Vec<str> = []
+    for call in calls { tool_names.push(call.name.clone()) }
+    g.history.push(StepFingerprint { call_sig: build_call_signature(calls), tool_names })
+
+    for r in results {
+        let next: Vec<ErrorStreak> = []
+        let count: u64 = 1
+        let key = if r.is_error { normalize_error(r.output) } else { "" }
+        for s in g.streaks {
+            if s.tool == r.name {
+                if s.key == key { count = s.count + 1 }
+            } else {
+                next.push(s.clone())
+            }
+        }
+        if r.is_error { next.push(ErrorStreak { tool: r.name.clone(), key, count }) }
+        g.streaks = next
+    }
+
+    let .Some(hit) = detect_loop(g) else { return .Continue }
+    let kind = hit.kind
+    let summary = hit.summary.clone()
+    if g.nudges_sent < g.max_nudges {
+        g.nudges_sent += 1
+        g.history = []
+        g.streaks = []
+        let instruction = "[loop guard fallback] $summary. Do not repeat the same tool call or premise. Inspect the real cause, switch to a genuinely different approach, or stop and explain the exact blocker."
+        .FallbackNudge { kind, summary, instruction }
+    } else {
+        .Abort { kind, summary }
+    }
+}
+
+priv fn detect_loop(g: LoopGuard) -> Option<LoopHit> {
+    let len = g.history.len()
+    if len >= g.repeat_threshold {
+        let tail = len - g.repeat_threshold
+        let all_same = true
+        for i in tail..len {
+            if g.history[i].call_sig != g.history[tail].call_sig { all_same = false }
+        }
+        if all_same {
+            let tools = std.text.join(g.history[tail].tool_names, ", ")
+            let times = g.repeat_threshold
+            return .Some(LoopHit { kind: .DirectRepeat, summary: "identical tool call [$tools] repeated $times times" })
+        }
+    }
+    if len >= 4 {
+        let a1 = len - 4
+        let b1 = len - 3
+        let a2 = len - 2
+        let b2 = len - 1
+        if g.history[a1].call_sig == g.history[a2].call_sig && g.history[b1].call_sig == g.history[b2].call_sig && g.history[a1].call_sig != g.history[b1].call_sig {
+            let pair_a = std.text.join(g.history[a1].tool_names, "+")
+            let pair_b = std.text.join(g.history[b1].tool_names, "+")
+            return .Some(LoopHit { kind: .PingPong, summary: "alternating ping-pong loop between [$pair_a] and [$pair_b]" })
+        }
+    }
+    let tool: str = ""
+    let count: u64 = 0
+    for s in g.streaks {
+        if s.count >= g.repeat_threshold && (count == 0 || s.tool < tool) {
+            tool = s.tool.clone()
+            count = s.count
+        }
+    }
+    if count > 0 {
+        return .Some(LoopHit { kind: .RepeatedError, summary: "tool [$tool] failed with the same error $count times" })
+    }
+    .None
+}
+
+priv fn build_call_signature(calls: Vec<aether_core.ToolCall>) -> str {
+    let parts: Vec<str> = []
+    for call in calls { parts.push(call_signature(call.name, call.arguments)) }
+    std.text.join(parts, "|")
+}
+
+pub fn canonical_json(v: std.json.Value) -> str {
+    match v {
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(canonical_json(items[i])) }
+            let inner = std.text.join(parts, ",")
+            "[$inner]"
+        }
+        .Object { keys, values } => {
+            let latest = Map.new<str, u64>()
+            for i in 0..keys.len() { latest.insert(keys[i].clone(), i) }
+            let sorted: Vec<str> = []
+            for key in latest.keys_view() { sorted.push(key.clone()) }
+            sorted.sort()
+            let parts: Vec<str> = []
+            for key in sorted {
+                let at = latest.lookup(key) ?? 0
+                let name = aether_core.encode_str(key)
+                let value = canonical_json(values[at])
+                parts.push("$name:$value")
+            }
+            let inner = std.text.join(parts, ",")
+            "{$inner}"
+        }
+        _ => v.encode(),
+    }
+}
+
+const STALE_REPEAT_THRESHOLD: u64 = 3
+
+pub struct StaleRepeat {
+    priv seen: bool = false
+    priv sig: str = ""
+    priv out: str = ""
+    priv streak: u64 = 0
+}
+
+pub fn StaleRepeat.new() -> StaleRepeat {
+    StaleRepeat {}
+}
+
+pub fn StaleRepeat.observe(mut s: StaleRepeat, call_sig: str, output: str) -> bool {
+    let normalized = strip_exit_timing(output)
+    if s.seen && s.sig == call_sig && s.out == normalized {
+        s.streak += 1
+    } else {
+        s.seen = true
+        s.sig = call_sig.clone()
+        s.out = normalized
+        s.streak = 1
+    }
+    s.streak >= STALE_REPEAT_THRESHOLD
+}
+
+pub fn call_signature(name: str, arguments: std.json.Value) -> str {
+    let args = canonical_json(arguments)
+    "$name:$args"
+}
+
+priv fn strip_exit_timing(output: str) -> str {
+    if !output.starts_with("[exit=") { return output.clone() }
+    let close = try { output.find_from("]", 6)? } catch { std.NotFound => return output.clone() }
+    let header = output[6..close].clone()
+    let trimmed = try {
+        let pos = std.text.rfind(header, ", ")?
+        if is_millis(header[pos + 2..header.len()]) { header[0..pos].clone() } else { header.clone() }
+    } catch {
+        std.NotFound => header.clone(),
+    }
+    let tail = output[close..output.len()].clone()
+    "[exit=$trimmed$tail"
+}
+
+priv fn is_millis(text: str) -> bool {
+    if !text.ends_with("ms") || text.len() == 2 { return false }
+    for i in 0..text.len() - 2 {
+        if !std.text.is_ascii_digit(text.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn normalize_error(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_ws = false
+    let chars: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let boundary = (b & 192) != 128
+        if boundary && chars >= 512 { break }
+        if b == 32 || b == 9 || b == 10 || b == 12 || b == 13 {
+            if !prev_ws && !out.is_empty() {
+                out.push_byte(32)
+                chars += 1
+            }
+            prev_ws = true
+        } else {
+            out.push_byte(b)
+            if boundary { chars += 1 }
+            prev_ws = false
+        }
+    }
+    (out.to_str() ?? "").trim()
+}

@@ -1,0 +1,193 @@
+namespace aether_policy
+
+priv fn fold_case_on_host() -> bool {
+    std.os.target() != std.os.Os.Linux
+}
+
+priv fn fold_name(name: str, fold: bool) -> str {
+    if !fold {
+        return name.clone()
+    }
+    std.text.ascii_lower_str(name.replace("\u{17F}", "s").replace("\u{212A}", "k").replace("\u{FB01}", "fi"))
+}
+
+priv fn on_windows() -> bool {
+    std.os.target() == std.os.Os.Windows
+}
+
+priv fn strip_verbatim(path: str) -> str {
+    if path.starts_with("//?/UNC/") {
+        return "//${path[8..path.len()]}"
+    }
+    if path.starts_with("//?/") || path.starts_with("//./") { path[4..path.len()].clone() } else { path.clone() }
+}
+
+priv fn path_parts(path: str) -> Vec<str> {
+    path_parts_for(path, on_windows())
+}
+
+priv fn path_parts_for(raw: str, windows: bool) -> Vec<str> {
+    let parts: Vec<str> = []
+    let path: str = if windows { strip_verbatim(raw.replace("\\", "/")) } else { raw.clone() }
+    if path.starts_with("/") {
+        parts.push("/")
+    }
+    for part in path.split("/") {
+        if !part.is_empty() && part != "." {
+            parts.push(part.clone())
+        }
+    }
+    parts
+}
+
+priv fn parts_start_with(path: str, base: str, fold: bool) -> bool {
+    parts_start_with_for(path, base, fold, on_windows())
+}
+
+priv fn parts_start_with_for(path: str, base: str, fold: bool, windows: bool) -> bool {
+    let p = path_parts_for(path, windows)
+    let b = path_parts_for(base, windows)
+    if b.len() > p.len() {
+        return false
+    }
+    for i in 0..b.len() {
+        if fold_name(p[i], fold) != fold_name(b[i], fold) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn path_under(path: str, base: str) -> bool {
+    parts_start_with(path, base, on_windows())
+}
+
+priv fn same_path(a: str, b: str) -> bool {
+    path_under(a, b) && path_under(b, a)
+}
+
+priv fn paths_overlap(a: str, b: str) -> bool {
+    let fold = fold_case_on_host()
+    parts_start_with(a, b, fold) || parts_start_with(b, a, fold)
+}
+
+priv fn child_path(base: str, child: str) -> str {
+    if on_windows() { return std.path.join_in(std.path.PathFlavor.Windows, base, child) }
+    if base.is_empty() { child.clone() } else if base.ends_with("/") { "$base$child" } else { "$base/$child" }
+}
+
+priv fn canonical(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real = std.sys.Fs.resolve(path)?
+    let _ = std.sys.Fs.lstat(real)?
+    real
+}
+
+priv fn canonical_or_self(path: str) -> str needs { std.sys.Fs } {
+    try { canonical(path)? } catch { std.sys.IoError { .. } => path.clone() }
+}
+
+priv fn physical(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError { kind, path: at } => {
+            if kind != std.sys.IoKind.NotDir {
+                fail std.sys.IoError { kind, path: at.clone() }
+            }
+            let cut = last_slash(path)
+            if cut == 0 {
+                fail std.sys.IoError { kind, path: at.clone() }
+            }
+            let drive_root = on_windows() && path.byte(cut - 1) == ':'
+            let parent: str = path[0..(if drive_root { cut + 1 } else { cut })].clone()
+            child_path(physical(parent)?, path[cut + 1..path.len()].clone())
+        },
+    }
+}
+
+priv fn last_slash(path: str) -> u64 {
+    let found: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' || (on_windows() && path.byte(i) == '\\') {
+            found = i
+        }
+    }
+    found
+}
+
+priv fn contain_under(joined: str, base: str) -> Option<str> needs { std.sys.Fs } fails { PolicyError } {
+    let existing: Option<str> = try { .Some(canonical(joined)?) } catch { std.sys.IoError { .. } => .None }
+    if existing is .Some(real) {
+        return if path_under(real, base) { .Some(real.clone()) } else { .None }
+    }
+    let normalized = std.path.normalize_in(std.path.host_flavor(), joined)
+    let real = try { physical(normalized)? } catch { std.sys.IoError { kind, path } => fail PolicyError.Io(std.sys.IoError { kind, path: path.clone() }) }
+    if path_under(real, base) { .Some(real) } else { .None }
+}
+
+priv fn ntfs_name(part: str) -> str {
+    let end: u64 = 0
+    while end < part.len() && part.byte(end) != ':' {
+        end += 1
+    }
+    while end > 0 && (part.byte(end - 1) == '.' || part.byte(end - 1) == ' ') {
+        end -= 1
+    }
+    part[0..end].clone()
+}
+
+priv fn is_short_alias(name: str, stem: str) -> bool {
+    if !name.starts_with("$stem~") {
+        return false
+    }
+    for i in stem.len() + 1..name.len() {
+        if name.byte(i) < '0' || name.byte(i) > '9' {
+            return false
+        }
+    }
+    name.len() > stem.len() + 1
+}
+
+priv fn guarded_name(part: str, fold: bool, windows: bool) -> str {
+    let name = fold_name(if windows { ntfs_name(part) } else { part.clone() }, fold)
+    if windows && is_short_alias(name, "git") {
+        return ".git"
+    }
+    if windows && is_short_alias(name, "aether") { ".aether" } else { name }
+}
+
+priv fn is_protected_rel_path_for(rel: str, fold: bool) -> bool {
+    is_protected_rel_path_on(rel, fold, on_windows())
+}
+
+priv fn is_protected_rel_path_on(rel: str, fold: bool, windows: bool) -> bool {
+    let parts = path_parts_for(rel, windows)
+    if parts.len() == 0 {
+        return false
+    }
+    let head = guarded_name(parts[0], fold, windows)
+    if head == ".aether" {
+        return true
+    }
+    if head != ".git" || parts.len() < 2 {
+        return false
+    }
+    let next = guarded_name(parts[1], fold, windows)
+    next == "hooks" || next == "config"
+}
+
+priv fn protected_under(root: str, path: str) -> bool {
+    if !path_under(path, root) {
+        return false
+    }
+    let parts = path_parts(path)
+    let skip = path_parts(root).len()
+    let rel: str = ""
+    for i in skip..parts.len() {
+        rel.push(parts[i])
+        rel.push("/")
+    }
+    is_protected_rel_path_for(rel, fold_case_on_host())
+}
+
+priv fn touches_protected(root: str, joined: str, resolved: str) -> bool {
+    protected_under(root, resolved) || protected_under(root, std.path.normalize_in(std.path.host_flavor(), joined))
+}

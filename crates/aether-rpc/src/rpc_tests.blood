@@ -1,0 +1,1042 @@
+namespace aether_rpc;
+
+priv const REPLY_WAIT_NS: u64 = 10000000000
+
+priv struct FakeState {
+    pub journal: Vec<str>,
+    pub accounts: Vec<str>,
+}
+
+priv shareable service FakeProbe {
+    fn journal() -> Vec<str>;
+}
+
+priv fn fake_note(state: std.sync.Shared<std.sync.Mutex<FakeState>>, line: str) {
+    std.sync.Shared.with_mutex<FakeState, ()>(state, |mut s: FakeState| {
+        s.journal.push(line.clone())
+    })
+}
+
+priv fn text_or_none(value: Option<str>) -> str {
+    match value {
+        .Some(v) => v.clone(),
+        .None => "none",
+    }
+}
+
+priv fn limit_or_none(value: Option<u64>) -> str {
+    match value {
+        .Some(v) => "$v",
+        .None => "none",
+    }
+}
+
+priv fn billing_name(policy: aether_auth.BillingPolicy) -> str {
+    match policy {
+        .StrictIsolated => "strict_isolated",
+        .SubscriptionOnly => "subscription_only",
+        .MeteredOnly => "metered_only",
+    }
+}
+
+priv fn completed(text: str, output_tokens: u64) -> TurnResult {
+    TurnResult {
+        outcome: TurnOutcome.Completed {
+            summary: TurnSummary {
+                final_text: text.clone(),
+                meter: "meter",
+                turns: 1,
+                usage: aether_core.Usage {
+                    input_tokens: 50,
+                    output_tokens,
+                    cache_read_tokens: 40,
+                    cache_write_tokens: 0,
+                },
+                context_tokens: 90,
+                cost_usd: 0.0,
+            },
+        },
+        cancel_scope: .NoSubprocess,
+    }
+}
+
+priv fn failed(error: str) -> TurnResult {
+    TurnResult { outcome: TurnOutcome.Failed { error: error.clone() }, cancel_scope: .ProcessTree }
+}
+
+priv fn args_of(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+}
+
+priv fn spec_of(id: str) -> Vec<aether_auth.ProviderAuthSpec> {
+    let out: Vec<aether_auth.ProviderAuthSpec> = []
+    if aether_auth.ProviderAuthSpec.builtin_registry().lookup(id.clone()) is .Some(found) { out.push(found.clone()) }
+    out
+}
+
+priv fn wait_until_cancelled(cancel: std.sync.Atomic<bool>, never: std.sync.Channel<str>) -> bool {
+    for _ in 0..2000 {
+        if turn_cancelled(cancel) { return true }
+        match never.recv_timeout(5000000) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
+    false
+}
+
+priv fn next_steer(steer: std.sync.Channel<str>) -> str {
+    match steer.recv_timeout(REPLY_WAIT_NS) {
+        .Ok(text) => text.clone(),
+        .Err(_) => "missing steer",
+    }
+}
+
+priv fn scripted_turn(
+    state: std.sync.Shared<std.sync.Mutex<FakeState>>,
+    request: TurnRequest,
+    events: std.sync.Channel<ServerEvent>,
+    steer: std.sync.Channel<str>,
+    decisions: std.sync.Channel<aether_exec.services.ApprovalDecision>,
+    cancel: std.sync.Atomic<bool>,
+) -> TurnResult {
+    let sid: str = request.session_id.clone()
+    let prompt: str = request.prompt.clone()
+    if prompt == "hang" || prompt == "unconfirmed" {
+        let _a: bool = emit_agent_event(events, sid, aether_agent.AgentEvent.TextDelta { delta: "hang" })
+        if !wait_until_cancelled(cancel, steer) { return completed("never cancelled", 1) }
+        if prompt == "hang" { return failed(aether_agent.TURN_CANCELLED_ERR) }
+        return failed("turn cancellation unconfirmed: process group still alive")
+    }
+    if prompt == "do it" {
+        let _a: bool = emit_agent_event(events, sid, aether_agent.AgentEvent.ToolStart {
+            name: "patch",
+            id: "c1",
+            arguments: args_of("{\"op\":\"write\",\"path\":\"note.txt\",\"content\":\"hi\"}"),
+        })
+        let _b: bool = emit_agent_event(events, sid, aether_agent.AgentEvent.Usage {
+            provider: "openai",
+            model: request.model.clone(),
+            effort: .Some("high"),
+            route_reason: "pinned",
+            input_tokens: 120,
+            output_tokens: 20,
+            cache_read_tokens: 60,
+            cache_write_tokens: 0,
+            context_tokens: 140,
+            cost_usd: 0.5,
+        })
+        return completed("Wrote note", 30)
+    }
+    if prompt == "write" {
+        let first: aether_exec.services.ApprovalDecision = request_approval(events, decisions, cancel, "patch", "{\"path\":\"blocked.txt\"}")
+        let first_reason: str = text_or_none(first.reason)
+        fake_note(state, "approval allow=${first.allow} reason=$first_reason")
+        let second: aether_exec.services.ApprovalDecision = request_approval(events, decisions, cancel, "patch", "{\"path\":\"allowed.txt\"}")
+        let second_reason: str = text_or_none(second.reason)
+        fake_note(state, "approval allow=${second.allow} reason=$second_reason")
+        return completed("APPROVAL_FLOW_OK", 5)
+    }
+    if prompt == "run sleep" {
+        let _a: bool = emit_agent_event(events, sid, aether_agent.AgentEvent.ToolStart {
+            name: "sh", id: "c_s1", arguments: args_of("{\"cmd\":\"sleep\"}"),
+        })
+        let first: str = next_steer(steer)
+        let second: str = next_steer(steer)
+        let _b: bool = emit_agent_event(events, sid, aether_agent.AgentEvent.ToolEnd {
+            name: "sh", id: "c_s1", is_error: false, output: "TOOL_DONE",
+        })
+        let _c: bool = emit_agent_event(events, sid, aether_agent.AgentEvent.Steered { text: "$first\n$second", count: 2 })
+        return completed("STEERED_FINAL", 8)
+    }
+    if prompt == "start" {
+        let _a: bool = emit_agent_event(events, sid, aether_agent.AgentEvent.TextDelta { delta: "hang1" })
+        let text: str = next_steer(steer)
+        fake_note(state, "steered $text")
+        let _b: bool = emit_agent_event(events, sid, aether_agent.AgentEvent.TextDelta { delta: "hang2" })
+        if !wait_until_cancelled(cancel, steer) { return completed("never cancelled", 1) }
+        return failed(aether_agent.TURN_CANCELLED_ERR)
+    }
+    if prompt == "run multiple steps" {
+        let _a: bool = emit_agent_event(events, sid, aether_agent.AgentEvent.ContextCompacted {
+            before_tokens: 900, after_tokens: 300, compacted_count: 4,
+        })
+        return completed("COMPACTION_OK", 8)
+    }
+    if prompt == "ping" { return completed("RPC OK", 5) }
+    if prompt == "continue" { return completed("RESUMED_OK", 8) }
+    if prompt == "finish" { return completed("AFTER_STEER_CANCEL", 8) }
+    if prompt == "inspect png" { return completed("GOOGLE_MEDIA_OK", 5) }
+    completed("OK", 2)
+}
+
+priv layer FakeEngine(): Engine, TurnHost, FakeProbe needs { std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> =
+        std.sync.Shared.new_mutex<FakeState>(FakeState { journal: [], accounts: [] })
+
+    fn journal() -> Vec<str> {
+        std.sync.Shared.with_mutex<FakeState, Vec<str>>(state, |mut s: FakeState| {
+            s.journal.slice(0, s.journal.len())
+        })
+    }
+
+    fn stream_idle_timeout_ms() -> Option<u64> { .Some(1500) }
+
+    fn providers() -> Vec<aether_auth.ProviderAuthSpec> {
+        let out: Vec<aether_auth.ProviderAuthSpec> = spec_of("openai")
+        for spec in spec_of("google") { out.push(spec.clone()) }
+        out
+    }
+
+    fn default_model(provider: str) -> Option<str> {
+        if provider == "openai" { return .Some("gpt-test") }
+        if provider == "google" { return .Some("gemini-test") }
+        .None
+    }
+
+    fn add_api_key(account_id: str, provider: str, label: str, api_key: str) fails { EngineError } {
+        fake_note(state, "add_key $provider $label $api_key")
+        std.sync.Shared.with_mutex<FakeState, ()>(state, |mut s: FakeState| {
+            s.accounts.push(account_id.clone())
+        })
+    }
+
+    fn remove_account(account_id: str) -> bool fails { EngineError } {
+        std.sync.Shared.with_mutex<FakeState, bool>(state, |mut s: FakeState| {
+            let kept: Vec<str> = []
+            for id in s.accounts {
+                if id != account_id { kept.push(id.clone()) }
+            }
+            let removed: bool = kept.len() != s.accounts.len()
+            let _old: Vec<str> = std.mem.replace(mut s.accounts, move kept)
+            removed
+        })
+    }
+
+    fn account_status() -> Vec<aether_auth.AccountStatus> {
+        let ids: Vec<str> = std.sync.Shared.with_mutex<FakeState, Vec<str>>(state, |mut s: FakeState| {
+            s.accounts.slice(0, s.accounts.len())
+        })
+        let out: Vec<aether_auth.AccountStatus> = []
+        for id in ids {
+            out.push(aether_auth.AccountStatus {
+                id: id.clone(), provider: "google", label: "g-main", method: .ApiKey,
+                billing_class: .Metered, cooldown_remaining_s: 0, expires_in_s: .None,
+            })
+        }
+        out
+    }
+
+    fn open_session(spec: SessionSpec) fails { EngineError } {
+        let policy: str = aether_policy.SandboxPolicy.wire_name(spec.sandbox_policy)
+        fake_note(state, "open ${spec.session_id} policy=$policy approval=${spec.require_approval} goal=${spec.goal}")
+        try {
+            std.sys.Fs.make_dir_all(spec.paths.sessions_dir)?
+            std.sys.write_text(std.path.join(spec.paths.sessions_dir, "${spec.session_id}.jsonl"), "")?
+        } catch {
+            std.sys.IoError { .. } => fail EngineError { message: "cannot create session tree" },
+        }
+    }
+
+    fn close_sessions() { fake_note(state, "close_sessions") }
+
+    fn session_tree(sessions_dir: str, session_id: str) -> str fails { EngineError } { "tree of $session_id" }
+
+    fn rewind_session(sessions_dir: str, session_id: str, target: str, note: str) -> str fails { EngineError } {
+        if target.is_empty() { fail EngineError { message: "rewind target not found: " } }
+        "$target:$note"
+    }
+
+    fn live_task_state(session_id: str) -> TaskStateView fails { EngineError } {
+        TaskStateView { state_json: "{\"task_id\":\"$session_id\"}", handoff_capsule: "live capsule $session_id" }
+    }
+
+    fn load_attachments(paths: Vec<str>, provider: str) -> aether_agent.MediaAttachments fails { EngineError } {
+        aether_agent.MediaAttachments { blocks: [], notes: ["attached ${paths.len()}"] }
+    }
+
+    fn run_turn(
+        request: TurnRequest,
+        events: std.sync.Channel<ServerEvent>,
+        steer: std.sync.Channel<str>,
+        decisions: std.sync.Channel<aether_exec.services.ApprovalDecision>,
+        cancel: std.sync.Atomic<bool>,
+    ) -> TurnResult {
+        let turns: str = limit_or_none(request.max_turns)
+        let tokens: str = match request.max_tokens {
+            .Some(v) => "$v",
+            .None => "none",
+        }
+        let shell: str = limit_or_none(request.shell_timeout_s)
+        let effort: str = text_or_none(request.reasoning_effort)
+        let system: str = text_or_none(request.system_prompt)
+        let billing: str = billing_name(request.billing_policy)
+        fake_note(state, "turn prompt=${request.prompt} model=${request.model} effort=$effort system=$system max_turns=$turns max_tokens=$tokens shell=$shell billing=$billing threshold=${request.compaction_threshold_tokens}")
+        for block in request.media {
+            fake_note(state, "media ${block.mime_type} ${block.data_base64}")
+        }
+        scripted_turn(state, request, events, steer, decisions, cancel)
+    }
+}
+
+priv fn test_config(dir: str, move limits: RpcLimits) -> ServerConfig {
+    ServerConfig {
+        paths: AppPaths.from_roots(std.path.join(dir, "cfg"), std.path.join(dir, "data")),
+        default_workspace: dir.clone(),
+        sandbox: .None,
+        trust_hooks: false,
+        limits,
+    }
+}
+
+priv fn run_test_server(
+    config: ServerConfig,
+    events: std.sync.Channel<ServerEvent>,
+    lines: std.sync.Channel<str>,
+) -> bool needs { Engine, TurnHost, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        serve_events(config, events, { line => lines.send(line.clone()).is_ok() })?
+        true
+    } catch {
+        ServeError { .. } => false,
+    }
+}
+
+priv fn send_text(events: std.sync.Channel<ServerEvent>, text: str) {
+    let sent: bool = send_server_event(events, ServerEvent.Input { bytes: std.bytes.of_str(text) })
+    assert sent
+}
+
+priv fn send_line(events: std.sync.Channel<ServerEvent>, line: str) {
+    send_text(events, "$line\n")
+}
+
+priv fn request_line(id: u64, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+priv fn send_request(events: std.sync.Channel<ServerEvent>, id: u64, method: str, params: str) {
+    send_line(events, request_line(id, method, params))
+}
+
+priv fn next_line(lines: std.sync.Channel<str>) -> str {
+    match lines.recv_timeout(REPLY_WAIT_NS) {
+        .Ok(line) => line.clone(),
+        .Err(_) => "{}",
+    }
+}
+
+priv fn json_at(line: str, path: str) -> str {
+    let value: std.json.Value = try { std.json.Value.parse(line)? } catch {
+        std.json.Bad { .. } => return "invalid json",
+    }
+    for part in path.split(".") {
+        match value.get_view(part) {
+            .Some(inner) => { value = inner.to_owned() },
+            .None => return "missing",
+        }
+    }
+    value.encode()
+}
+
+priv fn next_with(lines: std.sync.Channel<str>, path: str, expected: str) -> str {
+    for _ in 0..200 {
+        let line: str = next_line(lines)
+        if line == "{}" { break }
+        if json_at(line, path) == expected { return line }
+    }
+    "{}"
+}
+
+priv fn next_reply(lines: std.sync.Channel<str>, id: u64) -> str {
+    next_with(lines, "id", "$id")
+}
+
+priv fn journal_has(journal: Vec<str>, needle: str) -> bool {
+    for entry in journal {
+        if entry.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn journal_count(journal: Vec<str>, prefix: str) -> u64 {
+    let n: u64 = 0
+    for entry in journal {
+        if entry.starts_with(prefix) { n += 1 }
+    }
+    n
+}
+
+priv fn quoted(text: str) -> str {
+    "\"$text\""
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn release_pipes(move events: std.sync.Channel<ServerEvent>, move lines: std.sync.Channel<str>) {
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move lines)
+}
+
+test "rpc_serve_handles_initialize_session_and_turn_over_piped_stdio" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-serve-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config: ServerConfig = test_config(dir.path(), RpcLimits.default())
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_line(events, request_line(1, "initialize", "{}"))
+                let bad: Vec<u8> = [255u8, 255u8, 10u8]
+                assert send_server_event(events, ServerEvent.Input { bytes: move bad })
+                send_line(events, "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":{}}")
+                send_request(events, 2, "session/create", "{\"session_id\":\"../evil\"}")
+                send_request(events, 3, "session/create", "{\"session_id\":\"rpc-s1\",\"goal\":\"check rpc\"}")
+                send_request(events, 4, "turn/run", "{\"session_id\":\"rpc-s1\",\"prompt\":\"ping\",\"provider\":\"openai\"}")
+
+                let r1: str = next_line(lines)
+                assert json_at(r1, "result.protocol") == quoted("ndjson-rpc-2.0")
+                assert json_at(r1, "result.limits.stream_idle_timeout_s") == "1"
+                assert json_at(r1, "result.limits.max_rpc_line_bytes") == "8388608"
+                assert json_at(next_line(lines), "error.code") == "-32700"
+                assert json_at(next_line(lines), "error.code") == "-32602"
+                assert json_at(next_line(lines), "result.session_id") == quoted("rpc-s1")
+                let r4: str = next_reply(lines, 4)
+                assert json_at(r4, "result.final_text") == quoted("RPC OK")
+
+                send_request(events, 5, "task/state", "{\"session_id\":\"rpc-s1\"}")
+                let r5: str = next_line(lines)
+                assert json_at(r5, "result.handoff_capsule") == quoted("live capsule rpc-s1")
+                send_request(events, 6, "shutdown", "{}")
+                assert json_at(next_line(lines), "result.ok") == "true"
+                true
+            }
+            assert run_test_server(config, events, lines)
+            assert std.tasks.Task.join_ok(move client)
+        }
+        let saved: str = std.sys.Fs.read_text(std.path.join(config.paths.state_dir, "rpc-s1.task.json")) ?? "{}"
+        assert json_at(saved, "goal") == quoted("check rpc")
+        release_pipes(move events, move lines)
+    }
+}
+
+test "rpc_contract_propagates_system_prompt_effort_tool_args_and_usage" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-contract-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config: ServerConfig = test_config(dir.path(), RpcLimits.default())
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 1, "initialize", "{}")
+                let init: str = next_line(lines)
+                assert json_at(init, "result.capabilities.system_prompt") == "true"
+                assert json_at(init, "result.capabilities.turn_cancel") == "true"
+                assert json_at(init, "result.capabilities.interactive_approval") == "true"
+                assert json_at(init, "result.capabilities.external_mcp") == "false"
+
+                send_request(events, 2, "session/create", "{\"session_id\":\"s-contract\",\"system_prompt\":\"CUSTOM_PERSONA_TOKEN\",\"sandbox_policy\":\"workspace_write\"}")
+                assert json_at(next_line(lines), "result.session_id") == quoted("s-contract")
+
+                send_request(events, 3, "turn/run", "{\"session_id\":\"s-contract\",\"prompt\":\"do it\",\"provider\":\"openai\",\"effort\":\"high\",\"max_tokens\":2048}")
+                let start: str = next_line(lines)
+                assert json_at(start, "method") == quoted("tool/start")
+                assert json_at(start, "params.session_id") == quoted("s-contract")
+                assert json_at(start, "params.arguments.path") == quoted("note.txt")
+                let usage: str = next_line(lines)
+                assert json_at(usage, "method") == quoted("usage/update")
+                assert json_at(usage, "params.session_id") == quoted("s-contract")
+                assert json_at(usage, "params.context_tokens") == "140"
+                assert json_at(usage, "params.route_reason") == quoted("pinned")
+                let resp: str = next_reply(lines, 3)
+                assert json_at(resp, "result.final_text") == quoted("Wrote note")
+                assert json_at(resp, "result.usage.output_tokens") == "30"
+
+                send_request(events, 4, "shutdown", "{}")
+                assert json_at(next_line(lines), "result.ok") == "true"
+                true
+            }
+            assert run_test_server(config, events, lines)
+            assert std.tasks.Task.join_ok(move client)
+        }
+        let journal: Vec<str> = FakeProbe.journal()
+        assert journal_has(journal, "system=CUSTOM_PERSONA_TOKEN")
+        assert journal_has(journal, "effort=high")
+        assert journal_has(journal, "max_tokens=2048")
+        assert journal_has(journal, "model=gpt-test")
+        release_pipes(move events, move lines)
+    }
+}
+
+test "rpc_turn_cancel_unblocks_and_recovers_cleanly_across_restart" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-cancel-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config: ServerConfig = test_config(dir.path(), RpcLimits.default())
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 1, "session/create", "{\"session_id\":\"s-cancel\"}")
+                assert json_at(next_reply(lines, 1), "result.session_id") == quoted("s-cancel")
+                send_request(events, 2, "turn/run", "{\"session_id\":\"s-cancel\",\"prompt\":\"hang\",\"provider\":\"openai\"}")
+                assert json_at(next_line(lines), "method") == quoted("turn/delta")
+                send_request(events, 7, "task/state", "{\"session_id\":\"s-cancel\"}")
+                assert json_at(next_line(lines), "error.code") == "-32003"
+                send_request(events, 8, "turn/run", "{\"session_id\":\"s-cancel\",\"prompt\":\"hang\"}")
+                assert json_at(next_line(lines), "error.message") == quoted("another turn is already active")
+                send_request(events, 3, "turn/cancel", "{\"session_id\":\"s-cancel\"}")
+                let outcome: str = next_line(lines)
+                assert json_at(outcome, "params.stop_reason") == quoted("cancelled")
+                let turn: str = next_line(lines)
+                assert json_at(turn, "id") == "2"
+                assert json_at(turn, "error.code") == "-32004"
+                let cancel: str = next_line(lines)
+                assert json_at(cancel, "result.cancelled") == "true"
+                assert json_at(cancel, "result.termination_scope") == quoted("process_tree")
+                assert json_at(cancel, "result.full_tree_verified") == "true"
+                send_request(events, 4, "shutdown", "{}")
+                assert json_at(next_line(lines), "result.ok") == "true"
+                true
+            }
+            assert run_test_server(config, events, lines)
+            assert std.tasks.Task.join_ok(move client)
+        }
+        let events2: std.sync.Channel<ServerEvent> = new_server_events()
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events2)
+                send_request(events2, 10, "task/state", "{\"session_id\":\"s-cancel\"}")
+                let st: str = next_line(lines)
+                assert json_at(st, "result.state.task_id") == quoted("s-cancel")
+                assert json_at(st, "result.handoff_capsule").contains("goal: rpc session")
+                send_request(events2, 11, "turn/run", "{\"session_id\":\"s-cancel\",\"prompt\":\"continue\",\"provider\":\"openai\"}")
+                assert json_at(next_reply(lines, 11), "result.final_text") == quoted("RESUMED_OK")
+                send_request(events2, 12, "shutdown", "{}")
+                assert json_at(next_line(lines), "result.ok") == "true"
+                true
+            }
+            assert run_test_server(config, events2, lines)
+            assert std.tasks.Task.join_ok(move client)
+        }
+        std.sync.Channel.release(move events2)
+        release_pipes(move events, move lines)
+    }
+}
+
+test "rpc_interactive_approval_and_readonly_policy_enforce_decisions" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-approval-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config: ServerConfig = test_config(dir.path(), RpcLimits.default())
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 1, "session/create", "{\"session_id\":\"s-ap\",\"require_approval\":true}")
+                assert json_at(next_line(lines), "result.require_approval") == "true"
+                send_request(events, 2, "turn/run", "{\"session_id\":\"s-ap\",\"prompt\":\"write\",\"provider\":\"openai\"}")
+
+                let first: str = next_line(lines)
+                assert json_at(first, "method") == quoted("approval/request")
+                assert json_at(first, "params.tool") == quoted("patch")
+                assert json_at(first, "params.arguments.path") == quoted("blocked.txt")
+                send_request(events, 90, "approval/respond", "{\"approval_id\":\"apr_wrong\",\"allow\":true}")
+                assert json_at(next_line(lines), "error.message") == quoted("unknown approval_id: apr_wrong")
+                let first_id: str = json_at(first, "params.approval_id")
+                send_request(events, 101, "approval/respond", "{\"approval_id\":$first_id,\"allow\":false,\"reason\":\"no\"}")
+                assert json_at(next_reply(lines, 101), "result.ok") == "true"
+
+                let second: str = next_with(lines, "method", quoted("approval/request"))
+                let second_id: str = json_at(second, "params.approval_id")
+                assert second_id != first_id
+                send_request(events, 102, "approval/respond", "{\"approval_id\":$second_id,\"allow\":true,\"reason\":null}")
+                assert json_at(next_reply(lines, 2), "result.final_text") == quoted("APPROVAL_FLOW_OK")
+
+                send_request(events, 3, "session/create", "{\"session_id\":\"s-ro\",\"sandbox_policy\":\"read_only\"}")
+                assert json_at(next_reply(lines, 3), "result.sandbox_policy") == quoted("read_only")
+                send_request(events, 9, "shutdown", "{}")
+                assert json_at(next_line(lines), "result.ok") == "true"
+                true
+            }
+            assert run_test_server(config, events, lines)
+            assert std.tasks.Task.join_ok(move client)
+        }
+        let journal: Vec<str> = FakeProbe.journal()
+        assert journal_has(journal, "approval allow=false reason=no")
+        assert journal_has(journal, "approval allow=true reason=none")
+        assert journal_has(journal, "open s-ro policy=read_only approval=false")
+        release_pipes(move events, move lines)
+    }
+}
+
+test "rpc_unconfirmed_cancel_maps_to_error_32005" {
+    let message: str = "${aether_agent.TURN_CANCEL_UNCONFIRMED_PREFIX}process group still alive"
+    assert outcome_error_code(message) == -32005i32
+    assert outcome_error_code(aether_agent.TURN_CANCELLED_ERR) == -32004i32
+    assert outcome_error_code("other failure") == -32002i32
+}
+
+test "rpc_cancel_of_unconfirmed_turn_reports_32005" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-unconfirmed-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config: ServerConfig = test_config(dir.path(), RpcLimits.default())
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 1, "turn/run", "{\"session_id\":\"s-u\",\"prompt\":\"unconfirmed\"}")
+                assert json_at(next_line(lines), "method") == quoted("turn/delta")
+                send_request(events, 2, "turn/cancel", "{}")
+                assert json_at(next_reply(lines, 1), "error.code") == "-32005"
+                assert json_at(next_reply(lines, 2), "error.code") == "-32005"
+                send_request(events, 3, "shutdown", "{}")
+                assert json_at(next_line(lines), "result.ok") == "true"
+                true
+            }
+            assert run_test_server(config, events, lines)
+            assert std.tasks.Task.join_ok(move client)
+        }
+        release_pipes(move events, move lines)
+    }
+}
+
+test "rpc_turn_steer_injects_between_steps_without_cancelling_and_preserves_order" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-steer-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config: ServerConfig = test_config(dir.path(), RpcLimits.default())
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 1, "initialize", "{}")
+                let init: str = next_line(lines)
+                assert json_at(init, "result.capabilities.turn_steer") == "true"
+                assert json_at(init, "result.capabilities.auto_compaction") == "true"
+                send_request(events, 2, "session/create", "{\"session_id\":\"s-steer\"}")
+                assert json_at(next_reply(lines, 2), "result.session_id") == quoted("s-steer")
+                send_request(events, 3, "turn/run", "{\"session_id\":\"s-steer\",\"prompt\":\"run sleep\",\"provider\":\"openai\"}")
+                assert json_at(next_line(lines), "method") == quoted("tool/start")
+
+                send_request(events, 4, "turn/steer", "{\"session_id\":\"s-steer\",\"text\":\"first steer note\"}")
+                send_request(events, 5, "turn/steer", "{\"session_id\":\"s-steer\",\"text\":\"second steer note\"}")
+                let acks: u64 = 0
+                let tool_ok: bool = false
+                let steered: bool = false
+                let final_text: str = ""
+                for _ in 0..20 {
+                    let line: str = next_line(lines)
+                    let id: str = json_at(line, "id")
+                    if id == "4" || id == "5" {
+                        assert json_at(line, "result.queued") == "true"
+                        acks += 1
+                    }
+                    if json_at(line, "method") == quoted("tool/end") {
+                        assert json_at(line, "params.is_error") == "false"
+                        assert json_at(line, "params.output").contains("TOOL_DONE")
+                        tool_ok = true
+                    }
+                    if json_at(line, "method") == quoted("turn/steered") {
+                        assert json_at(line, "params.count") == "2"
+                        assert json_at(line, "params.text").contains("first steer note\\nsecond steer note")
+                        steered = true
+                    }
+                    if id == "3" { final_text = json_at(line, "result.final_text") }
+                    if acks == 2 && !final_text.is_empty() { break }
+                }
+                assert acks == 2
+                assert tool_ok
+                assert steered
+                assert final_text == quoted("STEERED_FINAL")
+                send_request(events, 9, "shutdown", "{}")
+                assert json_at(next_line(lines), "result.ok") == "true"
+                true
+            }
+            assert run_test_server(config, events, lines)
+            assert std.tasks.Task.join_ok(move client)
+        }
+        release_pipes(move events, move lines)
+    }
+}
+
+test "rpc_turn_steer_during_final_stream_continues_and_cancel_recovers" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-steer-cancel-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config: ServerConfig = test_config(dir.path(), RpcLimits.default())
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 1, "session/create", "{\"session_id\":\"s-st-cancel\"}")
+                assert json_at(next_reply(lines, 1), "result.session_id") == quoted("s-st-cancel")
+                send_request(events, 2, "turn/run", "{\"session_id\":\"s-st-cancel\",\"prompt\":\"start\",\"provider\":\"openai\"}")
+                assert json_at(next_line(lines), "params.delta") == quoted("hang1")
+                send_request(events, 3, "turn/steer", "{\"session_id\":\"s-st-cancel\",\"text\":\"redirect step\"}")
+                let second: str = next_with(lines, "params.delta", quoted("hang2"))
+                assert json_at(second, "method") == quoted("turn/delta")
+                send_request(events, 4, "turn/cancel", "{\"session_id\":\"s-st-cancel\"}")
+                assert json_at(next_reply(lines, 2), "error.code") == "-32004"
+                assert json_at(next_reply(lines, 4), "result.cancelled") == "true"
+                send_request(events, 5, "turn/run", "{\"session_id\":\"s-st-cancel\",\"prompt\":\"finish\",\"provider\":\"openai\"}")
+                assert json_at(next_reply(lines, 5), "result.final_text") == quoted("AFTER_STEER_CANCEL")
+                send_request(events, 6, "shutdown", "{}")
+                assert json_at(next_line(lines), "result.ok") == "true"
+                true
+            }
+            assert run_test_server(config, events, lines)
+            assert std.tasks.Task.join_ok(move client)
+        }
+        assert journal_has(FakeProbe.journal(), "steered redirect step")
+        release_pipes(move events, move lines)
+    }
+}
+
+test "rpc_auto_compaction_triggers_and_preserves_tool_pairs_and_task_state" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-compact-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config: ServerConfig = test_config(dir.path(), RpcLimits.default())
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 1, "session/create", "{\"session_id\":\"s-compact\",\"goal\":\"preserve compaction goal\"}")
+                assert json_at(next_reply(lines, 1), "result.session_id") == quoted("s-compact")
+                send_request(events, 2, "turn/run", "{\"session_id\":\"s-compact\",\"prompt\":\"run multiple steps\",\"provider\":\"openai\",\"compaction_threshold_tokens\":350}")
+                let compacted: str = next_line(lines)
+                assert json_at(compacted, "method") == quoted("context/compacted")
+                assert json_at(compacted, "params.before_tokens") == "900"
+                assert json_at(compacted, "params.after_tokens") == "300"
+                assert json_at(compacted, "params.compacted_count") == "4"
+                assert json_at(next_reply(lines, 2), "result.final_text") == quoted("COMPACTION_OK")
+                send_request(events, 9, "shutdown", "{}")
+                assert json_at(next_line(lines), "result.ok") == "true"
+                true
+            }
+            assert run_test_server(config, events, lines)
+            assert std.tasks.Task.join_ok(move client)
+        }
+        assert journal_has(FakeProbe.journal(), "threshold=350")
+        release_pipes(move events, move lines)
+    }
+}
+
+test "rpc_media_attachment_and_auth_management_never_leak_secrets" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-media-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config: ServerConfig = test_config(dir.path(), RpcLimits.default())
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        let secret: str = "SECRET_GEMINI_KEY_XYZ"
+        let png: str = std.enc.base64_str(std.bytes.of_str("PNG-FAKEPNG"), std.enc.Base64.Standard)
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 1, "auth/providers", "{}")
+                let providers: str = next_line(lines)
+                assert (providers.find("\"id\":\"google\"") ?? std.u64.MAX) < (providers.find("\"id\":\"openai\"") ?? 0)
+
+                send_request(events, 2, "auth/add_key", "{\"provider\":\"google\",\"api_key\":\"$secret\",\"label\":\"g-main\"}")
+                let added: str = next_line(lines)
+                assert !added.contains(secret)
+                let account: str = json_at(added, "result.id")
+                assert account.starts_with("\"google-")
+                send_request(events, 3, "auth/status", "{}")
+                let status: str = next_line(lines)
+                assert !status.contains(secret)
+                assert status.contains(account)
+
+                send_request(events, 4, "turn/run", "{\"session_id\":\"s-media\",\"prompt\":\"bad\",\"provider\":\"google\",\"media\":[{\"mime_type\":\"image/svg+xml\",\"data_base64\":\"AAAA\"}]}")
+                assert json_at(next_line(lines), "error.code") == "-32602"
+                send_request(events, 8, "turn/run", "{\"session_id\":\"s-media\",\"prompt\":\"bad\",\"provider\":\"google\",\"media\":[{\"mime_type\":\"image/png\",\"data_base64\":\"!!!!\"}]}")
+                assert json_at(next_line(lines), "error.message") == quoted("invalid base64 in media attachment")
+
+                send_request(events, 5, "turn/run", "{\"session_id\":\"s-media\",\"prompt\":\"inspect png\",\"provider\":\"google\",\"media\":[{\"mime_type\":\"image/png\",\"data_base64\":\"$png\"}]}")
+                assert json_at(next_reply(lines, 5), "result.final_text") == quoted("GOOGLE_MEDIA_OK")
+
+                send_request(events, 6, "auth/remove", "{\"id\":$account}")
+                assert json_at(next_reply(lines, 6), "result.removed") == "true"
+                send_request(events, 7, "shutdown", "{}")
+                assert json_at(next_line(lines), "result.ok") == "true"
+                true
+            }
+            assert run_test_server(config, events, lines)
+            assert std.tasks.Task.join_ok(move client)
+        }
+        let journal: Vec<str> = FakeProbe.journal()
+        assert journal_has(journal, "add_key google g-main $secret")
+        assert journal_has(journal, "media image/png $png")
+        assert journal_count(journal, "turn ") == 1
+        release_pipes(move events, move lines)
+    }
+}
+
+test "rpc_billing_mode_isolates_subscription_from_metered_api_key" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-billing-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config: ServerConfig = test_config(dir.path(), RpcLimits.default())
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 2, "turn/run", "{\"session_id\":\"s-bill\",\"prompt\":\"ambiguous\",\"provider\":\"openai\"}")
+                assert json_at(next_reply(lines, 2), "result.success") == "true"
+                send_request(events, 3, "turn/run", "{\"session_id\":\"s-bill\",\"prompt\":\"sub only\",\"provider\":\"openai\",\"billing_mode\":\"subscription\"}")
+                assert json_at(next_reply(lines, 3), "result.success") == "true"
+                send_request(events, 4, "turn/run", "{\"session_id\":\"s-bill\",\"prompt\":\"metered only\",\"provider\":\"openai\",\"billing_mode\":\"metered\"}")
+                assert json_at(next_reply(lines, 4), "result.success") == "true"
+                send_request(events, 5, "turn/run", "{\"session_id\":\"s-bill\",\"prompt\":\"bad mode\",\"provider\":\"openai\",\"billing_mode\":\"invalid\"}")
+                let bad: str = next_line(lines)
+                assert json_at(bad, "error.code") == "-32602"
+                assert json_at(bad, "error.message").contains("billing_mode 'invalid'")
+                send_request(events, 6, "shutdown", "{}")
+                assert json_at(next_line(lines), "result.ok") == "true"
+                true
+            }
+            assert run_test_server(config, events, lines)
+            assert std.tasks.Task.join_ok(move client)
+        }
+        let journal: Vec<str> = FakeProbe.journal()
+        assert journal_has(journal, "prompt=ambiguous model=gpt-test effort=none system=none max_turns=none max_tokens=none shell=none billing=strict_isolated")
+        assert journal_has(journal, "billing=subscription_only")
+        assert journal_has(journal, "billing=metered_only")
+        assert journal_count(journal, "turn ") == 3
+        release_pipes(move events, move lines)
+    }
+}
+
+priv fn limits_with_cap(cap: Option<u64>) -> RpcLimits {
+    let limits: RpcLimits = RpcLimits.default()
+    limits.max_rpc_line_bytes = cap
+    limits
+}
+
+priv fn big_request() -> str {
+    let filler: str = ""
+    for _ in 0..400 { filler.push("x") }
+    request_line(99, "turn/run", "{\"session_id\":\"rpc-lim\",\"prompt\":\"$filler\",\"provider\":\"openai\"}")
+}
+
+test "rpc_configurable_limits_omit_forward_reject_invalid_and_enforce_line_cap" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-limits-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config: ServerConfig = test_config(dir.path(), limits_with_cap(.Some(256)))
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 1, "initialize", "{}")
+                assert json_at(next_line(lines), "result.capabilities.configurable_limits") == "true"
+                send_request(events, 2, "turn/run", "{\"session_id\":\"rpc-lim\",\"prompt\":\"unbounded\",\"provider\":\"openai\",\"max_turns\":\"unlimited\",\"max_tokens\":0,\"shell_timeout_s\":null}")
+                assert json_at(next_reply(lines, 2), "result.final_text") == quoted("OK")
+                send_request(events, 3, "turn/run", "{\"session_id\":\"rpc-lim\",\"prompt\":\"big\",\"provider\":\"openai\",\"max_tokens\":250000}")
+                assert json_at(next_reply(lines, 3), "result.final_text") == quoted("OK")
+                send_request(events, 4, "turn/run", "{\"session_id\":\"rpc-lim\",\"prompt\":\"bad1\",\"max_tokens\":-1}")
+                send_request(events, 5, "turn/run", "{\"session_id\":\"rpc-lim\",\"prompt\":\"bad2\",\"max_turns\":\"bad\"}")
+                send_request(events, 6, "turn/run", "{\"session_id\":\"rpc-lim\",\"prompt\":\"bad3\",\"shell_timeout_s\":true}")
+                send_request(events, 7, "shutdown", "{}")
+                assert json_at(next_reply(lines, 4), "error.code") == "-32602"
+                assert json_at(next_reply(lines, 5), "error.code") == "-32602"
+                assert json_at(next_reply(lines, 6), "error.code") == "-32602"
+                assert json_at(next_reply(lines, 7), "result.ok") == "true"
+                true
+            }
+            assert run_test_server(config, events, lines)
+            assert std.tasks.Task.join_ok(move client)
+        }
+        let journal: Vec<str> = FakeProbe.journal()
+        assert journal_count(journal, "turn ") == 2
+        assert journal_has(journal, "prompt=unbounded model=gpt-test effort=none system=none max_turns=none max_tokens=none shell=none")
+        assert journal_has(journal, "max_tokens=250000")
+
+        let bounded: std.sync.Channel<ServerEvent> = new_server_events()
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(bounded)
+                send_line(bounded, big_request())
+                assert send_server_event(bounded, ServerEvent.Eof)
+                true
+            }
+            assert run_test_server(config, bounded, lines)
+            assert std.tasks.Task.join_ok(move client)
+        }
+        let only: str = next_line(lines)
+        assert json_at(only, "error.code") == "-32600"
+        assert json_at(only, "error.message") == quoted("request line exceeded 256 byte limit")
+        assert lines.len() == 0
+
+        let unbounded: ServerConfig = test_config(dir.path(), limits_with_cap(.None))
+        let events3: std.sync.Channel<ServerEvent> = new_server_events()
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events3)
+                send_line(events3, big_request())
+                assert json_at(next_reply(lines, 99), "result.final_text") == quoted("OK")
+                send_request(events3, 100, "shutdown", "{}")
+                assert json_at(next_line(lines), "result.ok") == "true"
+                true
+            }
+            assert run_test_server(unbounded, events3, lines)
+            assert std.tasks.Task.join_ok(move client)
+        }
+        std.sync.Channel.release(move bounded)
+        std.sync.Channel.release(move events3)
+        release_pipes(move events, move lines)
+    }
+}
+
+test "rpc_cleanup_on_eof_archives_sessions_and_emits_turn_outcome_and_metrics" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-eof-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let limits: RpcLimits = RpcLimits.default()
+        limits.cleanup_on_eof = true
+        let config: ServerConfig = test_config(dir.path(), move limits)
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        let tree: str = std.path.join(config.paths.sessions_dir, "eof-s1.jsonl")
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 1, "initialize", "{}")
+                let init: str = next_line(lines)
+                assert json_at(init, "result.capabilities.turn_outcome") == "true"
+                assert json_at(init, "result.capabilities.cleanup_on_eof") == "true"
+                assert json_at(init, "result.capabilities.kv_cache_monitor") == "true"
+                send_request(events, 2, "session/create", "{\"session_id\":\"eof-s1\"}")
+                assert json_at(next_reply(lines, 2), "result.session_id") == quoted("eof-s1")
+                send_request(events, 3, "server/metrics", "{}")
+                let metrics: str = next_line(lines)
+                assert json_at(metrics, "result.sessions") == "1"
+                assert json_at(metrics, "result.active_turn") == "false"
+                assert (std.num.parse_u64(json_at(metrics, "result.live_rss_bytes")) ?? 0) > 1048576
+                assert (std.num.parse_u64(json_at(metrics, "result.peak_rss_bytes")) ?? 0) > 1048576
+                send_request(events, 4, "turn/run", "{\"session_id\":\"eof-s1\",\"prompt\":\"hi\",\"provider\":\"openai\"}")
+                let outcome: str = next_line(lines)
+                assert json_at(outcome, "method") == quoted("turn/outcome")
+                assert json_at(outcome, "params.success") == "true"
+                assert json_at(outcome, "params.stop_reason") == quoted("completed")
+                let reply: str = next_line(lines)
+                assert json_at(reply, "result.success") == "true"
+                assert json_at(reply, "result.stop_reason") == quoted("completed")
+                assert file_exists(tree)
+                assert send_server_event(events, ServerEvent.Eof)
+                true
+            }
+            assert run_test_server(config, events, lines)
+            assert std.tasks.Task.join_ok(move client)
+        }
+        assert !file_exists(tree)
+        assert file_exists(std.path.join(config.paths.sessions_dir, "archived/eof-s1.jsonl"))
+        assert journal_has(FakeProbe.journal(), "close_sessions")
+        release_pipes(move events, move lines)
+    }
+}
+
+test "rpc_cleanup_on_eof_archives_zero_turn_session_task_state" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-eof0-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let limits: RpcLimits = RpcLimits.default()
+        limits.cleanup_on_eof = true
+        let config: ServerConfig = test_config(dir.path(), move limits)
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        let state: str = std.path.join(config.paths.state_dir, "zero-turn-1.task.json")
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 1, "initialize", "{}")
+                assert json_at(next_line(lines), "id") == "1"
+                send_request(events, 2, "session/create", "{\"session_id\":\"zero-turn-1\"}")
+                assert json_at(next_line(lines), "result.session_id") == quoted("zero-turn-1")
+                assert file_exists(state)
+                assert send_server_event(events, ServerEvent.Eof)
+                true
+            }
+            assert run_test_server(config, events, lines)
+            assert std.tasks.Task.join_ok(move client)
+        }
+        assert !file_exists(state)
+        assert file_exists(std.path.join(config.paths.state_dir, "archived/zero-turn-1.task.json"))
+        release_pipes(move events, move lines)
+    }
+}
+
+test "rpc_stored_sessions_and_protocol_errors" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-errors-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config: ServerConfig = test_config(dir.path(), RpcLimits.default())
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 1, "session/tree", "{\"session_id\":\"nope\"}")
+                assert json_at(next_line(lines), "error.message") == quoted("unknown session: nope")
+                send_request(events, 2, "session/create", "{\"session_id\":\"s-t\"}")
+                assert json_at(next_line(lines), "result.session_id") == quoted("s-t")
+                send_request(events, 3, "session/tree", "{\"session_id\":\"s-t\"}")
+                assert json_at(next_line(lines), "result.tree") == quoted("tree of s-t")
+                send_request(events, 4, "session/rewind", "{\"session_id\":\"s-t\",\"target\":\"n1\"}")
+                assert json_at(next_line(lines), "result.new_head") == quoted("n1:rpc rewind")
+                send_request(events, 5, "session/rewind", "{\"session_id\":\"s-t\"}")
+                assert json_at(next_line(lines), "error.code") == "-32001"
+                send_request(events, 6, "no/such", "{}")
+                assert json_at(next_line(lines), "error.message") == quoted("method not found: no/such")
+                send_line(events, "{\"jsonrpc\":\"1.0\",\"id\":\"a\",\"method\":\"initialize\"}")
+                let version: str = next_line(lines)
+                assert json_at(version, "id") == quoted("a")
+                assert json_at(version, "error.message") == quoted("unsupported jsonrpc version: 1.0")
+                send_line(events, "not json")
+                assert json_at(next_line(lines), "error.code") == "-32700"
+                send_text(events, "{\"id\":7,\"method\":\"turn/steer\",")
+                send_text(events, "\"params\":{\"text\":\"x\"}}")
+                assert send_server_event(events, ServerEvent.Eof)
+                assert json_at(next_line(lines), "error.message") == quoted("no matching active turn to steer")
+                true
+            }
+            assert run_test_server(config, events, lines)
+            assert std.tasks.Task.join_ok(move client)
+        }
+        release_pipes(move events, move lines)
+    }
+}
+
+test "line_framer_caps_lines_across_chunks" {
+    let framer: LineFramer = LineFramer { pending: [], discarding: false }
+    let frames: Vec<Frame> = []
+    framer_feed(mut framer, std.bytes.of_str("ab\ncdefg"), .Some(4), mut frames)
+    assert frames.len() == 1
+    framer_feed(mut framer, std.bytes.of_str("hi\nxyz\ntail"), .Some(4), mut frames)
+    framer_finish(mut framer, mut frames)
+    assert frames.len() == 4
+    assert frames[1] is .TooLong
+    assert frames[2] is .Line { .. }
+    assert frames[3] is .Line { .. }
+}

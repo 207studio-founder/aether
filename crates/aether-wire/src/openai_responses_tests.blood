@@ -1,0 +1,134 @@
+namespace aether_wire
+
+priv fn test_reasoning_count(events: [StreamEvent]) -> u64 {
+    let n: u64 = 0
+    for e in events {
+        if e is .Reasoning { .. } { n += 1 }
+    }
+    n
+}
+
+priv fn test_reasoning(id: str, encrypted: str, move summary: Vec<std.json.Value>, model: Option<str>) -> aether_core.ContentBlock {
+    .Reasoning { reasoning: aether_core.ReasoningBlock { id: .Some(id.clone()), encrypted_content: .Some(encrypted.clone()), summary, model: model.clone() } }
+}
+
+test "openai_responses_stream_decodes_text_function_and_usage" {
+    let messages: Vec<aether_core.Message> = [aether_core.Message.user_text("hi")]
+    let body = aether_wire.openai_responses.build_body(CompletionRequest {
+        model: "gpt-6.1-terra",
+        system_prompt: "sys",
+        messages,
+        max_tokens: .Some(1024),
+        reasoning_effort: .Some("medium"),
+        prompt_cache_key: .Some("aether:s-1"),
+        service_tier: .Some("priority"),
+    })
+    assert test_at(body, "store").as_bool() == .Some(false)
+    assert test_str(body, "reasoning.effort") == "medium"
+    assert test_str(body, "prompt_cache_key") == "aether:s-1"
+    assert test_str(body, "service_tier") == "priority"
+
+    let stream = aether_wire.openai_responses.OpenAiResponsesStream.new()
+    let frames: Vec<SseFrame> = [
+        test_frame("response.output_text.delta", r#"{"delta":"Hello"}"#),
+        test_frame("response.output_item.added", r#"{"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"patch"}}"#),
+        test_frame("response.function_call_arguments.delta", r#"{"item_id":"fc_1","delta":"{\"op\":\"read\",\"path\":\"a.rs\"}"}"#),
+        test_frame("response.function_call_arguments.done", r#"{"item_id":"fc_1","arguments":"{\"op\":\"read\",\"path\":\"a.rs\"}"}"#),
+        test_frame("response.completed", r#"{"response":{"usage":{"input_tokens":500,"output_tokens":30,"input_tokens_details":{"cached_tokens":450}}}}"#),
+    ]
+    let out: Vec<StreamEvent> = []
+    for f in frames {
+        for e in stream.decode(f)? {
+            out.push(e.clone())
+        }
+    }
+    assert out.contains(test_text("Hello"))
+    assert out.contains(test_tool_call("call_1", "patch", r#"{"op":"read","path":"a.rs"}"#))
+    assert out.contains(test_usage(50, 30, 450, 0))
+}
+
+test "openai_responses_replays_reasoning_in_order_and_guards_mismatch_or_orphan" {
+    let bare = aether_wire.openai_responses.build_body(test_req(.None))
+    assert !test_has(bare, "include")
+
+    let plan: Vec<std.json.Value> = [test_json(r#"{"type":"summary_text","text":"plan"}"#)]
+    let first: Vec<aether_core.ContentBlock> = [
+        test_reasoning("rs_1", "enc_1", move plan, .Some("gpt-6.3-astra")),
+        aether_core.ContentBlock.ToolUse { call: aether_core.ToolCall { id: "c1", name: "sh", arguments: test_json(r#"{"cmd":"ls"}"#) } },
+    ]
+    let wrong: Vec<aether_core.ContentBlock> = [
+        test_reasoning("rs_other", "enc_other", [], .Some("gpt-6.1-terra")),
+        aether_core.ContentBlock.Text { text: "switched" },
+    ]
+    let orphan: Vec<aether_core.ContentBlock> = [test_reasoning("rs_orphan", "enc_orphan", [], .Some("gpt-6.3-astra"))]
+    let results: Vec<aether_core.ToolResult> = [aether_core.ToolResult { tool_call_id: "c1", name: "sh", output: "ok", is_error: false }]
+    let messages: Vec<aether_core.Message> = [
+        aether_core.Message.user_text("hi"),
+        aether_core.Message.assistant_blocks(move first),
+        aether_core.Message.tool_results(results),
+        aether_core.Message.assistant_blocks(move wrong),
+        aether_core.Message.assistant_blocks(move orphan),
+    ]
+    let body = aether_wire.openai_responses.build_body(CompletionRequest {
+        model: "gpt-6.3-astra",
+        system_prompt: "sys",
+        messages,
+        tools: test_exec_tools(),
+        reasoning_effort: .Some("high"),
+        prompt_cache_key: .Some("aether:t1:e0"),
+    })
+    assert test_at(body, "include") == test_json(r#"["reasoning.encrypted_content"]"#)
+    assert test_len(body, "input") == 5
+    assert test_str(body, "input.0.role") == "user"
+    assert test_str(body, "input.1.type") == "reasoning"
+    assert test_str(body, "input.1.id") == "rs_1"
+    assert test_str(body, "input.1.encrypted_content") == "enc_1"
+    assert test_str(body, "input.2.type") == "function_call"
+    assert test_str(body, "input.2.call_id") == "c1"
+    assert test_str(body, "input.3.type") == "function_call_output"
+    assert test_str(body, "input.4.role") == "assistant"
+    assert test_str(body, "input.4.content") == "switched"
+}
+
+test "openai_responses_stream_decodes_reasoning_once_and_other_wires_omit_it" {
+    let s1 = aether_wire.openai_responses.OpenAiResponsesStream.new()
+    let done_item = test_frame("response.output_item.done", r#"{"item":{"id":"rs_a","type":"reasoning","summary":[{"type":"summary_text","text":"s"}],"encrypted_content":"enc_a"}}"#)
+    let completed_dup = test_frame("response.completed", r#"{"response":{"output":[{"id":"rs_a","type":"reasoning","summary":[],"encrypted_content":"enc_a"}],"usage":{"input_tokens":100,"output_tokens":20,"input_tokens_details":{"cached_tokens":50}}}}"#)
+    let ev1 = s1.decode(done_item)?
+    assert ev1.len() == 1
+    let checked = false
+    if ev1[0] is .Reasoning { reasoning } {
+        assert reasoning.id == .Some("rs_a")
+        assert reasoning.encrypted_content == .Some("enc_a")
+        assert reasoning.summary.len() == 1
+        checked = true
+    }
+    assert checked
+    let ev2 = s1.decode(completed_dup)?
+    assert test_reasoning_count(ev2) == 0
+
+    let s2 = aether_wire.openai_responses.OpenAiResponsesStream.new()
+    let fallback = s2.decode(completed_dup)?
+    assert test_reasoning_count(fallback) == 1
+
+    let blocks: Vec<aether_core.ContentBlock> = [
+        aether_core.ContentBlock.Reasoning { reasoning: aether_core.ReasoningBlock { id: .Some("rs_1"), encrypted_content: .Some("enc_1") } },
+        aether_core.ContentBlock.Text { text: "hi" },
+    ]
+    let messages: Vec<aether_core.Message> = [aether_core.Message.assistant_blocks(move blocks)]
+    let req = CompletionRequest { model: "m", system_prompt: "sys", messages, max_tokens: .Some(64) }
+    assert test_str(aether_wire.openai_chat.build_body(req), "messages.1.content") == "hi"
+    assert test_len(aether_wire.anthropic.build_body(req), "messages.0.content") == 1
+    assert test_len(aether_wire.google.build_body(req), "contents.0.parts") == 1
+}
+
+test "openai_responses_classifies_overloaded_sse_error_as_503" {
+    let dec = aether_wire.openai_responses.OpenAiResponsesStream.new()
+    let overloaded = test_frame("error", r#"{"type":"error","sequence_number":3,"error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","param":null,"code":"server_is_overloaded"}}"#)
+    let first = try dec.decode(overloaded)
+    assert first is .Err(WireError.ApiStatus { status: 503, .. })
+
+    let invalid = test_frame("error", r#"{"type":"error","error":{"type":"invalid_request_error","code":"invalid_model"}}"#)
+    let second = try dec.decode(invalid)
+    assert second is .Err(WireError.ApiStatus { status: 400, .. })
+}

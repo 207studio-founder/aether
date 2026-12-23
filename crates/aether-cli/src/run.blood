@@ -1,0 +1,521 @@
+namespace aether_cli
+
+pub bundle RunHost = {
+    AccountHost,
+    ExecHost,
+    std.sys.Unix,
+}
+
+struct ActiveTool {
+    id: str,
+    name: str,
+    preview: str,
+    started_ns: u64,
+}
+
+struct Progress {
+    json: bool,
+    ui: Ui,
+    sink: Option<aether_agent.substrate.EventSink>,
+    status_dir: Option<str>,
+    started_ns: u64,
+    last_report_ns: u64,
+    active: Vec<ActiveTool> = [],
+    turns: u64 = 0,
+    context_tokens: u64 = 0,
+}
+
+bundle ProgressHost = {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+}
+
+priv fn seconds_between(from_ns: u64, to_ns: u64) -> u64 {
+    std.u64.saturating_sub(to_ns, from_ns) / 1_000_000_000
+}
+
+priv fn Progress.emit(p: Progress, event: aether_agent.substrate.SubstrateEvent) needs { ProgressHost } {
+    if p.sink is .Some(sink) { sink.emit(event) }
+}
+
+priv fn Progress.report(mut p: Progress, line: str) needs { ProgressHost } {
+    std.sys.Stdio.eprintln(line)
+    p.last_report_ns = std.sys.Clock.now()
+}
+
+pub fn command_preview(arguments: std.json.Value) -> str {
+    let .Some(value) = arguments.get_view("cmd") else { return "" }
+    let .Some(cmd) = value.as_str() else { return "" }
+    let lines: Vec<str> = cmd.lines()
+    if lines.is_empty() { return "" }
+    aether_agent.take_chars(lines[0], 80)
+}
+
+priv fn Progress.tool_started(mut p: Progress, name: str, id: str, arguments: std.json.Value) needs { ProgressHost } {
+    let preview: str = command_preview(arguments)
+    p.emit(.ToolStart { engine: "run", name: name.clone(), id: id.clone(), cmd_preview: preview.clone(), ts_ms: aether_agent.substrate.now_ms() })
+    p.active.push(ActiveTool { id: id.clone(), name: name.clone(), preview, started_ns: std.sys.Clock.now() })
+    if p.json {
+        std.sys.Stdio.eprintln("[aether] tool start $name ($id)")
+    } else {
+        p.ui.print_tool_start(name, id)
+    }
+    p.last_report_ns = std.sys.Clock.now()
+}
+
+priv fn Progress.tool_ended(mut p: Progress, name: str, id: str, is_error: bool) needs { ProgressHost } {
+    let remaining: Vec<ActiveTool> = []
+    for tool in p.active {
+        if tool.id != id { remaining.push(tool.clone()) }
+    }
+    p.active = remaining
+    p.emit(.ToolEnd { engine: "run", name: name.clone(), id: id.clone(), is_error, ts_ms: aether_agent.substrate.now_ms() })
+    if p.json {
+        std.sys.Stdio.eprintln("[aether] tool end $name err=$is_error")
+    } else {
+        p.ui.print_tool_end(name, is_error)
+    }
+    p.last_report_ns = std.sys.Clock.now()
+}
+
+priv fn Progress.observe(mut p: Progress, event: aether_agent.AgentEvent) needs { ProgressHost } {
+    let ts_ms: u64 = aether_agent.substrate.now_ms()
+    match event {
+        .TextDelta { delta } => {
+            if !p.json {
+                let written: Result<(), CliError> = try prompt_text(delta)
+                if written.is_err() { return }
+            }
+        }
+        .ToolStart { name, id, arguments } => p.tool_started(name, id, arguments),
+        .ToolEnd { name, id, is_error, .. } => p.tool_ended(name, id, is_error),
+        .MeterLine { line } => {
+            p.turns += 1
+            if p.json {
+                std.sys.Stdio.eprintln("[aether] $line")
+            } else {
+                p.ui.print_meter(line)
+            }
+            p.last_report_ns = std.sys.Clock.now()
+        }
+        .Usage { provider, model, effort, route_reason, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, context_tokens, .. } => {
+            p.context_tokens = context_tokens
+            let wall_s: f64 = std.u64.saturating_sub(std.sys.Clock.now(), p.started_ns).to_f64() / 1000000000.0
+            p.emit(.TurnUsage {
+                engine: "run",
+                step: p.turns,
+                provider: provider.clone(),
+                model: model.clone(),
+                effort: effort.clone(),
+                route_reason: .Some(route_reason.clone()),
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                context_tokens,
+                wall_s,
+                ts_ms,
+            })
+        }
+        .TurnDone { .. } | .Steered { .. } | .ContextCompacted { .. } => return,
+        .LoopFallback { kind, stage, summary } => p.report("[loop-guard stage $stage ($kind)] $summary"),
+        .DoneCheck { passed, attempt, summary } => {
+            p.emit(.DoneCheck { engine: "run", passed, attempt, summary: summary.clone(), ts_ms })
+            p.report("[aether] done-check pass=$passed attempt=$attempt $summary")
+        }
+        .StreamRetry { attempt, max_retries, wait_ms, failover, reason } => {
+            p.report("[aether] stream retry $attempt/$max_retries wait=${wait_ms}ms failover=$failover: $reason")
+        }
+        .KvCacheMiss { step, provider, model, reason, expected_cached, actual_cached, missed_tokens, prev_cached } => {
+            p.emit(.KvCacheMiss {
+                engine: "run",
+                step,
+                provider: provider.clone(),
+                model: model.clone(),
+                reason: reason.clone(),
+                expected_cached,
+                actual_cached,
+                missed_tokens,
+                prev_cached,
+                ts_ms,
+            })
+            p.report("[aether] kv-cache miss step=$step reason=$reason provider=$provider expected=$expected_cached actual=$actual_cached missed=$missed_tokens")
+        }
+        .Error { message } => {
+            if p.json {
+                std.sys.Stdio.eprintln("[aether] error: $message")
+            } else {
+                p.ui.print_error(message)
+            }
+            p.last_report_ns = std.sys.Clock.now()
+        }
+    }
+}
+
+priv fn Progress.heartbeat(mut p: Progress, period_ns: u64) needs { ProgressHost } {
+    let now: u64 = std.sys.Clock.now()
+    if std.u64.saturating_sub(now, p.last_report_ns) < period_ns { return }
+    let wall_s: u64 = seconds_between(p.started_ns, now)
+    let phase: str = "streaming"
+    let detail: str = "turns=${p.turns} ctx=${p.context_tokens}"
+    if p.active.is_empty() {
+        p.report("[aether] heartbeat phase=streaming elapsed=${wall_s}s $detail")
+    } else {
+        let statuses: Vec<aether_exec.status.ExecStatusRecord> = if p.status_dir is .Some(dir) { aether_supervisor.read_exec_statuses(dir) } else { [] }
+        if statuses.is_empty() {
+            let tool: ActiveTool = p.active[0].clone()
+            let running: u64 = seconds_between(tool.started_ns, now)
+            phase = "tool:${tool.name}"
+            detail = "running=${running}s ${tool.preview}"
+            p.report("[aether] heartbeat phase=$phase running=${running}s elapsed=${wall_s}s: ${tool.preview}")
+        } else {
+            let age: str = "no output yet"
+            if statuses[0].last_output_unix_ms is .Some(at) {
+                age = "last output ${std.u64.saturating_sub(aether_exec.status.unix_ms_now(), at) / 1000}s ago"
+            }
+            phase = "exec:${statuses[0].phase.as_str()}"
+            detail = "$age turns=${p.turns}"
+            p.report("[aether] heartbeat phase=$phase elapsed=${wall_s}s ($age) turns=${p.turns}")
+        }
+    }
+    p.emit(.Heartbeat { engine: "run", phase, elapsed_s: wall_s, detail, ts_ms: aether_agent.substrate.now_ms() })
+}
+
+layer RunFrontend(move progress: std.sync.Shared<std.sync.Mutex<Progress>>): aether_agent.Frontend needs { ProgressHost } {
+    fn is_cancelled() -> bool { false }
+    fn sleep_unless_cancelled(ms: u64) -> bool {
+        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        true
+    }
+    fn drain_steers() -> Vec<str> { [] }
+    fn emit(move event: aether_agent.AgentEvent) {
+        std.sync.Shared.with_mutex(progress, { mut p => p.observe(event) })
+    }
+}
+
+priv fn heartbeat_loop(progress: std.sync.Shared<std.sync.Mutex<Progress>>, stop: std.sync.WaitFlag, period_ms: u64) needs { ProgressHost } {
+    let period_ns: u64 = period_ms * 1_000_000
+    while !stop.wait_timeout(period_ns) {
+        std.sync.Shared.with_mutex(progress, { mut p => p.heartbeat(period_ns) })
+    }
+}
+
+struct RunPlan {
+    session_id: str,
+    prompt: str,
+    ledger_path: str,
+    job_dir: str,
+    config: aether_agent.AgentConfig,
+    media: Vec<aether_agent.MediaBlock>,
+    orient: Option<aether_agent.ModelRoute>,
+    escalate: Option<aether_agent.ModelRoute>,
+    critic: Option<aether_agent.CriticRoute>,
+}
+
+priv fn parse_route(spec: Option<str>) -> Option<aether_agent.ModelRoute> fails { CliError } {
+    let .Some(raw) = spec else { return .None }
+    if raw.trim().is_empty() { return .None }
+    try { .Some(aether_agent.ModelRoute.parse(raw.trim())?) } catch {
+        e => fail CliError { message: e.message.clone() },
+    }
+}
+
+pub fn parse_critic(spec: Option<str>) -> Option<aether_agent.CriticRoute> fails { CliError } {
+    let .Some(raw) = spec else { return .None }
+    let text: str = raw.trim().clone()
+    if text.is_empty() { return .None }
+    let at: u64 = text.find(":") ?? text.len()
+    let provider: str = text[0..at].trim().clone()
+    let model: str = if at < text.len() { text[at + 1..text.len()].trim().clone() } else { "" }
+    if provider.is_empty() || model.is_empty() {
+        fail CliError { message: "invalid --critic `$text`: expected provider:model" }
+    }
+    .Some(aether_agent.CriticRoute { provider, model })
+}
+
+priv fn limit_u32(value: Option<u64>) -> Option<u32> {
+    let .Some(n) = value else { return .None }
+    .Some(std.num.min(n, 4_294_967_295).to_u32())
+}
+
+priv fn plan_run(paths: aether_rpc.AppPaths, pool: aether_auth.AccountPool, args: RunArgs) -> RunPlan needs { RunHost } fails { CliError } {
+    let orient: Option<aether_agent.ModelRoute> = parse_route(args.route_orient)?
+    let escalate: Option<aether_agent.ModelRoute> = parse_route(args.route_escalate)?
+    let critic: Option<aether_agent.CriticRoute> = parse_critic(args.critic)?
+    let prompt: str = resolve_stdin_prompt(args.prompt)?
+    let attachments: aether_agent.MediaAttachments = try { aether_agent.load_media_attachments(args.attach, args.provider)? } catch {
+        e => fail CliError { message: e.message.clone() },
+    }
+    if !attachments.notes.is_empty() {
+        prompt.push("\n\n")
+        prompt.push(std.text.join(attachments.notes, "\n"))
+    }
+    let sid: str = if args.session is .Some(given) { given.clone() } else { "s-${short_hex(8)?}" }
+    try { aether_core.validate_session_id(sid)? } catch {
+        e => fail session_failure(e),
+    }
+    let model: str = "gpt-6.1-terra"
+    if args.model is .Some(chosen) {
+        model = chosen.clone()
+    } else if pool.spec(args.provider) is .Some(spec) {
+        model = spec.default_model.clone()
+    }
+    RunPlan {
+        ledger_path: args.ledger.clone() ?? aether_core.run_ledger_path(paths.state_dir, sid),
+        job_dir: std.path.join_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), paths.state_dir, "jobs"), sid),
+        session_id: sid,
+        prompt,
+        config: aether_agent.AgentConfig {
+            provider: args.provider.clone(),
+            model,
+            max_turns: args.max_turns,
+            max_tokens: limit_u32(args.max_tokens),
+            reasoning_effort: args.reasoning_effort.clone(),
+            service_tier: args.service_tier.clone(),
+            stream_idle_timeout_s: .Some(args.stream_idle_timeout),
+        },
+        media: attachments.blocks.clone(),
+        orient,
+        escalate,
+        critic,
+    }
+}
+
+pub fn open_exec_settings(paths: aether_rpc.AppPaths, workspace: str, sandbox: SandboxArg, policy: SandboxPolicyArg, trust_hooks: bool, roots: OperatorRoots, ledger_path: str, job_dir: str, launcher: aether_exec.supervisor.SupervisorLauncher) -> aether_exec.executor.ExecSettings needs { ExecHost } fails { CliError } {
+    let blobs: aether_core.BlobStore = try { aether_core.BlobStore.new(paths.blobs_dir)? } catch {
+        e => fail CliError { message: e.message() },
+    }
+    let hooks: aether_exec.hook_runner.HookRunner = try { aether_exec.hook_runner.HookRunner.load_from_workspace(workspace, trust_hooks)? } catch {
+        e => fail CliError { message: "$e" },
+    }
+    let settings = aether_exec.executor.ExecSettings.new(workspace, policy.to_policy(), sandbox.to_config(), move hooks, move blobs)
+    settings.with_vault_dir(paths.vault_dir)
+    settings.with_operator_roots(roots.read_roots, roots.write_scratch)
+    settings.with_ledger_path(.Some(ledger_path.clone()))
+    settings.with_job_dir(.Some(job_dir.clone()))
+    settings.with_supervisor(launcher)
+    settings
+}
+
+pub fn receipt_client(paths: aether_rpc.AppPaths, enabled: bool) -> Option<aether_supervisor.ReceiptCacheClient> {
+    if !enabled { return .None }
+    .Some(aether_supervisor.ReceiptCacheClient.new(std.path.join_in(std.path.host_flavor(), paths.state_dir, "receipt-cache"), .Some(std.path.join_in(std.path.host_flavor(), paths.state_dir, "receipt-service.sock"))))
+}
+
+priv fn open_agent(paths: aether_rpc.AppPaths, args: RunArgs, plan: RunPlan, identity: aether_core.AttemptIdentity) -> aether_agent.AgentLoop needs { std.sys.Clock, std.sys.Fs } fails { CliError } {
+    let hook = try { aether_agent.exit_hook.ExitHook.from_cli(args.workspace, args.done_check, args.done_check_file, args.done_check_max_retries)? } catch {
+        e => fail CliError { message: e.message.clone() },
+    }
+    let mode: aether_agent.EffortMode = match args.effort_mode {
+        .Adaptive => .Adaptive,
+        .Fixed => .Fixed,
+    }
+    aether_agent.AgentLoop.new(identity.clone(), .Some(plan.ledger_path.clone()))
+        .with_effort_mode(mode)
+        .with_route_overrides(plan.orient.clone(), plan.escalate.clone())
+        .with_exit_hook(hook.with_receipt_cache(args.receipt_cache))
+        .with_cow_rollback(!args.no_cow_rollback)
+        .with_usage_log_path(std.path.join_in(std.path.host_flavor(), paths.state_dir, "${plan.session_id}.usage.jsonl"))
+        .with_critic(plan.critic.clone())
+}
+
+priv fn counts_json(mut w: std.json.Writer, key: str, counts: Map<str, u64>) {
+    w.key(key)
+    w.begin_object()
+    for name in counts.keys_view() {
+        w.key(name)
+        w.u64(counts.lookup(name) ?? 0)
+    }
+    w.end_object()
+}
+
+pub fn run_summary_json(sid: str, final_text: str, effort_mode: str, agent: aether_agent.AgentLoop) -> str needs { std.sys.Clock } {
+    let meter: aether_core.Meter = agent.meter()
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("session_id", sid)
+    w.field_str("final_text", final_text)
+    w.key("turns")
+    w.u64(meter.turns)
+    w.field_str("effort_mode", effort_mode)
+    counts_json(mut w, "gearshift_counts", agent.gearshift_counts())
+    counts_json(mut w, "route_counts", agent.route_counts())
+    for (name, count) in [
+        ("branch_collapses", agent.branch_collapses()),
+        ("contract_intercepts", agent.contract_intercepts()),
+        ("done_check_receipts", agent.done_check_receipts()),
+        ("cache_misses", agent.cache_misses()),
+        ("cache_missed_tokens", agent.cache_missed_tokens()),
+    ] {
+        w.key(name)
+        w.u64(count)
+    }
+    w.key("usage")
+    w.begin_object()
+    for (name, count) in [
+        ("input_tokens", meter.cumulative.input_tokens),
+        ("output_tokens", meter.cumulative.output_tokens),
+        ("cache_read_tokens", meter.cumulative.cache_read_tokens),
+        ("cache_write_tokens", meter.cumulative.cache_write_tokens),
+    ] {
+        w.key(name)
+        w.u64(count)
+    }
+    w.end_object()
+    w.key("wall_s")
+    w.f64(meter.elapsed_secs())
+    w.key("max_rss_bytes")
+    w.u64(aether_core.current_rss_bytes())
+    w.key("cost_usd")
+    w.f64(meter.estimated_cost_usd())
+    w.end_object()
+    w.finish()
+}
+
+priv fn drive_run(
+    mut agent: aether_agent.AgentLoop,
+    turn: aether_agent.live.HostedTurn,
+    progress: std.sync.Shared<std.sync.Mutex<Progress>>,
+    stores: RunStores,
+    executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>>,
+) -> Result<str, aether_agent.TurnError> needs { aether_wire.AccountPool, RunHost } {
+    let stop: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stop)
+    let period_ms: u64 = run_heartbeat_interval_ms()
+    scope {
+        let beat = fork { heartbeat_loop(progress, stop, period_ms) }
+        let outcome: Result<str, aether_agent.TurnError> = provide {
+            RunFrontend(std.sync.Shared.share(progress)),
+            aether_exec.services.Approver.AllowAll,
+            aether_exec.shell.Cancellation.Never,
+        } {
+            try aether_agent.live.run_hosted_turn(mut agent, turn, stores.tree, stores.state, stores.receipts, executor)
+        }
+        stop.notify_all()
+        std.tasks.Task.join_ok(move beat)
+        outcome
+    }
+}
+
+linear struct RunStores {
+    tree: std.sync.Shared<std.sync.Mutex<aether_core.SessionTree>>,
+    state: std.sync.Shared<std.sync.Mutex<aether_core.TaskState>>,
+    receipts: std.sync.Shared<std.sync.Mutex<aether_core.ToolReceiptLedger>>,
+}
+
+priv fn RunStores.open(paths: aether_rpc.AppPaths, sid: str, ledger_path: str, goal: str) -> RunStores needs { std.sys.Fs } fails { CliError } {
+    let tree: aether_core.SessionTree = try { aether_core.SessionTree.open_or_create(paths.sessions_dir, sid)? } catch {
+        e => fail session_failure(e),
+    }
+    let (receipts, state) = try {
+        let ledger: aether_core.ToolReceiptLedger = aether_core.ToolReceiptLedger.open_or_create(std.path.join_in(std.path.host_flavor(), paths.state_dir, "$sid.receipts.jsonl"))?
+        (ledger, aether_core.TaskState.load_or_create(ledger_path, sid, goal)?)
+    } catch {
+        e => fail CliError { message: e.message() },
+    }
+    RunStores {
+        tree: std.sync.Shared.new_mutex(tree),
+        state: std.sync.Shared.new_mutex(state),
+        receipts: std.sync.Shared.new_mutex(receipts),
+    }
+}
+
+priv fn RunStores.close(move s: RunStores) {
+    let RunStores { tree, state, receipts } = move s
+    std.sync.Shared.release_mutex(move tree)
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_mutex(move receipts)
+}
+
+priv fn open_sink(path: Option<str>) -> Option<aether_agent.substrate.EventSink> needs { std.sys.Fs } fails { CliError } {
+    let .Some(target) = path else { return .None }
+    try { .Some(aether_agent.substrate.EventSink.open(target)?) } catch {
+        e => fail CliError { message: e.message.clone() },
+    }
+}
+
+pub fn new_identity(sid: str, run_id: str) -> aether_core.AttemptIdentity needs { std.sys.Random } fails { CliError } {
+    try { aether_core.AttemptIdentity.new(sid, run_id, "turn_1")? } catch {
+        e => fail CliError { message: e.message() },
+    }
+}
+
+priv fn announce_run(sink: Option<aether_agent.substrate.EventSink>, plan: RunPlan, workspace: str) needs { ProgressHost } {
+    if sink is .Some(events) {
+        events.emit(.SessionStart {
+            engine: "run",
+            provider: plan.config.provider.clone(),
+            model: plan.config.model.clone(),
+            workspace: workspace.clone(),
+            ledger_path: plan.ledger_path.clone(),
+            job_dir: plan.job_dir.clone(),
+            ts_ms: aether_agent.substrate.now_ms(),
+        })
+    }
+}
+
+priv fn execute_run(paths: aether_rpc.AppPaths, args: RunArgs, plan: RunPlan, status_dir: str, launcher: aether_exec.supervisor.SupervisorLauncher) needs { aether_wire.AccountPool, RunHost } fails { CliError } {
+    let sink: Option<aether_agent.substrate.EventSink> = open_sink(args.events)?
+    let roots: OperatorRoots = authorize_operator_roots(args.workspace, paths.vault_dir, args.read_root, args.write_scratch)?
+    std.sys.Stdio.eprintln("[aether] sandbox: ${capability_line(args.sandbox_policy.to_policy(), args.sandbox.to_config(), roots.read_roots, roots.write_scratch)}")
+    let settings = open_exec_settings(paths, args.workspace, args.sandbox, args.sandbox_policy, args.trust_hooks, roots, plan.ledger_path, plan.job_dir, launcher)?
+    settings.with_exec_status_dir(.Some(status_dir.clone()))
+    let identity: aether_core.AttemptIdentity = new_identity(plan.session_id, "run_1")?
+    let agent: aether_agent.AgentLoop = open_agent(paths, args, plan, identity)?
+    let stores: RunStores = RunStores.open(paths, plan.session_id, plan.ledger_path, plan.prompt)?
+    defer RunStores.close(move stores)
+    let tools = aether_exec.executor.ToolExecutor.new(move settings, identity.attempt_id)
+    tools.set_default_shell_timeout(args.sh_timeout)
+    tools.set_default_detach_after(args.exec_detach_after)
+    let executor = std.sync.Shared.new_mutex<aether_exec.executor.ToolExecutor>(move tools)
+    defer aether_agent.live.release_executor(move executor)
+    announce_run(sink, plan, args.workspace)
+    let ui: Ui = Ui.detect()
+    if !args.json { ui.print_banner(AETHER_VERSION, plan.config.provider, plan.config.model) }
+    let started: u64 = std.sys.Clock.now()
+    let progress = std.sync.Shared.new_mutex(Progress { json: args.json, ui, sink: sink.clone(), status_dir: .Some(status_dir.clone()), started_ns: started, last_report_ns: started })
+    defer std.sync.Shared.release_mutex(move progress)
+    let guard = aether_agent.substrate.ProgramStatusGuard.start("run", sink.clone())
+    let turn = aether_agent.live.HostedTurn {
+        client: wire_client(args.stream_idle_timeout),
+        config: plan.config.clone(),
+        prompt: plan.prompt.clone(),
+        media: plan.media.clone(),
+        receipt_cache: receipt_client(paths, args.receipt_cache),
+    }
+    let outcome: Result<str, aether_agent.TurnError> = drive_run(mut agent, turn, progress, stores, executor)
+    let failure: Option<str> = match outcome {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.message.clone()),
+    }
+    if failure is .Some(text) && aether_agent.substrate.is_auth_failure_text(text) { guard.waiting_auth("auth_failure") }
+    if sink is .Some(events) {
+        let wall_s: f64 = std.u64.saturating_sub(std.sys.Clock.now(), started).to_f64() / 1000000000.0
+        events.emit(.SessionEnd { engine: "run", ok: failure.is_none(), turns: agent.meter().turns, wall_s, error: failure.clone(), ts_ms: aether_agent.substrate.now_ms() })
+    }
+    aether_agent.substrate.ProgramStatusGuard.finish(move guard, failure.is_none(), failure)
+    match outcome {
+        .Err(e) => fail CliError { message: e.message.clone() },
+        .Ok(text) => print_line(if args.json { run_summary_json(plan.session_id, text, args.effort_mode.as_str(), agent) } else { "" })?,
+    }
+}
+
+pub fn run_agent(paths: aether_rpc.AppPaths, args: RunArgs, launcher: aether_exec.supervisor.SupervisorLauncher) needs { RunHost } fails { CliError } {
+    let pool: aether_auth.AccountPool = open_account_pool(paths, load_provider_specs(paths)?)?
+    let planned: Result<RunPlan, CliError> = try plan_run(paths, pool, args)
+    let shared: std.sync.Shared<aether_auth.AccountPool> = std.sync.Shared.new(move pool)
+    defer aether_wire.release_account_pool(move shared)
+    let plan: RunPlan = match planned {
+        .Ok(found) => found.clone(),
+        .Err(e) => fail e.clone(),
+    }
+    let status: std.r#test.TempDir = try { std.r#test.TempDir.with_prefix("aether-exec-status")? } catch {
+        std.sys.IoError { kind, path } => fail CliError { message: io_text(kind, path) },
+    }
+    defer std.r#test.TempDir.close_quiet(move status)
+    provide { aether_wire.AccountPool.Vault(std.sync.Shared.share(shared)) } {
+        execute_run(paths, args, plan, status.path(), launcher)?
+    }
+}

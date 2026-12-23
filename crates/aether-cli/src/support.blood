@@ -1,0 +1,10 @@
+namespace aether_cli
+
+@derive(std.Eq, std.Show)
+pub struct CliError {
+    pub message: str,
+}
+
+pub fn io_text(kind: std.sys.IoKind, path: str) -> str {
+    "${std.sys.io(kind, path)}"
+}

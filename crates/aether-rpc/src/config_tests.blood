@@ -1,0 +1,18 @@
+namespace aether_rpc;
+
+test "app_paths_derive_from_roots_and_aether_home" {
+    let paths: AppPaths = AppPaths.from_roots("/c", "/d")
+    assert paths.providers_toml == "/c/providers.toml"
+    assert paths.vault_dir == "/d/vault"
+    assert paths.blobs_dir == "/d/blobs"
+    assert paths.sessions_dir == "/d/sessions"
+    assert paths.state_dir == "/d/state"
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("AETHER_HOME", "/h")
+        let home: AppPaths = AppPaths.resolve()
+        assert home.providers_toml == "/h/config/providers.toml"
+        assert home.state_dir == "/h/data/state"
+        std.sys.Env.Test.set("AETHER_HOME", "")
+        assert AppPaths.resolve().vault_dir == "data/vault"
+    }
+}

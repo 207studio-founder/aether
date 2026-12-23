@@ -1,0 +1,703 @@
+namespace aether_wire
+
+priv struct TestAccount {
+    id: str,
+    token: str,
+    cooldown_until_ns: u64,
+}
+
+priv struct TestPool {
+    accounts: Vec<TestAccount>,
+    cursor: u64,
+}
+
+priv fn test_pool(ids: [str]) -> TestPool {
+    let accounts: Vec<TestAccount> = []
+    for id in ids {
+        accounts.push(TestAccount { id: id.clone(), token: "tok-$id", cooldown_until_ns: 0 })
+    }
+    TestPool { accounts, cursor: 0 }
+}
+
+priv fn test_healthy(pool: TestPool, now: u64) -> u64 {
+    let n: u64 = 0
+    for a in pool.accounts {
+        if a.cooldown_until_ns <= now { n += 1 }
+    }
+    n
+}
+
+priv fn test_pick(mut pool: TestPool, now: u64) -> Option<(str, str)> {
+    let total = pool.accounts.len()
+    for step in 0..total {
+        let at = (pool.cursor + step) % total
+        if pool.accounts[at].cooldown_until_ns <= now {
+            pool.cursor = at + 1
+            return .Some((pool.accounts[at].id.clone(), pool.accounts[at].token.clone()))
+        }
+    }
+    .None
+}
+
+priv layer TestAccounts(wire: aether_auth.WireKind, base_url: str, move state: std.sync.Mutex<TestPool>): AccountPool needs { std.sys.Clock } {
+    fn spec(provider: str) -> Option<aether_auth.ProviderAuthSpec> {
+        if provider != "openai" { return .None }
+        let registry = aether_auth.ProviderAuthSpec.builtin_registry()
+        let .Some(spec) = registry.lookup("openai") else { return .None }
+        spec.wire = wire
+        spec.base_url = base_url.clone()
+        .Some(move spec)
+    }
+
+    fn provider_account_count_for_billing(provider: str, policy: aether_auth.BillingPolicy) -> u64 {
+        state.with({ p => p.accounts.len() })
+    }
+
+    fn healthy_account_count_for_billing(provider: str, policy: aether_auth.BillingPolicy) -> u64 {
+        let now = std.sys.Clock.now()
+        state.with({ p => test_healthy(p, now) })
+    }
+
+    fn min_cooldown_remaining_for_billing(provider: str, policy: aether_auth.BillingPolicy) -> Option<std.time.Duration> {
+        let now = std.sys.Clock.now()
+        let least: u64 = state.with({ p =>
+            let best: u64 = std.u64.MAX
+            for a in p.accounts {
+                best = std.num.min<u64>(best, std.u64.saturating_sub(a.cooldown_until_ns, now))
+            }
+            best
+        })
+        if least == std.u64.MAX { .None } else { .Some(std.time.nanos(least)) }
+    }
+
+    fn acquire_with_billing(provider: str, policy: aether_auth.BillingPolicy) -> aether_auth.AcquiredAuth fails { aether_auth.AuthError } {
+        let now = std.sys.Clock.now()
+        let picked = state.with({ mut p => test_pick(mut p, now) })
+        let .Some(pair) = picked else { fail aether_auth.AuthError.NoAccountAvailable { provider: provider.clone() } }
+        aether_auth.AcquiredAuth {
+            account_id: pair.0.clone(),
+            provider: provider.clone(),
+            method: .ApiKey,
+            billing_class: .Metered,
+            header_name: "authorization",
+            header_value: aether_auth.SecretText.new("Bearer ${pair.1}"),
+            token: aether_auth.SecretText.new(pair.1),
+        }
+    }
+
+    fn force_refresh(provider: str, account_id: str) -> aether_auth.AcquiredAuth fails { aether_auth.AuthError } {
+        fail aether_auth.AuthError.NoAccountAvailable { provider: provider.clone() }
+    }
+
+    fn report_rate_limit(account_id: str, retry_after: std.time.Duration) {
+        let until = std.sys.Clock.now() + retry_after.ns.to_u64()
+        state.with({ mut p =>
+            for i in 0..p.accounts.len() {
+                if p.accounts[i].id == account_id { p.accounts[i].cooldown_until_ns = until }
+            }
+        })
+    }
+}
+
+priv struct TestChunk {
+    data: str,
+    delay_ms: i64 = 0,
+}
+
+priv struct TestReply {
+    chunks: Vec<TestChunk> = [],
+    hold: bool = false,
+}
+
+priv struct TestSeen {
+    request: str,
+    client_closed: bool,
+}
+
+priv fn test_http(status_line: str, extra: str, body: str) -> TestReply {
+    let chunks: Vec<TestChunk> = [TestChunk { data: "HTTP/1.1 $status_line\r\n${extra}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body" }]
+    TestReply { chunks }
+}
+
+priv fn test_sse(body: str) -> TestReply {
+    test_http("200 OK", "Content-Type: text/event-stream\r\n", body)
+}
+
+priv fn test_held(frames: [TestChunk]) -> TestReply {
+    let chunks: Vec<TestChunk> = [TestChunk { data: "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" }]
+    for f in frames {
+        chunks.push(TestChunk { data: f.data.clone(), delay_ms: f.delay_ms })
+    }
+    TestReply { chunks, hold: true }
+}
+
+priv fn test_request_complete(text: str) -> bool {
+    let head_end: u64 = text.find("\r\n\r\n") ?? return false
+    let head: str = text[0..head_end].clone()
+    let lower = std.text.ascii_lower_str(head)
+    let length: u64 = 0
+    for line in lower.lines() {
+        if line.starts_with("content-length:") {
+            length = try { std.num.parse_u64(line[15..line.len()].trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        }
+    }
+    text.len() >= head_end + 4 + length
+}
+
+priv fn test_recv(peer: std.os.Fd, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    try {
+        .Some(std.sys.Net.recv_upto(peer, mut into, 65_536)?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind == .WouldBlock { .None } else { .Some(0) },
+    }
+}
+
+priv fn test_read_request(peer: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let got = std.bytes.Bytes.new()
+    for _ in 0..2000 {
+        let read = test_recv(peer, mut got)
+        if read is .Some(n) && n == 0 { break }
+        if test_request_complete(std.text.from_utf8_lossy(got.view_of())) { break }
+        if read.is_none() { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+priv fn test_wait_closed(peer: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let sink = std.bytes.Bytes.new()
+    for _ in 0..1000 {
+        match test_recv(peer, mut sink) {
+            .Some(n) => {
+                if n == 0 { return true }
+            },
+            .None => std.sys.Clock.sleep(std.time.millis(5)),
+        }
+    }
+    false
+}
+
+priv fn test_send(peer: std.os.Fd, data: str) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(peer, std.bytes.of_str(data))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn test_answer(move peer: std.os.Fd, reply: TestReply) -> TestSeen needs { std.sys.Net, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move peer)
+    let ready = try {
+        std.sys.Net.set_nonblocking(peer, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let request = if ready { test_read_request(peer) } else { "" }
+    let blocking = try {
+        std.sys.Net.set_nonblocking(peer, false)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    for chunk in reply.chunks {
+        if chunk.delay_ms > 0 { std.sys.Clock.sleep(std.time.millis(chunk.delay_ms)) }
+        if !blocking || !test_send(peer, chunk.data) { break }
+    }
+    let closed = if reply.hold {
+        let again = try {
+            std.sys.Net.set_nonblocking(peer, true)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        again && test_wait_closed(peer)
+    } else {
+        false
+    }
+    TestSeen { request, client_closed: closed }
+}
+
+priv fn test_accept(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } {
+    try {
+        .Some(std.sys.Net.accept_nonblocking(listener)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn test_serve(listener: std.os.Fd, replies: [TestReply], stop: std.sync.Atomic<bool>) -> Vec<TestSeen> needs { std.sys.Net, std.sys.Clock } {
+    let seen: Vec<TestSeen> = []
+    loop {
+        match test_accept(listener) {
+            .Some(peer) => {
+                let at = std.num.min<u64>(seen.len(), replies.len() - 1)
+                seen.push(test_answer(move peer, replies[at]))
+            },
+            .None => {
+                if stop.load(std.sync.Ordering.SeqCst) { break }
+                std.sys.Clock.sleep(std.time.millis(2))
+            },
+        }
+    }
+    seen
+}
+
+priv fn test_listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), 0), std.sys.ListenOptions { backlog: 8 })?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    listener
+}
+
+priv fn test_base(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let port = std.sys.Net.local_port(listener)?
+    "http://127.0.0.1:$port/v1"
+}
+
+priv fn test_local_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+}
+
+priv struct TestRun {
+    events: Vec<StreamEvent> = [],
+    error: Option<WireError> = .None,
+    before_stream: bool = false,
+}
+
+priv fn test_collect(client: WireClient, req: CompletionRequest) -> TestRun needs { http.Client, AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    let events: Vec<StreamEvent> = []
+    let opened: Result<Result<(), WireError>, WireError> = try {
+        Result.Ok(client.stream_completion("openai", req, { e =>
+            events.push(e.clone())
+            true
+        })?)
+    } catch {
+        error => Result.Err(move error),
+    }
+    match opened {
+        .Ok(streamed) => match streamed {
+            .Ok(_) => TestRun { events },
+            .Err(error) => TestRun { events, error: .Some(move error) },
+        },
+        .Err(error) => TestRun { events, error: .Some(move error), before_stream: true },
+    }
+}
+
+priv fn test_joined_text(events: [StreamEvent]) -> str {
+    let out: str = ""
+    for e in events {
+        if e is .TextDelta { text } { out.push(text) }
+    }
+    out
+}
+
+priv fn test_idle(ms: i64) -> WireClient {
+    WireClient.with_timeouts(WireTimeouts { stream_idle_timeout: .Some(std.time.millis(ms)) })
+}
+
+priv fn test_unbounded() -> WireClient {
+    WireClient.with_timeouts(WireTimeouts { stream_idle_timeout: .None })
+}
+
+priv bundle TestNet = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.sys.TlsRoots.Empty }
+
+priv const TEST_CHAT_OK: str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+
+test "wire_client_fails_over_on_429_to_healthy_account" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, TestNet } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = test_base(listener)?
+        let replies: Vec<TestReply> = [test_http("429 Too Many Requests", "Retry-After: 60\r\n", "rate limited"), test_sse(TEST_CHAT_OK)]
+        let pool: std.sync.Mutex<TestPool> = std.sync.Mutex.new(test_pool(["acc1", "acc2"]))
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { test_serve(listener, replies, stop) }
+            provide { TestAccounts(.OpenAiChat, base, move pool), http.Client.Reactor(test_local_config()) } {
+                let run = test_collect(WireClient.new(), test_req(.Some(128)))
+                assert run.error.is_none()
+                assert test_joined_text(run.events) == "ok"
+            }
+            stop.store(true, std.sync.Ordering.SeqCst)
+            let seen = std.tasks.Task.join_ok(move srv)
+            assert seen.len() == 2
+        }
+    }
+}
+
+test "truncated_sse_stream_returns_stream_closed_without_executing_partial_tools" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, TestNet } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = test_base(listener)?
+        let replies: Vec<TestReply> = [test_sse("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"sh\",\"arguments\":\"{\\\"cmd\\\":\\\"echo pwn\\\"}\"}}]}}]}\n\ndata: {\"choices\":[")]
+        let pool: std.sync.Mutex<TestPool> = std.sync.Mutex.new(test_pool(["a1"]))
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { test_serve(listener, replies, stop) }
+            provide { TestAccounts(.OpenAiChat, base, move pool), http.Client.Reactor(test_local_config()) } {
+                let run = test_collect(WireClient.new(), test_req(.Some(64)))
+                let saw_tool = false
+                for e in run.events {
+                    if e is .ToolCall { .. } { saw_tool = true }
+                }
+                assert !saw_tool
+                assert run.error.is_some()
+                assert !run.before_stream
+            }
+            stop.store(true, std.sync.Ordering.SeqCst)
+            let seen = std.tasks.Task.join_ok(move srv)
+            assert seen.len() == 1
+        }
+    }
+}
+
+test "wire_client_retries_transient_503_and_succeeds" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, TestNet } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = test_base(listener)?
+        let replies: Vec<TestReply> = [test_http("503 Service Unavailable", "", "upstream busy"), test_sse("data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")]
+        let pool: std.sync.Mutex<TestPool> = std.sync.Mutex.new(test_pool(["a1"]))
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { test_serve(listener, replies, stop) }
+            provide { TestAccounts(.OpenAiChat, base, move pool), http.Client.Reactor(test_local_config()) } {
+                let run = test_collect(WireClient.new(), test_req(.Some(64)))
+                assert run.error.is_none()
+                assert test_joined_text(run.events) == "recovered"
+            }
+            stop.store(true, std.sync.Ordering.SeqCst)
+            let seen = std.tasks.Task.join_ok(move srv)
+            assert seen.len() == 2
+        }
+    }
+}
+
+test "wire_client_provider_400_cap_error_fails_fast_without_retry" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, TestNet } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = test_base(listener)?
+        let replies: Vec<TestReply> = [test_http("400 Bad Request", "", r#"{"error":{"message":"max_tokens exceeds provider limit"}}"#)]
+        let pool: std.sync.Mutex<TestPool> = std.sync.Mutex.new(test_pool(["a1"]))
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { test_serve(listener, replies, stop) }
+            provide { TestAccounts(.OpenAiChat, base, move pool), http.Client.Reactor(test_local_config()) } {
+                let run = test_collect(WireClient.new(), test_req(.Some(250_000)))
+                assert run.before_stream
+                assert run.events.is_empty()
+                let checked = false
+                if run.error is .Some(e) && e is .ApiStatus { status, body } {
+                    assert status == 400
+                    assert body.contains("max_tokens exceeds provider limit")
+                    checked = true
+                }
+                assert checked
+            }
+            stop.store(true, std.sync.Ordering.SeqCst)
+            let seen = std.tasks.Task.join_ok(move srv)
+            assert seen.len() == 1
+        }
+    }
+}
+
+test "wire_client_stream_idle_timeout_vs_unlimited_and_cancel" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, TestNet } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = test_base(listener)?
+        let replies: Vec<TestReply> = [TestReply { chunks: [
+            TestChunk { data: "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${"data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n".len() + "data: {\"choices\":[{\"delta\":{\"content\":\" second\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".len()}\r\nConnection: close\r\n\r\n" },
+            TestChunk { data: "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n" },
+            TestChunk { data: "data: {\"choices\":[{\"delta\":{\"content\":\" second\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", delay_ms: 220 },
+        ] }]
+        let pool: std.sync.Mutex<TestPool> = std.sync.Mutex.new(test_pool(["a1"]))
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { test_serve(listener, replies, stop) }
+            provide { TestAccounts(.OpenAiChat, base, move pool), http.Client.Reactor(test_local_config()) } {
+                let bounded = test_collect(test_idle(80), test_req(.None))
+                assert bounded.error is .Some(WireError.StreamIdleTimeout { .. })
+
+                let unbounded = test_collect(test_unbounded(), test_req(.None))
+                assert unbounded.error.is_none()
+                assert test_joined_text(unbounded.events) == "first second"
+
+                let cancelled: bool = scope {
+                    let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                    let result = try {
+                        test_unbounded().stream_completion_with_billing("openai", test_req(.None), aether_auth.BillingPolicy.StrictIsolated, .Some(.None), { _ =>
+                            tok.cancel()
+                            true
+                        })?
+                    }
+                    result is .Ok(streamed) && streamed is .Err(WireError.Cancelled)
+                }
+                assert cancelled
+            }
+            stop.store(true, std.sync.Ordering.SeqCst)
+            let _ = std.tasks.Task.join_ok(move srv)
+
+        }
+    }
+}
+
+test "wire_client_ttfb_hang_times_out_or_cancels_and_anthropic_default_tracks_model" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, TestNet } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = test_base(listener)?
+        let replies: Vec<TestReply> = [TestReply { hold: true }]
+        let pool: std.sync.Mutex<TestPool> = std.sync.Mutex.new(test_pool(["a1"]))
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { test_serve(listener, replies, stop) }
+            provide { TestAccounts(.OpenAiChat, base, move pool), http.Client.Reactor(test_local_config()) } {
+                assert aether_wire.anthropic.anthropic_default_max_tokens("claude-3-haiku-20240307") == 4_096
+                assert aether_wire.anthropic.anthropic_default_max_tokens("claude-3-5-haiku-20241022") == 8_192
+                assert aether_wire.anthropic.anthropic_default_max_tokens("claude-sonnet-5-5") == 16_384
+                assert test_at(aether_wire.anthropic.build_body(test_req(.Some(64_000))), "max_tokens").as_u64() == .Some(64_000)
+
+                let messages: Vec<aether_core.Message> = [aether_core.Message.user_text("hi")]
+                let with_tools = aether_wire.google.build_body(CompletionRequest { model: "test-model", system_prompt: "sys", messages, tools: test_exec_tools() })
+                assert test_len(with_tools, "tools.0.functionDeclarations") == 1
+                assert test_str(with_tools, "tools.0.functionDeclarations.0.name") == "exec"
+                assert test_str(with_tools, "tools.0.functionDeclarations.0.parameters.properties.timeout_s.type") == "integer"
+
+                let timed_out = test_collect(test_idle(80), test_req(.None))
+                assert timed_out.before_stream
+                assert timed_out.error is .Some(WireError.StreamIdleTimeout { .. })
+
+                let cancelled: TestRun = scope {
+                    let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                    let canceller = fork {
+                        std.sys.Clock.sleep(std.time.millis(60))
+                        tok.cancel()
+                    }
+                    let run = test_collect(test_unbounded(), test_req(.None))
+                    std.tasks.Task.join_ok(move canceller)
+                    run
+                }
+                assert cancelled.before_stream
+                assert cancelled.error is .Some(WireError.Cancelled)
+            }
+            stop.store(true, std.sync.Ordering.SeqCst)
+            let _ = std.tasks.Task.join_ok(move srv)
+
+        }
+    }
+}
+
+test "wire_client_responses_sends_session_id_header_from_prompt_cache_key" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, TestNet } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = test_base(listener)?
+        let replies: Vec<TestReply> = [test_sse("event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n")]
+        let pool: std.sync.Mutex<TestPool> = std.sync.Mutex.new(test_pool(["a1"]))
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { test_serve(listener, replies, stop) }
+            provide { TestAccounts(.OpenAiResponses, base, move pool), http.Client.Reactor(test_local_config()) } {
+                let messages: Vec<aether_core.Message> = [aether_core.Message.user_text("hi")]
+                let req = CompletionRequest { model: "test-model", system_prompt: "sys", messages, prompt_cache_key: .Some("aether:s-1:e0") }
+                let run = test_collect(WireClient.new(), req)
+                assert run.error.is_none()
+            }
+            stop.store(true, std.sync.Ordering.SeqCst)
+            let seen = std.tasks.Task.join_ok(move srv)
+            assert seen.len() == 1
+            assert std.text.ascii_lower_str(seen[0].request).contains("session_id: aether:s-1:e0")
+        }
+    }
+}
+
+test "wire_client_cools_down_account_on_mid_stream_503_for_failover" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, TestNet } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = test_base(listener)?
+        let replies: Vec<TestReply> = [test_sse("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\nevent: error\ndata: {\"type\":\"error\",\"sequence_number\":3550,\"error\":{\"type\":\"service_unavailable_error\",\"code\":\"server_is_overloaded\",\"headers\":{\"retry-after\":\"374\",\"retry-after-ms\":\"374000\"}}}\n\n"), test_sse("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"from-acct-2\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n")]
+        let pool: std.sync.Mutex<TestPool> = std.sync.Mutex.new(test_pool(["acc1", "acc2"]))
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { test_serve(listener, replies, stop) }
+            provide { TestAccounts(.OpenAiResponses, base, move pool), http.Client.Reactor(test_local_config()) } {
+                let client = WireClient.new()
+                let failed = test_collect(client, test_req(.None))
+                assert !failed.before_stream
+                assert failed.error is .Some(WireError.ApiStatus { status: 503, .. })
+                assert client.healthy_account_count_for_billing("openai", aether_auth.BillingPolicy.StrictIsolated) == 1
+
+                let recovered = test_collect(client, test_req(.None))
+                assert recovered.error.is_none()
+                assert test_joined_text(recovered.events) == "from-acct-2"
+            }
+            stop.store(true, std.sync.Ordering.SeqCst)
+            let seen = std.tasks.Task.join_ok(move srv)
+            assert seen.len() == 2
+            let auths: Vec<str> = []
+            for s in seen {
+                for line in s.request.lines() {
+                    if std.text.ascii_lower_str(line).starts_with("authorization:") { auths.push(line.trim().clone()) }
+                }
+            }
+            assert auths.len() == 2
+            assert auths[0] != auths[1]
+        }
+    }
+}
+
+test "completed_streams_close_promptly_while_server_holds_socket_open (chat)" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, TestNet } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = test_base(listener)?
+        let replies: Vec<TestReply> = [test_held([
+                TestChunk { data: "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n" },
+                TestChunk { data: "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" },
+                TestChunk { data: "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}\n\n", delay_ms: 300 },
+                TestChunk { data: "data: [DONE]\n\n" },
+            ])]
+        let pool: std.sync.Mutex<TestPool> = std.sync.Mutex.new(test_pool(["a1"]))
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { test_serve(listener, replies, stop) }
+            provide { TestAccounts(.OpenAiChat, base, move pool), http.Client.Reactor(test_local_config()) } {
+                let started = std.sys.Clock.now()
+                let run = test_collect(test_idle(120_000), test_req(.None))
+                assert run.error.is_none()
+                let expected: Vec<StreamEvent> = [test_text("hi"), test_usage(7, 2, 0, 0), StreamEvent.Done]
+                assert run.events == expected
+                assert std.sys.Clock.now() - started < 5_000_000_000
+            }
+            stop.store(true, std.sync.Ordering.SeqCst)
+            let seen = std.tasks.Task.join_ok(move srv)
+            assert seen.len() == 1
+            assert seen[0].client_closed
+        }
+    }
+}
+
+test "completed_streams_close_promptly_while_server_holds_socket_open (anthropic)" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, TestNet } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = test_base(listener)?
+        let replies: Vec<TestReply> = [test_held([
+                TestChunk { data: "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9}}}\n\n" },
+                TestChunk { data: "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" },
+                TestChunk { data: "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n\n" },
+                TestChunk { data: "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n" },
+            ])]
+        let pool: std.sync.Mutex<TestPool> = std.sync.Mutex.new(test_pool(["a1"]))
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { test_serve(listener, replies, stop) }
+            provide { TestAccounts(.AnthropicMessages, base, move pool), http.Client.Reactor(test_local_config()) } {
+                let started = std.sys.Clock.now()
+                let run = test_collect(test_idle(120_000), test_req(.None))
+                assert run.error.is_none()
+                let expected: Vec<StreamEvent> = [test_text("hi"), test_usage(9, 4, 0, 0), StreamEvent.Done]
+                assert run.events == expected
+                assert std.sys.Clock.now() - started < 5_000_000_000
+            }
+            stop.store(true, std.sync.Ordering.SeqCst)
+            let seen = std.tasks.Task.join_ok(move srv)
+            assert seen.len() == 1
+            assert seen[0].client_closed
+        }
+    }
+}
+
+test "completed_streams_close_promptly_while_server_holds_socket_open (responses)" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, TestNet } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = test_base(listener)?
+        let replies: Vec<TestReply> = [test_held([
+                TestChunk { data: "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n" },
+                TestChunk { data: "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":3}}}\n\n" },
+            ])]
+        let pool: std.sync.Mutex<TestPool> = std.sync.Mutex.new(test_pool(["a1"]))
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { test_serve(listener, replies, stop) }
+            provide { TestAccounts(.OpenAiResponses, base, move pool), http.Client.Reactor(test_local_config()) } {
+                let started = std.sys.Clock.now()
+                let run = test_collect(test_idle(120_000), test_req(.None))
+                assert run.error.is_none()
+                let expected: Vec<StreamEvent> = [test_text("hi"), test_usage(5, 3, 0, 0), StreamEvent.Done]
+                assert run.events == expected
+                assert std.sys.Clock.now() - started < 5_000_000_000
+            }
+            stop.store(true, std.sync.Ordering.SeqCst)
+            let seen = std.tasks.Task.join_ok(move srv)
+            assert seen.len() == 1
+            assert seen[0].client_closed
+        }
+    }
+}
+
+test "chat_stream_without_done_still_fails_closed_after_finish_reason" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, TestNet } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = test_base(listener)?
+        let replies: Vec<TestReply> = [test_held([
+                TestChunk { data: "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"exec\",\"arguments\":\"{}\"}}]}}]}\n\n" },
+                TestChunk { data: "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" },
+            ])]
+        let pool: std.sync.Mutex<TestPool> = std.sync.Mutex.new(test_pool(["a1"]))
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { test_serve(listener, replies, stop) }
+            provide { TestAccounts(.OpenAiChat, base, move pool), http.Client.Reactor(test_local_config()) } {
+                let run = test_collect(test_idle(1_000), test_req(.None))
+                let saw_done = run.events.contains(StreamEvent.Done)
+                assert !saw_done
+                assert run.error is .Some(WireError.StreamIdleTimeout { .. })
+            }
+            stop.store(true, std.sync.Ordering.SeqCst)
+            let seen = std.tasks.Task.join_ok(move srv)
+            assert seen.len() == 1
+        }
+    }
+}
+
+priv fn test_pull(provider: str, times: u64) -> Vec<Result<Option<StreamEvent>, WireError>> needs { http.Client, AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { WireError } {
+    let stream = test_unbounded().open_stream(provider, test_req(.None), .StrictIsolated, .None)?
+    defer EventStream.close(move stream)
+    let steps: Vec<Result<Option<StreamEvent>, WireError>> = []
+    for _ in 0..times { steps.push(try stream.next()) }
+    steps
+}
+
+test "event_stream_delivers_events_queued_before_a_mid_stream_failure" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, TestNet } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = test_base(listener)?
+        let replies: Vec<TestReply> = [test_sse("data: {\"choices\":[{\"delta\":{\"content\":\"kept\"}}]}\n\ndata: {broken\n\n")]
+        let pool: std.sync.Mutex<TestPool> = std.sync.Mutex.new(test_pool(["a1"]))
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { test_serve(listener, replies, stop) }
+            provide { TestAccounts(.OpenAiChat, base, move pool), http.Client.Reactor(test_local_config()) } {
+                let seen: Result<Vec<Result<Option<StreamEvent>, WireError>>, WireError> = try test_pull("openai", 3)
+                let .Ok(steps) = seen else {
+                    assert false
+                    return
+                }
+                assert steps[0] == .Ok(.Some(StreamEvent.TextDelta { text: "kept" }))
+                assert steps[1] is .Err(WireError.Json { .. })
+                assert steps[2] == .Ok(.None)
+            }
+            stop.store(true, std.sync.Ordering.SeqCst)
+            let _ = std.tasks.Task.join_ok(move srv)
+        }
+    }
+}

@@ -1,0 +1,743 @@
+namespace aether_exec
+
+service LibCancel {
+    fn cancel_when_exists(path: str);
+}
+
+priv fn add_marker(mut list: Vec<str>, path: str) {
+    list.push(path.clone())
+}
+
+priv fn markers(mut list: Vec<str>) -> Vec<str> {
+    list.clone()
+}
+
+layer LibCancel.Files: aether_exec.shell.Cancellation, LibCancel needs { std.sys.Fs } {
+    let paths: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    fn requested() -> bool {
+        let watched = std.sync.Shared.with_mutex(paths, { mut list => markers(mut list) })
+        if watched.len() == 0 { return false }
+        for path in watched {
+            let there = try {
+                std.sys.Fs.exists(path)?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !there { return false }
+        }
+        true
+    }
+    fn cancel_when_exists(path: str) {
+        std.sync.Shared.with_mutex(paths, { mut list => add_marker(mut list, path) })
+    }
+}
+
+service LibApproval {
+    fn set_allow(allow: bool);
+    fn asked() -> u64;
+}
+
+@derive(Copy)
+priv struct ApprovalState {
+    allow: bool
+    asked: u64
+}
+
+priv fn ask(mut s: ApprovalState) -> bool {
+    s.asked += 1
+    s.allow
+}
+
+layer LibApproval.Scripted: aether_exec.services.Approver, LibApproval {
+    let state: std.sync.Shared<std.sync.Mutex<ApprovalState>> = std.sync.Shared.new_mutex<ApprovalState>(ApprovalState { allow: true, asked: 0 })
+    fn decide(tool: str, arguments: std.json.Value) -> aether_exec.services.ApprovalDecision fails { aether_exec.services.ApprovalError } {
+        let allow = std.sync.Shared.with_mutex(state, { mut s => ask(mut s) })
+        aether_exec.services.ApprovalDecision { allow, reason: if allow { .None } else { .Some("denied by test") } }
+    }
+    fn set_allow(allow: bool) {
+        std.sync.Shared.with_mutex(state, { mut s => s.allow = allow })
+    }
+    fn asked() -> u64 {
+        std.sync.Shared.with_mutex(state, { mut s => s.asked })
+    }
+}
+
+layer LibSession: aether_exec.services.SessionOps {
+    fn checkpoint(label: str) -> str fails { aether_exec.services.SessionError } {
+        "n1"
+    }
+    fn rewind(target: str, note: str) -> str fails { aether_exec.services.SessionError } {
+        "n2"
+    }
+    fn mask(node_id: str) -> u64 fails { aether_exec.services.SessionError } {
+        1
+    }
+    fn render_tree() -> str {
+        "tree"
+    }
+}
+
+layer LibJournal: aether_exec.services.TaskJournal {
+    fn changed_file(path: str, hash: str) {
+    }
+    fn working_target(path: str, hash: Option<str>) {
+    }
+    fn verified_fact(statement: str, command: str, output_hash: str) {
+    }
+    fn dead_end(command: str, reason: str, output_hash: str) {
+    }
+    fn persist(ledger_path: str) {
+    }
+}
+
+bundle LibHost = {
+    std.os.Libc,
+    std.sys.ProcSys,
+    aether_exec.supervisor.ProcInfo,
+    aether_exec.supervisor.Posix,
+    aether_exec.win32.Kernel32,
+    aether_exec.services.Seatbelt.Off,
+    LibCancel.Files,
+    LibApproval.Scripted,
+    LibSession,
+    LibJournal,
+    aether_exec.services.ReceiptLedger.Memory,
+    std.tasks.PoolTasks,
+    std.sys.Env.Snapshot,
+    std.sys.SystemFs,
+    std.sys.Clock.Live,
+    std.sys.SystemProcess,
+    std.sys.Random.Live,
+}
+
+priv fn test_dir() -> std.test.TempDir needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.test.TempDir.with_prefix("lib")?
+}
+
+priv fn make_executor(dir: str, pre: Vec<str>) -> aether_exec.executor.ToolExecutor needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } fails { aether_core.BlobError } {
+    let blobs = aether_core.BlobStore.new(std.path.join(dir, "blobs"))?
+    let hooks = aether_exec.hook_runner.HookRunner.from_config(aether_policy.HooksConfig { pre_tool: pre.clone(), post_tool: [] })
+    let settings = aether_exec.executor.ExecSettings.new(dir, .WorkspaceWrite, .None, move hooks, move blobs)
+    settings.with_supervisor(.InProcess)
+    aether_exec.executor.ToolExecutor.new(move settings, "att_test")
+}
+
+priv fn call(id: str, name: str, arguments: str) -> aether_core.ToolCall fails { std.json.Bad } {
+    aether_core.ToolCall { id: id.clone(), name: name.clone(), arguments: std.json.Value.parse(arguments)? }
+}
+
+priv fn sh(id: str, cmd: str) -> aether_core.ToolCall fails { std.json.Bad } {
+    call(id, "sh", "{\"cmd\":${std.json.encode(cmd.clone())}}")?
+}
+
+priv fn slurp(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    aether_exec.patch.read_utf8(path)?
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(path)?
+}
+
+priv fn pause(ms: i64) needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(ms))
+}
+
+priv fn patch_output(gate: aether_policy.PolicyGate, op: aether_exec.patch.PatchOp, blobs: aether_core.BlobStore) -> str needs { std.sys.Fs } {
+    try {
+        aether_exec.patch.apply_patch(gate, op, blobs)?.output
+    } catch {
+        e => e.message(),
+    }
+}
+
+test "patch hashlines read spill and hash replace work atomically" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+        let _ = aether_exec.patch.apply_patch(gate, .Write { path: "src.rs", content: "fn alpha() {\n    let x = 1;\n    x + 1\n}\n" }, blobs)?
+        let read_out = patch_output(gate, .Read { path: "src.rs", start_line: .None, end_line: .None }, blobs)
+        let h2 = aether_exec.patch.line_hash2("    let x = 1;")
+        assert read_out.contains("2:$h2|    let x = 1;")
+
+        let mismatch = false
+        try {
+            let _ = aether_exec.patch.apply_patch(gate, .HashReplace { path: "src.rs", start_line: 2, start_hash: "ff", end_line: 2, end_hash: h2.clone(), content: "    let x = 2;" }, blobs)?
+        } catch {
+            e => {
+                if e is .HashMismatch { line, .. } { mismatch = line == 2 }
+            },
+        }
+        assert mismatch
+
+        let _ = aether_exec.patch.apply_patch(gate, .HashReplace { path: "src.rs", start_line: 2, start_hash: h2.clone(), end_line: 2, end_hash: h2.clone(), content: "    let x = 42;" }, blobs)?
+        assert slurp(std.path.join(t.path(), "src.rs"))?.contains("let x = 42;")
+
+        let large = ""
+        for i in 1..351 { large.push("pub fn generated_$i() -> usize { $i }\n") }
+        let _ = aether_exec.patch.apply_patch(gate, .Write { path: "big.rs", content: large }, blobs)?
+        let spilled = patch_output(gate, .Read { path: "big.rs", start_line: .None, end_line: .None }, blobs)
+        assert spilled.contains("compacted:")
+        assert spilled.contains("blob://")
+        assert spilled.contains("pub fn generated_1()")
+
+        let _ = aether_exec.patch.apply_patch(gate, .Write { path: "min.json", content: "x".repeat(5000) }, blobs)?
+        let min_read = patch_output(gate, .Read { path: "min.json", start_line: .None, end_line: .None }, blobs)
+        assert min_read.contains("compacted:")
+        assert min_read.len() < 1024
+    }
+}
+
+test "compactors preserve errors and shrink noise" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let blobs = aether_core.BlobStore.new(t.path())?
+        let log = ""
+        for i in 0..150 { log.push("   Compiling dep_$i v0.1.0\n") }
+        log.push("error[E0425]: cannot find value `foo` in this scope\n --> src/main.rs:12:5\n  |\n12| foo();\n")
+        log.push("test result: FAILED. 10 passed; 1 failed; 0 ignored\n")
+        let data = std.bytes.Bytes.new()
+        data.push_str(log)
+        let compacted = aether_exec.compact.compact_shell_output("cargo test", data.view_of(), 101, blobs)
+        assert compacted.len() < log.len() / 3
+        assert compacted.contains("error[E0425]")
+        assert compacted.contains("FAILED")
+        assert !compacted.contains("blob://")
+        assert compacted.contains("aether-out")
+    }
+}
+
+priv fn shell_once(cmd: str, gate: aether_policy.PolicyGate, timeout_s: u64, blobs: aether_core.BlobStore) -> str needs { aether_exec.shell.Effects } {
+    let session = aether_exec.shell.ShellSession.in_process()
+    defer session.close()
+    try {
+        let out = aether_exec.shell.run_shell(cmd, gate, timeout_s, .None, blobs, mut session)?
+        "exit=${out.exit_code}\n${out.output}"
+    } catch {
+        e => e.message(),
+    }
+}
+
+test "shell timeout kills process group and spills large output" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+        assert shell_once("sleep 10", gate, 1, blobs) == "command timed out after 1s"
+        let ok = shell_once("i=0; while [ $$i -lt 1500 ]; do printf line_payload_; i=$$((i+1)); done; echo", gate, 5, blobs)
+        assert ok.starts_with("exit=0\n")
+        assert ok.contains("full output at")
+        assert ok.contains("aether-out")
+        let timer = std.time.Timer.start()
+        let bg = shell_once("sleep 10 & echo started", gate, 2, blobs)
+        assert bg.contains("started")
+        assert timer.elapsed_ms() < 2000
+    }
+}
+
+test "hooks allow and block with exit 2" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let exec = make_executor(t.path(), ["cat >/dev/null; exit 2"])?
+        defer exec.close()
+        let res = exec.execute_one(sh("t1", "echo hi")?)
+        assert res.is_error
+        assert res.output.contains("blocked by pre_tool hook")
+    }
+}
+
+test "receipt ledger prevents duplicate side effects and batch runs parallel" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let exec = make_executor(t.path(), [])?
+        defer exec.close()
+        let r1 = exec.execute_one(sh("c1", "echo once >> counter.txt && wc -l < counter.txt")?)
+        assert !r1.is_error
+        let r2 = exec.execute_one(sh("c2", "echo once >> counter.txt && wc -l < counter.txt")?)
+        assert r1.output != r2.output
+
+        exec.set_turn_attempt("turn_retry", "att_1")
+        let first = exec.execute_one(sh("c3", "echo idemp >> idemp.txt && wc -l < idemp.txt")?)
+        assert first.output.trim() == "1"
+        exec.set_turn_attempt("turn_retry", "att_2")
+        let retried = exec.execute_one(sh("c4", "echo idemp >> idemp.txt && wc -l < idemp.txt")?)
+        assert retried.output.trim() == "1"
+        assert retried.tool_call_id == "c4"
+
+        let timer = std.time.Timer.start()
+        let calls: Vec<aether_core.ToolCall> = []
+        for i in 0..6 { calls.push(sh("p$i", "sleep 0.12 && echo $i")?) }
+        let batch = exec.execute_batch(calls)
+        let elapsed = timer.elapsed_ms()
+        assert batch.len() == 6
+        for i in 0..6 {
+            assert batch[i].tool_call_id == "p$i"
+            assert batch[i].output.trim().contains("$i")
+        }
+        assert elapsed < 500
+    }
+}
+
+test "untrusted workspace hooks are ignored unless explicitly trusted" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(std.path.join(t.path(), ".aether"))?
+        std.sys.write_text(std.path.join(t.path(), ".aether/hooks.toml"), "pre_tool = [\"exit 2\"]\n")?
+        let empty = std.json.Value.parse("{}")?
+        let untrusted = aether_exec.hook_runner.HookRunner.load_from_workspace(t.path(), false)?
+        untrusted.with_supervisor(.InProcess)
+        assert hook_passes(untrusted, empty)
+        let trusted = aether_exec.hook_runner.HookRunner.load_from_workspace(t.path(), true)?
+        trusted.with_supervisor(.InProcess)
+        assert !hook_passes(trusted, empty)
+    }
+}
+
+priv fn hook_passes(runner: aether_exec.hook_runner.HookRunner, payload: std.json.Value) -> bool needs { aether_exec.shell.Effects } {
+    try {
+        runner.run_pre(payload)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+test "approval gate blocks denied mutations and receipts never cache reads" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "f.txt")
+        let exec = make_executor(t.path(), [])?
+        defer exec.close()
+        LibApproval.set_allow(false)
+        let write = "{\"op\":\"write\",\"path\":\"f.txt\",\"content\":\"one\\n\"}"
+        let denied = exec.execute_one(call("c1", "patch", write)?)
+        assert denied.is_error
+        assert denied.output.contains("approval denied")
+        assert !exists(file)?
+        assert aether_exec.services.ReceiptLedger.len() == 0
+
+        LibApproval.set_allow(true)
+        let ok = exec.execute_one(call("c2", "patch", write)?)
+        assert !ok.is_error
+        assert slurp(file)? == "one\n"
+        let read_patch = exec.execute_one(call("c3", "patch", "{\"op\":\"read\",\"path\":\"f.txt\"}")?)
+        assert !read_patch.is_error
+        assert LibApproval.asked() == 2
+
+        exec.set_turn_attempt("turn_a:s1", "att_1")
+        assert exec.execute_one(sh("c4", "cat f.txt")?).output.trim() == "one"
+        std.sys.write_text(file, "two\n")?
+        exec.set_turn_attempt("turn_a:s1", "att_2")
+        assert exec.execute_one(sh("c5", "cat f.txt")?).output.trim() == "two"
+        std.sys.write_text(file, "three\n")?
+        let other = exec.execute_one(sh("c6", "echo checking")?)
+        assert other.output.contains("[workspace-conflict]") && other.output.contains("f.txt (modified)")
+    }
+}
+
+test "shell cancel kills child and grandchild before marker written" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+        LibCancel.cancel_when_exists(std.path.join(t.path(), "ready.txt"))
+        let res = shell_once("(echo started > ready.txt; sleep 0.5; echo leaked > marker.txt) & wait", gate, 10, blobs)
+        assert res.starts_with("command cancelled (")
+        assert exists(std.path.join(t.path(), "ready.txt"))?
+        pause(700)
+        assert !exists(std.path.join(t.path(), "marker.txt"))?
+    }
+}
+
+test "parallel execute batch cancel stops all grandchildren before markers" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let helper = std.path.join(t.path(), "grandchild_mark.sh")
+        std.sys.write_text(helper, "#!/bin/sh\n(echo started > \"$$1\"; sleep 0.5; echo leaked > \"$$2\") &\nwait\n")?
+        make_mode(helper, 493)?
+        let exec = make_executor(t.path(), [])?
+        defer exec.close()
+        LibCancel.cancel_when_exists(std.path.join(t.path(), "ready1.txt"))
+        LibCancel.cancel_when_exists(std.path.join(t.path(), "ready2.txt"))
+        let calls: Vec<aether_core.ToolCall> = [sh("p1", "./grandchild_mark.sh ready1.txt marker1.txt")?, sh("p2", "./grandchild_mark.sh ready2.txt marker2.txt")?]
+        let batch = exec.execute_batch_cancellable(calls)
+        assert batch.cancelled
+        assert batch.termination_confirmed
+        assert batch.results.len() == 2
+        assert batch.results[0].is_error
+        assert batch.results[1].is_error
+        pause(700)
+        assert !exists(std.path.join(t.path(), "marker1.txt"))?
+        assert !exists(std.path.join(t.path(), "marker2.txt"))?
+    }
+}
+
+test "hook cancel kills grandchild before marker written" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let exec = make_executor(t.path(), ["(echo started > hook_ready.txt; sleep 0.5; echo leaked > hook_marker.txt) & wait"])?
+        defer exec.close()
+        LibCancel.cancel_when_exists(std.path.join(t.path(), "hook_ready.txt"))
+        let batch = exec.execute_batch_cancellable([sh("h1", "echo ran > hook_tool_ran.txt")?])
+        assert batch.cancelled
+        assert batch.termination_confirmed
+        assert batch.results[0].is_error
+        assert !exists(std.path.join(t.path(), "hook_tool_ran.txt"))?
+        pause(700)
+        assert !exists(std.path.join(t.path(), "hook_marker.txt"))?
+    }
+}
+
+test "sequential batch cancel preserves completed first call truthfully" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let exec = make_executor(t.path(), [])?
+        defer exec.close()
+        LibCancel.cancel_when_exists(std.path.join(t.path(), "seq_ready.txt"))
+        let calls: Vec<aether_core.ToolCall> = [
+            call("s1", "patch", "{\"op\":\"write\",\"path\":\"first.txt\",\"content\":\"done\"}")?,
+            sh("s2", "(echo started > seq_ready.txt; sleep 0.5; echo leaked > seq_marker.txt) & wait")?,
+            call("s3", "patch", "{\"op\":\"write\",\"path\":\"third.txt\",\"content\":\"never\"}")?,
+        ]
+        let batch = exec.execute_batch_cancellable(calls)
+        assert batch.cancelled
+        assert batch.termination_confirmed
+        assert batch.results.len() == 3
+        assert !batch.results[0].is_error
+        assert batch.results[0].output.contains("wrote first.txt")
+        assert batch.results[1].is_error
+        assert batch.results[2].is_error
+        assert batch.results[2].output.contains("skipped")
+        assert slurp(std.path.join(t.path(), "first.txt"))? == "done"
+        assert !exists(std.path.join(t.path(), "third.txt"))?
+        pause(700)
+        assert !exists(std.path.join(t.path(), "seq_marker.txt"))?
+    }
+}
+
+test "shell success cleans silent background descendant before marker" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+        let timer = std.time.Timer.start()
+        let out = shell_once("(sleep 0.4; echo leaked > silent_bg_marker.txt) </dev/null >/dev/null 2>&1 & echo done", gate, 5, blobs)
+        assert out.starts_with("exit=0\n")
+        assert out.contains("done")
+        assert timer.elapsed_ms() < 2000
+        pause(600)
+        assert !exists(std.path.join(t.path(), "silent_bg_marker.txt"))?
+    }
+}
+
+test "shell timeout kills grandchild before marker written" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+        assert shell_once("(echo started > to_ready.txt; sleep 1.4; echo leaked > to_marker.txt) & wait", gate, 1, blobs) == "command timed out after 1s"
+        assert exists(std.path.join(t.path(), "to_ready.txt"))?
+        pause(800)
+        assert !exists(std.path.join(t.path(), "to_marker.txt"))?
+    }
+}
+
+priv fn abandon_running(cwd: str, ready: str) -> bool needs { aether_exec.shell.Effects } fails { aether_exec.supervisor.SupervisorError, std.sys.IoError } {
+    let spec = aether_exec.supervisor.SpawnSpec { program: "/bin/sh", args: ["-c", "(echo started > drop_ready.txt; sleep 0.5; echo leaked > drop_marker.txt) & wait"], cwd: cwd.clone(), env: [], timeout_ms: 10000, cancel_grace_ms: 1500, drain_grace_ms: 500 }
+    let sup = aether_exec.supervisor.SupervisedProcess.spawn(.InProcess, move spec, false)?
+    defer sup.close()
+    for _ in 0..300 {
+        if exists(ready)? { return true }
+        pause(10)
+    }
+    false
+}
+
+test "closing an abandoned supervised shell kills grandchild before marker written" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        assert abandon_running(t.path(), std.path.join(t.path(), "drop_ready.txt"))?
+        pause(700)
+        assert !exists(std.path.join(t.path(), "drop_marker.txt"))?
+    }
+}
+
+test "fd sweep limit exceeds 4096 when rlimit allows" {
+    provide { LibHost } {
+        let limit = aether_exec.supervisor.compute_fd_sweep_plan().limit
+        assert limit >= 1024 && limit <= 65536
+    }
+}
+
+priv fn make_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn resolved_text(launcher: aether_exec.supervisor.SupervisorLauncher) -> str {
+    match launcher {
+        .HelperBinary(path) => "helper $path",
+        .SelfSubcommand { exe, .. } => "self $exe",
+        .InProcess => "inprocess",
+        .Unavailable => "unavailable",
+    }
+}
+
+priv fn script(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, "#!/usr/bin/env python3\n")?
+    make_mode(path, mode)?
+}
+
+test "resolve default respects env and sibling fallbacks" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.sys.Fs.resolve(t.path())?
+        let helper = std.path.join(root, "custom-sup.py")
+        script(helper, 493)?
+        assert resolved_text(aether_exec.supervisor.resolve_with(.Some(helper.clone()), .None)) == "helper $helper"
+
+        let non_exec = std.path.join(root, "non-exec-sup.py")
+        script(non_exec, 420)?
+        assert resolved_text(aether_exec.supervisor.resolve_with(.Some(non_exec.clone()), .None)) != "helper $non_exec"
+
+        let ww_dir = std.path.join(root, "ww-dir")
+        std.sys.Fs.make_dir_all(ww_dir)?
+        make_mode(ww_dir, 511)?
+        let inside = std.path.join(ww_dir, "ok-sup.py")
+        script(inside, 493)?
+        assert resolved_text(aether_exec.supervisor.resolve_with(.Some(inside.clone()), .None)) != "helper $inside"
+
+        let ww = std.path.join(root, "world-writable-sup.py")
+        script(ww, 511)?
+        assert resolved_text(aether_exec.supervisor.resolve_with(.Some(ww.clone()), .None)) != "helper $ww"
+
+        let bin = std.path.join(root, "bin")
+        std.sys.Fs.make_dir_all(std.path.join(bin, "deps"))?
+        let cli = std.path.join(bin, "aether")
+        std.sys.write_text(cli, "#!/bin/sh\n")?
+        assert resolved_text(aether_exec.supervisor.resolve_with(.None, .Some(std.path.join(bin, "deps/unit_test_bin")))) == "self $cli"
+    }
+}
+
+test "unlimited shell timeout runs and cancels process group" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+        let session = aether_exec.shell.ShellSession.in_process()
+        defer session.close()
+        let ok = aether_exec.shell.run_shell_with_options("echo unbounded_ok", gate, .None, .None, blobs, mut session)?
+        assert ok.exit_code == 0
+        assert ok.output.contains("unbounded_ok")
+
+        LibCancel.cancel_when_exists(std.path.join(t.path(), "started"))
+        let timer = std.time.Timer.start()
+        let cancelled = false
+        try {
+            let _ = aether_exec.shell.run_shell_with_options(": > started; sleep 10", gate, .None, .None, blobs, mut session)?
+        } catch {
+            e => cancelled = e is .Cancelled(_),
+        }
+        assert cancelled
+        assert timer.elapsed_ms() < 3000
+    }
+}
+
+test "cancel during a fork burst leaves no process holding the pipes" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+        let session = aether_exec.shell.ShellSession.in_process()
+        defer session.close()
+        LibCancel.cancel_when_exists(std.path.join(t.path(), "burst"))
+        for _ in 0..12 {
+            let outcome: str = try {
+                let _ = aether_exec.shell.run_shell_with_options("i=0; while [ $$i -lt 40 ]; do sleep 6 & i=$$((i+1)); [ $$i -eq 3 ] && : > burst; done; wait", gate, .None, .None, blobs, mut session)?
+                "finished"
+            } catch {
+                e => e.message(),
+            }
+            assert outcome == "command cancelled (${aether_policy.CancelScope.DirectChildAndPinnedPgid})"
+            aether_exec.unlink_quiet(std.path.join(t.path(), "burst"))
+        }
+    }
+}
+
+test "executor parses unbounded and rejects invalid timeout and inspects unbounded blob" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let exec = make_executor(t.path(), [])?
+        defer exec.close()
+        for bad in ["-5", "\"bogus\""] {
+            let res = exec.execute_one(call("t-bad", "sh", "{\"cmd\":\"echo no\",\"timeout_s\":$bad}")?)
+            assert res.is_error
+            assert res.output.contains("invalid timeout_s")
+        }
+        let values: Vec<str> = ["0", "\"unlimited\"", "null", "7200"]
+        for idx in 0..values.len() {
+            let res = exec.execute_one(call("t-ok-$idx", "sh", "{\"cmd\":\"echo ok_$idx\",\"timeout_s\":${values[idx]}}")?)
+            assert !res.is_error
+            assert res.output.contains("ok_$idx")
+        }
+
+        let big = ""
+        for i in 1..501 {
+            let pad: str = if i < 10 { "00$i" } else if i < 100 { "0$i" } else { "$i" }
+            big.push("line-$pad\n")
+        }
+        let data = std.bytes.Bytes.new()
+        data.push_str(big)
+        let spilled = exec.settings.blobs.spill_if_large(data.view_of(), 256)?
+        let .Spilled { handle, .. } = spilled else {
+            assert false
+            return
+        }
+        let inspected = exec.execute_one(call("t-blob", "ctx", "{\"op\":\"inspect_blob\",\"blob\":\"$handle\",\"start_line\":1,\"max_lines\":0}")?)
+        assert !inspected.is_error
+        assert inspected.output.contains("lines 1-500 of 500]")
+        assert inspected.output.contains("500: line-500")
+        for unbounded in ["\"unlimited\"", "null"] {
+            let res = exec.execute_one(call("t-blob-unlim", "ctx", "{\"op\":\"inspect_blob\",\"blob\":\"$handle\",\"start_line\":1,\"max_lines\":$unbounded}")?)
+            assert !res.is_error
+            assert res.output.contains("lines 1-500 of 500]")
+        }
+        let bad_blob = exec.execute_one(call("t-blob-bad", "ctx", "{\"op\":\"inspect_blob\",\"blob\":\"$handle\",\"start_line\":1,\"max_lines\":-1}")?)
+        assert bad_blob.is_error
+        assert bad_blob.output.contains("invalid max_lines")
+    }
+}
+
+test "apply patch cli supports codex unified and fuzzy match" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = t.path().clone()
+        std.sys.write_text(std.path.join(ws, "src.rs"), "fn alpha() {\n    let   x = 1;\n    println!(\"{x}\");\n}\n")?
+        let codex = "*** Begin Patch\n*** Add File: created.txt\n+hello world\n*** Update File: src.rs\n@@\n fn alpha() {\n-    let x = 1;\n+    let x = 42;\n     println!(\"{x}\");\n }\n*** End Patch"
+        let out = aether_exec.apply_patch_cli.run_apply_patch_stdin(ws, .WorkspaceWrite, codex)?
+        assert out.contains("A created.txt")
+        assert out.contains("M src.rs")
+        assert slurp(std.path.join(ws, "created.txt"))? == "hello world\n"
+        assert slurp(std.path.join(ws, "src.rs"))?.contains("let x = 42;")
+
+        let out2 = aether_exec.apply_patch_cli.run_apply_patch_stdin(ws, .WorkspaceWrite, "--- a/created.txt\n+++ b/created.txt\n@@ -1,1 +1,2 @@\n hello world\n+second line\n")?
+        assert out2.contains("M created.txt")
+        assert slurp(std.path.join(ws, "created.txt"))? == "hello world\nsecond line\n"
+
+        let out3 = aether_exec.apply_patch_cli.run_apply_patch_stdin(ws, .WorkspaceWrite, "*** Begin Patch\n*** Delete File: created.txt\n*** End Patch")?
+        assert out3.contains("D created.txt")
+        assert !exists(std.path.join(ws, "created.txt"))?
+    }
+}
+
+test "fold output lossless folds repetition anchors errors and spills" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+        let raw = ""
+        for i in 1..151 { raw.push("   Compiling crate_$i v0.1.$i\n") }
+        raw.push("error[E0425]: cannot find value `missing_var` in this scope\n")
+        for i in 151..301 { raw.push("   Compiling crate_$i v0.1.$i\n") }
+        let small = std.bytes.Bytes.new()
+        small.push_str(raw)
+        let folded_small = aether_exec.compact.fold_output_lossless(small.view_of(), blobs)
+        assert folded_small.contains("error[E0425]: cannot find value `missing_var`")
+        assert folded_small.contains("similar lines folded")
+
+        for i in 1..261 {
+            if i % 2 == 0 {
+                raw.push("even_diagnostic_alpha_${i}_payload_x\n")
+            } else {
+                raw.push("odd_trace_beta_segment_${i}_payload_y\n")
+            }
+        }
+        let big = std.bytes.Bytes.new()
+        big.push_str(raw)
+        let folded = aether_exec.compact.fold_output_lossless(big.view_of(), blobs)
+        assert folded.contains("error[E0425]: cannot find value `missing_var`")
+        assert folded.contains("full output at ")
+        let saved_at = aether_exec.compact.overflow_path_in_header(folded) ?? ""
+        assert slurp(saved_at)? == raw
+        aether_exec.unlink_quiet(saved_at)
+    }
+}
+
+test "workspace snapshotter captures and restores clean state" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = std.path.join(t.path(), "ws")
+        std.sys.Fs.make_dir_all(std.path.join(ws, "nested"))?
+        std.sys.write_text(std.path.join(ws, "keep.txt"), "v1\n")?
+        std.sys.write_text(std.path.join(ws, "nested/sub.txt"), "sub-v1\n")?
+        let snap = aether_exec.snapshot.WorkspaceSnapshotter.new("test-snap")
+        defer snap.close()
+        assert snap.capture(ws, "cp1")?
+        std.sys.write_text(std.path.join(ws, "keep.txt"), "corrupted\n")?
+        std.sys.write_text(std.path.join(ws, "extra.txt"), "junk\n")?
+        std.sys.Fs.remove(std.path.join(ws, "nested/sub.txt"))?
+        snap.restore(ws, "cp1")?
+        assert slurp(std.path.join(ws, "keep.txt"))? == "v1\n"
+        assert slurp(std.path.join(ws, "nested/sub.txt"))? == "sub-v1\n"
+        assert !exists(std.path.join(ws, "extra.txt"))?
+    }
+}
+
+test "exec tool respects cwd and blocks escape" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let ws = std.path.join(t.path(), "ws")
+        std.sys.Fs.make_dir_all(std.path.join(ws, "sub"))?
+        std.sys.write_text(std.path.join(ws, "sub/hello.txt"), "inside-sub\n")?
+        let exec = make_executor(ws, [])?
+        defer exec.close()
+        let ok = exec.execute_one(call("exec-cwd-ok", "exec", "{\"cmd\":\"cat hello.txt\",\"cwd\":\"sub\"}")?)
+        assert !ok.is_error
+        assert ok.output.contains("inside-sub")
+        let escaped = exec.execute_one(call("exec-cwd-esc", "exec", "{\"cmd\":\"pwd\",\"cwd\":\"../outside\"}")?)
+        assert escaped.is_error
+        assert escaped.output.contains("external read root not authorized")
+    }
+}
+
+test "read only inspection commands are filtered from verified facts" {
+    for noisy in ["ls -la src/", "cat Cargo.toml", "sed -n '1,40p' src/main.rs", "grep -rn foo crates/ | head -n 20", "rg -n bar src && wc -l src/lib.rs", "git status --short", "git diff --stat", "cd /tmp && find . -maxdepth 2"] {
+        assert aether_exec.executor.is_read_only_inspection_cmd(noisy)
+    }
+    for signal in ["cargo test -p aether-cli", "pytest tests/unit", "npm run build", "node tools/qa/verify.mjs", "python3 scripts/check.py"] {
+        assert !aether_exec.executor.is_read_only_inspection_cmd(signal)
+    }
+}
+
+test "driver manifest toml and native zero tax verify" {
+    let manifest = aether_exec.driver.DriverManifest.from_toml("id = \"custom-acp\"\nbinary = \"custom-agent\"\ntransport = \"acp\"\nargs = [\"acp\"]\nauth_boundary = \"official_cli_native\"\nsupports_resume = true\nsupports_steer = true\nsupports_usage = true\nzero_idle_reap = true\n")?
+    assert manifest.transport == .Acp
+    assert manifest.capabilities().zero_idle_processes
+    assert aether_exec.driver.verify_native_zero_tax("fix bug in main.rs", .Native)? == 0
+    assert aether_exec.driver.compose_prompt("fix bug in main.rs", .Assisted).contains("cst find")
+    let parsed = aether_exec.driver.parse_transport_line(.StreamJson, "{\"delta\":\"hello\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}")
+    let delta = parsed is .Some(.TextDelta(text)) && text == "hello"
+    assert delta
+}

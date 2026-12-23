@@ -1,0 +1,486 @@
+namespace aether_policy
+
+priv fn bare_mutating_commands() -> Vec<str> {
+    ["rm", "rmdir", "unlink", "mv", "cp", "mkdir", "touch", "tee", "ln", "chmod", "chown", "patch", "apply_patch", "install", "dd", "truncate", "perl", "ruby", "node", "make", "sh", "bash", "zsh"]
+}
+
+priv fn windows_mutating_commands() -> Vec<str> {
+    ["cmd", "powershell", "pwsh", "del", "erase", "rd", "rmdir", "ren", "rename", "move", "xcopy", "robocopy", "attrib", "icacls", "takeown", "reg", "sc", "net", "schtasks", "wmic", "taskkill"]
+}
+
+priv fn windows_executable_suffixes() -> Vec<str> {
+    [".exe", ".cmd", ".bat", ".com"]
+}
+
+priv fn command_wrappers() -> Vec<str> {
+    ["env", "xargs", "time", "nohup", "nice", "command", "builtin", "exec", "stdbuf", "timeout", "sudo", "doas", "if", "then", "else", "elif", "do", "while", "until", "!", "{", "}"]
+}
+
+priv fn git_mutating_subcommands() -> Vec<str> {
+    ["commit", "push", "checkout", "reset", "apply", "stash", "clean", "restore", "add", "rm", "mv", "merge", "rebase", "pull", "cherry-pick", "revert", "switch", "am"]
+}
+
+priv fn git_options_with_value() -> Vec<str> {
+    ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"]
+}
+
+priv fn cargo_mutating_subcommands() -> Vec<str> {
+    ["build", "test", "fmt", "fix", "run", "clean", "install", "add", "remove", "update"]
+}
+
+priv fn find_mutating_flags() -> Vec<str> {
+    ["-delete", "-fprint", "-fprint0", "-fprintf", "-fls"]
+}
+
+priv fn find_exec_flags() -> Vec<str> {
+    ["-exec", "-execdir", "-ok", "-okdir"]
+}
+
+priv fn safe_redirect_sinks() -> Vec<str> {
+    ["/dev/null", "/dev/stdout", "/dev/stderr"]
+}
+
+pub fn is_mutating_shell_cmd(cmd: str) -> bool {
+    first_shell_mutation_token(cmd).is_some()
+}
+
+pub fn first_shell_mutation_token(cmd: str) -> Option<str> {
+    first_shell_mutation_token_for(cmd, std.os.target() == std.os.Os.Windows)
+}
+
+priv fn first_shell_mutation_token_for(cmd: str, windows: bool) -> Option<str> {
+    let chars: Vec<u32> = []
+    for c in cmd.chars() {
+        let v: u32 = c
+        chars.push(v)
+    }
+    let native = scan_mutation_token(chars, windows, windows)
+    if windows && native.is_none() {
+        return scan_mutation_token(chars, true, false)
+    }
+    native
+}
+
+priv fn at_is(chars: [u32], i: u64, want: u32) -> bool {
+    i < chars.len() && chars[i] == want
+}
+
+priv fn push_scalar(mut word: str, c: u32) {
+    if std.text.Char.check(c) is .Some(scalar) {
+        word.push_char(scalar)
+    }
+}
+
+priv fn scalars_text(chars: [u32], from: u64, to: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in from..to {
+        out.push(chars[i])
+    }
+    out
+}
+
+priv fn is_space(c: u32) -> bool {
+    if std.text.Char.check(c) is .Some(scalar) {
+        return std.text.is_whitespace(scalar)
+    }
+    false
+}
+
+priv fn is_ascii_digit_scalar(c: u32) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_ascii_alpha_scalar(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn flush_word(mut word: str, mut in_word: bool, mut segment: Vec<str>) {
+    if in_word {
+        segment.push(word.clone())
+        word = ""
+        in_word = false
+    }
+}
+
+priv fn scan_mutation_token(chars: [u32], windows: bool, keep_backslash: bool) -> Option<str> {
+    let segment: Vec<str> = []
+    let word: str = ""
+    let in_word = false
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        if c == '\\' {
+            in_word = true
+            if keep_backslash && i + 1 < chars.len() && keeps_windows_backslash(chars[i + 1]) {
+                word.push("\\")
+                i += 1
+            } else {
+                if i + 1 < chars.len() && chars[i + 1] != '\n' {
+                    push_scalar(mut word, chars[i + 1])
+                }
+                i += 2
+            }
+        } else if c == '\'' {
+            in_word = true
+            i += 1
+            while i < chars.len() && chars[i] != '\'' {
+                push_scalar(mut word, chars[i])
+                i += 1
+            }
+            i += 1
+        } else if c == '"' {
+            in_word = true
+            i += 1
+            while i < chars.len() && chars[i] != '"' {
+                let q = chars[i]
+                if q == '\\' && i + 1 < chars.len() {
+                    let next = chars[i + 1]
+                    if next != '"' && next != '\\' && next != '$' && next != '`' {
+                        word.push("\\")
+                    }
+                    push_scalar(mut word, next)
+                    i += 2
+                } else if q == '$' && at_is(chars, i + 1, '(') {
+                    let (end, next) = paren_body(chars, i + 2)
+                    let inner = scalars_text(chars, std.num.min(i + 2, end), end)
+                    let tok = scan_mutation_token(inner, windows, keep_backslash)
+                    if tok.is_some() {
+                        return tok
+                    }
+                    i = next
+                } else if q == '`' {
+                    let end: u64 = i + 1
+                    while end < chars.len() && chars[end] != '`' {
+                        if chars[end] == '\\' {
+                            end += 1
+                        }
+                        end += 1
+                    }
+                    let stop = std.num.min(end, chars.len())
+                    let inner = scalars_text(chars, std.num.min(i + 1, stop), stop)
+                    let tok = scan_mutation_token(inner, windows, keep_backslash)
+                    if tok.is_some() {
+                        return tok
+                    }
+                    i = end + 1
+                } else {
+                    push_scalar(mut word, q)
+                    i += 1
+                }
+            }
+            i += 1
+        } else if c == '#' && !in_word {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1
+            }
+        } else if c == '&' && at_is(chars, i + 1, '>') {
+            i += 1
+        } else if c == ';' || c == '|' || c == '&' || c == '(' || c == ')' || c == '\n' || c == '`' {
+            flush_word(mut word, mut in_word, mut segment)
+            let tok = words_mutation_token(segment, windows)
+            if tok.is_some() {
+                return tok
+            }
+            segment.clear()
+            i += 1
+        } else if c == '<' {
+            flush_word(mut word, mut in_word, mut segment)
+            i += 1
+            if at_is(chars, i, '&') {
+                i += 1
+            }
+        } else if c == '>' {
+            flush_word(mut word, mut in_word, mut segment)
+            let .Some(next) = benign_redirect_end(chars, i) else {
+                return .Some(">")
+            }
+            i = next
+        } else if is_space(c) {
+            flush_word(mut word, mut in_word, mut segment)
+            i += 1
+        } else {
+            in_word = true
+            push_scalar(mut word, c)
+            i += 1
+        }
+    }
+    flush_word(mut word, mut in_word, mut segment)
+    words_mutation_token(segment, windows)
+}
+
+priv fn benign_redirect_end(chars: [u32], at: u64) -> Option<u64> {
+    let j: u64 = at + 1
+    if at_is(chars, j, '>') {
+        j += 1
+    }
+    if at_is(chars, j, '&') {
+        if j + 1 < chars.len() && (is_ascii_digit_scalar(chars[j + 1]) || chars[j + 1] == '-') {
+            return .Some(j + 2)
+        }
+        return .None
+    }
+    if at_is(chars, j, '|') {
+        j += 1
+    }
+    while at_is(chars, j, ' ') || at_is(chars, j, '\t') {
+        j += 1
+    }
+    let quoted = at_is(chars, j, '\'') || at_is(chars, j, '"')
+    let quote: u32 = if quoted { chars[j] } else { 0 }
+    if quoted {
+        j += 1
+    }
+    let target: str = ""
+    let k: u64 = j
+    while k < chars.len() {
+        let ch = chars[k]
+        if is_space(ch) || ch == '\'' || ch == '"' || ch == ';' || ch == '|' || ch == '&' || ch == '(' || ch == ')' || ch == '<' || ch == '>' {
+            break
+        }
+        push_scalar(mut target, ch)
+        k += 1
+    }
+    if !safe_redirect_sinks().contains(target) {
+        return .None
+    }
+    if quoted && k < chars.len() && chars[k] == quote {
+        k += 1
+    }
+    .Some(k)
+}
+
+priv fn paren_body(chars: [u32], start: u64) -> (u64, u64) {
+    let depth: u64 = 1
+    let i: u64 = start
+    let in_single = false
+    while i < chars.len() {
+        let c = chars[i]
+        if in_single {
+            if c == '\'' {
+                in_single = false
+            }
+        } else if c == '\'' {
+            in_single = true
+        } else if c == '\\' {
+            i += 1
+        } else if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            depth -= 1
+            if depth == 0 {
+                return (i, i + 1)
+            }
+        }
+        i += 1
+    }
+    (chars.len(), chars.len())
+}
+
+priv fn is_assignment_word(word: str) -> bool {
+    let eq = try { word.find("=")? } catch { std.NotFound { .. } => 0 }
+    if eq == 0 {
+        return false
+    }
+    for i in 0..eq {
+        let b = word.byte(i)
+        let head_ok = is_ascii_alpha_scalar(b.to_u32()) || b == '_'
+        if !head_ok && (i == 0 || !is_ascii_digit_scalar(b.to_u32())) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn command_basename(word: str, windows: bool) -> str {
+    let start: u64 = 0
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        if b == '/' || (windows && b == '\\') {
+            start = i + 1
+        }
+    }
+    let base = std.text.ascii_lower_str(word[start..word.len()].clone())
+    if windows {
+        for suffix in windows_executable_suffixes() {
+            if base.ends_with(suffix) {
+                return base[0..base.len() - suffix.len()].clone()
+            }
+        }
+    }
+    base
+}
+
+priv fn keeps_windows_backslash(next: u32) -> bool {
+    is_ascii_alpha_scalar(next) || is_ascii_digit_scalar(next) || next == '.' || next == '_' || next == '-'
+}
+
+priv fn is_python_name(name: str) -> bool {
+    if !name.starts_with("python") {
+        return false
+    }
+    for i in 6..name.len() {
+        let b = name.byte(i)
+        if b != '.' && !is_ascii_digit_scalar(b.to_u32()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn command_position(words: [str], from: u64, windows: bool) -> Option<u64> {
+    let i: u64 = from
+    let after_wrapper = false
+    while i < words.len() {
+        let word = words[i]
+        if after_wrapper && (word.starts_with("-") || (!word.is_empty() && is_ascii_digit_scalar(word.byte(0).to_u32()))) {
+            i += 1
+        } else if is_assignment_word(word) {
+            i += 1
+        } else if command_wrappers().contains(command_basename(word, windows)) {
+            after_wrapper = true
+            i += 1
+        } else {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn head_mutation_token(words: [str], from: u64, windows: bool) -> Option<str> {
+    let .Some(at) = command_position(words, from, windows) else {
+        return .None
+    }
+    command_mutation_token(command_basename(words[at], windows), words, at + 1, windows)
+}
+
+priv fn words_mutation_token(words: [str], windows: bool) -> Option<str> {
+    let .Some(at) = command_position(words, 0, windows) else {
+        return .None
+    }
+    let direct = head_mutation_token(words, at, windows)
+    if direct.is_some() {
+        return direct
+    }
+    let exec_flags = find_exec_flags()
+    for k in at + 1..words.len() {
+        if exec_flags.contains(words[k].clone()) {
+            let nested = head_mutation_token(words, k + 1, windows)
+            if nested.is_some() {
+                return nested
+            }
+        }
+    }
+    .None
+}
+
+priv fn command_mutation_token(name: str, words: [str], from: u64, windows: bool) -> Option<str> {
+    if bare_mutating_commands().contains(name.clone()) || is_python_name(name) || (windows && windows_mutating_commands().contains(name.clone())) {
+        return .Some(name.clone())
+    }
+    if name == "git" {
+        let .Some(sub) = git_subcommand(words, from) else {
+            return .None
+        }
+        return if git_mutating_subcommands().contains(sub.clone()) { .Some("git $sub") } else { .None }
+    }
+    if name == "cargo" {
+        for i in from..words.len() {
+            let a = words[i]
+            if !a.starts_with("+") && !a.starts_with("-") {
+                return if cargo_mutating_subcommands().contains(a.clone()) { .Some("cargo $a") } else { .None }
+            }
+        }
+        return .None
+    }
+    if name == "sed" {
+        for i in from..words.len() {
+            if is_sed_in_place_flag(words[i]) {
+                return .Some("sed -i")
+            }
+        }
+        return .None
+    }
+    if name == "find" {
+        let flags = find_mutating_flags()
+        for i in from..words.len() {
+            let a = words[i]
+            if flags.contains(a.clone()) {
+                return .Some("find $a")
+            }
+        }
+        return .None
+    }
+    if name == "curl" {
+        return curl_output_token(words, from)
+    }
+    .None
+}
+
+priv fn git_subcommand(words: [str], from: u64) -> Option<str> {
+    let with_value = git_options_with_value()
+    let i: u64 = from
+    while i < words.len() {
+        let arg = words[i]
+        if with_value.contains(arg.clone()) {
+            i += 2
+        } else if arg.starts_with("-") {
+            i += 1
+        } else {
+            return .Some(arg.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_sed_in_place_flag(arg: str) -> bool {
+    if arg == "--in-place" || arg.starts_with("--in-place=") {
+        return true
+    }
+    if !arg.starts_with("-") || arg.len() < 2 || arg.starts_with("--") {
+        return false
+    }
+    if arg.byte(1) == 'i' {
+        return true
+    }
+    let has_i = false
+    for i in 1..arg.len() {
+        let b = arg.byte(i)
+        if !is_ascii_alpha_scalar(b.to_u32()) {
+            return false
+        }
+        if b == 'i' {
+            has_i = true
+        }
+    }
+    has_i
+}
+
+priv fn curl_output_token(words: [str], from: u64) -> Option<str> {
+    let i: u64 = from
+    while i < words.len() {
+        let arg = words[i]
+        if arg == "-O" || arg == "--remote-name" {
+            return .Some("curl $arg")
+        }
+        let flag: str = ""
+        let dest: str = ""
+        if arg == "-o" || arg == "--output" {
+            flag = arg.clone()
+            i += 1
+            if i < words.len() {
+                dest = words[i].clone()
+            }
+        } else if arg.starts_with("--output=") {
+            flag = "--output"
+            dest = arg[9..arg.len()].clone()
+        } else if arg.starts_with("-o") {
+            flag = "-o"
+            dest = arg[2..arg.len()].clone()
+        }
+        if !flag.is_empty() && dest != "-" && !safe_redirect_sinks().contains(dest.clone()) {
+            return .Some("curl $flag")
+        }
+        i += 1
+    }
+    .None
+}

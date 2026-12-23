@@ -1,0 +1,80 @@
+namespace aether_core
+
+priv fn append_raw(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    append_durable(path, std.bytes.of_str(text))?
+}
+
+test "torn tail is discarded before the next append" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("torn")?
+        defer std.test.TempDir.close_quiet(move dir)
+        {
+            let tree: SessionTree = SessionTree.open_or_create(dir.path(), "s")?
+            let _ = tree.append_message(Message.user_text("one"))?
+        }
+        append_raw(dir.join("s.jsonl")?, "{\"op\":\"node\",\"id\":\"n0002-dead\",\"par")?
+        {
+            let tree: SessionTree = SessionTree.open_or_create(dir.path(), "s")?
+            assert tree.node_count() == 1
+            let _ = tree.append_message(Message.user_text("two"))?
+            let _ = tree.append_message(Message.user_text("three"))?
+        }
+        let reopened: SessionTree = SessionTree.open_or_create(dir.path(), "s")?
+        assert reopened.node_count() == 3
+    }
+}
+
+test "unterminated but complete tail line survives the next append" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("newline")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("s.jsonl")?
+        {
+            let tree: SessionTree = SessionTree.open_or_create(dir.path(), "s")?
+            let _ = tree.append_message(Message.user_text("one"))?
+        }
+        let raw: Vec<u8> = std.sys.Fs.read(path)?
+        raw.truncate(raw.len() - 1)
+        std.sys.Fs.write(path, raw)?
+        {
+            let tree: SessionTree = SessionTree.open_or_create(dir.path(), "s")?
+            assert tree.node_count() == 1
+            let _ = tree.append_message(Message.user_text("two"))?
+        }
+        let reopened: SessionTree = SessionTree.open_or_create(dir.path(), "s")?
+        assert reopened.node_count() == 2
+    }
+}
+
+test "corrupt line before the tail is an error" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("corruptline")?
+        defer std.test.TempDir.close_quiet(move dir)
+        append_raw(dir.join("s.jsonl")?, "nope\n{\"op\":\"compact_epoch\",\"epoch\":1}\n")?
+        let failed: bool = try {
+            let _ = SessionTree.open_or_create(dir.path(), "s")?
+            false
+        } catch {
+            SessionError.Json { .. } => true,
+            _ => ?
+        }
+        assert failed
+    }
+}
+
+test "loads a journal written by the rust version and reproduces its bytes" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("rustjournal")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let first: str = "{\"op\":\"node\",\"id\":\"n0001-e4a93395\",\"parent\":null,\"timestamp_ms\":1798034159575,\"payload\":{\"kind\":\"message\",\"message\":{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"héllo \\u0001\x7f\u{2028} / \\\"q\\\" \\\\ \\t\\r\\n 😀\"},{\"type\":\"media\",\"mime_type\":\"image/png\",\"data_base64\":\"AAAA\"}]}},\"masked\":false,\"prefix_hash\":[40,239,46,232,120,244,98,204,125,80,37,247,214,113,54,4,155,26,64,179,144,200,22,147,97,147,123,54,106,70,63,218]}"
+        let second: str = "{\"op\":\"node\",\"id\":\"n0002-d71fe267\",\"parent\":\"n0001-e4a93395\",\"timestamp_ms\":1798034159582,\"payload\":{\"kind\":\"checkpoint\",\"label\":\"base\"},\"masked\":false,\"prefix_hash\":[37,9,219,116,248,164,177,243,110,105,65,4,66,7,10,168,5,27,150,80,55,236,82,5,116,68,5,229,38,129,70,160]}"
+        append_raw(dir.join("gold.jsonl")?, "$first\n$second\n")?
+        let tree: SessionTree = SessionTree.open_or_create(dir.path(), "gold")?
+        let chain: Vec<SessionNode> = tree.active_chain()
+        assert chain.len() == 2
+        assert node_line(chain[0]) == first
+        assert node_line(chain[1]) == second
+        assert prefix_hash_of([0u8; 32], chain[0].payload) == chain[0].prefix_hash
+        assert prefix_hash_of(chain[0].prefix_hash, chain[1].payload) == chain[1].prefix_hash
+    }
+}

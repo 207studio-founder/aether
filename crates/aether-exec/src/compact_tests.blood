@@ -1,0 +1,355 @@
+namespace aether_exec.compact
+
+priv fn open_blobs(root: str) -> aether_core.BlobStore needs { std.sys.Fs } fails { aether_core.BlobError } {
+    aether_core.BlobStore.new(std.path.join(root, "blobs"))?
+}
+
+priv fn distinct_rows(count: u64) -> str {
+    let letters = "abcdefghijklmnopqrstuvwxyz"
+    let out: str = ""
+    for i in 0..count {
+        let a = i / 26
+        let b = i % 26
+        out.push("row_${letters[a..a + 1]}${letters[b..b + 1]}_payload\n")
+    }
+    out
+}
+
+priv fn header_path(out: str) -> str {
+    let first = out.lines()[0].replace("full output at ", "")
+    let tail = first.split("-> ")[1].clone()
+    tail.replace("]", "")
+}
+
+priv fn assert_file_is(path: str, expected: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = aether_exec.patch.read_utf8(path)?
+    assert found == expected
+}
+
+test "parse_positive_limit ignores zero and invalid values" {
+    assert parse_positive_limit(.None, 240) == 240
+    assert parse_positive_limit(.Some("0"), 240) == 240
+    assert parse_positive_limit(.Some("abc"), 240) == 240
+    assert parse_positive_limit(.Some("-5"), 240) == 240
+    assert parse_positive_limit(.Some(" 37 "), 240) == 37
+}
+
+test "fold env overrides change line and char limits" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.test.TempDir.with_prefix("compact")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.TestControl.set("TMPDIR", t.path())
+        let blobs = open_blobs(t.path())?
+        let raw = distinct_rows(40)
+
+        let unfolded = fold_output_lossless(raw, blobs)
+        assert !unfolded.contains("[folded:")
+        assert unfolded.lines().len() == 40
+
+        std.sys.Env.TestControl.set("AETHER_FOLD_MAX_LINES", "12")
+        assert fold_line_limit() == 12
+        let folded = fold_output_lossless(raw, blobs)
+        assert folded.starts_with("[folded:")
+        assert folded.contains("full output at")
+        assert folded.contains("row_aa_payload")
+        assert folded.contains("row_ad_payload")
+        assert !folded.contains("row_ae_payload")
+        assert !folded.contains("row_at_payload")
+        assert !folded.contains("row_bk_payload")
+        assert folded.contains("row_bl_payload")
+        assert folded.contains("row_bn_payload")
+        assert folded.contains("lines omitted")
+        assert_file_is(header_path(folded), raw)?
+        std.sys.Env.TestControl.unset("AETHER_FOLD_MAX_LINES")
+
+        std.sys.Env.TestControl.set("AETHER_FOLD_MAX_CHARS", "100")
+        assert fold_char_limit() == 100
+        assert fold_output_lossless(raw, blobs).starts_with("[folded:")
+
+        std.sys.Env.TestControl.set("AETHER_FOLD_MAX_LINES", "0")
+        std.sys.Env.TestControl.set("AETHER_FOLD_MAX_CHARS", "not-a-number")
+        assert fold_line_limit() == DEFAULT_FOLD_LINE_LIMIT
+        assert fold_char_limit() == DEFAULT_FOLD_CHAR_LIMIT
+        assert !fold_output_lossless(raw, blobs).contains("[folded:")
+
+        std.sys.Env.TestControl.unset("AETHER_FOLD_MAX_LINES")
+        std.sys.Env.TestControl.unset("AETHER_FOLD_MAX_CHARS")
+        assert fold_line_limit() == DEFAULT_FOLD_LINE_LIMIT
+        assert fold_char_limit() == DEFAULT_FOLD_CHAR_LIMIT
+    }
+}
+
+test "heavy compactors point at real overflow file instead of blob handle" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("compact")?
+        defer std.test.TempDir.close_quiet(move t)
+        let blobs = open_blobs(t.path())?
+        let unique = t.path()
+
+        let cargo_raw: str = ""
+        for i in 0..120 { cargo_raw.push("   Compiling dep_$i v0.1.0 $unique\n") }
+        cargo_raw.push("error[E0425]: cannot find value `foo` in this scope\n")
+
+        let diff_raw = "diff --git a/f.rs b/f.rs\n--- a/f.rs\n+++ b/f.rs\n@@ -1,2 +1,2 @@ $unique\n"
+        for i in 0..150 { diff_raw.push("-old_$i();\n+new_$i();\n") }
+
+        let rg_raw: str = ""
+        for i in 0..120 { rg_raw.push("src/a.rs:$i:match body $unique\n") }
+
+        let cmds = ["cargo test", "git diff", "rg match src"]
+        let raws = [cargo_raw.clone(), diff_raw.clone(), rg_raw.clone()]
+        for i in 0..3 {
+            assert raws[i].len() > aether_core.DEFAULT_SPILL_THRESHOLD
+            let out = compact_shell_output(cmds[i], raws[i], 101, blobs)
+            assert !out.contains("blob://")
+            assert out.contains("compacted:")
+            let path = header_path(out)
+            assert path.contains("aether-out")
+            assert path.starts_with("/")
+            assert_file_is(path, raws[i])?
+        }
+
+        let piped_diff = compact_shell_output("git diff | nl -ba", diff_raw, 0, blobs)
+        assert !piped_diff.contains("[compacted:")
+        let grep_diff = compact_shell_output("grep 'git diff' src/a.rs", diff_raw, 0, blobs)
+        assert !grep_diff.contains("[compacted:")
+    }
+}
+
+test "exact audit reads never fold similar lines and folded runs emit log path" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("compact")?
+        defer std.test.TempDir.close_quiet(move t)
+        let blobs = open_blobs(t.path())?
+
+        let braces = "fn demo() {\n    if a {\n        if b {\n            x();\n        }\n        }\n        }\n        }\n    }\n}\n"
+        for cmd in ["sed -n '1,20p' src/lib.rs", "cat src/lib.rs", "git diff src/lib.rs | sed -n '1,40p'", "git show HEAD -- src/lib.rs", "sort list.txt | uniq -c"] {
+            let out = compact_shell_output(cmd, braces, 0, blobs)
+            assert !out.contains("similar lines folded")
+            assert out == braces[0..braces.len() - 1]
+        }
+
+        let noisy: str = ""
+        for i in 1..=10 { noisy.push("   Compiling crate_$i v0.1.$i\n") }
+        let folded = compact_shell_output("cargo check", noisy, 0, blobs)
+        assert folded.contains("similar lines folded")
+        assert folded.contains("full output at ")
+        assert_file_is(header_path(folded), noisy)?
+    }
+}
+
+test "fold header paths use forward slashes only on windows" {
+    let win = r"C:\Users\dev\AppData\Local\Temp\aether-out\abc123.log"
+    assert shell_safe_path_text(win, true) == "C:/Users/dev/AppData/Local/Temp/aether-out/abc123.log"
+    assert shell_safe_path_text(win, false) == win
+    let unix = "/tmp/aether-out/abc123.log"
+    assert shell_safe_path_text(unix, true) == unix
+    assert shell_safe_path_text(unix, false) == unix
+}
+
+priv fn noisy_errors() -> Vec<str> {
+    [
+        "error[E0425]: cannot find value `foo` in this scope",
+        " --> src/lib.rs:12:5",
+        "warning: unused import: `std::fmt`",
+        "test parser::rejects_bad_input ... FAILED",
+        "thread 'parser::rejects_bad_input' panicked at src/parser.rs:40:9:",
+        "assertion `left == right` failed",
+        "test result: FAILED. 120 passed; 1 failed; 0 ignored",
+        "error: test failed, to rerun pass `--lib`",
+    ]
+}
+
+priv fn noisy_build_output(unique: str) -> str {
+    let out: str = ""
+    for i in 0..60 { out.push("   Compiling dep_$i v0.$i.1 ($unique)\n") }
+    out.push("   Compiling thiserror v1.0.69\n")
+    let errors = noisy_errors()
+    out.push("${errors[0]}\n${errors[1]}\n${errors[2]}\n")
+    out.push("    Finished `test` profile [unoptimized] target(s) in 3.2s\n")
+    out.push("     Running unittests src/lib.rs (target/debug/deps/demo-0123)\n\nrunning 121 tests\n")
+    for i in 0..120 { out.push("test parser::case_${i}_error_path ... ok\n") }
+    for i in 3..errors.len() { out.push("${errors[i]}\n") }
+    out
+}
+
+test "diet folds progress but keeps every error line verbatim" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("diet")?
+        defer std.test.TempDir.close_quiet(move t)
+        let raw = noisy_build_output(t.path())
+        let shaped = "[exit=101, 3200ms]\n${std.text.trim_end(raw)}"
+        let dieted = diet_tool_output("cargo test 2>&1 | tail -n 400", shaped)
+        let lines = dieted.lines()
+        assert lines[0] == "[exit=101, 3200ms]"
+        assert lines[1].starts_with("[folded: 183 build/test progress lines -> full output at ")
+        for line in noisy_errors() { assert lines.contains(line) }
+        assert lines.contains("    Finished `test` profile [unoptimized] target(s) in 3.2s")
+        assert dieted.contains("  [... 61 progress lines folded: Compiling ×61 ...]")
+        assert dieted.contains("  [... 122 progress lines folded: Running ×1, running ×1, test ok ×120 ...]")
+        assert !dieted.contains("case_7_error_path")
+        assert lines.len() < 20
+        let path = overflow_path_in_header(dieted) ?? ""
+        assert path.starts_with("/")
+        assert_file_is(path, shaped)?
+        assert output_log_path(dieted) == path
+    }
+}
+
+test "diet leaves file reads short runs and plain output untouched" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("diet")?
+        defer std.test.TempDir.close_quiet(move t)
+        let raw = noisy_build_output(t.path())
+        for cmd in ["cat build.log", "sed -n '1,400p' fixtures/cargo.txt", "cd crates/demo && tail -n 300 out.log", "FOO=1 grep -n ok build.log", "git show HEAD:build.log"] {
+            assert diet_tool_output(cmd, raw) == raw
+        }
+        for cmd in ["cargo test", "cd crates/demo && cargo test 2>&1 | tail -n 300", "make -j8", "git log -n 400"] {
+            assert diet_tool_output(cmd, raw) != raw
+        }
+        let short = "   Compiling a v0.1.0\n   Compiling b v0.1.0\nerror: boom"
+        assert diet_tool_output("cargo build", short) == short
+        let plain = "alpha\nbeta\ngamma"
+        assert diet_tool_output("ls", plain) == plain
+    }
+}
+
+test "diet reuses an existing overflow header" {
+    provide { std.sys.Host } {
+        let shaped = "[exit=2, 9ms]\n[folded: raw 99B/40 lines -> full output at /tmp/aether-out/abc123.log]\n"
+        for i in 0..5 { shaped.push("=== RUN   TestCase$i\n--- PASS: TestCase$i (0.00s)\n") }
+        shaped.push("--- FAIL: TestBroken (0.01s)\nFAIL\texample.com/demo\t0.2s")
+        let dieted = diet_tool_output("go test ./... -v", shaped)
+        let lines = dieted.lines()
+        assert lines.len() == 5
+        assert lines[0] == "[exit=2, 9ms]"
+        assert lines[1].starts_with("[folded: raw 99B/40 lines")
+        assert lines[2] == "  [... 10 progress lines folded: === RUN ×5, --- PASS ×5 ...]"
+        assert lines[3] == "--- FAIL: TestBroken (0.01s)"
+        assert lines[4] == "FAIL\texample.com/demo\t0.2s"
+        assert overflow_path_in_header(dieted) == .Some("/tmp/aether-out/abc123.log")
+        assert overflow_path_in_header("[cargo compacted: exit=0, raw=1B/1 lines -> /x/y.log]\nok") == .Some("/x/y.log")
+        assert overflow_path_in_header("[folded: raw 1B/1 lines -> full output at unavailable]") == .None
+        assert overflow_path_in_header("plain\n[folded: x -> full output at /late.log]") == .Some("/late.log")
+        assert overflow_path_in_header("a\nb\n[folded: x -> full output at /too-late.log]") == .None
+    }
+}
+
+test "diet absorbs similar line markers only inside progress runs" {
+    provide { std.sys.Host } {
+        let shaped = "   Compiling dep_0 v0.1.0\n  [... ×298 similar lines folded ...]\n   Compiling dep_299 v0.1.299\nerror[E0599]: boom\nrow 1\n  [... ×5 similar lines folded ...]\nrow 7"
+        let dieted = diet_tool_output("cargo build", shaped)
+        let lines = dieted.lines()
+        assert lines[0].starts_with("[folded: 300 build/test progress lines -> full output at ")
+        assert lines.len() == 6
+        assert lines[1] == "  [... 300 progress lines folded: Compiling ×300 ...]"
+        assert lines[2] == "error[E0599]: boom"
+        assert lines[3] == "row 1"
+        assert lines[4] == "  [... ×5 similar lines folded ...]"
+        assert lines[5] == "row 7"
+        assert similar_fold_count("  [... ×12 similar lines folded ...]") == .Some(12)
+        assert similar_fold_count("  [... 12 lines omitted ...]") == .None
+    }
+}
+
+test "progress classifier only matches strict noise shapes" {
+    for noisy in [
+        "   Compiling serde v1.0.200",
+        "    Checking error-chain v0.12.4 (/ws/vendor/error-chain)",
+        "   Downloaded thiserror-impl v1.0.69",
+        "  Downloading crates ...",
+        "    Blocking waiting for file lock on build directory",
+        "     Running tests/e2e.rs (target/debug/deps/e2e-1234)",
+        "   Doc-tests demo",
+        "running 12 tests",
+        "test handles_error_case ... ok",
+        "test slow_path ... ignored",
+        "=== RUN   TestParse",
+        "--- PASS: TestParseError (0.00s)",
+        "PASS src/app.test.js (1.2 s)",
+        "✓ renders error banner (4 ms)",
+        "make[2]: Entering directory '/src/errors'",
+        "[ 45%] Building CXX object src/error.cpp.o",
+        "tests/test_api.py::test_error_page PASSED [ 50%]",
+        "tests/test_api.py ....s.  [ 60%]",
+        "Requirement already satisfied: requests in ./venv",
+    ] {
+        assert progress_kind(noisy).is_some()
+    }
+    for kept in [
+        "error[E0308]: mismatched types",
+        "   Compiling",
+        "Compiling the report now",
+        "test it ... FAILED",
+        "test result: ok. 12 passed; 0 failed",
+        "--- FAIL: TestParse (0.00s)",
+        "PASS",
+        "FAIL src/app.test.js",
+        "tests/test_api.py::test_x FAILED [ 50%]",
+        "tests/test_api.py ..F.  [ 60%]",
+        "warning: unused variable `x`",
+        "    Finished `dev` profile in 1.0s",
+        "",
+    ] {
+        assert progress_kind(kept).is_none()
+    }
+}
+
+test "over budget fold keeps head error lines and tail" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fold")?
+        defer std.test.TempDir.close_quiet(move t)
+        let unique = t.path()
+        let pad: str = ""
+        for _ in 0..90 { pad.push("x") }
+        let raw = "HEAD_FIRST $unique\n"
+        let errors: Vec<str> = []
+        for i in 0..600 {
+            if i % 100 == 50 {
+                let line = "error: failure number $i in module_$i"
+                raw.push("$line\n")
+                errors.push(line)
+            } else {
+                raw.push("row $i $pad\n")
+            }
+        }
+        raw.push("TAIL_LAST summary line")
+        let out = fold_output_with_limits(raw, false, 4000, 60)
+        let body = out[(out.find("\n") ?? 0) + 1..].clone()
+        assert body.len() <= 4000
+        assert body.starts_with("HEAD_FIRST $unique")
+        assert body.ends_with("TAIL_LAST summary line")
+        for line in errors { assert body.lines().contains(line) }
+        assert !body.contains("truncated at")
+        assert_file_is(header_path(out), raw)?
+
+        let flood: str = ""
+        for i in 0..400 { flood.push("error: flood $i $pad\n") }
+        let flooded = fold_output_with_limits(flood, false, 4000, 60)
+        let flood_body = flooded[(flooded.find("\n") ?? 0) + 1..].clone()
+        assert flood_body.starts_with("error: flood 0 ")
+        assert flood_body.contains("more diagnostic lines exceed the 4000-char budget")
+        assert flood_body.len() <= 4120
+    }
+}
+
+test "cargo compactor keeps whole rustc diagnostics within budget" {
+    provide { std.sys.Env.Test } {
+        let raw: str = ""
+        for i in 0..200 { raw.push("   Compiling dep_$i v0.1.$i\n") }
+        let error_lines: Vec<str> = []
+        for i in 0..30 {
+            let head = "error[E0425]: cannot find value `v$i` in this scope"
+            let num: str = if i < 10 { " $i" } else { "$i" }
+            raw.push("$head\n  --> src/m$i.rs:$i:5\n   |\n$num |     v$i\n   |     ^^ not found in this scope\n   |\nhelp: a local variable with a similar name exists: `w$i`\n\n")
+            error_lines.push(head)
+        }
+        raw.push("error: could not compile `demo` (lib) due to 30 previous errors\n")
+        let out = compact_cargo_text(raw, raw.len(), 101, "/tmp/aether-out/x.log")
+        for head in error_lines { assert out.lines().contains(head) }
+        assert out.contains("   |     ^^ not found in this scope")
+        assert out.contains("help: a local variable with a similar name exists: `w29`")
+        assert out.contains("error: could not compile `demo` (lib) due to 30 previous errors")
+        assert !out.contains("Compiling dep_")
+    }
+}

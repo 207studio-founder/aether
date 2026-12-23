@@ -1,0 +1,206 @@
+namespace aether_wire
+
+priv const MAX_PARSED_RETRY_AFTER_SECS: u64 = 3_600
+
+@derive(Eq)
+pub enum WireError {
+    Auth { source: aether_auth.AuthError }
+    Http { detail: str }
+    Json { detail: str }
+    InvalidUtf8
+    FrameTooLarge
+    ApiStatus { status: u16, body: str }
+    RateLimited
+    StreamClosed
+    StreamIdleTimeout { seconds: u64 }
+    Cancelled
+}
+
+impl std.Show for WireError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Auth { source } => s.push("auth error: ${source}"),
+            .Http { detail } => s.push("http error: $detail"),
+            .Json { detail } => s.push("json error: $detail"),
+            .InvalidUtf8 => s.push("invalid UTF-8 in SSE stream"),
+            .FrameTooLarge => s.push("SSE line or frame exceeded safety limit"),
+            .ApiStatus { status, body } => s.push("provider returned HTTP $status: $body"),
+            .RateLimited => s.push("rate limited across all accounts"),
+            .StreamClosed => s.push("stream ended prematurely"),
+            .StreamIdleTimeout { seconds } => s.push("stream idle timeout after ${seconds}s"),
+            .Cancelled => s.push("request cancelled"),
+        }
+    }
+}
+
+pub fn WireError.is_context_overflow(e: WireError) -> bool {
+    let .ApiStatus { status, body } = e else { return false }
+    if status != 400 && status != 413 { return false }
+    let lower = std.text.ascii_lower_str(body)
+    lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("prompt is too long")
+        || lower.contains("too many tokens")
+        || lower.contains("token limit")
+        || lower.contains("context window")
+}
+
+pub fn WireError.is_retryable_mid_stream(e: WireError) -> bool {
+    match e {
+        .ApiStatus { status, .. } => !(status >= 400 && status < 500 && status != 408 && status != 429),
+        .RateLimited | .StreamClosed | .Http { .. } | .Json { .. } => true,
+        .Cancelled | .StreamIdleTimeout { .. } | .Auth { .. } | .InvalidUtf8 | .FrameTooLarge => false,
+    }
+}
+
+pub fn WireError.is_account_overload_or_rate_limit(e: WireError) -> bool {
+    match e {
+        .RateLimited => true,
+        .ApiStatus { status, .. } => status == 429 || status == 503 || status == 529,
+        _ => false,
+    }
+}
+
+pub fn WireError.is_auth_failure(e: WireError) -> bool {
+    match e {
+        .Auth { .. } => true,
+        .ApiStatus { status, .. } => status == 401 || status == 403,
+        _ => false,
+    }
+}
+
+pub fn WireError.retry_after(e: WireError) -> Option<std.time.Duration> {
+    let .ApiStatus { body, .. } = e else { return .None }
+    parse_retry_after_from_body(body)
+}
+
+pub fn classify_sse_error_status(v: std.json.Value) -> u16 {
+    let err = v.get("error") ?? (aether_wire.jv.child(v, "response").get("error") ?? v.clone())
+    let err_type = std.text.ascii_lower_str(aether_wire.jv.text_at(err, "type") ?? "")
+    let err_code = std.text.ascii_lower_str(aether_wire.jv.text_at(err, "code") ?? "")
+    if err_type.contains("service_unavailable")
+        || err_type.contains("overloaded")
+        || err_code.contains("overloaded")
+        || err_code.contains("unavailable") {
+        503
+    } else if err_type.contains("rate_limit") || err_code.contains("rate_limit") {
+        429
+    } else if err_type.contains("authentication") || err_code.contains("authentication") {
+        401
+    } else if err_type.contains("permission") || err_code.contains("permission") {
+        403
+    } else if err_type.contains("server_error")
+        || err_type.contains("api_error")
+        || err_code.contains("server_error")
+        || err_code.contains("internal_error") {
+        500
+    } else {
+        400
+    }
+}
+
+priv fn clamped_nanos(secs: f64) -> std.time.Duration {
+    let cap = MAX_PARSED_RETRY_AFTER_SECS.to_f64()
+    let bounded = if secs < cap { secs } else { cap }
+    std.time.Duration { ns: (bounded * 1000000000.0).to_i64() }
+}
+
+priv fn clamped_whole(amount: u64, unit_ns: i64) -> std.time.Duration {
+    let max_units = MAX_PARSED_RETRY_AFTER_SECS * 1_000_000_000 / unit_ns.to_u64()
+    let bounded = if amount < max_units { amount } else { max_units }
+    std.time.Duration { ns: bounded.to_i64() * unit_ns }
+}
+
+priv fn positive_finite(x: f64) -> bool {
+    x > 0.0 && x.is_finite()
+}
+
+pub fn parse_retry_after_secs_str(raw: str) -> Option<std.time.Duration> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let whole: Option<u64> = try std.num.parse_u64(trimmed)
+    if whole is .Some(secs) {
+        return if secs == 0 { .None } else { .Some(clamped_whole(secs, 1_000_000_000)) }
+    }
+    let fraction: Option<f64> = try std.num.parse_f64(trimmed)
+    let .Some(secs) = fraction else { return .None }
+    if positive_finite(secs) { .Some(clamped_nanos(secs)) } else { .None }
+}
+
+pub fn parse_retry_after_ms_str(raw: str) -> Option<std.time.Duration> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let whole: Option<u64> = try std.num.parse_u64(trimmed)
+    if whole is .Some(ms) {
+        return if ms == 0 { .None } else { .Some(clamped_whole(ms, 1_000_000)) }
+    }
+    let fraction: Option<f64> = try std.num.parse_f64(trimmed)
+    let .Some(ms) = fraction else { return .None }
+    if positive_finite(ms) { .Some(clamped_nanos(ms / 1000.0)) } else { .None }
+}
+
+pub fn parse_retry_after_header(raw: str, now: std.time.Timestamp) -> Option<std.time.Duration> {
+    if parse_retry_after_secs_str(raw) is .Some(d) { return .Some(d) }
+    let .Some(at) = http.parse_date_at(raw.trim(), now) else { return .None }
+    let wait = std.time.between(now, at)
+    if wait.ns <= 0 { return .None }
+    let cap = std.time.seconds(MAX_PARSED_RETRY_AFTER_SECS.to_i64())
+    .Some(if wait.ns < cap.ns { wait } else { cap })
+}
+
+priv fn retry_after_value_ms(v: std.json.Value) -> Option<std.time.Duration> {
+    if v.as_u64() is .Some(ms) {
+        return if ms > 0 { .Some(clamped_whole(ms, 1_000_000)) } else { .None }
+    }
+    if v.as_f64() is .Some(ms) {
+        if positive_finite(ms) { return .Some(clamped_nanos(ms / 1000.0)) }
+    }
+    let .Some(text) = v.as_str() else { return .None }
+    parse_retry_after_ms_str(text)
+}
+
+priv fn retry_after_value_secs(v: std.json.Value) -> Option<std.time.Duration> {
+    if v.as_u64() is .Some(secs) {
+        return if secs > 0 { .Some(clamped_whole(secs, 1_000_000_000)) } else { .None }
+    }
+    if v.as_f64() is .Some(secs) {
+        if positive_finite(secs) { return .Some(clamped_nanos(secs)) }
+    }
+    let .Some(text) = v.as_str() else { return .None }
+    parse_retry_after_secs_str(text)
+}
+
+priv fn retry_after_from_object(v: std.json.Value) -> Option<std.time.Duration> {
+    let .Object { keys, values } = v else { return .None }
+    for i in 0..keys.len() {
+        let lower = std.text.ascii_lower_str(keys[i])
+        if lower == "retry-after-ms" || lower == "retry_after_ms" || lower == "retryafterms" {
+            if retry_after_value_ms(values[i]) is .Some(d) { return .Some(d) }
+        }
+    }
+    for i in 0..keys.len() {
+        let lower = std.text.ascii_lower_str(keys[i])
+        if lower == "retry-after" || lower == "retry_after" || lower == "retryafter" {
+            if retry_after_value_secs(values[i]) is .Some(d) { return .Some(d) }
+        }
+    }
+    .None
+}
+
+pub fn parse_retry_after_from_body(body: str) -> Option<std.time.Duration> {
+    let .Ok(v) = try std.json.Value.parse(body) else { return .None }
+    let error = aether_wire.jv.child(v, "error")
+    let response_error = aether_wire.jv.child(aether_wire.jv.child(v, "response"), "error")
+    let candidates: Vec<std.json.Value> = [
+        aether_wire.jv.child(error, "headers"),
+        aether_wire.jv.child(response_error, "headers"),
+        aether_wire.jv.child(v, "headers"),
+        error.clone(),
+        response_error.clone(),
+        v.clone(),
+    ]
+    for candidate in candidates {
+        if retry_after_from_object(candidate) is .Some(d) { return .Some(d) }
+    }
+    .None
+}

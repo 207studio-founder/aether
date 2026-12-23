@@ -1,0 +1,18 @@
+namespace aether_supervisor
+
+pub const EXEC_STATUS_DIR_ENV: str = "AETHER_EXEC_STATUS_DIR"
+
+pub fn read_exec_statuses(dir: str) -> Vec<aether_exec.status.ExecStatusRecord> needs { std.sys.Fs } {
+    let out: Vec<aether_exec.status.ExecStatusRecord> = []
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => return out
+    }
+    for entry in entries {
+        if !entry.name.ends_with(aether_exec.status.STATUS_SUFFIX) { continue }
+        let .Some(raw) = read_optional(std.path.join_in(std.path.host_flavor(), dir, entry.name)) else { continue }
+        try { out.push(std.json.decode<aether_exec.status.ExecStatusRecord>(raw)?) } catch {
+            std.json.Bad { .. } => continue
+        }
+    }
+    out
+}

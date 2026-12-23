@@ -1,0 +1,102 @@
+namespace aether_auth;
+
+test "callback_rejects_wrong_state_then_accepts_the_right_one" {
+    provide { std.sys.Host } {
+        let server = LoopbackServer.bind("callback")?
+        let redirect_uri = server.redirect_uri.clone()
+        assert redirect_uri.ends_with("/callback")
+        let forged = send_get_ok(redirect_uri, "/callback?code=evil&state=nope")
+        let post = send_get_ok(redirect_uri, "/callback?state=good")
+        let real = send_get_ok(redirect_uri, "/callback?code=a%2Bb+c&state=good")
+        let waited = try LoopbackServer.wait_for_code_with_timeout(move server, "good", std.time.seconds(3))
+        let forged_reply = read_reply(move forged)
+        let post_reply = read_reply(move post)
+        let real_reply = read_reply(move real)
+        assert forged_reply.starts_with("HTTP/1.1 400 Bad Request")
+        assert forged_reply.ends_with("State mismatch")
+        assert post_reply.ends_with("Missing code")
+        assert real_reply.starts_with("HTTP/1.1 200 OK")
+        let .Ok(callback) = waited else {
+            assert false
+            return
+        }
+        assert callback.code.expose() == "a+b c"
+        assert callback.issued_client_id == .None
+    }
+}
+
+test "callback_error_is_reported_and_html_escaped" {
+    provide { std.sys.Host } {
+        let server = LoopbackServer.bind("/callback")?
+        let redirect_uri = server.redirect_uri.clone()
+        let conn = send_get_ok(redirect_uri, "/callback?state=s&error=access_denied&error_description=%3Cb%3E")
+        let waited = try LoopbackServer.wait_for_code_with_timeout(move server, "s", std.time.seconds(3))
+        let reply = read_reply(move conn)
+        assert reply.contains("<h3>Aether auth error: access_denied</h3><p>&lt;b&gt;</p>")
+        assert waited == .Err(.OAuth { message: "access_denied: <b>" })
+    }
+}
+
+test "oversized_callback_request_is_refused" {
+    provide { std.sys.Host } {
+        let server = LoopbackServer.bind("/callback")?
+        let redirect_uri = server.redirect_uri.clone()
+        let conn = send_get_ok(redirect_uri, "/callback?code=${std.text.repeat("a", 17000)}")
+        let waited = try LoopbackServer.wait_for_code_with_timeout(move server, "s", std.time.seconds(3))
+        let _ = read_reply(move conn)
+        assert waited == .Err(.OAuth { message: "callback request too large" })
+    }
+}
+
+test "authorize_url_for_openrouter_and_missing_configuration" {
+    let specs = ProviderAuthSpec.builtin_registry()
+    let pair = PkcePair.from_verifier_for_test("v", "s")
+    let openrouter = specs.lookup("openrouter") ?? google_spec_at("")
+    let url = build_authorize_url(openrouter, pair, "http://127.0.0.1:5/cb", .None) ?? ""
+    assert url == "https://openrouter.ai/auth?callback_url=http%3A%2F%2F127.0.0.1%3A5%2Fcb&code_challenge=${pair.code_challenge}&code_challenge_method=S256"
+    let ollama = specs.lookup("ollama") ?? google_spec_at("")
+    let missing = try build_authorize_url(ollama, pair, "http://127.0.0.1:5/cb", .None)
+    assert missing == .Err(.InvalidConfig { message: "missing auth_url for PKCE" })
+    let google = specs.lookup("google") ?? ollama.clone()
+    let anonymous = try build_authorize_url(google, pair, "http://127.0.0.1:5/cb", .None)
+    assert anonymous == .Err(.InvalidConfig { message: "missing client_id for PKCE" })
+}
+
+test "generated_pkce_values_are_random_and_url_safe" {
+    provide { std.sys.Host } {
+        let first = PkcePair.generate()?
+        let second = PkcePair.generate()?
+        let verifier = first.code_verifier.expose()
+        assert verifier.len() == 43
+        assert first.state.len() == 22
+        assert first.nonce.len() == 22
+        assert first.code_challenge.len() == 43
+        assert verifier != second.code_verifier.expose()
+        assert first.state != second.state
+        assert !verifier.contains("=") && !verifier.contains("+") && !verifier.contains("/")
+    }
+}
+
+test "token_errors_scrub_echoed_secrets_and_openrouter_returns_a_key" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/token", 400u16, "bad refresh-secret-1")
+        http.ClientStubCtrl.on_post("/keys", 200u16, "{\"key\":\"or-key\"}")
+        let google = google_spec_at("http://127.0.0.1:1")
+        let refused = try refresh_oauth_token(google, "refresh-secret-1", .None)
+        assert refused == .Err(.OAuth { message: "token refresh HTTP 400 Bad Request: bad [REDACTED]" })
+        let exchange = try exchange_code(google, "code", "verifier", "http://127.0.0.1:1/cb", .None)
+        assert exchange == .Err(.OAuth { message: "token exchange HTTP 400 Bad Request (client_id_prefix=cid, has_resource=false, redirect_uri=http://127.0.0.1:1/cb): bad refresh-secret-1" })
+        let dynamic = try refresh_oauth_token(google, "r", .Some("dynamic_agent_client"))
+        assert dynamic == .Err(.OAuth { message: "missing issued oauth_client_id for token refresh" })
+
+        let openrouter = ProviderAuthSpec.builtin_registry().lookup("openrouter") ?? google_spec_at("")
+        openrouter.token_url = .Some("http://127.0.0.1:1/keys")
+        let tokens = exchange_code(openrouter, "c", "v", "http://127.0.0.1:1/cb", .None)?
+        assert tokens.access_token.expose() == "or-key"
+        assert tokens.refresh_token == .None
+        let requests = http.ClientStubCtrl.requests()
+        let last = requests[requests.len() - 1]
+        assert request_body(last) == "{\"code\":\"c\",\"code_challenge_method\":\"S256\",\"code_verifier\":\"v\"}"
+        assert last.headers.get("content-type") == .Some("application/json")
+    }
+}

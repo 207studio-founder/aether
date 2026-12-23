@@ -1,0 +1,14 @@
+Package {
+    name: "aether_rpc"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "aether_agent", source: .Path { path: "../aether-agent" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "aether_auth", source: .Path { path: "../aether-auth" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "aether_core", source: .Path { path: "../aether-core" } }
+        Dep { name: "aether_exec", source: .Path { path: "../aether-exec" }, allow_ffi: true }
+        Dep { name: "aether_supervisor", source: .Path { path: "../aether-supervisor" }, allow_ffi: true }
+        Dep { name: "aether_wire", source: .Path { path: "../aether-wire" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+}

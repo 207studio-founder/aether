@@ -1,0 +1,212 @@
+namespace aether_agent
+
+@derive(Copy, std.Eq, std.Show)
+pub enum EffortMode {
+    Adaptive
+    Fixed
+}
+
+@derive(Copy)
+pub struct StepFeedback {
+    pub has_error: bool = false
+    pub is_test_failure: bool = false
+    pub loop_or_rollback: bool = false
+    pub contract_intercept: bool = false
+    pub prev_output_tokens: u64 = 0
+}
+
+@derive(std.Eq)
+pub struct ModelRoute {
+    pub provider: str
+    pub model: str
+    pub effort: Option<str> = .None
+}
+
+pub struct RouteError {
+    pub message: str
+}
+
+pub fn ModelRoute.parse(spec: str) -> ModelRoute fails { RouteError } {
+    let trimmed = spec.trim()
+    let invalid = "invalid route `$spec`: expected provider:model[:effort]"
+    let first = try { trimmed.find(":")? } catch { std.NotFound => fail RouteError { message: invalid.clone() } }
+    let provider = trimmed[0..first].trim()
+    let rest = trimmed[first + 1..trimmed.len()].clone()
+    let second = try { rest.find(":")? } catch { std.NotFound => rest.len() }
+    let model = rest[0..second].trim()
+    if provider.is_empty() || model.is_empty() { fail RouteError { message: invalid } }
+    let tail = if second < rest.len() { rest[second + 1..rest.len()].trim() } else { "" }
+    let effort: Option<str> = if tail.is_empty() { .None } else { .Some(tail) }
+    ModelRoute { provider, model, effort }
+}
+
+pub fn ModelRoute.label(r: ModelRoute) -> str {
+    let provider = r.provider.clone()
+    let model = r.model.clone()
+    "$provider:$model"
+}
+
+@derive(std.Eq)
+pub struct StepRoute {
+    pub provider: str
+    pub model: str
+    pub effort: Option<str>
+    pub reason: str
+}
+
+@derive(std.Eq)
+pub struct GearshiftEntry {
+    pub step: u64
+    pub effort: str
+    pub reason: str
+}
+
+@derive(std.Eq)
+pub struct EffortChoice {
+    pub effort: Option<str>
+    pub reason: str
+}
+
+pub struct GearshiftController {
+    priv ceiling: Option<str>
+    priv mode: EffortMode
+    priv consecutive_failures: u64
+    priv synthesis_done: bool
+    priv steps_since_ceiling: u64
+    priv recovery_hold: u64
+    priv base_route: Option<ModelRoute>
+    priv orient_route: Option<ModelRoute>
+    priv escalate_route: Option<ModelRoute>
+    priv route_counts: Map<str, u64>
+    pub history: Vec<GearshiftEntry>
+}
+
+priv fn tier_down(ceil_lower: str) -> str {
+    if ceil_lower == "xhigh" { "high" } else if ceil_lower == "high" { "medium" } else { "low" }
+}
+
+priv fn orient_tier(ceil_lower: str) -> str {
+    if ceil_lower == "xhigh" || ceil_lower == "high" { "medium" } else { "low" }
+}
+
+pub fn GearshiftController.new(move ceiling: Option<str>, mode: EffortMode) -> GearshiftController {
+    GearshiftController {
+        ceiling,
+        mode,
+        consecutive_failures: 0,
+        synthesis_done: false,
+        steps_since_ceiling: 0,
+        recovery_hold: 0,
+        base_route: .None,
+        orient_route: .None,
+        escalate_route: .None,
+        route_counts: Map.new(),
+        history: [],
+    }
+}
+
+pub fn GearshiftController.with_routes(move g: GearshiftController, move base: ModelRoute, move orient: Option<ModelRoute>, move escalate: Option<ModelRoute>) -> GearshiftController {
+    g.base_route = .Some(base)
+    g.orient_route = orient
+    g.escalate_route = escalate
+    g
+}
+
+pub fn GearshiftController.next_route(mut g: GearshiftController, step: u64, last: Option<StepFeedback>) -> StepRoute {
+    let choice = g.next_effort(step, last)
+    let reason = choice.reason.clone()
+    let fallback = if g.base_route is .Some(base) { base.clone() } else { ModelRoute { provider: "", model: "", effort: choice.effort.clone() } }
+    let chosen = if reason == "init_orient" || reason == "early_orient" || reason == "cruise" {
+        if g.orient_route is .Some(route) { route.clone() } else { fallback }
+    } else if reason == "synthesis_pivot" || reason == "escalate_recovery" || reason == "escalate_failure" || reason == "recovery_verify" || reason == "post_impl_audit" || reason == "periodic_audit" {
+        if g.escalate_route is .Some(route) { route.clone() } else { fallback }
+    } else {
+        fallback
+    }
+    if !chosen.provider.is_empty() || !chosen.model.is_empty() {
+        let label = chosen.label()
+        let count = g.route_counts.lookup(label) ?? 0
+        g.route_counts.insert(label, count + 1)
+    }
+    let effort: Option<str> = if chosen.effort is .Some(own) { .Some(own.clone()) } else { choice.effort.clone() }
+    StepRoute { provider: chosen.provider.clone(), model: chosen.model.clone(), effort, reason }
+}
+
+pub fn GearshiftController.counts_by_route(g: GearshiftController) -> Map<str, u64> {
+    g.route_counts.clone()
+}
+
+pub fn GearshiftController.next_effort(mut g: GearshiftController, step: u64, last: Option<StepFeedback>) -> EffortChoice {
+    let ceil = if g.ceiling is .Some(value) { value.trim() } else { "" }
+    if ceil.is_empty() { return EffortChoice { effort: .None, reason: "unset" } }
+    let lower = std.text.ascii_lower_str(ceil)
+    if g.mode == .Fixed || lower == "low" || lower == "none" || lower == "minimal" {
+        let reason = if g.mode == .Fixed { "fixed" } else { "ceiling_low" }
+        record_gear(mut g, step, ceil, reason)
+        return EffortChoice { effort: .Some(ceil), reason }
+    }
+
+    let chosen: str = ceil.clone()
+    let reason: str = "init_orient"
+    let fb = last ?? StepFeedback {}
+    if step <= 1 || last.is_none() {
+        g.steps_since_ceiling = 1
+        chosen = orient_tier(lower)
+    } else if fb.loop_or_rollback || fb.contract_intercept {
+        g.steps_since_ceiling = 0
+        g.consecutive_failures += 1
+        g.recovery_hold = 1
+        reason = "escalate_recovery"
+    } else if fb.has_error {
+        g.consecutive_failures += 1
+        if fb.is_test_failure || g.consecutive_failures >= 2 || lower == "medium" {
+            g.steps_since_ceiling = 0
+            g.recovery_hold = 1
+            reason = "escalate_failure"
+        } else {
+            g.steps_since_ceiling += 1
+            chosen = tier_down(lower)
+            reason = "first_error"
+        }
+    } else {
+        g.consecutive_failures = 0
+        if g.recovery_hold > 0 {
+            g.recovery_hold -= 1
+            g.steps_since_ceiling = 0
+            reason = "recovery_verify"
+        } else if step == 2 {
+            g.steps_since_ceiling += 1
+            chosen = orient_tier(lower)
+            reason = "early_orient"
+        } else if !g.synthesis_done {
+            g.synthesis_done = true
+            g.steps_since_ceiling = 0
+            reason = "synthesis_pivot"
+        } else if fb.prev_output_tokens >= 800 {
+            g.steps_since_ceiling = 0
+            reason = "post_impl_audit"
+        } else if g.steps_since_ceiling >= 4 {
+            g.steps_since_ceiling = 0
+            reason = "periodic_audit"
+        } else {
+            g.steps_since_ceiling += 1
+            chosen = tier_down(lower)
+            reason = "cruise"
+        }
+    }
+    record_gear(mut g, step, chosen, reason)
+    EffortChoice { effort: .Some(chosen), reason }
+}
+
+pub fn GearshiftController.counts_by_effort(g: GearshiftController) -> Map<str, u64> {
+    let counts = Map.new<str, u64>()
+    for entry in g.history {
+        let count = counts.lookup(entry.effort) ?? 0
+        counts.insert(entry.effort.clone(), count + 1)
+    }
+    counts
+}
+
+priv fn record_gear(mut g: GearshiftController, step: u64, effort: str, reason: str) {
+    g.history.push(GearshiftEntry { step, effort: effort.clone(), reason: reason.clone() })
+}

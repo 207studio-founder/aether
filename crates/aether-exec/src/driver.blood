@@ -1,0 +1,628 @@
+namespace aether_exec.driver
+
+const MAX_DRIVER_LINE_BYTES: u64 = 65536
+const DRIVER_CANCEL_GRACE_MS: u64 = 2000
+const DRIVER_DRAIN_GRACE_MS: u64 = 1000
+const DRIVER_HELPER_WAIT_MS: u64 = 3500
+const DRIVER_EOF_VERIFY_MS: u64 = 800
+const DRIVER_EVENT_WAIT_MS: u64 = 3000
+const DRIVER_TIMEOUT_MS: u64 = 300000
+
+pub enum DriverError {
+    Io(std.sys.IoError)
+    Toml(str)
+    ProcessExited(Option<i32>)
+    NativeTaxViolation(str)
+    NotOpen
+    Supervisor(str)
+    CancelUnconfirmed(str)
+}
+
+pub fn DriverError.message(e: DriverError) -> str {
+    match e {
+        .Io(io) => "io error: $io",
+        .Toml(d) => "toml error: $d",
+        .ProcessExited(code) => match code {
+            .Some(c) => "driver exited with code Some($c)",
+            .None => "driver exited with code None",
+        },
+        .NativeTaxViolation(d) => "native zero-tax violation: $d",
+        .NotOpen => "session not open",
+        .Supervisor(d) => "supervisor error: $d",
+        .CancelUnconfirmed(d) => "driver cancellation unconfirmed: $d",
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TransportKind {
+    DirectHttp
+    JsonRpc
+    StreamJson
+    Acp
+    Pty
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum InjectionMode {
+    Native
+    Assisted
+    Managed
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AuthBoundary {
+    OfficialApiByok
+    OfficialCliNative
+    UserConfiguredOAuthPool
+}
+
+@derive(std.Json)
+pub struct DriverManifest {
+    pub id: str
+    pub binary: str
+    pub transport: TransportKind
+    pub args: Vec<str> = []
+    pub auth_boundary: AuthBoundary
+    pub supports_resume: bool = false
+    pub supports_steer: bool = false
+    pub supports_usage: bool = false
+    pub zero_idle_reap: bool = false
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct DriverCapabilities {
+    pub transport: TransportKind
+    pub supports_resume: bool
+    pub supports_steer: bool
+    pub supports_usage: bool
+    pub zero_idle_processes: bool
+}
+
+priv fn toml_text(doc: toml.Value, key: str) -> str fails { DriverError } {
+    let .Some(value) = doc.get(key) else { fail DriverError.Toml("missing field `$key`") }
+    let .Str { v } = value else { fail DriverError.Toml("invalid type for `$key`: expected a string") }
+    v.clone()
+}
+
+priv fn toml_flag(doc: toml.Value, key: str) -> bool fails { DriverError } {
+    let .Some(value) = doc.get(key) else { return false }
+    let .Bool { v } = value else { fail DriverError.Toml("invalid type for `$key`: expected a boolean") }
+    v
+}
+
+priv fn toml_args(doc: toml.Value) -> Vec<str> fails { DriverError } {
+    let out: Vec<str> = []
+    let .Some(value) = doc.get("args") else { return out }
+    let .Array { items } = value else { fail DriverError.Toml("invalid type for `args`: expected an array of strings") }
+    for item in items {
+        let .Str { v } = item else { fail DriverError.Toml("invalid type in `args`: expected a string") }
+        out.push(v.clone())
+    }
+    out
+}
+
+priv fn parse_enum<T: std.Json>(raw: str, key: str) -> T fails { DriverError } {
+    try {
+        std.json.decode<T>(std.json.encode(raw.clone()))?
+    } catch {
+        std.json.Bad { .. } => fail DriverError.Toml("unknown variant `$raw` for `$key`"),
+    }
+}
+
+pub fn DriverManifest.from_toml(raw: str) -> DriverManifest fails { DriverError } {
+    let doc = try {
+        toml.parse(raw)?
+    } catch {
+        toml.Error { line, col, msg, .. } => fail DriverError.Toml("line $line, column $col: $msg"),
+    }
+    let transport: TransportKind = parse_enum(toml_text(doc, "transport")?, "transport")?
+    let auth: AuthBoundary = parse_enum(toml_text(doc, "auth_boundary")?, "auth_boundary")?
+    DriverManifest {
+        id: toml_text(doc, "id")?,
+        binary: toml_text(doc, "binary")?,
+        transport,
+        args: toml_args(doc)?,
+        auth_boundary: auth,
+        supports_resume: toml_flag(doc, "supports_resume")?,
+        supports_steer: toml_flag(doc, "supports_steer")?,
+        supports_usage: toml_flag(doc, "supports_usage")?,
+        zero_idle_reap: toml_flag(doc, "zero_idle_reap")?,
+    }
+}
+
+pub fn DriverManifest.capabilities(m: DriverManifest) -> DriverCapabilities {
+    DriverCapabilities { transport: m.transport, supports_resume: m.supports_resume, supports_steer: m.supports_steer, supports_usage: m.supports_usage, zero_idle_processes: m.zero_idle_reap }
+}
+
+priv fn builtin(id: str, binary: str, transport: TransportKind, args: Vec<str>, auth: AuthBoundary, resume: bool, steer: bool, usage: bool) -> DriverManifest {
+    DriverManifest { id: id.clone(), binary: binary.clone(), transport, args: args.clone(), auth_boundary: auth, supports_resume: resume, supports_steer: steer, supports_usage: usage, zero_idle_reap: true }
+}
+
+pub fn builtin_manifests() -> Map<str, DriverManifest> {
+    let list: Vec<DriverManifest> = [
+        builtin("aether-direct", "self", .DirectHttp, [], .OfficialApiByok, true, true, true),
+        builtin("aider", "aider", .Pty, ["--yes-always"], .OfficialApiByok, false, false, false),
+        builtin("antigravity", "agy", .Acp, ["acp"], .OfficialCliNative, true, true, true),
+        builtin("claude", "claude", .StreamJson, ["-p", "--output-format", "stream-json"], .OfficialCliNative, true, false, true),
+        builtin("codex", "codex", .JsonRpc, ["app-server"], .OfficialCliNative, true, true, true),
+        builtin("gemini", "gemini", .StreamJson, ["--output-format", "stream-json"], .OfficialCliNative, true, false, true),
+        builtin("opencode", "opencode", .Acp, ["acp"], .OfficialCliNative, true, true, true),
+        builtin("pi", "pi", .JsonRpc, ["--mode", "rpc"], .OfficialCliNative, true, true, true),
+    ]
+    let out: Map<str, DriverManifest> = Map.new()
+    for m in list { let _ = out.insert(m.id.clone(), builtin(m.id, m.binary, m.transport, m.args, m.auth_boundary, m.supports_resume, m.supports_steer, m.supports_usage)) }
+    out
+}
+
+pub struct DriverSessionSpec {
+    pub cwd: str
+    pub mode: InjectionMode
+    pub prompt: str
+    pub resume_key: Option<str> = .None
+}
+
+pub enum DriverEvent {
+    TextDelta(str)
+    ToolNotice(str)
+    Usage(aether_core.Usage)
+    Done(i32)
+    Cancelled { scope: aether_policy.CancelScope, full_tree_verified: bool }
+    TimedOut { scope: aether_policy.CancelScope, full_tree_verified: bool }
+    CancelUnconfirmed(str)
+}
+
+pub fn compose_prompt(user_prompt: str, mode: InjectionMode) -> str {
+    match mode {
+        .Native => user_prompt.clone(),
+        .Assisted => "Use `aether ctx` or `cst find <query>` for extra tools.\n\n$user_prompt",
+        .Managed => user_prompt.clone(),
+    }
+}
+
+pub fn verify_native_zero_tax(user_prompt: str, mode: InjectionMode) -> u64 fails { DriverError } {
+    let composed = compose_prompt(user_prompt, mode)
+    let extra = if composed.len() > user_prompt.len() { composed.len() - user_prompt.len() } else { 0 }
+    if mode == .Native && (extra != 0 || composed != user_prompt) {
+        fail DriverError.NativeTaxViolation("expected 0 extra bytes in Native mode, got $extra")
+    }
+    extra
+}
+
+priv fn text_at(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    found.as_str()
+}
+
+priv fn u64_at(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    found.as_u64()
+}
+
+priv fn delta_of(v: std.json.Value) -> Option<str> {
+    if text_at(v, "delta") is .Some(delta) { return .Some(delta.clone()) }
+    if text_at(v, "text") is .Some(text) { return .Some(text.clone()) }
+    let .Some(params) = v.get_view("params") else { return .None }
+    let .Some(delta) = params.get_view("delta") else { return .None }
+    delta.as_str()
+}
+
+priv fn usage_of(u: std.json.Value) -> aether_core.Usage {
+    let raw_input = u64_at(u, "input_tokens") ?? 0
+    let cache_read: u64 = match u.get_view("cache_read_input_tokens") {
+        .Some(found) => found.as_u64() ?? 0,
+        .None => u64_at(u, "cached_tokens") ?? 0,
+    }
+    let input = if u.get_view("cached_tokens").is_some() {
+        if raw_input > cache_read { raw_input - cache_read } else { 0 }
+    } else {
+        raw_input
+    }
+    aether_core.Usage { input_tokens: input, output_tokens: u64_at(u, "output_tokens") ?? 0, cache_read_tokens: cache_read, cache_write_tokens: u64_at(u, "cache_creation_input_tokens") ?? 0 }
+}
+
+pub fn parse_transport_line(transport: TransportKind, line: str) -> Option<DriverEvent> {
+    let trimmed = line.trim().clone()
+    if trimmed.is_empty() { return .None }
+    if transport == .Pty { return .Some(.TextDelta("$line\n")) }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(trimmed)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if parsed is .Some(v) {
+        if delta_of(v) is .Some(delta) { return .Some(.TextDelta(delta.clone())) }
+        if v.get_view("usage") is .Some(u) { return .Some(.Usage(usage_of(u.to_owned()))) }
+        if text_at(v, "tool") is .Some(tool) { return .Some(.ToolNotice(tool.clone())) }
+    }
+    .Some(.TextDelta("$trimmed\n"))
+}
+
+priv struct DriverRun {
+    sup: aether_exec.supervisor.SupervisedProcess
+    transport: TransportKind
+    prompt: std.bytes.Bytes
+    sent: u64 = 0
+    out: aether_exec.shell.ShellCapture
+    err: aether_exec.shell.ShellCapture
+    pending: std.bytes.Bytes
+    queue: Vec<DriverEvent>
+    taken: u64 = 0
+    finished: bool = false
+    delivered: bool = false
+    failure: Option<str> = .None
+}
+
+pub struct SubprocessDriver {
+    priv spec: DriverManifest
+    priv launcher: aether_exec.supervisor.SupervisorLauncher
+    priv runs: Vec<DriverRun>
+}
+
+pub fn SubprocessDriver.new(manifest: DriverManifest) -> SubprocessDriver needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
+    SubprocessDriver { spec: copy_manifest(manifest), launcher: aether_exec.supervisor.SupervisorLauncher.resolve_default(), runs: [] }
+}
+
+priv fn copy_manifest(m: DriverManifest) -> DriverManifest {
+    DriverManifest { id: m.id.clone(), binary: m.binary.clone(), transport: m.transport, args: m.args.clone(), auth_boundary: m.auth_boundary, supports_resume: m.supports_resume, supports_steer: m.supports_steer, supports_usage: m.supports_usage, zero_idle_reap: m.zero_idle_reap }
+}
+
+pub fn SubprocessDriver.with_supervisor(mut d: SubprocessDriver, launcher: aether_exec.supervisor.SupervisorLauncher) {
+    d.launcher = launcher.clone()
+}
+
+pub fn SubprocessDriver.manifest(d: SubprocessDriver) -> DriverManifest {
+    copy_manifest(d.spec)
+}
+
+pub fn SubprocessDriver.capabilities(d: SubprocessDriver) -> DriverCapabilities {
+    d.spec.capabilities()
+}
+
+pub fn SubprocessDriver.active_process_count(d: SubprocessDriver) -> u64 {
+    if d.runs.len() > 0 && !d.runs[0].finished { 1 } else { 0 }
+}
+
+pub fn SubprocessDriver.run_once(mut d: SubprocessDriver, request: DriverSessionSpec) needs { aether_exec.shell.Effects } fails { DriverError } {
+    if d.runs.len() > 0 { d.close()? }
+    let prompt = std.bytes.Bytes.new()
+    prompt.push_str(compose_prompt(request.prompt, request.mode))
+    let _ = verify_native_zero_tax(request.prompt, request.mode)?
+    std.sys.Process.ignore_sigpipe()
+
+    let env: Vec<Vec<str>> = []
+    for entry in std.sys.Env.vars() { env.push([entry.0.clone(), entry.1.clone()]) }
+    let spawn_spec = aether_exec.supervisor.SpawnSpec { program: d.spec.binary.clone(), args: d.spec.args.clone(), cwd: aether_exec.shell.native_path_string(request.cwd), env, timeout_ms: DRIVER_TIMEOUT_MS, cancel_grace_ms: DRIVER_CANCEL_GRACE_MS, drain_grace_ms: DRIVER_DRAIN_GRACE_MS }
+    let sup = try {
+        aether_exec.supervisor.SupervisedProcess.spawn(d.launcher, move spawn_spec, true)?
+    } catch {
+        aether_exec.supervisor.SupervisorError { reason } => fail DriverError.Supervisor(reason.clone()),
+    }
+    if sup.stdin_fd >= 0 { aether_exec.supervisor.set_fd_nonblocking(sup.stdin_fd) }
+    let err = aether_exec.shell.ShellCapture.new()
+    err.limit = 0
+    d.runs.push(DriverRun { sup: move sup, transport: d.spec.transport, prompt: move prompt, out: aether_exec.shell.ShellCapture.new(), err: move err, pending: std.bytes.Bytes.new(), queue: [] })
+}
+
+priv fn take_queued(mut run: DriverRun) -> Option<DriverEvent> {
+    if run.taken >= run.queue.len() { return .None }
+    let at = run.taken
+    run.taken += 1
+    .Some(copy_event(run.queue[at]))
+}
+
+priv fn copy_event(e: DriverEvent) -> DriverEvent {
+    match e {
+        .TextDelta(s) => .TextDelta(s.clone()),
+        .ToolNotice(s) => .ToolNotice(s.clone()),
+        .Usage(u) => .Usage(u),
+        .Done(code) => .Done(code),
+        .Cancelled { scope, full_tree_verified } => .Cancelled { scope, full_tree_verified },
+        .TimedOut { scope, full_tree_verified } => .TimedOut { scope, full_tree_verified },
+        .CancelUnconfirmed(s) => .CancelUnconfirmed(s.clone()),
+    }
+}
+
+priv fn emit_line(mut run: DriverRun) {
+    let line = std.text.from_utf8_lossy(run.pending.view_of())
+    run.pending = std.bytes.Bytes.new()
+    if parse_transport_line(run.transport, line) is .Some(event) { run.queue.push(copy_event(event)) }
+}
+
+priv fn split_output(mut run: DriverRun) {
+    if run.out.data.len() > 0 {
+        let data = run.out.data.view_of().to_vec()
+        run.out.data = std.bytes.Bytes.new()
+        for b in data {
+            if b == '\n' {
+                emit_line(mut run)
+            } else {
+                run.pending.push_byte(b)
+                if run.pending.len() >= MAX_DRIVER_LINE_BYTES { emit_line(mut run) }
+            }
+        }
+    }
+    if run.out.eof && run.pending.len() > 0 { emit_line(mut run) }
+}
+
+priv fn pump_run(mut run: DriverRun) needs { std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+    if run.sup.stdin_fd >= 0 {
+        let done = run.sent >= run.prompt.len()
+        if !done {
+            try {
+                let n = aether_exec.spawn.write_fd(run.sup.stdin_fd, run.prompt.view_of()[run.sent..])?
+                if n > 0 { run.sent += n.to_u64() }
+                done = run.sent >= run.prompt.len()
+            } catch {
+                std.os.Errno { code } => {
+                    if code != std.os.EAGAIN && code != std.os.EINTR { done = true }
+                },
+            }
+        }
+        if done { close_prompt(mut run) }
+    }
+    let _ = aether_exec.shell.pump_pipe(run.sup.stdout_fd, mut run.out)
+    let _ = aether_exec.shell.pump_pipe(run.sup.stderr_fd, mut run.err)
+    split_output(mut run)
+}
+
+priv fn close_prompt(mut run: DriverRun) needs { std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+    if run.sup.stdin_fd >= 0 {
+        aether_exec.spawn.close_fd(run.sup.stdin_fd)
+        run.sup.stdin_fd = 0 - 1
+    }
+}
+
+priv fn drain_run(mut run: DriverRun, wait_ms: u64) needs { std.os.Libc, std.sys.Clock, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+    let deadline = std.time.wall_ns() + wait_ms.to_i64() * 1000000
+    loop {
+        pump_run(mut run)
+        if run.out.settled() && run.err.settled() { break }
+        if std.time.wall_ns() >= deadline { break }
+        std.time.sleep(std.time.millis(2))
+    }
+}
+
+priv fn eof_verified(mut run: DriverRun) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+    drain_run(mut run, DRIVER_EOF_VERIFY_MS)
+    run.out.eof && run.err.eof
+}
+
+priv enum Terminal {
+    Exited(i32)
+    Cancelled(aether_policy.CancelScope)
+    TimedOut(aether_policy.CancelScope)
+    Unconfirmed(str)
+}
+
+priv enum Step {
+    Got(aether_exec.supervisor.SupervisorEvent)
+    Nothing
+    Ended
+    Broke(str)
+}
+
+priv fn next_step(mut run: DriverRun, wait_ms: u64) -> Step needs { aether_exec.shell.Effects } {
+    try {
+        match run.sup.next_event(wait_ms)? {
+            .Event(ev) => .Got(ev),
+            .Pending => .Nothing,
+            .Closed => .Ended,
+        }
+    } catch {
+        aether_exec.supervisor.SupervisorError { reason } => .Broke(reason.clone()),
+    }
+}
+
+priv struct Reap {
+    code: i32
+    signaled: bool
+    failure: str
+}
+
+priv fn reap_failed(reason: str) -> Reap {
+    Reap { code: 0, signaled: false, failure: reason.clone() }
+}
+
+priv fn await_reaped(mut run: DriverRun) -> Reap needs { aether_exec.shell.Effects } {
+    let deadline = std.time.wall_ns() + DRIVER_EVENT_WAIT_MS.to_i64() * 1000000
+    loop {
+        if std.time.wall_ns() >= deadline { return reap_failed("timed out waiting for driver supervisor Reaped event") }
+        match next_step(mut run, 50) {
+            .Got(event) => match event {
+                .Reaped { exit_code, pgid_signaled, .. } => return Reap { code: exit_code, signaled: pgid_signaled, failure: "" },
+                .ChildExited => continue,
+                .Spawned => continue,
+                .Unconfirmed { reason } => return reap_failed(reason),
+                _ => return reap_failed("unexpected supervisor event: ${std.json.encode(event)}"),
+            },
+            .Nothing => continue,
+            .Ended => return reap_failed("supervisor exited before confirming driver reap"),
+            .Broke(reason) => return reap_failed(reason),
+        }
+    }
+}
+
+priv fn send_error(mut run: DriverRun, cmd: aether_exec.supervisor.ControlCmd) -> str needs { aether_exec.shell.Effects } {
+    try {
+        run.sup.send_cmd(cmd)?
+        ""
+    } catch {
+        aether_exec.supervisor.SupervisorError { reason } => reason.clone(),
+    }
+}
+
+priv fn abandon(mut run: DriverRun, reason: str) -> Terminal needs { aether_exec.shell.Effects } {
+    close_prompt(mut run)
+    run.sup.wait_helper_exit(DRIVER_HELPER_WAIT_MS)
+    .Unconfirmed(reason.clone())
+}
+
+priv fn settle(mut run: DriverRun, verdict: Terminal, leak: str) -> Terminal needs { aether_exec.shell.Effects } {
+    close_prompt(mut run)
+    let eof = eof_verified(mut run)
+    run.sup.wait_helper_exit(DRIVER_HELPER_WAIT_MS)
+    if eof { verdict } else { .Unconfirmed(leak.clone()) }
+}
+
+priv fn finish_cancel(mut run: DriverRun) -> Terminal needs { aether_exec.shell.Effects } {
+    close_prompt(mut run)
+    let send_failure: str = try {
+        run.sup.send_cancel_once()?
+        ""
+    } catch {
+        aether_exec.supervisor.SupervisorError { reason } => reason.clone(),
+    }
+    let deadline = std.time.wall_ns() + DRIVER_EVENT_WAIT_MS.to_i64() * 1000000
+    let leak = "driver stdio pipe remained open after cancellation; escaped descendant suspected"
+    loop {
+        if std.time.wall_ns() >= deadline {
+            return abandon(mut run, if send_failure.is_empty() { "timed out waiting for driver supervisor cancellation confirmation" } else { send_failure })
+        }
+        pump_run(mut run)
+        match next_step(mut run, 20) {
+            .Got(event) => match event {
+                .ChildExited => continue,
+                .Spawned => continue,
+                .Cancelled { direct_child_reaped, pgid_signaled, scope, .. } if direct_child_reaped && pgid_signaled => return settle(mut run, .Cancelled(scope), leak),
+                .TimedOut { direct_child_reaped, pgid_signaled, scope, .. } if direct_child_reaped && pgid_signaled => return settle(mut run, .Cancelled(scope), leak),
+                .Reaped { pgid_signaled, .. } => {
+                    if pgid_signaled {
+                        return settle(mut run, .Cancelled(.DirectChildAndPinnedPgid), "driver stdio pipe remained open after child reap; escaped descendant suspected")
+                    }
+                    return abandon(mut run, "driver child exited and reaped before pinned process-group cancel signal was applied")
+                },
+                .Unconfirmed { reason } => return abandon(mut run, reason),
+                _ => return abandon(mut run, "unexpected supervisor driver cancel event: ${std.json.encode(event)}"),
+            },
+            .Nothing => continue,
+            .Ended => return abandon(mut run, if send_failure.is_empty() { "supervisor exited before confirming driver cancellation" } else { send_failure }),
+            .Broke(reason) => return abandon(mut run, reason),
+        }
+    }
+}
+
+priv fn after_child_exit(mut run: DriverRun) -> Terminal needs { aether_exec.shell.Effects } {
+    drain_run(mut run, 100)
+    let clean = !run.out.failed && !run.err.failed
+    let pre_reaped: Option<Reap> = .None
+    if !run.out.settled() || !run.err.settled() {
+        let send_failure = send_error(mut run, .KillGroup)
+        if !send_failure.is_empty() {
+            let early = await_reaped(mut run)
+            if !early.failure.is_empty() {
+                return abandon(mut run, if early.failure.contains("before confirming driver reap") { send_failure } else { early.failure.clone() })
+            }
+            if !early.signaled { return abandon(mut run, "driver child reaped without pinned process-group cleanup signal") }
+            pre_reaped = .Some(move early)
+        }
+        drain_run(mut run, 250)
+        if !run.out.eof || !run.err.eof { clean = false }
+    }
+    close_prompt(mut run)
+    let exit_code: i32 = 0
+    if pre_reaped is .Some(early) {
+        run.sup.wait_helper_exit(DRIVER_HELPER_WAIT_MS)
+        exit_code = early.code
+    } else {
+        let send_failure = send_error(mut run, .CleanupAndReap)
+        let reaped = await_reaped(mut run)
+        run.sup.wait_helper_exit(DRIVER_HELPER_WAIT_MS)
+        if !reaped.failure.is_empty() {
+            if !send_failure.is_empty() && reaped.failure.contains("before confirming driver reap") { return .Unconfirmed(send_failure) }
+            return .Unconfirmed(reaped.failure.clone())
+        }
+        if !reaped.signaled { return .Unconfirmed("driver child reaped without pinned process-group cleanup signal") }
+        exit_code = reaped.code
+    }
+    if !clean { return .Unconfirmed("driver child exited but stdio pipe remained open after process-group cleanup; escaped descendant suspected") }
+    .Exited(exit_code)
+}
+
+priv fn conclude(mut run: DriverRun, terminal: Terminal) needs { std.os.Libc, std.sys.Clock, std.sys.ProcSys, std.sys.Fs, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32 } {
+    let event: DriverEvent = match terminal {
+        .Exited(code) => .Done(code),
+        .Cancelled(scope) => .Cancelled { scope, full_tree_verified: scope.full_tree_verified() },
+        .TimedOut(scope) => .TimedOut { scope, full_tree_verified: scope.full_tree_verified() },
+        .Unconfirmed(reason) => {
+            run.failure = .Some(reason.clone())
+            .CancelUnconfirmed(reason.clone())
+        },
+    }
+    split_output(mut run)
+    run.queue.push(move event)
+    run.finished = true
+    run.sup.close()
+}
+
+priv fn advance(mut run: DriverRun) needs { aether_exec.shell.Effects } {
+    pump_run(mut run)
+    match next_step(mut run, 5) {
+        .Nothing => {},
+        .Ended => {
+            let verdict = abandon(mut run, "supervisor exited prematurely without terminal driver status")
+            conclude(mut run, verdict)
+        },
+        .Broke(reason) => {
+            let verdict = abandon(mut run, reason)
+            conclude(mut run, verdict)
+        },
+        .Got(event) => match event {
+            .Spawned => {},
+            .ChildExited => {
+                let verdict = after_child_exit(mut run)
+                conclude(mut run, verdict)
+            },
+            .Reaped { exit_code, pgid_signaled, .. } => {
+                let verdict = settle(mut run, .Exited(exit_code), "driver child reaped but stdio pipe remained open; escaped descendant suspected")
+                conclude(mut run, if pgid_signaled { verdict } else { .Unconfirmed("driver child reaped without pinned process-group cleanup signal") })
+            },
+            .TimedOut { direct_child_reaped, pgid_signaled, scope, .. } if direct_child_reaped && pgid_signaled => {
+                let verdict = settle(mut run, .TimedOut(scope), "driver timed out and stdio pipe remained open; escaped descendant suspected")
+                conclude(mut run, verdict)
+            },
+            .Cancelled { direct_child_reaped, pgid_signaled, scope, .. } if direct_child_reaped && pgid_signaled => {
+                let verdict = settle(mut run, .Cancelled(scope), "driver stdio pipe remained open after cancellation; escaped descendant suspected")
+                conclude(mut run, verdict)
+            },
+            .Unconfirmed { reason } => {
+                let verdict = abandon(mut run, reason)
+                conclude(mut run, verdict)
+            },
+            _ => {
+                let verdict = abandon(mut run, "unexpected supervisor event during driver run: ${std.json.encode(event)}")
+                conclude(mut run, verdict)
+            },
+        },
+    }
+}
+
+pub enum DriverPoll {
+    Event(DriverEvent)
+    Pending
+    Closed
+}
+
+pub fn SubprocessDriver.next_event(mut d: SubprocessDriver, wait_ms: u64) -> DriverPoll needs { aether_exec.shell.Effects } {
+    if d.runs.len() == 0 { return .Closed }
+    let deadline = std.time.wall_ns() + wait_ms.to_i64() * 1000000
+    loop {
+        if take_queued(mut d.runs[0]) is .Some(event) { return .Event(copy_event(event)) }
+        if d.runs[0].finished { return .Closed }
+        advance(mut d.runs[0])
+        if d.runs[0].taken >= d.runs[0].queue.len() && std.time.wall_ns() >= deadline { return .Pending }
+    }
+}
+
+pub fn SubprocessDriver.close(mut d: SubprocessDriver) needs { aether_exec.shell.Effects } fails { DriverError } {
+    if d.runs.len() == 0 { return }
+    if !d.runs[0].finished {
+        let verdict = finish_cancel(mut d.runs[0])
+        conclude(mut d.runs[0], verdict)
+    }
+    let failure = d.runs[0].failure.clone()
+    d.runs = []
+    if failure is .Some(reason) { fail DriverError.CancelUnconfirmed(reason.clone()) }
+}

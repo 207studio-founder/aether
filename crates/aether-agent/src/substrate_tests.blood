@@ -1,0 +1,187 @@
+namespace aether_agent.substrate
+
+priv fn parsed(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn expect_class(result: Option<std.json.Value>, stderr: str, want: Option<ClaudeAccountFailure>) needs { std.test.Asserts } {
+    assert classify_claude_account_failure(result, stderr) == want
+}
+
+priv fn picked(value: Option<str>) -> str {
+    if value is .Some(found) { found.clone() } else { "" }
+}
+
+test "event sink emits unified jsonl events" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sink")?
+        let root = dir.path().clone()
+        defer aether_agent.close_temp_dir(move dir)
+        let path = std.path.join(root, "substrate.events.jsonl")
+        let sink = EventSink.open(path)?
+        sink.emit(SubstrateEvent.SessionStart { engine: "run", provider: "openai", model: "m1", workspace: "/ws", ledger_path: "/ws/ledger.json", job_dir: "/ws/jobs", ts_ms: 1 })
+        sink.emit(SubstrateEvent.DoneCheck { engine: "run", passed: true, attempt: 0, summary: "ok", ts_ms: 2 })
+        let raw = std.sys.Fs.read_text(path)?
+        let lines = raw.lines()
+        assert lines.len() == 2
+        assert parsed(lines[0]).get_view("event") is .Some(first) && first.as_str() == .Some("session_start")
+        assert parsed(lines[1]).get_view("event") is .Some(second) && second.as_str() == .Some("done_check")
+    }
+}
+
+test "claude account pool rotates and skips rate limited dirs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pool")?
+        let root = dir.path().clone()
+        defer aether_agent.close_temp_dir(move dir)
+        let cd = std.path.join(root, "pool-cooldowns.json")
+        let dirs: Vec<str> = [std.path.join(root, "acct-a"), std.path.join(root, "acct-b")]
+        let pool = ClaudeAccountPool.from_dirs(dirs, cd)
+        let first = picked(pool.pick_next())
+        assert !first.is_empty()
+        pool.report_rate_limit(first, 60)
+
+        let peer = ClaudeAccountPool.from_dirs(dirs, cd)
+        let other = picked(peer.pick_next())
+        assert !other.is_empty()
+        assert other != first
+    }
+}
+
+test "classify claude account failure detects auth billing and rate limit" {
+    let billing = parsed("{\"type\":\"result\",\"is_error\":true,\"api_error_status\":403,\"result\":\"Your organization's plan has ended\"}")
+    expect_class(.Some(billing), "", .Some(ClaudeAccountFailure.AuthOrBilling))
+    expect_class(.None, "API Error: 403 payment is past due", .Some(ClaudeAccountFailure.AuthOrBilling))
+    expect_class(.None, "OAuth error: invalid_grant token expired", .Some(ClaudeAccountFailure.AuthOrBilling))
+    let unauthorized = parsed("{\"type\":\"result\",\"is_error\":true,\"api_error_status\":\"401\",\"result\":\"authentication_error\"}")
+    expect_class(.Some(unauthorized), "", .Some(ClaudeAccountFailure.AuthOrBilling))
+    expect_class(.None, "billing account suspended", .Some(ClaudeAccountFailure.AuthOrBilling))
+    expect_class(.None, "HTTP 429 rate limit exceeded", .Some(ClaudeAccountFailure.RateLimit))
+    expect_class(.None, "overloaded 529", .Some(ClaudeAccountFailure.RateLimit))
+    expect_class(.None, "compile failed at line 1403 in 1.401s", .None)
+    assert ClaudeAccountFailure.AuthOrBilling.cooldown_s() > ClaudeAccountFailure.RateLimit.cooldown_s()
+}
+
+test "claude account pool quarantines auth billing failures and skips dead accounts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("quarantine")?
+        let root = dir.path().clone()
+        defer aether_agent.close_temp_dir(move dir)
+        let cd = std.path.join(root, "pool-cooldowns.json")
+        let dirs: Vec<str> = [std.path.join(root, "acct-a"), std.path.join(root, "acct-b"), std.path.join(root, "acct-c")]
+        let pool = ClaudeAccountPool.from_dirs(dirs, cd)
+
+        let first = picked(pool.pick_next())
+        pool.report_failure(first, .AuthOrBilling)
+        let second = picked(pool.pick_next_healthy())
+        assert !second.is_empty()
+        assert second != first
+        pool.report_failure(second, .RateLimit)
+        let third = picked(pool.pick_next_healthy())
+        assert !third.is_empty()
+        assert third != first
+        assert third != second
+        pool.report_failure(third, .AuthOrBilling)
+
+        assert pool.pick_next_healthy().is_none()
+        assert pool.pick_next() == .Some(second.clone())
+    }
+}
+
+test "program status serializes snake case and omits empty fields" {
+    let waiting = SubstrateEvent.ProgramStatus { engine: "run", state: .Waiting, reason: .Some(WaitingReason.Auth), detail: .Some("rate_limit"), ts_ms: 7 }
+    assert aether_agent.canonical_json(parsed(waiting.to_json())) == aether_agent.canonical_json(parsed("{\"event\":\"program_status\",\"engine\":\"run\",\"state\":\"waiting\",\"reason\":\"auth\",\"detail\":\"rate_limit\",\"ts_ms\":7}"))
+    let idle = SubstrateEvent.ProgramStatus { engine: "run", state: .Idle, reason: .None, detail: .None, ts_ms: 8 }
+    assert aether_agent.canonical_json(parsed(idle.to_json())) == aether_agent.canonical_json(parsed("{\"event\":\"program_status\",\"engine\":\"run\",\"state\":\"idle\",\"ts_ms\":8}"))
+}
+
+test "osc 7501 roundtrips every state reason and terminator" {
+    let states: Vec<ProgramState> = [ProgramState.Idle, ProgramState.Working, ProgramState.Waiting, ProgramState.Finished, ProgramState.Failed]
+    let reasons: Vec<Option<WaitingReason>> = [Option<WaitingReason>.None, Option.Some(WaitingReason.Permission), Option.Some(WaitingReason.Auth), Option.Some(WaitingReason.Question)]
+    for state in states {
+        for reason in reasons {
+            let bel = format_osc_7501(state, reason, .Some("a b=c"))
+            let body = bel[0..bel.len() - 1].clone()
+            let st = "$body\x1b\\"
+            let kept: Option<WaitingReason> = if state == .Waiting { reason } else { .None }
+            let expected: Option<OscStatus> = .Some(OscStatus { state, reason: kept, detail: .Some("a b=c") })
+            assert parse_osc_7501(bel) == expected
+            assert parse_osc_7501(st) == expected
+        }
+    }
+    assert format_osc_7501(.Waiting, .Some(WaitingReason.Auth), .None) == "\x1b]7501;state=waiting;reason=auth\x07"
+    assert parse_osc_7501("\x1b]7501;state=working").is_none()
+    assert parse_osc_7501("\x1b]7501;state=bogus\x07").is_none()
+}
+
+priv fn count_byte(s: str, needle: u8) -> u64 {
+    let count: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == needle { count += 1 }
+    }
+    count
+}
+
+test "osc 7501 detail cannot escape or forge parameters" {
+    let hostile = "x\x1b]0;t\x07\n;state=failed;reason=auth\x1b\\\x7f\u{9c}y"
+    let seq = format_osc_7501(.Working, .None, .Some(hostile))
+    assert count_byte(seq, 27) == 1
+    assert count_byte(seq, 7) == 1
+    assert count_byte(seq, 59) == 2
+    assert !seq.contains("\n") && !seq.contains("\x7f") && !seq.contains("\u{9c}")
+    if parse_osc_7501(seq) is .Some(status) {
+        assert status.state == .Working
+        assert status.reason.is_none()
+        assert status.detail == .Some("x]0tstate=failedreason=auth\\y")
+    } else {
+        std.test.fail_msg("hostile sequence must still parse")
+    }
+
+    let long = std.bytes.Bytes.new()
+    for _ in 0..500 { long.push_str("é") }
+    let text = long.to_str()?
+    let capped = format_osc_7501(.Failed, .None, .Some(text))
+    if parse_osc_7501(capped) is .Some(status) && status.detail is .Some(kept) {
+        assert aether_agent.char_count(kept) == 120
+    } else {
+        std.test.fail_msg("long detail must parse")
+    }
+    assert format_osc_7501(.Failed, .None, .Some("\x1b;\n")) == "\x1b]7501;state=failed\x07"
+}
+
+test "osc status enabled respects override and rex session" {
+    let on: Vec<str> = ["1", "true", "yes"]
+    for value in on { assert osc_status_enabled_from(.Some(value.clone()), .None) }
+    assert osc_status_enabled_from(.None, .Some("s1"))
+    assert !osc_status_enabled_from(.None, .Some(""))
+    assert !osc_status_enabled_from(.None, .None)
+    assert !osc_status_enabled_from(.Some("0"), .Some("s1"))
+}
+
+test "status guard records lifecycle and fails when abandoned" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("status")?
+        let root = dir.path().clone()
+        defer aether_agent.close_temp_dir(move dir)
+        let path = std.path.join(root, "status.jsonl")
+        let sink = EventSink.open(path)?
+        let guard = ProgramStatusGuard.start("run", .Some(EventSink { path: sink.path.clone() }))
+        guard.waiting_auth("rate_limit")
+        guard.working()
+        guard.finish(true, .None)
+        let dropped = ProgramStatusGuard.start("run", .Some(sink))
+        dropped.abandon()
+        let states: Vec<str> = []
+        for line in std.sys.Fs.read_text(path)?.lines() {
+            if parsed(line).get_view("state") is .Some(state) && state.as_str() is .Some(name) { states.push(name.clone()) }
+        }
+        assert std.text.join(states, ",") == "working,waiting,working,finished,working,failed"
+    }
+}
+
+test "auth failures are distinguished from other errors" {
+    let denied = parsed("{\"api_error_status\":401}")
+    assert is_claude_auth_failure(.Some(denied), "")
+    assert is_auth_failure_text("provider returned HTTP 403: denied")
+    assert !is_auth_failure_text("max turns reached after 401 steps")
+}

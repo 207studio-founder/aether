@@ -1,0 +1,1659 @@
+namespace aether_mcp.mcp;
+
+priv struct Captured {
+    out: Vec<str> = [],
+    err: Vec<str> = [],
+}
+
+priv service WrapCapture {
+    fn outs() -> Vec<str>;
+    fn errs() -> Vec<str>;
+}
+
+priv layer WrapOutput.Capture: WrapOutput, WrapCapture {
+    let state: std.sync.Shared<std.sync.Mutex<Captured>> = std.sync.Shared.new_mutex<Captured>(Captured {})
+    fn out(line: str) {
+        std.sync.Shared.with_mutex<Captured, ()>(state, |mut s: Captured| {
+            s.out.push(line.clone())
+        })
+    }
+    fn err(line: str) {
+        std.sync.Shared.with_mutex<Captured, ()>(state, |mut s: Captured| {
+            s.err.push(line.clone())
+        })
+    }
+    fn outs() -> Vec<str> {
+        std.sync.Shared.with_mutex<Captured, Vec<str>>(state, |mut s: Captured| {
+            s.out.clone()
+        })
+    }
+    fn errs() -> Vec<str> {
+        std.sync.Shared.with_mutex<Captured, Vec<str>>(state, |mut s: Captured| {
+            s.err.clone()
+        })
+    }
+}
+
+priv layer WrapOutput.Interrupting: WrapOutput, WrapCapture needs { std.sys.Signals.TestControl } {
+    let state: std.sync.Shared<std.sync.Mutex<Captured>> = std.sync.Shared.new_mutex<Captured>(Captured {})
+    fn out(line: str) {
+        std.sync.Shared.with_mutex<Captured, ()>(state, |mut s: Captured| {
+            s.out.push(line.clone())
+        })
+    }
+    fn err(line: str) {
+        std.sync.Shared.with_mutex<Captured, ()>(state, |mut s: Captured| {
+            s.err.push(line.clone())
+        })
+        if line.contains(" turn=1 ") {
+            std.sys.Signals.Test.inject(.Int)
+        }
+    }
+    fn outs() -> Vec<str> {
+        std.sync.Shared.with_mutex<Captured, Vec<str>>(state, |mut s: Captured| {
+            s.out.clone()
+        })
+    }
+    fn errs() -> Vec<str> {
+        std.sync.Shared.with_mutex<Captured, Vec<str>>(state, |mut s: Captured| {
+            s.err.clone()
+        })
+    }
+}
+
+priv fn strs(a: [str]) -> Vec<str> {
+    owned_strs(a)
+}
+
+priv fn none_strs() -> Vec<str> {
+    []
+}
+
+priv fn has(items: Vec<str>, wanted: str) -> bool {
+    for item in items {
+        if item == wanted {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_of(items: Vec<str>, wanted: str) -> u64 {
+    let n: u64 = 0
+    for item in items {
+        if item == wanted {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn arg_value(args: Vec<str>, flag: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            return .Some(args[i + 1].clone())
+        }
+    }
+    .None
+}
+
+priv fn value_is(args: Vec<str>, flag: str, wanted: str) -> bool {
+    let .Some(found) = arg_value(args, flag) else { return false }
+    found == wanted
+}
+
+priv fn default_args(mode: WrapClaudeSessionMode, passthrough: Vec<str>) -> Vec<str> {
+    build_wrap_claude_args("sonnet", "medium", "{}", mode, passthrough)
+}
+
+test "wrap_claude_never_emits_permission_bypass_flags" {
+    let args = default_args(.Ephemeral, none_strs())
+    assert has(args, "--allowedTools")
+    assert has(args, "mcp__aether__exec")
+    assert !has(args, "--dangerously-skip-permissions")
+    assert !has(args, "--allow-dangerously-skip-permissions")
+    assert !has(args, "bypassPermissions")
+    assert !has(args, "--permission-mode")
+}
+
+test "wrap_claude_args_expose_only_exec_tool_and_pipe_prompt_via_stdin" {
+    let args = build_wrap_claude_args("opus", "high", "{\"mcpServers\":{}}", .Ephemeral, none_strs())
+    assert args[0] == "-p"
+    assert args[1] == "--model"
+    assert count_of(args, "-p") == 1
+    assert value_is(args, "--tools", "")
+    assert !has(args, "--disallowedTools")
+    assert value_is(args, "--model", "opus")
+    assert value_is(args, "--effort", "high")
+    assert value_is(args, "--mcp-config", "{\"mcpServers\":{}}")
+    assert value_is(args, "--allowedTools", "mcp__aether__exec")
+    assert has(args, "--strict-mcp-config")
+    assert has(args, "--no-session-persistence")
+    assert !has(args, "--resume")
+}
+
+test "wrap_claude_args_use_stream_json_verbose" {
+    let args = default_args(.Ephemeral, none_strs())
+    assert value_is(args, "--output-format", "stream-json")
+    assert has(args, "--verbose")
+    assert has(args, "--include-partial-messages")
+    assert !has(args, "json")
+}
+
+test "wrap_claude_args_resume_and_persist_new_drop_no_session_persistence" {
+    let args = default_args(WrapClaudeSessionMode.Resume { session_id: "sess-123" }, none_strs())
+    assert value_is(args, "--resume", "sess-123")
+    assert !has(args, "--no-session-persistence")
+    let persist = default_args(.PersistNew, none_strs())
+    assert !has(persist, "--resume")
+    assert !has(persist, "--no-session-persistence")
+    let dedup = default_args(.Ephemeral, strs(["--no-session-persistence"]))
+    assert count_of(dedup, "--no-session-persistence") == 1
+}
+
+test "done_check_keeps_sessions_persisted_unless_the_operator_disabled_it" {
+    assert fresh_session_mode(true, false) is .PersistNew
+    assert fresh_session_mode(true, true) is .Ephemeral
+    assert fresh_session_mode(false, false) is .Ephemeral
+}
+
+test "wrap_claude_args_filter_permission_bypass_passthrough" {
+    let passthrough = strs([
+        "--max-budget-usd",
+        "5",
+        "--dangerously-skip-permissions",
+        "--allow-dangerously-skip-permissions",
+        "--permission-mode",
+        "bypassPermissions",
+        "--permission-mode=plan",
+        "--add-dir",
+        "/tmp/extra",
+        "bypassPermissions",
+    ])
+    let args = default_args(.Ephemeral, passthrough)
+    assert !has(args, "--dangerously-skip-permissions")
+    assert !has(args, "--allow-dangerously-skip-permissions")
+    assert !has(args, "--permission-mode")
+    for a in args {
+        assert !a.starts_with("--permission-mode=")
+    }
+    assert !has(args, "bypassPermissions")
+    assert value_is(args, "--max-budget-usd", "5")
+    assert value_is(args, "--add-dir", "/tmp/extra")
+    let n = args.len()
+    assert args[n - 4] == "--max-budget-usd" && args[n - 3] == "5" && args[n - 2] == "--add-dir" && args[n - 1] == "/tmp/extra"
+}
+
+test "passthrough_filter_is_case_insensitive_and_keeps_benign_args" {
+    let kept = filter_claude_passthrough(strs(["--DANGEROUSLY-SKIP-PERMISSIONS", "--verbose", "--Permission-Mode", "plan"]))
+    assert kept.len() == 1 && kept[0] == "--verbose"
+    assert filter_claude_passthrough(none_strs()).is_empty()
+}
+
+test "wrap_system_prompt_points_at_fold_header_log_path" {
+    assert CLAUDE_WRAP_SYSTEM_PROMPT.contains("the overflow log path in the fold header")
+    assert !CLAUDE_WRAP_SYSTEM_PROMPT.contains("/tmp/aether-out/<hash>.log")
+    assert CLAUDE_WRAP_SYSTEM_PROMPT.contains("mcp__aether__exec")
+    assert CLAUDE_WRAP_SYSTEM_PROMPT.starts_with("You are Aether,")
+    assert value_is(default_args(.Ephemeral, none_strs()), "--system-prompt", CLAUDE_WRAP_SYSTEM_PROMPT.trim_end())
+}
+
+priv fn config_spec(sandbox: str, policy: str, sh_timeout: u64) -> McpConfigSpec {
+    McpConfigSpec {
+        exe: "/bin/aether",
+        workspace: "/ws",
+        sandbox_name: sandbox.clone(),
+        sandbox_policy_name: policy.clone(),
+        sh_timeout,
+        exec_detach_after: 0,
+        operator_args: [],
+        status_dir: .None,
+        ledger_path: .None,
+        job_dir: .None,
+    }
+}
+
+priv fn server_of(cfg: str) -> std.json.Value {
+    let parsed = std.json.Value.parse(cfg) ?? std.json.Value.Null
+    at_path(parsed, "mcpServers.aether")
+}
+
+priv fn server_args(server: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let list = field(server, "args")
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(item) {
+            out.push(item.as_str() ?? "")
+        }
+    }
+    out
+}
+
+test "mcp_config_always_loads_and_sets_fold_env" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        let server = server_of(build_mcp_config(config_spec("auto", "workspace-write", 0)))
+        assert str_at(server, "command") == "/bin/aether"
+        assert at_path(server, "alwaysLoad").as_bool() ?? false
+        assert str_at(server, "env.AETHER_FOLD_MAX_LINES") == "240"
+        assert str_at(server, "env.AETHER_FOLD_MAX_CHARS") == "16384"
+        assert field(field(server, "env"), aether_supervisor.EXEC_STATUS_DIR_ENV).is_null()
+        assert std.text.join(server_args(server), " ") == "mcp-tools --workspace /ws --sandbox auto --sandbox-policy workspace-write --sh-timeout 0"
+        let timed = server_args(server_of(build_mcp_config(config_spec("none", "read-only", 90))))
+        assert timed[timed.len() - 1] == "90"
+        let spec = config_spec("auto", "read-only", 0)
+        spec.operator_args = strs(["--read-root", "/refs", "--write-scratch", "/scratch"])
+        spec.status_dir = .Some("/status")
+        spec.ledger_path = .Some("/tmp/ledger.json")
+        spec.job_dir = .Some("/tmp/jobs")
+        let full = server_of(build_mcp_config(spec))
+        assert str_at(full, "env.AETHER_EXEC_STATUS_DIR") == "/status"
+        assert str_at(full, "env.AETHER_LEDGER_PATH") == "/tmp/ledger.json"
+        assert str_at(full, "env.AETHER_JOB_DIR") == "/tmp/jobs"
+        assert std.text.join(server_args(full), " ").ends_with("--read-root /refs --write-scratch /scratch")
+    }
+}
+
+test "fold_env_respects_parent_values" {
+    assert resolve_fold_env(.None, "1000") == "1000"
+    assert resolve_fold_env(.Some(""), "1000") == "1000"
+    assert resolve_fold_env(.Some("  "), "1000") == "1000"
+    assert resolve_fold_env(.Some("250"), "1000") == "250"
+}
+
+test "wrap_claude_starts_mcp_tools_with_the_lean_diet_budget" {
+    assert FOLD_MAX_LINES_DEFAULT == "240"
+    assert FOLD_MAX_CHARS_DEFAULT == "16384"
+    assert resolve_fold_env(.None, FOLD_MAX_CHARS_DEFAULT) == "16384"
+    assert resolve_fold_env(.Some("49152"), FOLD_MAX_CHARS_DEFAULT) == "49152"
+}
+
+priv fn ev_init() -> str {
+    r#"{"type":"system","subtype":"init","mcp_servers":[{"name":"aether","status":"connected"}]}"#
+}
+
+priv fn usage_json(input: u64, cache_create: u64, cache_read: u64, output: u64) -> str {
+    "{\"input_tokens\":$input,\"cache_creation_input_tokens\":$cache_create,\"cache_read_input_tokens\":$cache_read,\"output_tokens\":$output}"
+}
+
+priv fn stream_event(inner: str) -> str {
+    "{\"type\":\"stream_event\",\"event\":$inner,\"parent_tool_use_id\":null}"
+}
+
+priv fn ev_message_start(id: str, usage: str) -> str {
+    stream_event("{\"type\":\"message_start\",\"message\":{\"id\":\"$id\",\"usage\":$usage}}")
+}
+
+priv fn ev_stop(reason: str, output: u64) -> str {
+    stream_event("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$reason\"},\"usage\":{\"output_tokens\":$output}}")
+}
+
+priv fn ev_message_delta(output: u64) -> str {
+    ev_stop("end_turn", output)
+}
+
+priv fn ev_block_delta() -> str {
+    stream_event(r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#)
+}
+
+priv fn ev_block_start_tool(id: str) -> str {
+    stream_event("{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"mcp__aether__exec\",\"input\":{}}}")
+}
+
+priv fn ev_assistant(id: str, blocks: str, usage: str) -> str {
+    "{\"type\":\"assistant\",\"message\":{\"id\":\"$id\",\"content\":$blocks,\"usage\":$usage},\"parent_tool_use_id\":null}"
+}
+
+priv fn tool_use(id: str, cmd: str) -> str {
+    "{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"mcp__aether__exec\",\"input\":{\"cmd\":${aether_core.encode_str(cmd)}}}"
+}
+
+priv fn one_tool(id: str, cmd: str) -> str {
+    "[${tool_use(id, cmd)}]"
+}
+
+priv fn text_blocks(text: str) -> str {
+    "[{\"type\":\"text\",\"text\":${aether_core.encode_str(text)}}]"
+}
+
+priv fn result_block(id: str, text: str, failed: bool) -> str {
+    "{\"type\":\"tool_result\",\"tool_use_id\":\"$id\",\"content\":${aether_core.encode_str(text)},\"is_error\":$failed}"
+}
+
+priv fn ev_user_blocks(blocks: str, parent: str) -> str {
+    "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":$blocks},\"parent_tool_use_id\":$parent}"
+}
+
+priv fn ev_user(id: str, text: str) -> str {
+    ev_user_blocks("[${result_block(id, text, false)}]", "null")
+}
+
+priv fn ev_tool_result(id: str, text: str, failed: bool) -> str {
+    ev_user_blocks("[${result_block(id, text, failed)}]", "null")
+}
+
+priv fn ev_result(num_turns: u64, usage: str) -> str {
+    "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\",\"num_turns\":$num_turns,\"total_cost_usd\":0.01,\"usage\":$usage}"
+}
+
+priv fn step(mut progress: StreamProgress, line: str, wall_s: f64) -> Vec<str> needs { std.sys.Clock } {
+    let seen: Option<Vec<str>> = try observe(mut progress, line, wall_s)
+    assert seen.is_some()
+    seen ?? none_strs()
+}
+
+priv fn feed(mut progress: StreamProgress, events: Vec<str>) -> Vec<str> needs { std.sys.Clock } {
+    let printed: Vec<str> = []
+    for n in 0..events.len() {
+        for line in step(mut progress, events[n], n.to_f64()) {
+            printed.push(line.clone())
+        }
+    }
+    printed
+}
+
+priv fn meter(line: str, key: str) -> u64 {
+    let prefix = "$key="
+    for token in std.text.split_whitespace(line) {
+        let trimmed = std.text.trim_matches(token, "()")
+        if trimmed.starts_with(prefix) {
+            let parsed: Option<u64> = try std.num.parse_u64(trimmed[prefix.len()..].clone())
+            return parsed ?? 999999999
+        }
+    }
+    999999999
+}
+
+test "live_progress_final_line_matches_final_summary" {
+    provide { std.sys.Clock.Live } {
+        let progress = progress_new(.None)
+        let result = ev_result(2, usage_json(5, 100, 103, 35))
+        let events: Vec<str> = []
+        events.push(ev_init())
+        events.push(ev_message_start("m1", usage_json(3, 100, 0, 1)))
+        events.push(ev_block_delta())
+        events.push(ev_assistant("m1", one_tool("t1", "ls"), usage_json(3, 100, 0, 2)))
+        events.push(ev_message_delta(20))
+        events.push(ev_user("t1", "a.txt"))
+        events.push(ev_message_start("m2", usage_json(2, 0, 103, 1)))
+        events.push(ev_block_delta())
+        events.push(ev_message_delta(15))
+        events.push(ev_assistant("m2", text_blocks("done"), usage_json(2, 0, 103, 3)))
+        events.push(result.clone())
+        let printed = feed(mut progress, events)
+        assert printed.len() == 2
+        assert printed[0] == "[aether wrap-claude] turn=1 ctx=103 in=103 (cache_read=0) out=20 wall=4.0s"
+        let last = printed[printed.len() - 1].clone()
+        let parsed = std.json.Value.parse(result) ?? std.json.Value.Null
+        let summary = format_wrap_summary("sonnet", parsed, 9.0) ?? ""
+        assert meter(last, "turn") == meter(summary, "turns")
+        assert meter(last, "in") == meter(summary, "in")
+        assert meter(last, "cache_read") == meter(summary, "cache_read")
+        assert meter(last, "out") == meter(summary, "out")
+        assert meter(last, "turn") == 2
+        assert meter(last, "in") == 208
+        assert meter(last, "out") == 35
+        assert !last.contains("out>=")
+        assert progress.final_result.is_some()
+    }
+}
+
+test "parallel_tool_results_advance_turn_cleanly" {
+    provide { std.sys.Clock.Live } {
+        let progress = progress_new(.None)
+        let events: Vec<str> = []
+        events.push(ev_init())
+        events.push(ev_message_start("m1", usage_json(1, 0, 0, 1)))
+        events.push(ev_message_delta(8))
+        events.push(ev_assistant("m1", "[${tool_use("t1", "sleep 1")},${tool_use("t2", "sleep 2")}]", usage_json(1, 0, 0, 8)))
+        let first = feed(mut progress, events)
+        assert first.len() == 1
+        assert meter(first[0], "turn") == 1
+        assert progress.running.len() == 2
+        let ignored = ev_user_blocks("[${result_block("sub", "x", false)}]", "\"toolu_parent\"")
+        assert step(mut progress, ignored, 1.0).is_empty()
+        assert turns(progress) == 1
+        assert step(mut progress, ev_user("t1", "one"), 2.0).is_empty()
+        assert step(mut progress, ev_user("t2", "two"), 2.1).is_empty()
+        assert turns(progress) == 3
+        assert progress.running.is_empty()
+        let more: Vec<str> = []
+        more.push(ev_message_start("m2", usage_json(1, 0, 8, 1)))
+        more.push(ev_message_delta(5))
+        more.push(ev_result(3, usage_json(2, 0, 8, 13)))
+        let rest = feed(mut progress, more)
+        assert rest.len() == 1
+        assert meter(rest[0], "turn") == 3
+        assert meter(rest[0], "out") == 13
+    }
+}
+
+test "fallback_without_stream_events_prints_lower_bound_output" {
+    provide { std.sys.Clock.Live } {
+        let progress = progress_new(.None)
+        let events: Vec<str> = []
+        events.push(ev_init())
+        events.push(ev_assistant("m1", one_tool("t1", "ls"), usage_json(10, 100, 0, 5)))
+        events.push(ev_assistant("m1", text_blocks("x"), usage_json(10, 100, 0, 9)))
+        events.push(ev_user("t1", "ok"))
+        events.push(ev_assistant("m2", text_blocks("y"), usage_json(2, 0, 110, 4)))
+        events.push(ev_result(2, usage_json(12, 100, 110, 13)))
+        let printed = feed(mut progress, events)
+        assert printed.len() == 2
+        assert printed[0] == "[aether wrap-claude] turn=1 ctx=110 in=110 (cache_read=0) out>=5 wall=1.0s"
+        assert printed[1] == "[aether wrap-claude] turn=2 ctx=112 in=222 (cache_read=110) out>=13 wall=4.0s"
+        assert !printed[0].contains(" out=") && !printed[1].contains(" out=")
+    }
+}
+
+priv fn drift_events() -> Vec<str> {
+    let events: Vec<str> = []
+    events.push(ev_init())
+    events.push(ev_message_start("m1", usage_json(3, 100, 0, 1)))
+    events.push(ev_message_delta(10))
+    events
+}
+
+test "drift_warning_fires_when_live_totals_differ_from_result_usage" {
+    provide { std.sys.Clock.Live } {
+        let progress = progress_new(.None)
+        let _ = feed(mut progress, drift_events())
+        let out = step(mut progress, ev_result(1, usage_json(3, 100, 0, 99)), 5.0)
+        assert out.len() == 1
+        assert out[0].starts_with("[aether wrap-claude] warning: live counters drifted")
+        assert out[0].contains("live in=103 cache_read=0 out=10")
+        assert out[0].contains("result in=103 cache_read=0 out=99")
+        assert !out[0].contains("\n")
+        let matching = progress_new(.None)
+        let _ = feed(mut matching, drift_events())
+        assert step(mut matching, ev_result(1, usage_json(3, 100, 0, 10)), 5.0).is_empty()
+        let no_usage = progress_new(.None)
+        let _ = feed(mut no_usage, drift_events())
+        assert step(mut no_usage, r#"{"type":"result","subtype":"success","result":"ok"}"#, 5.0).is_empty()
+    }
+}
+
+test "drift_warning_is_skipped_in_fallback_mode_without_stream_events" {
+    provide { std.sys.Clock.Live } {
+        let progress = progress_new(.None)
+        let events: Vec<str> = []
+        events.push(ev_init())
+        events.push(ev_assistant("m1", "[]", usage_json(3, 100, 0, 5)))
+        let printed = feed(mut progress, events)
+        assert printed.len() == 1
+        assert printed[0].contains("out>=")
+        assert !progress.saw_stream_event
+        assert step(mut progress, ev_result(1, usage_json(3, 100, 0, 99)), 5.0).is_empty()
+        assert progress.final_result.is_some()
+    }
+}
+
+test "sub_agent_assistant_events_do_not_count_or_track_tool_calls" {
+    provide { std.sys.Clock.Live } {
+        let progress = progress_new(.None)
+        let nested = "{\"type\":\"assistant\",\"message\":{\"id\":\"sub1\",\"content\":${one_tool("sub-t1", "rm -rf nested")},\"usage\":${usage_json(50, 500, 0, 40)}},\"parent_tool_use_id\":\"toolu_parent\"}"
+        assert step(mut progress, nested, 1.0).is_empty()
+        assert progress.running.is_empty()
+        assert progress.per_message.len() == 0
+        assert totals(progress) == UsageTally {}
+        let top = ev_assistant("m1", one_tool("t1", "ls"), usage_json(1, 2, 0, 3))
+        assert step(mut progress, top, 2.0).len() == 1
+        assert progress.running.len() == 1
+        assert totals(progress).output == 3
+    }
+}
+
+test "stream_progress_merges_usage_by_message_id_and_ignores_garbage" {
+    provide { std.sys.Clock.Live } {
+        let progress = progress_new(.None)
+        let events: Vec<str> = []
+        events.push(ev_message_start("m1", usage_json(10, 100, 0, 5)))
+        events.push(ev_assistant("m1", "[]", usage_json(10, 100, 0, 9)))
+        events.push(ev_message_delta(7))
+        let printed = feed(mut progress, events)
+        assert printed.len() == 1
+        assert totals(progress).output == 9
+        assert totals(progress).input == 10
+        assert step(mut progress, "not json at all", 1.0).is_empty()
+        assert step(mut progress, ev_message_delta(3), 1.0).len() == 1
+        let fresh = progress_new(.None)
+        assert step(mut fresh, ev_message_delta(3), 1.0).is_empty()
+        assert totals(fresh) == UsageTally {}
+    }
+}
+
+test "stream_progress_counts_messages_without_ids_as_separate_messages" {
+    provide { std.sys.Clock.Live } {
+        let progress = progress_new(.None)
+        let line = r#"{"type":"assistant","message":{"usage":{"input_tokens":1,"output_tokens":2}}}"#
+        assert step(mut progress, line, 0.1).len() == 1
+        assert step(mut progress, line, 0.2).len() == 1
+        assert totals(progress).input == 2
+        assert totals(progress).output == 4
+    }
+}
+
+test "events_tee_skips_only_content_block_deltas" {
+    assert !should_tee_event(ev_block_delta())
+    assert should_tee_event(ev_message_start("m1", usage_json(1, 0, 0, 1)))
+    assert should_tee_event(ev_message_delta(3))
+    assert should_tee_event(ev_init())
+    assert should_tee_event(ev_assistant("m1", "[]", usage_json(1, 0, 0, 1)))
+    assert should_tee_event(ev_user("t1", "x"))
+    assert should_tee_event(ev_result(1, usage_json(1, 0, 0, 1)))
+    assert should_tee_event(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"content_block_delta"}]}}"#)
+    assert should_tee_event("content_block_delta but not json")
+}
+
+priv fn shown_of(progress: StreamProgress, id: str) -> str {
+    let .Some(at) = running_index(progress, id) else { return "" }
+    progress.running[at].shown.clone()
+}
+
+test "running_commands_are_tracked_redacted_and_bounded" {
+    provide { std.sys.Clock.Live } {
+        let progress = progress_new(.None)
+        let long = "echo ${filled(200, "x")}"
+        let secret = "curl -H 'Authorization: Bearer abc123def456' \n   https://h/ --data sk-ant-api03-SECRETSECRET1234"
+        let event = ev_assistant("m1", "[${tool_use("t1", secret)},${tool_use("t2", long)}]", usage_json(1, 0, 0, 1))
+        let _ = step(mut progress, event, 0.0)
+        let _ = step(mut progress, event, 0.1)
+        assert progress.running.len() == 2
+        let shown = shown_of(progress, "t1")
+        assert !shown.contains("\n")
+        assert !shown.contains("abc123def456")
+        assert !shown.contains("SECRETSECRET")
+        assert shown.starts_with("curl -H 'Authorization:")
+        assert char_count(shown) <= CMD_DISPLAY_MAX
+        let clipped = shown_of(progress, "t2")
+        assert char_count(clipped) == CMD_DISPLAY_MAX
+        assert clipped.ends_with("...")
+        let _ = step(mut progress, ev_user("t1", "done"), 1.0)
+        assert running_index(progress, "t1").is_none()
+        assert running_index(progress, "t2").is_some()
+    }
+}
+
+priv fn no_statuses() -> Vec<aether_exec.status.ExecStatusRecord> {
+    []
+}
+
+test "running_lines_only_list_calls_older_than_one_period" {
+    provide { std.sys.Clock.Live } {
+        let progress = progress_new(.None)
+        let _ = step(mut progress, ev_assistant("m1", one_tool("t1", "make all"), usage_json(1, 0, 0, 1)), 0.0)
+        assert running_lines(progress, 60000000000, no_statuses()).is_empty()
+        let lines = running_lines(progress, 0, no_statuses())
+        assert lines.len() == 1
+        assert lines[0].starts_with("[aether wrap-claude] exec running 0s: make all")
+    }
+}
+
+priv fn status_record(cmd: str, phase: aether_exec.status.ExecPhase, started: u64, last: Option<u64>) -> aether_exec.status.ExecStatusRecord {
+    aether_exec.status.ExecStatusRecord { cmd_key: aether_exec.status.exec_cmd_key(cmd), phase, started_unix_ms: started, last_output_unix_ms: last }
+}
+
+priv fn line_ending(lines: Vec<str>, cmd: str) -> str {
+    for line in lines {
+        if line.ends_with(": $cmd") {
+            return line.clone()
+        }
+    }
+    ""
+}
+
+test "running_lines_report_supervisor_phase_and_last_output_age_when_tracked" {
+    provide { std.sys.Clock.Live } {
+        let progress = progress_new(.None)
+        let blocks = "[${tool_use("t1", "cargo test")},${tool_use("t2", "make all")},${tool_use("t3", "ls")}]"
+        let _ = step(mut progress, ev_assistant("m1", blocks, usage_json(1, 0, 0, 1)), 0.0)
+        let now = aether_exec.status.unix_ms_now()
+        let statuses: Vec<aether_exec.status.ExecStatusRecord> = []
+        statuses.push(status_record("cargo test", .Draining, now - 40000, .Some(now - 12000)))
+        statuses.push(status_record("make all", .Running, now - 40000, .None))
+        statuses.push(status_record("unrelated", .Reaping, now, .None))
+        let lines = running_lines(progress, 0, statuses)
+        assert lines.len() == 3
+        let cargo = line_ending(lines, "cargo test")
+        assert cargo.starts_with("[aether wrap-claude] exec draining 0s (last output 1")
+        assert cargo.contains("s ago): cargo test")
+        assert line_ending(lines, "make all") == "[aether wrap-claude] exec running 0s (no output yet): make all"
+        assert line_ending(lines, "ls") == "[aether wrap-claude] exec running 0s: ls"
+        let _ = step(mut progress, ev_user("t1", "ok"), 1.0)
+        assert !progress.running_keys.contains("t1")
+        assert running_lines(progress, 0, statuses).len() == 2
+    }
+}
+
+priv fn meter_line(lines: Vec<str>) -> str {
+    for line in lines {
+        if line.contains(" turn=") {
+            return line.clone()
+        }
+    }
+    ""
+}
+
+test "context_meter_tracks_large_contexts_without_hardcoded_advisory_or_cut" {
+    provide { std.sys.Clock.Live } {
+        let progress = progress_new(.None)
+        let turns_in: Vec<(u64, u64)> = []
+        turns_in.push((0, 150000))
+        turns_in.push((5000, 176000))
+        turns_in.push((0, 500000))
+        turns_in.push((0, 1200000))
+        for i in 0..turns_in.len() {
+            let usage = usage_json(10, turns_in[i].0, turns_in[i].1, 1)
+            let printed = step(mut progress, ev_message_start("m$i", usage), i.to_f64())
+            for line in step(mut progress, ev_message_delta(1), i.to_f64()) {
+                printed.push(line.clone())
+            }
+            for line in printed {
+                assert !line.contains("advisory:")
+            }
+            assert baton_due(progress).is_none()
+            assert meter(meter_line(printed), "ctx") == 10 + turns_in[i].0 + turns_in[i].1
+        }
+        let last = step(mut progress, ev_message_delta(2), 9.0)
+        assert meter(last[0], "in") > meter(last[0], "ctx")
+        assert !CLAUDE_WRAP_SYSTEM_PROMPT.contains("advisory")
+        assert !CLAUDE_WRAP_SYSTEM_PROMPT.contains("180")
+    }
+}
+
+test "stale_hint_in_tool_result_warns_naming_the_command" {
+    provide { std.sys.Clock.Live } {
+        let progress = progress_new(.None)
+        let _ = step(mut progress, ev_assistant("m1", one_tool("t1", "cargo test"), usage_json(1, 0, 0, 1)), 0.0)
+        let stale = "[exit=1, 5ms]\nfail\n$STALE_HINT"
+        let warnings = step(mut progress, ev_user("t1", stale), 1.0)
+        assert warnings.len() == 1
+        assert warnings[0].starts_with("[aether wrap-claude] warning:")
+        assert warnings[0].contains("`cargo test`")
+        assert !warnings[0].contains("\n")
+        assert step(mut progress, ev_user("t9", "fine output"), 2.0).is_empty()
+        let nested = "[{\"type\":\"tool_result\",\"tool_use_id\":\"t7\",\"content\":[{\"type\":\"text\",\"text\":${aether_core.encode_str("out\n$STALE_HINT")}}]}]"
+        let array_form = step(mut progress, ev_user_blocks(nested, "null"), 3.0)
+        assert array_form.len() == 1
+        assert array_form[0].contains("an exec call")
+    }
+}
+
+priv fn init_failure(line: str) -> str needs { std.sys.Clock } {
+    let progress = progress_new(.None)
+    try {
+        let _ = observe(mut progress, line, 0.0)?
+        ""
+    } catch {
+        McpInitError { message } => message.clone(),
+    }
+}
+
+test "stream_progress_fails_fast_when_aether_mcp_is_not_connected" {
+    provide { std.sys.Clock.Live } {
+        let both = r#"{"type":"system","subtype":"init","mcp_servers":[{"name":"other","status":"failed"},{"name":"aether","status":"failed"}]}"#
+        assert init_failure(both) == "aether MCP server failed to connect (status=failed)"
+        assert init_failure(r#"{"type":"system","subtype":"init","mcp_servers":[{"name":"aether"}]}"#).contains("status=unknown")
+        assert init_failure(r#"{"type":"system","subtype":"init","mcp_servers":[{"name":"other","status":"failed"}]}"#).is_empty()
+        assert init_failure(r#"{"type":"system","subtype":"init"}"#).is_empty()
+    }
+}
+
+test "incomplete_and_summary_lines_have_expected_shape" {
+    let tally = UsageTally { input: 3, cache_create: 7, cache_read: 90, output: 11 }
+    assert wrap_incomplete_line("SIGTERM", 4, tally, 12.34) == "[aether wrap-claude] INCOMPLETE signal=SIGTERM turns=4 in=100 (cache_read=90) out=11 wall=12.3s"
+    let result = std.json.Value.parse("{\"usage\":${usage_json(3, 7, 90, 11)},\"total_cost_usd\":0.25,\"num_turns\":4}") ?? std.json.Value.Null
+    assert (format_wrap_summary("sonnet", result, 1.0) ?? "") == "[aether wrap-claude] model=sonnet turns=4 in=100 (uncached=10, cache_read=90) out=11 cost=$$0.2500 wall=1.00s"
+    let bare = std.json.Value.parse(r#"{"result":"x"}"#) ?? std.json.Value.Null
+    assert format_wrap_summary("sonnet", bare, 1.0).is_none()
+}
+
+priv const QUIET_MS: u64 = 3600000
+
+priv fn shell_call(script: str, prompt: str, dir: str, heartbeat_ms: u64) -> ClaudeCall {
+    let args = strs(["-c"])
+    args.push(script.clone())
+    ClaudeCall { bin: "sh", args, prompt: prompt.clone(), cwd: dir.clone(), heartbeat_ms }
+}
+
+priv fn sq(text: str) -> str {
+    text.replace("'", "'\\''")
+}
+
+priv fn printf_script(prefix: str, lines: Vec<str>, suffix: str) -> str {
+    let script = prefix.clone()
+    for line in lines {
+        script.push("printf '%s\\n' '${sq(line)}'\n")
+    }
+    script.push(suffix)
+    script
+}
+
+priv struct Outcome {
+    run: Option<ClaudeRun>,
+    error: str,
+}
+
+priv fn attempt(call: ClaudeCall) -> Outcome needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Fs, std.sys.Env, WrapOutput } {
+    let outcome = Outcome { run: .None, error: "" }
+    try {
+        outcome.run = .Some(stream_claude(call)?)
+    } catch {
+        WrapError { message } => outcome.error = message.clone(),
+    }
+    outcome
+}
+
+priv fn starting_with(lines: Vec<str>, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines {
+        if line.starts_with(prefix) {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+priv fn pipe_stream() -> Vec<str> {
+    let stream: Vec<str> = []
+    stream.push(ev_init())
+    stream.push(ev_message_start("m1", usage_json(10, 100, 0, 1)))
+    stream.push(ev_block_delta())
+    stream.push(ev_assistant("m1", one_tool("t1", "ls"), usage_json(10, 100, 0, 5)))
+    stream.push(ev_message_delta(9))
+    stream.push(ev_user("t1", "a.txt"))
+    stream.push(ev_message_start("m2", usage_json(2, 0, 110, 1)))
+    stream.push(ev_block_delta())
+    stream.push(ev_message_delta(4))
+    stream.push(ev_assistant("m2", text_blocks("ALL_DONE"), usage_json(2, 0, 110, 4)))
+    stream.push(ev_result(2, usage_json(12, 100, 110, 13)))
+    stream
+}
+
+priv fn run_fake(script: str, prompt: str, heartbeat_ms: u64) -> (Outcome, Vec<str>) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let dir = temp_root("run")
+    provide { std.sys.Signals.Test, WrapOutput.Capture } {
+        let outcome = attempt(shell_call(script, prompt, dir, heartbeat_ms))
+        let emitted = WrapCapture.errs()
+        drop_root(dir)
+        (outcome, emitted)
+    }
+}
+
+test "stream_claude_pipes_prompt_via_stdin_and_tees_events" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Signals.Test, WrapOutput.Capture } {
+        let dir = temp_root("tee")
+        let events = std.path.join(dir, "events.jsonl")
+        let script = printf_script("cat > prompt_in.txt\n", pipe_stream(), "")
+        let prompt = "--not-a-flag\nsecond line with 'quotes' and \"doubles\" and $$HOME"
+        let call = shell_call(script, prompt, dir, QUIET_MS)
+        call.events_path = .Some(events.clone())
+        let outcome = attempt(call)
+        let emitted = WrapCapture.errs()
+        let .Some(run) = move outcome.run else {
+            assert outcome.error == ""
+            return
+        }
+        assert status_success(run.status)
+        assert turns(run.progress) == 2
+        assert total_in(totals(run.progress)) == 222
+        assert totals(run.progress).output == 13
+        assert emitted.len() == 2
+        assert meter(emitted[1], "turn") == 2
+        assert meter(emitted[1], "out") == 13
+        for line in emitted {
+            assert !line.contains("drifted")
+        }
+        assert std.sys.Fs.read_text(std.path.join(dir, "prompt_in.txt"))? == prompt
+        let tee = std.sys.Fs.read_text(events)?.lines()
+        assert tee.len() == 9
+        for line in tee {
+            let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
+            assert parsed.is_some()
+            assert !line.contains("content_block_delta")
+        }
+        assert tee[0].contains("\"subtype\":\"init\"")
+        assert tee[1].contains("message_start")
+        assert tee[3].contains("message_delta")
+        assert tee[8].contains("\"type\":\"result\"")
+        assert report_wrap_result(run, "sonnet", true).is_none()
+        assert report_wrap_result(run, "sonnet", false).is_none()
+        drop_root(dir)
+    }
+}
+
+test "stream_claude_delivers_a_prompt_larger_than_the_pipe_buffer" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Signals.Test, WrapOutput.Capture } {
+        let dir = temp_root("big")
+        let prompt = filled(400000, "p")
+        let script = printf_script("cat > prompt_in.txt\n", pipe_stream(), "")
+        let outcome = attempt(shell_call(script, prompt, dir, QUIET_MS))
+        assert outcome.error == ""
+        assert std.sys.Fs.read_text(std.path.join(dir, "prompt_in.txt"))?.len() == 400000
+        drop_root(dir)
+    }
+}
+
+priv fn heartbeat_script(cmd: str) -> str {
+    let first: Vec<str> = []
+    first.push(ev_init())
+    first.push(ev_assistant("m1", one_tool("t1", cmd), usage_json(1, 0, 0, 1)))
+    let second: Vec<str> = []
+    second.push(ev_user("t1", "finished"))
+    second.push(ev_result(2, usage_json(1, 0, 0, 1)))
+    let script = printf_script("cat > /dev/null\n", first, "sleep 1\n")
+    script.push(printf_script("", second, ""))
+    script
+}
+
+test "stream_claude_emits_exec_running_heartbeat_for_slow_tool_call" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let (outcome, emitted) = run_fake(heartbeat_script("sleep 30 && echo sk-ant-api03-ABCDEFGHIJKLMNOP"), "go", 250)
+        assert outcome.error == ""
+        let running = starting_with(emitted, "[aether wrap-claude] exec running ")
+        assert !running.is_empty()
+        for line in running {
+            assert line.contains("sleep 30 && echo")
+            assert !line.contains("ABCDEFGHIJKLMNOP")
+        }
+    }
+}
+
+test "stream_claude_heartbeat_reads_exec_phase_from_status_dir" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Signals.Test, WrapOutput.Capture } {
+        let dir = temp_root("phase")
+        let raw_cmd = "cargo build --release"
+        let now = aether_exec.status.unix_ms_now()
+        let record = "{\"cmd_key\":\"${aether_exec.status.exec_cmd_key(raw_cmd)}\",\"phase\":\"draining\",\"started_unix_ms\":$now,\"last_output_unix_ms\":$now}"
+        std.sys.write_text(std.path.join(dir, "1-0.exec-status.json"), record)?
+        let call = shell_call(heartbeat_script(raw_cmd), "go", dir, 250)
+        call.status_dir = .Some(dir.clone())
+        let outcome = attempt(call)
+        assert outcome.error == ""
+        let phased = starting_with(WrapCapture.errs(), "[aether wrap-claude] exec draining ")
+        assert !phased.is_empty()
+        assert phased[0].contains("(last output 0s ago): cargo build --release") || phased[0].contains("(last output 1s ago): cargo build --release")
+        drop_root(dir)
+    }
+}
+
+test "stream_claude_stays_quiet_without_long_running_calls" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let stream: Vec<str> = []
+        stream.push(ev_init())
+        stream.push(ev_result(1, usage_json(0, 0, 0, 0)))
+        let (outcome, emitted) = run_fake(printf_script("cat > /dev/null\n", stream, "sleep 1\n"), "go", 100)
+        assert outcome.error == ""
+        for line in emitted {
+            assert !line.contains("exec running")
+        }
+    }
+}
+
+test "stream_claude_kills_child_when_aether_mcp_fails_to_connect" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let script = "cat > /dev/null\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"mcp_servers\":[{\"name\":\"aether\",\"status\":\"failed\"}]}'\nexec sleep 120\n"
+        let started = std.sys.Clock.now()
+        let (outcome, _) = run_fake(script, "hi", QUIET_MS)
+        assert outcome.error == "aether MCP server failed to connect (status=failed)"
+        assert std.sys.Clock.now() - started < 30000000000
+    }
+}
+
+test "stream_claude_stops_on_sigint_and_reports_incomplete" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Signals.Test, WrapOutput.Interrupting } {
+        let dir = temp_root("sigint")
+        let stream: Vec<str> = []
+        stream.push(ev_init())
+        stream.push(ev_assistant("m1", one_tool("t1", "ls"), usage_json(1, 0, 0, 1)))
+        let script = printf_script("cat > /dev/null\n", stream, "exec sleep 120\n")
+        let started = std.sys.Clock.now()
+        let outcome = attempt(shell_call(script, "hi", dir, QUIET_MS))
+        assert outcome.error == "interrupted by SIGINT before claude finished"
+        assert std.sys.Clock.now() - started < 20000000000
+        assert starting_with(WrapCapture.errs(), "[aether wrap-claude] INCOMPLETE signal=SIGINT turns=1 ").len() == 1
+        drop_root(dir)
+    }
+}
+
+test "stream_claude_reports_nonzero_exit_with_stderr" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Signals.Test, WrapOutput.Capture } {
+        let script = "cat > /dev/null\necho BOOM_STDERR >&2\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"failed run\"}'\nexit 3\n"
+        let outcome = attempt(shell_call(script, "hi", "/tmp", QUIET_MS))
+        let .Some(run) = move outcome.run else {
+            assert outcome.error == ""
+            return
+        }
+        assert !status_success(run.status)
+        assert run.stderr.contains("BOOM_STDERR")
+        let report = render_wrap_result(run, "sonnet", false)
+        let err = report.error ?? ""
+        assert err.starts_with("claude exited with status 3: ")
+        assert err.contains("subtype=error_during_execution")
+        assert err.ends_with("failed run")
+        assert std.text.join(report.stderr, "\n").contains("BOOM_STDERR")
+        assert report_wrap_result(run, "sonnet", true).is_some()
+    }
+}
+
+test "stream_claude_errors_when_no_result_event_is_emitted" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Signals.Test, WrapOutput.Capture } {
+        let outcome = attempt(shell_call("cat > /dev/null; exit 0", "hi", "/tmp", QUIET_MS))
+        let .Some(run) = move outcome.run else {
+            assert outcome.error == ""
+            return
+        }
+        assert (report_wrap_result(run, "sonnet", false) ?? "").contains("without emitting a result event")
+    }
+}
+
+test "stream_claude_reports_spawn_failure" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Signals.Test, WrapOutput.Capture } {
+        let call = ClaudeCall { bin: "aether-definitely-missing-binary", args: [], prompt: "hi", cwd: "/tmp", heartbeat_ms: QUIET_MS }
+        let outcome = attempt(call)
+        assert outcome.run.is_none()
+        assert outcome.error.contains("failed to spawn")
+    }
+}
+
+priv const PLANTED: str = "sk-ant-api03-PLANTEDSECRETVALUE0123456789"
+
+priv fn rendered(script: str, json_output: bool) -> WrapReport needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let (outcome, _) = run_fake(script, "hi", QUIET_MS)
+    let .Some(run) = move outcome.run else {
+        return WrapReport { stdout: [], stderr: [], error: .Some("no run: ${outcome.error}") }
+    }
+    render_wrap_result(run, "sonnet", json_output)
+}
+
+priv fn result_script(prefix: str, result: str, suffix: str) -> str {
+    let stream: Vec<str> = []
+    stream.push(ev_init())
+    stream.push(result.clone())
+    printf_script(prefix, stream, suffix)
+}
+
+test "json_mode_error_result_keeps_stdout_json_and_puts_reason_on_stderr" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let result = "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"api_error_status\":500,\"result\":${aether_core.encode_str("upstream failed\n  for key $PLANTED")},\"usage\":${usage_json(1, 0, 0, 1)}}"
+        let script = result_script("cat > /dev/null\necho 'warn Authorization: Bearer $PLANTED' >&2\n", result, "exit 1\n")
+        let report = rendered(script, true)
+        assert report.stdout.len() == 1
+        let parsed = std.json.Value.parse(report.stdout[0]) ?? std.json.Value.Null
+        assert at_path(parsed, "is_error").as_bool() ?? false
+        let err = report.error ?? ""
+        assert err.starts_with("claude exited with status 1: ")
+        assert err.contains("subtype=error_during_execution api_status=500: upstream failed for key")
+        assert !err.contains("\n")
+        let combined = "$err\n${std.text.join(report.stderr, "\n")}"
+        assert !combined.contains(PLANTED)
+        assert !combined.contains("PLANTEDSECRET")
+        assert std.text.join(report.stderr, "\n").contains("warn Authorization: [REDACTED]")
+    }
+}
+
+test "nonzero_exit_with_only_stderr_reports_last_stderr_line" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let script = "cat > /dev/null\necho 'first line' >&2\necho '' >&2\necho 'fatal: cannot reach $PLANTED' >&2\nexit 1\n"
+        let report = rendered(script, false)
+        let err = report.error ?? ""
+        assert err.contains("fatal: cannot reach [REDACTED]")
+        assert !err.contains("first line")
+        assert !err.contains(PLANTED)
+        assert report.stdout.is_empty()
+        assert !std.text.join(report.stderr, "\n").contains(PLANTED)
+    }
+}
+
+test "nonzero_exit_with_nothing_reports_explicit_empty_reason" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let report = rendered("cat > /dev/null; exit 1", false)
+        let err = report.error ?? ""
+        assert err.starts_with("claude exited with status ")
+        assert err.ends_with(": no result event and empty stderr")
+        assert report.stderr.is_empty()
+    }
+}
+
+test "is_error_result_with_zero_exit_is_still_an_error" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let result = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"api_error_status\":403,\"result\":\"Claude Code cannot use this account\",\"usage\":${usage_json(0, 0, 0, 0)}}"
+        let script = result_script("cat > /dev/null\n", result, "exit 0\n")
+        let text = rendered(script, false)
+        assert (text.error ?? "").starts_with("claude exited with status 0: ")
+        assert (text.error ?? "").contains("subtype=success api_status=403: Claude Code cannot use this account")
+        assert text.stdout.is_empty()
+        let structured = rendered(script, true)
+        assert (structured.error ?? "").contains("api_status=403")
+        assert structured.stdout.len() == 1
+    }
+}
+
+test "successful_run_renders_result_text_and_summary" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let script = result_script("cat > /dev/null\n", ev_result(1, usage_json(2, 0, 0, 3)), "")
+        let text = rendered(script, false)
+        assert text.error.is_none()
+        assert text.stdout.len() == 1 && text.stdout[0] == "done"
+        assert text.stderr.len() == 1
+        assert text.stderr[0].starts_with("[aether wrap-claude] model=sonnet turns=1")
+        let structured = rendered(script, true)
+        assert structured.error.is_none()
+        assert structured.stderr.is_empty()
+        let parsed = std.json.Value.parse(structured.stdout[0]) ?? std.json.Value.Null
+        assert str_at(parsed, "result") == "done"
+    }
+}
+
+test "redact_secrets_masks_known_prefixes" {
+    for secret in [
+        "sk-ant-api03-abcdef123456",
+        "ghp_abcdefghijklmnop1234",
+        "github_pat_11ABCDEFG0abcdef",
+        "xoxb-1234-5678-abcdef",
+        "AKIAIOSFODNN7EXAMPLE",
+        "AIzaSyA-abcdefghijklmnop",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig-nature",
+        "ya29.a0AfH6SMBxyz",
+    ] {
+        assert redact_secrets("failed with $secret at step") == "failed with [REDACTED] at step"
+        assert redact_secrets("{\"k\":\"$secret\"}") == "{\"k\":\"[REDACTED]\"}"
+    }
+}
+
+test "redact_secrets_masks_auth_schemes_and_keyed_values" {
+    assert redact_secrets("Authorization: Bearer abc.def-123") == "Authorization: [REDACTED]"
+    assert redact_secrets("curl -H \"Authorization: Basic dXNlcjpwYXNz\" url") == "curl -H \"Authorization: [REDACTED]\" url"
+    assert redact_secrets("got bearer zzz999 here") == "got bearer [REDACTED] here"
+    assert redact_secrets("password=hunter2 next") == "password=[REDACTED] next"
+    assert redact_secrets("API_KEY: abc123") == "API_KEY: [REDACTED]"
+    assert redact_secrets("--api-key abc123 run") == "--api-key [REDACTED] run"
+    assert redact_secrets("--password hunter2") == "--password [REDACTED]"
+    assert redact_secrets("{\"access_token\": \"abc\", \"n\": 1}") == "{\"access_token\": \"[REDACTED]\", \"n\": 1}"
+    assert redact_secrets("url?client_secret=s3cr3t&x=1") == "url?client_secret=[REDACTED]&x=1"
+    assert redact_secrets("Cookie: a=1; session=xyz\nnext line") == "Cookie: [REDACTED]\nnext line"
+    assert redact_secrets("'refresh_token':'r-1'") == "'refresh_token':'[REDACTED]'"
+    assert redact_secrets("password=") == "password="
+    assert redact_secrets("token: [REDACTED]") == "token: [REDACTED]"
+}
+
+test "redact_secrets_masks_long_opaque_runs_but_keeps_paths_and_prose" {
+    let run = "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5"
+    assert redact_secrets("id $run end") == "id [REDACTED] end"
+    let path = "/tmp/aether-out/$run.log"
+    assert redact_secrets(path) == path
+    let letters = filled(40, "a")
+    assert redact_secrets(letters) == letters
+    let digits = filled(40, "7")
+    assert redact_secrets(digits) == digits
+    assert redact_secrets("abc123def456ghi789") == "abc123def456ghi789"
+    for plain in [
+        "cargo test --workspace failed: 3 tests",
+        "risk-free disk-usage task-force ask-me",
+        "max_tokens=4096 input_tokens: 12",
+        "the token is missing",
+        "xoxo and AKIA alone",
+        "line one\nline two\ttabbed",
+        "",
+    ] {
+        assert redact_secrets(plain) == plain
+    }
+}
+
+priv fn repeated(unit: str, n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..n {
+        out.push_str(unit)
+    }
+    out.into_str_lossy()
+}
+
+test "opaque_run_path_context_is_scoped_per_span_and_scales_linearly" {
+    provide { std.sys.Clock.Live } {
+        let run = "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE"
+        assert redact_secrets("$run/file.log") == "$run/file.log"
+        assert redact_secrets("dir/$run") == "dir/$run"
+        assert redact_secrets("$run-$run then x/$run") == "$REDACTED-$REDACTED then x/$run"
+        assert redact_secrets("$run-$run/tail $run") == "$run-$run/tail $REDACTED"
+        let started = std.sys.Clock.now()
+        let short_runs = repeated("a1-", 70000)
+        assert redact_secrets(short_runs) == short_runs
+        let chained = repeated("$run-", 6000)
+        assert redact_secrets(chained) == repeated("$REDACTED-", 6000)
+        let anchored = "${chained}x/"
+        assert redact_secrets(anchored) == anchored
+        assert std.sys.Clock.now() - started < 5000000000
+    }
+}
+
+test "redact_secrets_is_idempotent_and_keeps_newlines" {
+    let once = redact_secrets("a Bearer tok123\nb password=pw1\nc sk-ant-xxxxxxxx")
+    assert once.lines().len() == 3
+    assert redact_secrets(once) == once
+    assert !once.contains("tok123")
+    assert !once.contains("pw1")
+    assert !once.contains("xxxxxxxx")
+}
+
+priv fn parsed_value(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn reason_for(result: str, stderr: str) -> str {
+    failure_reason(.Some(parsed_value(result)), stderr)
+}
+
+test "failure_reason_prefers_result_text_then_errors_then_stderr" {
+    let with_result = r#"{"subtype":"error_max_turns","api_error_status":429,"result":"  too   many\n requests ","errors":["ignored"]}"#
+    assert reason_for(with_result, "stderr line") == "subtype=error_max_turns api_status=429: too many requests"
+    let with_errors = r#"{"subtype":"error_during_execution","result":"","errors":["first problem",{"message":"second problem"},7,""]}"#
+    assert reason_for(with_errors, "stderr line") == "subtype=error_during_execution: first problem; second problem"
+    let bare = r#"{"is_error":true}"#
+    assert reason_for(bare, "old\n\nnewest line  \n\n") == "newest line"
+    assert reason_for(bare, "") == "result event carried no error text and stderr was empty"
+    assert failure_reason(.None, "  \n") == "no result event and empty stderr"
+    assert failure_reason(.None, "only\nstderr") == "stderr"
+    assert reason_for(r#"{"api_error_status":null,"result":"x"}"#, "") == "x"
+}
+
+test "failure_reason_is_single_line_bounded_and_redacted" {
+    let huge = "{\"subtype\":\"error_during_execution\",\"result\":${aether_core.encode_str("${repeated("word ", 200)}\n$PLANTED\n${repeated("tail ", 200)}")}}"
+    let reason = reason_for(huge, "")
+    assert char_count(reason) <= FAILURE_REASON_MAX
+    assert !reason.contains("\n")
+    assert reason.ends_with("...")
+    assert reason_for("{\"result\":\"$PLANTED then more\"}", "") == "[REDACTED] then more"
+    assert char_count(reason_for("{\"result\":\"${repeated("é", 400)}\"}", "")) == FAILURE_REASON_MAX
+}
+
+test "wrap_claude_args_enable_partial_messages_and_never_carry_the_prompt" {
+    let args = build_wrap_claude_args("sonnet", "low", "{}", .Ephemeral, none_strs())
+    assert has(args, "--include-partial-messages")
+    let resumed = build_wrap_claude_args("sonnet", "low", "{}", WrapClaudeSessionMode.Resume { session_id: "sess" }, strs(["--max-budget-usd", "5"]))
+    for a in resumed {
+        assert !a.contains("UNIQUE-PROMPT-SENTINEL")
+    }
+    assert count_of(resumed, "-p") == 1
+}
+
+test "argv_limit_rejects_oversized_windows_command_lines_and_accepts_normal_ones" {
+    assert check_argv_limit("claude.exe", strs(["-p", "--model", "sonnet"])).is_none()
+    let huge: Vec<str> = []
+    huge.push(filled(WINDOWS_CMDLINE_LIMIT, "x"))
+    let err = check_argv_limit("claude.exe", huge) ?? ""
+    assert err.contains("Windows limit of 32767")
+    assert err.contains("piped via stdin")
+    assert !err.contains("cmd.exe shims")
+}
+
+test "argv_limit_is_stricter_for_cmd_shims" {
+    let mid: Vec<str> = []
+    mid.push(filled(10000, "y"))
+    assert check_argv_limit("claude.exe", mid).is_none()
+    let err = check_argv_limit("C:\\npm\\claude.CMD", mid) ?? ""
+    assert err.contains("8191")
+    assert err.contains("native claude.exe")
+}
+
+test "argv_len_counts_escaped_quotes_and_backslashes" {
+    assert windows_cmdline_len("c", strs(["a\"\\"])) == windows_cmdline_len("c", strs(["abc"])) + 2
+}
+
+priv const PATCH_CMD: str = "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: src/parser.rs\n@@\n-old\n+new\n*** End Patch\nEOF"
+priv const FAIL_TEXT: str = "[exit=101, 900ms]\n   Compiling demo v0.1.0\nerror[E0425]: cannot find value `x` in this scope\n --> src/parser.rs:3:5\nerror: could not compile `demo` (lib) due to 1 previous error"
+
+priv fn boundary_events() -> Vec<str> {
+    let events: Vec<str> = []
+    events.push(ev_init())
+    events.push(ev_message_start("m1", usage_json(5, 1000, 184000, 1)))
+    events.push(ev_assistant("m1", "[{\"type\":\"text\",\"text\":\"Patching the parser, then re-running tests.\"},${tool_use("t1", PATCH_CMD)},${tool_use("t2", "cargo test -p demo")}]", usage_json(5, 1000, 184000, 30)))
+    events.push(ev_stop("tool_use", 40))
+    events.push(ev_tool_result("t1", "Success. Updated the following files:\nM src/parser.rs", false))
+    events.push(ev_tool_result("t2", FAIL_TEXT, true))
+    events
+}
+
+priv fn due_is(progress: StreamProgress, wanted: u64) -> bool {
+    let .Some(found) = baton_due(progress) else { return false }
+    found == wanted
+}
+
+test "baton_is_due_only_after_message_stop_and_every_tool_result" {
+    provide { std.sys.Clock.Live } {
+        let progress = progress_new(.Some(180000))
+        let events = boundary_events()
+        for i in 0..events.len() {
+            for line in step(mut progress, events[i], i.to_f64()) {
+                assert !line.contains("advisory:")
+            }
+            if i + 1 == events.len() {
+                assert due_is(progress, 185005)
+            } else {
+                assert baton_due(progress).is_none()
+            }
+        }
+        let _ = step(mut progress, ev_message_start("m2", usage_json(1, 0, 186000, 1)), 9.0)
+        assert baton_due(progress).is_none()
+        assert progress.notes.edited.len() == 1 && progress.notes.edited[0] == "src/parser.rs"
+        assert progress.notes.commands.len() == 2
+        assert progress.notes.commands[0].starts_with("[exit=0] apply_patch <<'EOF' *** Begin Patch")
+        assert progress.notes.commands[1] == "[exit=101] cargo test -p demo"
+        assert progress.notes.failures.len() == 1
+        assert progress.notes.failures[0] == "$$ cargo test -p demo  [exit=101]\nerror[E0425]: cannot find value `x` in this scope\nerror: could not compile `demo` (lib) due to 1 previous error"
+        assert progress.notes.last_text == "Patching the parser, then re-running tests."
+        assert progress.notes.pending.len() == 0
+    }
+}
+
+test "baton_never_fires_unarmed_below_threshold_on_end_turn_or_without_stream_events" {
+    provide { std.sys.Clock.Live } {
+        let unarmed = progress_new(.None)
+        for line in feed(mut unarmed, boundary_events()) {
+            assert !line.contains("advisory:")
+        }
+        assert baton_due(unarmed).is_none()
+        let high_bar = progress_new(.Some(200000))
+        let _ = feed(mut high_bar, boundary_events())
+        assert high_bar.at_tool_boundary
+        assert baton_due(high_bar).is_none()
+        let end_turn = progress_new(.Some(180000))
+        let events = boundary_events()
+        events[3] = ev_stop("end_turn", 40)
+        let _ = feed(mut end_turn, events)
+        assert baton_due(end_turn).is_none()
+        let fallback = progress_new(.Some(180000))
+        let without: Vec<str> = []
+        for line in boundary_events() {
+            if !line.contains("stream_event") {
+                without.push(line.clone())
+            }
+        }
+        let _ = feed(mut fallback, without)
+        assert baton_due(fallback).is_none()
+        let finished = progress_new(.Some(180000))
+        let all = boundary_events()
+        for i in 0..5 {
+            let _ = step(mut finished, all[i], 1.0)
+        }
+        finished.final_result = .Some(parsed_value(r#"{"type":"result"}"#))
+        let _ = step(mut finished, all[5], 6.0)
+        assert baton_due(finished).is_none()
+    }
+}
+
+test "baton_waits_for_tool_calls_announced_by_stream_blocks_even_before_their_assistant_event" {
+    provide { std.sys.Clock.Live } {
+        let progress = progress_new(.Some(180000))
+        let events: Vec<str> = []
+        events.push(ev_init())
+        events.push(ev_message_start("m1", usage_json(5, 1000, 184000, 1)))
+        events.push(ev_block_start_tool("t1"))
+        events.push(ev_assistant("m1", one_tool("t1", "ls"), usage_json(5, 1000, 184000, 2)))
+        events.push(ev_block_start_tool("t2"))
+        events.push(ev_stop("tool_use", 9))
+        events.push(ev_tool_result("t1", "a.txt", false))
+        for line in events {
+            let _ = step(mut progress, line, 1.0)
+            assert baton_due(progress).is_none()
+        }
+        assert progress.announced_tools.contains("t2")
+        let _ = step(mut progress, ev_assistant("m1", one_tool("t2", "make all"), usage_json(5, 1000, 184000, 9)), 2.0)
+        assert baton_due(progress).is_none()
+        let _ = step(mut progress, ev_tool_result("t2", "built", false), 3.0)
+        assert due_is(progress, 185005)
+        assert progress.announced_tools.len() == 0
+    }
+}
+
+priv fn armed_is(threshold: u64, max: Option<u64>, used: u64, wanted: u64) -> bool {
+    let .Some(found) = baton_armed(threshold, max, used) else { return false }
+    found == wanted
+}
+
+test "baton_switches_and_lines_are_bounded_and_exact" {
+    assert armed_is(65000, .None, 0, 65000)
+    assert armed_is(65000, .None, 10, 65000)
+    assert armed_is(180000, .Some(2), 0, 180000)
+    assert armed_is(180000, .Some(2), 1, 180000)
+    assert baton_armed(180000, .Some(2), 2).is_none()
+    assert baton_armed(0, .None, 0).is_none()
+    assert baton_armed(0, .Some(2), 0).is_none()
+    assert baton_line(1, .Some(2), BatonReason.ExplicitThreshold { ctx: 185005 }) == "[aether wrap-claude] baton 1/2 ctx=185k -> fresh session"
+    assert baton_line(3, .None, BatonReason.ExplicitThreshold { ctx: 68000 }) == "[aether wrap-claude] baton #3 ctx=68k -> fresh session"
+    assert baton_line(1, .None, BatonReason.RuntimeLimit { signal: "context_window_exceeded", ctx: 210000 }) == "[aether wrap-claude] baton #1 signal=context_window_exceeded ctx=210k -> fresh session"
+    assert exit_label("[exit=7, 3ms]\nx", true) == "exit=7"
+    assert exit_label("[unchanged: same]", false) == "exit=0"
+    assert exit_label("tool execution cancelled", true) == "error"
+    assert bounded_lines("", 3) == "(none)"
+    assert bounded_lines("a\nb\n\nc\nd\n", 3) == "a\nb\nc\n[... 1 more lines]"
+    assert tail_chars("abcdef", 3) == "...def"
+    assert std.text.join(edited_paths("*** Add File: a.rs\n*** Move to: b.rs\n+++ b/c.rs\n+++ /dev/null\n+ plain"), ",") == "a.rs,b.rs,c.rs"
+}
+
+priv fn boundary_step(mut progress: StreamProgress, message: str, tool: str, cmd: str, ctx: u64, failed: bool) needs { std.sys.Clock } {
+    let _ = step(mut progress, ev_message_start(message, usage_json(10, 0, ctx, 1)), 1.0)
+    let _ = step(mut progress, ev_assistant(message, one_tool(tool, cmd), usage_json(10, 0, ctx, 1)), 1.1)
+    let _ = step(mut progress, ev_stop("tool_use", 20), 1.2)
+    let _ = step(mut progress, ev_tool_result(tool, "out", failed), 1.3)
+}
+
+test "baton_defers_mid_deep_debugging_and_fires_on_clean_checkpoint" {
+    provide { std.sys.Clock.Live } {
+        let progress = progress_new(.Some(65000))
+        boundary_step(mut progress, "m1", "t1", "check 1", 70000, true)
+        assert progress.consecutive_tool_errors == 1
+        boundary_step(mut progress, "m2", "t2", "check 2", 72000, true)
+        assert progress.consecutive_tool_errors == 2
+        assert baton_due(progress).is_none()
+        boundary_step(mut progress, "m3", "t3", "check 3", 74000, false)
+        assert progress.consecutive_tool_errors == 0
+        assert due_is(progress, 74010)
+    }
+}
+
+test "baton_capsule_is_deterministic_bounded_and_carries_continuity" {
+    provide { std.sys.Clock.Live } {
+        let progress = progress_new(.Some(180000))
+        let _ = feed(mut progress, boundary_events())
+        for i in 0..30 {
+            note_tool_use(mut progress.notes, "x$i", "ls dir_$i")
+            note_result(mut progress.notes, .Some("x$i"), "ok", false)
+        }
+        note_text(mut progress.notes, repeated("long note ", 400))
+        let first = render_baton_capsule(sample_capsule(), progress.notes)
+        assert first == render_baton_capsule(sample_capsule(), progress.notes)
+        assert first.starts_with("[aether wrap-claude baton 1/2] The previous Claude session reached ctx=185005 tokens")
+        assert first.contains("## WORKING LEDGER (persistent)\n[TASK_STATE rev=3 id=w1]")
+        assert first.contains("parser tests green")
+        assert first.contains("## ORIGINAL TASK\nORIGINAL_TASK_SENTINEL: fix the parser and pass tests\n")
+        assert first.contains("## WORKSPACE (git)\n$$ git status --short\n M src/parser.rs\n")
+        assert first.contains("## FILES EDITED VIA EXEC PATCHES\n- src/parser.rs\n")
+        assert first.contains("## LAST FAILURES (error lines)\n$$ cargo test -p demo  [exit=101]\nerror[E0425]")
+        assert first.contains("- [exit=0] ls dir_29\n")
+        assert !first.contains("dir_17\n")
+        assert first.contains("## LAST ASSISTANT NOTE\n...")
+        assert first.len() < 7000
+        assert !CLAUDE_WRAP_SYSTEM_PROMPT.contains("baton")
+    }
+}
+
+priv fn sample_capsule() -> BatonCapsule {
+    BatonCapsule {
+        original: "ORIGINAL_TASK_SENTINEL: fix the parser and pass tests\n",
+        ordinal: 1,
+        max: .Some(2),
+        ctx: 185005,
+        ledger: .Some("[TASK_STATE rev=3 id=w1]\nverified_facts:\n- [harness ev:aabbccddee] parser tests green\n"),
+        git: .Some("$$ git status --short\n M src/parser.rs\n"),
+    }
+}
+
+priv fn baton_script(tail: str) -> str {
+    printf_script("cat > /dev/null\n", boundary_events(), tail)
+}
+
+priv fn run_baton(script: str, threshold: Option<u64>) -> (Outcome, Vec<str>) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let dir = temp_root("baton")
+    provide { std.sys.Signals.Test, WrapOutput.Capture } {
+        let call = shell_call(script, "go", dir, QUIET_MS)
+        call.baton_threshold = threshold
+        let outcome = attempt(call)
+        let emitted = WrapCapture.errs()
+        drop_root(dir)
+        (outcome, emitted)
+    }
+}
+
+priv fn trigger_label(outcome: Outcome, max: Option<u64>, used: u64) -> str {
+    let .Some(run) = outcome.run else { return "no run: ${outcome.error}" }
+    let .Some(reason) = baton_trigger(run, max, used) else { return "none" }
+    match reason {
+        .ExplicitThreshold { ctx } => "threshold:$ctx",
+        .RuntimeLimit { signal, ctx } => "$signal:$ctx",
+    }
+}
+
+test "stream_claude_stops_the_session_at_an_armed_baton_boundary" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let started = std.sys.Clock.now()
+        let (outcome, emitted) = run_baton(baton_script("exec sleep 60\n"), .Some(180000))
+        assert std.sys.Clock.now() - started < 15000000000
+        assert trigger_label(outcome, .None, 0) == "threshold:185005"
+        for line in emitted {
+            assert !line.contains("advisory:")
+        }
+        let .Some(run) = move outcome.run else { return }
+        assert (run.baton_ctx ?? 0) == 185005
+        assert run.progress.final_result.is_none()
+    }
+}
+
+test "stream_claude_finishing_cleanly_never_triggers_a_baton" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let finish: Vec<str> = []
+        finish.push(ev_message_start("m2", usage_json(5, 0, 190000, 1)))
+        finish.push(ev_stop("end_turn", 3))
+        finish.push(ev_result(2, usage_json(10, 1000, 374000, 43)))
+        let (clean, _) = run_baton(baton_script(printf_script("", finish, "")), .None)
+        assert trigger_label(clean, .None, 0) == "none"
+        let turned: Vec<str> = []
+        turned.push(ev_init())
+        turned.push(ev_message_start("m1", usage_json(5, 1000, 184000, 1)))
+        turned.push("{\"type\":\"result\",\"subtype\":\"error_max_turns\",\"is_error\":true,\"num_turns\":2,\"usage\":${usage_json(10, 1000, 374000, 43)}}")
+        let (limited, _) = run_baton(printf_script("cat > /dev/null\n", turned, "exit 1\n"), .None)
+        assert trigger_label(limited, .None, 0) == "error_max_turns:185005"
+        assert trigger_label(limited, .Some(1), 1) == "none"
+        let over: Vec<str> = []
+        over.push(ev_init())
+        over.push(ev_message_start("m1", usage_json(10, 0, 500000, 1)))
+        over.push("{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"API error: context_window_exceeded for model\",\"num_turns\":1,\"usage\":${usage_json(10, 0, 500000, 12)}}")
+        let (overflowed, _) = run_baton(printf_script("cat > /dev/null\n", over, "exit 1\n"), .None)
+        assert trigger_label(overflowed, .None, 0) == "context_window_exceeded:500010"
+        let .Some(run) = move clean.run else { return }
+        assert run.baton_ctx.is_none()
+        assert run.progress.final_result.is_some()
+        assert status_success(run.status)
+    }
+}
+
+test "stall_guard_aborts_on_repeated_zero_progress_handoffs" {
+    let guard = StallGuard {}
+    stall_seed(mut guard, "a")
+    assert stall_observe(mut guard, "a").is_none()
+    assert (stall_observe(mut guard, "a") ?? "").contains("wrap_claude_stalled")
+    assert stall_observe(mut guard, "b").is_none()
+    assert stall_observe(mut guard, "b").is_none()
+    assert (stall_observe(mut guard, "b") ?? "").contains("wrap_claude_stalled")
+}
+
+priv struct Counter {
+    n: u64 = 0,
+    failed: Vec<str> = [],
+}
+
+priv layer aether_mcp.ClaudeAccounts.None: aether_mcp.ClaudeAccounts {
+    fn len() -> u64 {
+        0
+    }
+    fn pick_next() -> Option<str> {
+        .None
+    }
+    fn pick_next_healthy() -> Option<str> {
+        .None
+    }
+    fn report_failure(dir: str, failure: aether_agent.substrate.ClaudeAccountFailure) {
+    }
+}
+
+priv layer aether_mcp.DoneCheck.Disabled: aether_mcp.DoneCheck {
+    fn enabled() -> bool {
+        false
+    }
+    fn evaluate() -> aether_agent.exit_hook.ExitHookOutcome {
+        aether_agent.exit_hook.ExitHookOutcome.Pass { receipts: [], state_hash: "" }
+    }
+    fn intercepts() -> u64 {
+        0
+    }
+}
+
+priv layer aether_mcp.Substrate.Null: aether_mcp.Substrate {
+    fn emit(event: aether_agent.substrate.SubstrateEvent) {
+    }
+}
+
+priv layer aether_mcp.TaskLedger.Untouched: aether_mcp.TaskLedger {
+    fn handoff_capsule(path: str, goal: str) -> Option<str> {
+        .None
+    }
+    fn record_handoff(path: str, handoff: aether_mcp.Handoff) -> Option<str> {
+        .None
+    }
+}
+
+priv layer aether_mcp.DoneCheck.RetryOnce: aether_mcp.DoneCheck {
+    let state: std.sync.Shared<std.sync.Mutex<Counter>> = std.sync.Shared.new_mutex<Counter>(Counter {})
+    fn enabled() -> bool {
+        true
+    }
+    fn evaluate() -> aether_agent.exit_hook.ExitHookOutcome {
+        let n = std.sync.Shared.with_mutex<Counter, u64>(state, |mut s: Counter| {
+            s.n += 1
+            s.n
+        })
+        if n == 1 {
+            aether_agent.exit_hook.ExitHookOutcome.Retry { feedback: "DONE_CHECK_FEEDBACK", attempt: 1, max_retries: 3, failed: [] }
+        } else {
+            aether_agent.exit_hook.ExitHookOutcome.Pass { receipts: [], state_hash: "h" }
+        }
+    }
+    fn intercepts() -> u64 {
+        1
+    }
+}
+
+priv service PoolLog {
+    fn reported() -> Vec<str>;
+}
+
+priv layer aether_mcp.ClaudeAccounts.Pair: aether_mcp.ClaudeAccounts, PoolLog {
+    let state: std.sync.Shared<std.sync.Mutex<Counter>> = std.sync.Shared.new_mutex<Counter>(Counter {})
+    fn len() -> u64 {
+        2
+    }
+    fn pick_next() -> Option<str> {
+        .Some("/acct/a")
+    }
+    fn pick_next_healthy() -> Option<str> {
+        .Some("/acct/b")
+    }
+    fn report_failure(dir: str, failure: aether_agent.substrate.ClaudeAccountFailure) {
+        std.sync.Shared.with_mutex<Counter, ()>(state, |mut s: Counter| {
+            s.failed.push("$dir ${failure.reason()}")
+        })
+    }
+    fn reported() -> Vec<str> {
+        std.sync.Shared.with_mutex<Counter, Vec<str>>(state, |mut s: Counter| {
+            s.failed.clone()
+        })
+    }
+}
+
+priv fn fake_claude(dir: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let path = std.path.join(dir, "claude")
+    let script = "#!/bin/sh\nn=$$(cat count 2>/dev/null || echo 0)\nn=$$((n+1))\necho $$n > count\nfor a in \"$$@\"; do printf '%s\\n' \"$$a\"; done > args_$$n\ncat > prompt_$$n\necho \"$$CLAUDE_CONFIG_DIR\" >> dirs\n$body"
+    let _: Option<()> = try std.sys.write_text(path, script)
+    let chmod = std.sys.command("chmod")
+    chmod.args = strs(["+x"])
+    chmod.args.push(path.clone())
+    let _: Option<std.sys.Output> = try std.sys.Process.run(chmod)
+    path
+}
+
+priv fn read_lines(dir: str, name: str) -> Vec<str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, name))
+    let body = text ?? ""
+    let out: Vec<str> = []
+    for line in body.lines() {
+        out.push(line.clone())
+    }
+    out
+}
+
+priv fn wrap_options(dir: str) -> WrapClaudeOptions {
+    WrapClaudeOptions {
+        prompt: "ORIGINAL_PROMPT",
+        model: "sonnet",
+        effort: "low",
+        workspace: dir.clone(),
+        sandbox_name: "none",
+        sandbox_policy_name: "workspace-write",
+    }
+}
+
+priv fn run_to_message(bin: str, opts: WrapClaudeOptions) -> str needs { WrapOutput, aether_mcp.Substrate, aether_mcp.DoneCheck, aether_mcp.ClaudeAccounts, aether_mcp.TaskLedger, std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let message = ""
+    try {
+        run_wrap_claude_with(bin, opts)?
+    } catch {
+        WrapError { message: m } => message = m.clone(),
+    }
+    message
+}
+
+priv const OK_TAIL: str = "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"FINISHED\",\"session_id\":\"sess-9\",\"num_turns\":1,\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}'\n"
+
+test "done_check_retry_resumes_the_persisted_session_with_the_feedback" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Signals.Test, WrapOutput.Capture, aether_mcp.Substrate.Null, aether_mcp.DoneCheck.RetryOnce, aether_mcp.ClaudeAccounts.None, aether_mcp.TaskLedger.Untouched } {
+        let dir = temp_root("donecheck")
+        let bin = fake_claude(dir, OK_TAIL)
+        assert run_to_message(bin, wrap_options(dir)) == ""
+        let first = read_lines(dir, "args_1")
+        let second = read_lines(dir, "args_2")
+        assert !has(first, "--no-session-persistence")
+        assert !has(first, "--resume")
+        assert !has(second, "--no-session-persistence")
+        assert value_is(second, "--resume", "sess-9")
+        assert std.text.join(read_lines(dir, "prompt_1"), "\n") == "ORIGINAL_PROMPT"
+        assert std.text.join(read_lines(dir, "prompt_2"), "\n").contains("DONE_CHECK_FEEDBACK")
+        assert read_lines(dir, "count")[0] == "2"
+        assert has(WrapCapture.outs(), "FINISHED")
+        drop_root(dir)
+    }
+}
+
+test "rate_limited_account_fails_over_to_the_next_healthy_one" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Signals.Test, WrapOutput.Capture, aether_mcp.Substrate.Null, aether_mcp.DoneCheck.Disabled, aether_mcp.ClaudeAccounts.Pair, aether_mcp.TaskLedger.Untouched } {
+        let dir = temp_root("failover")
+        let limited = "if [ \"$$CLAUDE_CONFIG_DIR\" = /acct/a ]; then\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"api_error_status\":429,\"result\":\"rate limited\"}'\nexit 1\nfi\n"
+        let bin = fake_claude(dir, "$limited$OK_TAIL")
+        assert run_to_message(bin, wrap_options(dir)) == ""
+        assert std.text.join(read_lines(dir, "dirs"), ",") == "/acct/a,/acct/b"
+        let reported = PoolLog.reported()
+        assert reported.len() == 1 && reported[0].starts_with("/acct/a ")
+        assert has(read_lines(dir, "args_2"), "--no-session-persistence")
+        let failovers = starting_with(WrapCapture.errs(), "[aether wrap-claude] account rate-limited (/acct/a, ")
+        assert failovers.len() == 1 && failovers[0].ends_with("-> failover to /acct/b")
+        drop_root(dir)
+    }
+}
+
+test "public_wrap_entry_fails_before_spawning_when_the_events_file_cannot_open" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Signals.Test, std.sys.Stdio.Capture, WrapOutput.Stdio, aether_mcp.Substrate.Null, aether_mcp.DoneCheck.Disabled, aether_mcp.ClaudeAccounts.None, aether_mcp.TaskLedger.Untouched } {
+        let dir = temp_root("entry")
+        std.sys.write_text(std.path.join(dir, "blocker"), "file")?
+        let opts = wrap_options(dir)
+        opts.capability = "CAPABILITY_SENTINEL"
+        opts.events_path = .Some(std.path.join(dir, "blocker/events.jsonl"))
+        let message = ""
+        try {
+            run_wrap_claude(opts)?
+        } catch {
+            WrapError { message: m } => message = m.clone(),
+        }
+        assert !message.is_empty()
+        assert !message.contains("spawn")
+        let shown = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert shown.contains("[aether wrap-claude] sandbox: CAPABILITY_SENTINEL")
+        drop_root(dir)
+    }
+}

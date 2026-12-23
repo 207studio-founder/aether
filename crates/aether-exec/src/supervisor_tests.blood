@@ -1,0 +1,74 @@
+namespace aether_exec.supervisor
+
+test "line framer splits trims and bounds frames" {
+    let framer = LineFramer.new(16)
+    let first = framer.push("  a \r\n\nbc")?
+    assert first.len() == 1
+    assert first[0] == "a"
+    assert framer.has_trailing_partial()
+    let second = framer.push("d\n")?
+    assert second.len() == 1
+    assert second[0] == "bcd"
+    assert !framer.has_trailing_partial()
+    let over = try {
+        let _ = framer.push("01234567890123456789")?
+        ""
+    } catch {
+        SupervisorError { reason } => reason.clone(),
+    }
+    assert over == "IPC line exceeded maximum frame size"
+}
+
+test "control and status json shapes" {
+    let kill: ControlCmd = .KillGroup
+    assert std.json.encode(kill) == "{\"cmd\":\"kill_group\"}"
+    let spec = SpawnSpec { program: "p", args: ["a"], cwd: "/", env: [["K", "V"]], timeout_ms: 1, cancel_grace_ms: 2, drain_grace_ms: 3 }
+    let spawn: ControlCmd = .Spawn { spec: move spec }
+    assert std.json.encode(spawn) == "{\"cmd\":\"spawn\",\"spec\":{\"program\":\"p\",\"args\":[\"a\"],\"cwd\":\"/\",\"env\":[[\"K\",\"V\"]],\"timeout_ms\":1,\"cancel_grace_ms\":2,\"drain_grace_ms\":3}}"
+    let event: SupervisorEvent = std.json.decode("{\"kind\":\"reaped\",\"exit_code\":3,\"pgid_signaled\":true}")?
+    assert std.json.encode(event) == "{\"kind\":\"reaped\",\"exit_code\":3,\"pgid_signaled\":true,\"lingering\":0}"
+}
+
+test "helper launcher drives the fd 3 and 4 protocol" {
+    provide { std.os.Libc, std.sys.ProcSys, ProcInfo, std.sys.Host, aether_exec.win32.Kernel32 } {
+        let spec = SpawnSpec { program: "/bin/true", args: [], cwd: "/", env: [], timeout_ms: 0, cancel_grace_ms: 100, drain_grace_ms: 50 }
+        let script = "read line <&3; printf '{\"kind\":\"spawned\"}\\n' >&4; read next <&3; printf '{\"kind\":\"child_exited\"}\\n' >&4; echo \"$$next\""
+        let launcher = SupervisorLauncher.SelfSubcommand { exe: "/bin/sh", subcommand: "-c" }
+        let argv: Vec<str> = ["/bin/sh", "-c", script]
+        let p = start_helper("/bin/sh", argv, move spec, false)?
+        p.send_cmd(.CleanupAndReap)?
+        let seen = match p.next_event(5000)? {
+            .Event(ev) => std.json.encode(ev),
+            _ => "none",
+        }
+        assert seen == "{\"kind\":\"child_exited\"}"
+        p.wait_helper_exit(2000)
+        let chunk: [u8; 64] = [0u8; 64]
+        let n = std.os.Libc.read(p.stdout_fd, mut chunk)?
+        assert std.text.from_utf8_lossy(chunk[0..n.to_u64()]) == "{\"cmd\":\"cleanup_and_reap\"}\n"
+        p.close()
+        assert launcher is .SelfSubcommand { .. }
+    }
+}
+
+test "helper resolution prefers sibling binary then cli then nothing" {
+    provide { std.os.Libc, Posix, std.sys.Host, aether_exec.win32.Kernel32 } {
+        let t = std.test.TempDir.with_prefix("sup")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.path.join(t.path(), "bin")
+        std.sys.Fs.make_dir_all(dir)?
+        let exe = std.path.join(dir, "host")
+        let none = resolve_with(.None, .Some(exe.clone()))
+        assert none is .Unavailable
+        std.sys.write_text(std.path.join(dir, "aether-supervisor"), "x")?
+        let found = resolve_with(.None, .Some(exe.clone()))
+        assert found is .HelperBinary(_)
+    }
+}
+
+test "fd sweep plan stays within bounds" {
+    provide { Posix, std.sys.Host } {
+        let plan = compute_fd_sweep_plan()
+        assert plan.limit >= 64 && plan.limit <= 65536
+    }
+}

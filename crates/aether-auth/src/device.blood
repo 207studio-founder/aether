@@ -1,0 +1,168 @@
+namespace aether_auth;
+
+priv const MAX_DEVICE_EXPIRES_S: u64 = 3600
+priv const MAX_DEVICE_INTERVAL_S: u64 = 300
+priv const DEVICE_SLOW_DOWN_STEP_NS: u64 = 5000000000
+priv const NS_PER_S: u64 = 1000000000
+priv const NS_PER_MS: u64 = 1000000
+
+@derive(Show)
+pub struct DeviceCodeResponse {
+    pub device_code: SecretText,
+    pub user_code: str,
+    pub verification_uri: str,
+    pub verification_uri_complete: Option<str>,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+@derive(std.Json)
+priv struct DeviceCodeWire {
+    device_code: str,
+    user_code: str,
+    verification_uri: str,
+    verification_uri_complete: Option<str>,
+    expires_in: u64,
+    interval: u64 = 5,
+}
+
+@derive(std.Json)
+priv struct DeviceTokenBody {
+    access_token: Option<str>,
+    refresh_token: Option<str>,
+    expires_in: Option<u64>,
+    token_type: Option<str>,
+    scope: Option<str>,
+    error: Option<str>,
+    error_description: Option<str>,
+}
+
+pub fn request_device_code(spec: ProviderAuthSpec) -> DeviceCodeResponse needs { http.Client } fails { AuthError } {
+    let .Some(device_url) = spec.device_url else { fail .InvalidConfig { message: "missing device_url" } }
+    let .Some(client_id) = spec.client_id else { fail .InvalidConfig { message: "missing client_id" } }
+    let scope = std.text.join(spec.scopes, " ")
+    let form: str = ""
+    form_push(mut form, "client_id", client_id)
+    if !scope.is_empty() {
+        form_push(mut form, "scope", scope)
+    }
+    let response = auth_post(device_url, FORM_CONTENT_TYPE, form)?
+    if !is_success(response.status) {
+        fail .OAuth { message: "device code HTTP ${status_line(response.status)}: ${response_text(response)}" }
+    }
+    let text = response_text(response)
+    let wire = try {
+        std.json.decode<DeviceCodeWire>(text)?
+    } catch {
+        std.json.Bad { .. } => fail decode_body_error(),
+    }
+    DeviceCodeResponse {
+        device_code: SecretText.new(wire.device_code),
+        user_code: wire.user_code.clone(),
+        verification_uri: wire.verification_uri.clone(),
+        verification_uri_complete: wire.verification_uri_complete.clone(),
+        expires_in: wire.expires_in,
+        interval: wire.interval,
+    }
+}
+
+priv fn sleep_before_next_poll(interval_ns: u64, deadline: u64) needs { std.sys.Clock } fails { AuthError } {
+    let now = monotonic_ns()
+    let remaining = if deadline > now { deadline - now } else { 0 }
+    let nap = std.num.min(interval_ns, remaining)
+    if nap == 0 {
+        fail .DeviceTimeout
+    }
+    std.time.sleep(std.time.Duration { ns: nap.to_i64() })
+}
+
+priv fn post_device_poll(token_url: str, form: str, deadline: u64) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let now = monotonic_ns()
+    if now >= deadline {
+        fail .DeviceTimeout
+    }
+    let remaining_ms = std.num.max((deadline - now) / NS_PER_MS, 1)
+    let request = auth_request(token_url, FORM_CONTENT_TYPE, form, std.num.min(remaining_ms, AUTH_REQUEST_TIMEOUT_MS))?
+    let response = try {
+        http.Client.execute(request)?
+    } catch {
+        e => {
+            if monotonic_ns() >= deadline {
+                fail .DeviceTimeout
+            }
+            fail .Http { message: e.describe() }
+        },
+    }
+    if monotonic_ns() > deadline {
+        fail .DeviceTimeout
+    }
+    response
+}
+
+pub fn poll_device_token(spec: ProviderAuthSpec, device: DeviceCodeResponse, min_poll_override: Option<std.time.Duration>) -> TokenSet needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let .Some(token_url) = spec.token_url else { fail .InvalidConfig { message: "missing token_url" } }
+    let .Some(client_id) = spec.client_id else { fail .InvalidConfig { message: "missing client_id" } }
+    let bounded_expiry = std.num.clamp(device.expires_in, 1, MAX_DEVICE_EXPIRES_S)
+    let deadline = std.u64.saturating_add(monotonic_ns(), bounded_expiry * NS_PER_S)
+    let interval_ns: u64 = match min_poll_override {
+        .Some(d) => duration_ns(d),
+        .None => std.num.clamp(device.interval, 1, MAX_DEVICE_INTERVAL_S) * NS_PER_S,
+    }
+    let slow_down_step: u64 = match min_poll_override {
+        .Some(d) => duration_ns(d),
+        .None => DEVICE_SLOW_DOWN_STEP_NS,
+    }
+    let device_code = device.device_code.expose()
+    let form: str = ""
+    form_push(mut form, "grant_type", "urn:ietf:params:oauth:grant-type:device_code")
+    form_push(mut form, "device_code", device_code)
+    form_push(mut form, "client_id", client_id)
+    loop {
+        if monotonic_ns() >= deadline {
+            fail .DeviceTimeout
+        }
+        let response = post_device_poll(token_url, form, deadline)?
+        let raw = response_text(response)
+        let status = response.status
+        let decoded: Option<DeviceTokenBody> = try {
+            .Some(std.json.decode<DeviceTokenBody>(raw)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(body) = decoded else {
+            if status == 429 || (status >= 500 && status < 600) {
+                sleep_before_next_poll(interval_ns, deadline)?
+                continue
+            }
+            let shown = scrub_secrets(raw, [device_code.clone()])
+            fail .OAuth { message: "device token HTTP ${status_line(status)}: $shown" }
+        }
+        if is_success(status) {
+            if body.access_token is .Some(access_token) {
+                return token_from_response(TokenEndpointResponse {
+                    access_token: access_token.clone(),
+                    refresh_token: body.refresh_token.clone(),
+                    expires_in: body.expires_in,
+                    token_type: body.token_type.clone(),
+                    scope: body.scope.clone(),
+                })
+            }
+        }
+        let .Some(code) = body.error else {
+            fail .OAuth { message: "unexpected HTTP ${status_line(status)} during device polling" }
+        }
+        if code == "authorization_pending" {
+            sleep_before_next_poll(interval_ns, deadline)?
+        } else if code == "slow_down" {
+            interval_ns = std.num.min(std.u64.saturating_add(interval_ns, slow_down_step), MAX_DEVICE_INTERVAL_S * NS_PER_S)
+            sleep_before_next_poll(interval_ns, deadline)?
+        } else if code == "expired_token" {
+            fail .DeviceTimeout
+        } else if code == "access_denied" {
+            fail .DeviceDenied
+        } else {
+            let description: str = body.error_description.clone() ?? ""
+            fail .OAuth { message: "$code: $description" }
+        }
+    }
+}

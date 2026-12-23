@@ -1,0 +1,391 @@
+namespace aether_mcp.mcp;
+
+priv service McpRecord {
+    fn recorded() -> Vec<str>;
+}
+
+priv struct Recording {
+    lines: Vec<str> = [],
+}
+
+priv layer McpOutput.Recorded: McpOutput, McpRecord {
+    let state: std.sync.Shared<std.sync.Mutex<Recording>> = std.sync.Shared.new_mutex<Recording>(Recording {})
+    fn write_line(line: str) fails { McpWriteError } {
+        std.sync.Shared.with_mutex(state, { mut r => r.lines.push(line.clone()) })
+    }
+    fn recorded() -> Vec<str> {
+        std.sync.Shared.with_mutex(state, { mut r => r.lines.clone() })
+    }
+}
+
+priv fn live_root(tag: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let path = "/tmp/aether-mcp-live-$tag-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    for sub in ["ws", "state", "sessions", "blobs", "vault", "tmp", "bin", "acct-a", "acct-b"] {
+        std.sys.Fs.make_dir_all(std.path.join(path, sub))?
+    }
+    std.sys.Fs.resolve(path)?
+}
+
+priv fn isolated_env(root: str) -> std.sys.EnvMap fails { std.Malformed } {
+    let home = root.clone()
+    let tmp = std.path.join(root, "tmp")
+    std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("HOME", home), ("TMPDIR", tmp)])?
+}
+
+priv fn drop_live_root(path: str) needs { std.sys.Fs } {
+    let _: Option<()> = try std.sys.Fs.remove_tree(path)
+}
+
+priv fn tools_config(root: str) -> aether_mcp.McpToolsConfig {
+    aether_mcp.McpToolsConfig {
+        workspace: std.path.join(root, "ws"),
+        sandbox: .None,
+        sandbox_policy: .WorkspaceWrite,
+        capability: "test capability",
+        vault_dir: std.path.join(root, "vault"),
+        blobs_dir: std.path.join(root, "blobs"),
+        sessions_dir: std.path.join(root, "sessions"),
+        state_dir: std.path.join(root, "state"),
+        ledger: .Some(std.path.join(root, "state/ledger.json")),
+        supervisor: .Some(.InProcess),
+    }
+}
+
+priv fn timed_call(id: u64, cmd: str, timeout_s: u64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"exec\",\"arguments\":{\"cmd\":${aether_core.encode_str(cmd)},\"timeout_s\":$timeout_s}}}"
+}
+
+priv fn reply_for(lines: Vec<str>, id: u64) -> std.json.Value {
+    for line in lines {
+        let value = std.json.Value.parse(line) ?? std.json.Value.Null
+        if aether_mcp.u64_member(value, "id") == .Some(id) {
+            return value
+        }
+    }
+    std.json.Value.Null
+}
+
+priv fn reply_text(reply: std.json.Value) -> str {
+    let .Some(result) = reply.get_view("result") else { return "" }
+    let .Some(content) = result.get_view("content") else { return "" }
+    let .Some(first) = content.at_view(0) else { return "" }
+    aether_mcp.str_member(first, "text") ?? ""
+}
+
+priv fn reply_failed(reply: std.json.Value) -> bool {
+    let .Some(result) = reply.get_view("result") else { return true }
+    aether_mcp.bool_member(result, "isError") ?? true
+}
+
+test "live mcp-tools session runs real shell commands over stdio, times out and folds to a log" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = live_root("tools")?
+        defer drop_live_root(root)
+        provide { std.sys.Env.Fixed(isolated_env(root)?), std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
+            std.sys.Stdio.Capture.feed_text("${timed_call(2, "echo hello-$$((40+2)) | tee out.txt", 30)}\n")
+            std.sys.Stdio.Capture.feed_text("${timed_call(3, "seq 1 6000", 30)}\n")
+            std.sys.Stdio.Capture.feed_text("${timed_call(4, "sleep 30", 1)}\n")
+            for id in 5..=36 {
+                std.sys.Stdio.Capture.feed_text("${timed_call(id, "echo parallel-$id", 30)}\n")
+            }
+            let sid = aether_mcp.run_mcp_tools(tools_config(root))?
+            assert sid.starts_with("mcp-")
+            assert sid.len() == 16
+            let written = (std.sys.Stdio.Capture.stdout_text() ?? "").lines()
+            assert written.len() == 36
+            for id in 5..=36 {
+                assert reply_text(reply_for(written, id)).contains("parallel-$id")
+            }
+            let listed = std.json.Value.parse(written[0]) ?? std.json.Value.Null
+            assert aether_mcp.u64_member(listed, "id") == .Some(1)
+            assert written[0].contains("\"name\":\"exec\"")
+            let echoed = reply_for(written, 2)
+            assert !reply_failed(echoed)
+            assert reply_text(echoed).contains("hello-42")
+            assert std.sys.Fs.read_text(std.path.join(root, "ws/out.txt"))? == "hello-42\n"
+            let folded = reply_text(reply_for(written, 3))
+            assert folded.len() < 20000
+            let log = aether_exec.compact.overflow_path_in_header(folded) ?? ""
+            assert !log.is_empty()
+            assert std.sys.Fs.read_text(log)?.contains("\n3000\n")
+            let slow = reply_for(written, 4)
+            assert reply_failed(slow)
+            assert reply_text(slow).contains("timed out")
+            assert std.sys.Fs.exists(std.path.join(root, "state/ledger.json"))?
+            assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("[aether] sandbox: test capability")
+        }
+    }
+}
+
+priv fn span_of(text: str) -> (u64, u64) fails { std.Malformed, std.Overflow } {
+    let lines = text.lines()
+    if lines.len() < 2 { return (0, 0) }
+    (std.num.parse_u64(lines[0].trim())?, std.num.parse_u64(lines[1].trim())?)
+}
+
+test "live mcp-tools read-only calls overlap instead of queueing behind one executor" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = live_root("overlap")?
+        defer drop_live_root(root)
+        provide { std.sys.Env.Fixed(isolated_env(root)?), std.sys.Stdio.Capture } {
+            for id in 1..=2 {
+                std.sys.Stdio.Capture.feed_text("${timed_call(id, "date +%s; sleep 4; date +%s", 25)}\n")
+            }
+            let _ = aether_mcp.run_mcp_tools(tools_config(root))?
+            let written = (std.sys.Stdio.Capture.stdout_text() ?? "").lines()
+            let (first_start, first_end) = span_of(reply_text(reply_for(written, 1)))?
+            let (second_start, second_end) = span_of(reply_text(reply_for(written, 2)))?
+            assert first_start > 0 && second_start > 0
+            assert first_start < second_end && second_start < first_end
+        }
+    }
+}
+
+priv fn open_executor(root: str) -> aether_exec.executor.ToolExecutor needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } fails { aether_core.BlobError } {
+    let blobs = aether_core.BlobStore.new(std.path.join(root, "blobs"))?
+    let hooks = aether_exec.hook_runner.HookRunner.disabled()
+    let settings = aether_exec.executor.ExecSettings.new(std.path.join(root, "ws"), .WorkspaceWrite, .None, move hooks, move blobs)
+    settings.with_supervisor(.InProcess)
+    aether_exec.executor.ToolExecutor.new(move settings, "att_live")
+}
+
+priv fn live_call(id: str, cmd: str) -> aether_core.ToolCall {
+    let arguments = std.json.Value.parse("{\"cmd\":${aether_core.encode_str(cmd)}}") ?? std.json.Value.Null
+    aether_core.ToolCall { id: id.clone(), name: "exec", arguments }
+}
+
+priv fn open_live_tree(root: str) -> aether_core.SessionTree needs { std.sys.Fs } fails { aether_core.SessionError } {
+    aether_core.SessionTree.open_or_create(std.path.join(root, "sessions"), "live")?
+}
+
+priv fn present(path: str) -> bool needs { std.sys.Fs } {
+    let found: Option<bool> = try std.sys.Fs.exists(path)
+    found ?? false
+}
+
+priv fn exercise_tool_host(root: str) needs { McpOutput, McpRecord, aether_mcp.ToolHost, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+    aether_mcp.ToolHost.cancel("mcp_7")
+    let skipped = aether_mcp.ToolHost.execute(live_call("mcp_7", "touch skipped.txt"))
+    assert skipped.is_error
+    assert !present(std.path.join(root, "ws/skipped.txt"))
+    let again = aether_mcp.ToolHost.execute(live_call("mcp_7", "touch again.txt"))
+    assert !again.is_error
+    assert present(std.path.join(root, "ws/again.txt"))
+    assert aether_mcp.ToolHost.is_mutating("touch x")
+    assert !aether_mcp.ToolHost.is_mutating("ls")
+    assert !aether_mcp.ToolHost.read_only()
+    let started = std.sys.Clock.now()
+    serve_with_cancel()
+    assert std.sys.Clock.now() - started < 40000000000
+    let written = McpRecord.recorded()
+    assert written.len() == 1
+    assert reply_failed(reply_for(written, 30))
+    assert !reply_text(reply_for(written, 30)).contains("NEVER_PRINTED")
+}
+
+priv fn provide_tool_host(root: str, move executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>>, move tree: std.sync.Shared<std.sync.Mutex<aether_core.SessionTree>>, move state: std.sync.Shared<std.sync.Mutex<aether_core.TaskState>>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, std.tasks.Tasks } {
+    provide {
+        aether_exec.services.Seatbelt.Off,
+        aether_exec.services.Approver.AllowAll,
+        aether_exec.services.SessionOps.Tree(move tree),
+        aether_exec.services.TaskJournal.Ledger(move state),
+        aether_exec.services.ReceiptLedger.Memory,
+    } {
+        provide { McpOutput.Recorded } {
+        provide { aether_mcp.ToolHost.Live(move executor, .WorkspaceWrite) } {
+            exercise_tool_host(root)
+        }
+        }
+    }
+}
+
+test "live tool host cancels a running command and keeps a cancel until execute returns" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = live_root("cancel")?
+        defer drop_live_root(root)
+        provide { std.sys.Env.Fixed(isolated_env(root)?) } {
+            let executor = aether_agent.live.share_executor(open_executor(root)?)
+            defer aether_agent.live.release_executor(move executor)
+            let tree = std.sync.Shared.new_mutex<aether_core.SessionTree>(open_live_tree(root)?)
+            defer std.sync.Shared.release_mutex(move tree)
+            let journal = aether_core.TaskState.load_or_create(std.path.join(root, "state/ledger.json"), "live", "live")?
+            let state = std.sync.Shared.new_mutex<aether_core.TaskState>(move journal)
+            defer std.sync.Shared.release_mutex(move state)
+            provide_tool_host(root, executor.share(), tree.share(), state.share())
+        }
+    }
+}
+
+priv fn write_claude(root: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = std.path.join(root, "bin/claude")
+    let ok = "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"FINISHED\",\"session_id\":\"sess-9\",\"num_turns\":1,\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}'\n"
+    let limited = "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"api_error_status\":429,\"result\":\"rate limited\"}'\nexit 1\n"
+    let script = "#!/bin/sh\nn=$$(cat count 2>/dev/null || echo 0)\nn=$$((n+1))\necho $$n > count\nfor a in \"$$@\"; do printf '%s\\n' \"$$a\"; done > args_$$n\ncat > prompt_$$n\necho \"$$CLAUDE_CONFIG_DIR\" >> dirs\nif [ $$n = 1 ]; then\n${limited}fi\nif [ $$n = 3 ]; then touch ok.txt; fi\n$ok"
+    std.sys.write_text(path, script)?
+    let chmod = std.sys.command("/bin/chmod")
+    chmod.args = []
+    chmod.args.push("+x")
+    chmod.args.push(path.clone())
+    let _: Option<std.sys.Output> = try std.sys.Process.run(chmod)
+    path
+}
+
+priv fn wrap_config(root: str, bin: str) -> aether_mcp.WrapClaudeConfig {
+    aether_mcp.WrapClaudeConfig {
+        prompt: "make ok.txt",
+        model: "sonnet",
+        effort: "low",
+        workspace: std.path.join(root, "ws"),
+        sandbox_name: "none",
+        sandbox_policy_name: "workspace-write",
+        state_dir: std.path.join(root, "state"),
+        ledger: .Some(std.path.join(root, "state/wrap.json")),
+        done_check: one("test -f ok.txt"),
+        substrate_events: .Some(std.path.join(root, "state/events.jsonl")),
+        claude_account_dirs: two(std.path.join(root, "acct-a"), std.path.join(root, "acct-b")),
+        claude_bin: .Some(bin.clone()),
+    }
+}
+
+priv fn fresh_config(root: str, bin: str) -> aether_mcp.WrapClaudeConfig {
+    let config = wrap_config(root, bin)
+    config.claude_args = one("--no-session-persistence")
+    config
+}
+
+priv fn one(a: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(a.clone())
+    out
+}
+
+priv fn two(a: str, b: str) -> Vec<str> {
+    let out = one(a)
+    out.push(b.clone())
+    out
+}
+
+test "live wrap-claude fails over accounts, retries the done check and records a real ledger" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = live_root("wrap")?
+        defer drop_live_root(root)
+        let bin = write_claude(root)?
+        provide { std.sys.Env.Fixed(isolated_env(root)?), std.sys.Signals.Test, std.sys.Stdio.Capture } {
+            let executor = aether_agent.live.share_executor(open_executor(root)?)
+            defer aether_agent.live.release_executor(move executor)
+            let journal = aether_core.TaskState.load_or_create(std.path.join(root, "state/check.json"), "hook", "wrap-claude-done-check")?
+            let state = std.sync.Shared.new_mutex<aether_core.TaskState>(move journal)
+            defer std.sync.Shared.release_mutex(move state)
+            provide { aether_exec.services.Seatbelt.Off, aether_exec.shell.Cancellation.Never } {
+                provide { aether_agent.live.Runner.Live(executor.share(), state.share(), .None) } {
+                    try {
+                        aether_mcp.run_wrap_claude_command(wrap_config(root, bin))?
+                    } catch {
+                        WrapError { message } => {
+                            dbg(message)
+                            assert false
+                        },
+                    }
+                }
+            }
+            let ws = std.path.join(root, "ws")
+            let dirs = std.sys.Fs.read_text(std.path.join(ws, "dirs"))?.lines()
+            assert dirs.len() == 3
+            assert dirs[0] != dirs[1]
+            assert dirs[1] == dirs[2]
+            let cooldowns = std.sys.Fs.read_text(std.path.join(root, "state/pool-cooldowns.json"))?
+            assert cooldowns.contains("claude-dir:${dirs[0]}")
+            assert !cooldowns.contains("claude-dir:${dirs[1]}")
+            let resumed = std.sys.Fs.read_text(std.path.join(ws, "args_3"))?
+            assert resumed.contains("--resume\nsess-9")
+            assert std.sys.Fs.read_text(std.path.join(ws, "prompt_3"))?.contains("check_1")
+            let events = std.sys.Fs.read_text(std.path.join(root, "state/events.jsonl"))?
+            assert events.contains("\"event\":\"account_failover\"")
+            assert events.contains("\"reason\":\"rate_limit\"")
+            assert events.contains("\"passed\":false")
+            assert events.contains("\"passed\":true")
+            assert events.contains("\"state\":\"finished\"")
+            let recorded = std.sync.Shared.with_mutex(state, { mut t => t.render_handoff_capsule(2000) })
+            assert recorded.contains("done-check `check_1` passed")
+        }
+    }
+}
+
+test "live wrap-claude fresh retry prompt carries the real ledger capsule" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = live_root("fresh")?
+        defer drop_live_root(root)
+        let bin = write_claude(root)?
+        provide { std.sys.Env.Fixed(isolated_env(root)?), std.sys.Signals.Test, std.sys.Stdio.Capture } {
+            let executor = aether_agent.live.share_executor(open_executor(root)?)
+            defer aether_agent.live.release_executor(move executor)
+            let journal = aether_core.TaskState.load_or_create(std.path.join(root, "state/check.json"), "hook", "wrap-claude-done-check")?
+            let state = std.sync.Shared.new_mutex<aether_core.TaskState>(move journal)
+            defer std.sync.Shared.release_mutex(move state)
+            provide { aether_exec.services.Seatbelt.Off, aether_exec.shell.Cancellation.Never } {
+                provide { aether_agent.live.Runner.Live(executor.share(), state.share(), .None) } {
+                    try {
+                        aether_mcp.run_wrap_claude_command(fresh_config(root, bin))?
+                    } catch {
+                        WrapError { message } => {
+                            dbg(message)
+                            assert false
+                        },
+                    }
+                }
+            }
+            let prompt = std.sys.Fs.read_text(std.path.join(root, "ws/prompt_3"))?
+            assert prompt.contains("## ORIGINAL TASK\nmake ok.txt")
+            assert prompt.contains("## WORKING LEDGER (persistent)\n[TASK_STATE rev=")
+            assert std.sys.Fs.read_text(std.path.join(root, "ws/args_3"))?.contains("--no-session-persistence")
+        }
+    }
+}
+
+test "live task ledger records a harness handoff and renders its capsule" {
+    provide { std.sys.Host } {
+        let root = live_root("ledger")?
+        defer drop_live_root(root)
+        let path = std.path.join(root, "state/handoff.json")
+        provide { aether_mcp.TaskLedger.Live } {
+            let targets: Vec<aether_mcp.WorkingTarget> = []
+            targets.push(aether_mcp.WorkingTarget { path: "src/a.rs", blake3: .Some("abc123") })
+            let dead_ends: Vec<aether_mcp.DeadEnd> = []
+            dead_ends.push(aether_mcp.DeadEnd { text: "make all exploded", evidence_hash: "feed" })
+            let capsule = aether_mcp.TaskLedger.record_handoff(path, aether_mcp.Handoff { goal: "ship it", targets, dead_ends }) ?? ""
+            assert capsule.contains("[TASK_STATE rev=")
+            assert capsule.contains("id=wrap-claude")
+            assert capsule.contains("src/a.rs")
+            assert capsule.contains("make all exploded")
+            assert aether_mcp.TaskLedger.handoff_capsule(path, "ship it") == .Some(capsule.clone())
+        }
+        assert std.sys.Fs.read_text(path)?.contains("\"task_id\"")
+    }
+}
+
+test "live substrate emits OSC 7501 only for program status when there is no sink" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("AETHER_OSC_STATUS", "1")])?), std.sys.Stdio.Capture } {
+        provide { aether_mcp.Substrate.Live(.None) } {
+            emit_session_end(true, 1, std.sys.Clock.now(), .None)
+            assert (std.sys.Stdio.Capture.stderr_text() ?? "") == ""
+            emit_status(.Waiting, .Some(.Auth), .Some("auth_failure"))
+            let written = std.sys.Stdio.Capture.stderr_text() ?? ""
+            assert written.starts_with("\x1b]7501;state=waiting")
+            assert written.contains("auth_failure")
+        }
+    }
+}
+
+test "live mcp command entry prints help and reports a missing url" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Stdio.Capture, std.sys.SystemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let help: Vec<str> = []
+        help.push("--help")
+        assert aether_mcp.run_mcp_command(help) == 0
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("Usage: aether mcp")
+        let list: Vec<str> = []
+        list.push("list")
+        assert aether_mcp.run_mcp_command(list) == 64
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("AETHER_MCP_URL")
+    }
+}

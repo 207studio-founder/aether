@@ -1,0 +1,91 @@
+namespace aether_policy
+
+@derive(Copy, std.Eq, std.Show)
+pub enum OperatorRootKind {
+    ReadRoot,
+    WriteScratch,
+}
+
+pub struct OperatorRootGuards {
+    pub workspace: str,
+    pub vault_dir: Option<str>,
+    pub home: Option<str>,
+    pub disjoint_from: Vec<str>,
+}
+
+priv fn protected_credential_paths() -> Vec<str> {
+    [
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".azure",
+        ".kube",
+        ".docker",
+        ".netrc",
+        ".git-credentials",
+        ".npmrc",
+        ".pypirc",
+        ".cargo/credentials",
+        ".cargo/credentials.toml",
+        ".config/gcloud",
+        ".config/gh",
+        ".config/aether",
+        ".local/share/aether",
+        "Library/Keychains",
+        "Library/Application Support/aether",
+        ".claude.json",
+        ".claude/.credentials.json",
+        ".codex/auth.json",
+        ".gemini/oauth_creds.json",
+    ]
+}
+
+priv fn denied(kind: OperatorRootKind, move reason: str) -> PolicyError {
+    match kind {
+        OperatorRootKind.ReadRoot => PolicyError.ReadRootNotAuthorized(reason),
+        OperatorRootKind.WriteScratch => PolicyError.WriteScratchNotAuthorized(reason),
+    }
+}
+
+priv fn overlaps_guard(real: str, guarded: str) -> bool needs { std.sys.Fs } {
+    if paths_overlap(real, guarded) {
+        return true
+    }
+    let followed = try { std.sys.Fs.resolve(guarded)? } catch { std.sys.IoError { .. } => guarded.clone() }
+    paths_overlap(real, followed)
+}
+
+pub fn authorize_operator_root(raw: str, kind: OperatorRootKind, guards: OperatorRootGuards) -> str needs { std.sys.Fs } fails { PolicyError } {
+    let real = try { canonical(raw)? } catch {
+        std.sys.IoError { kind: why, .. } => fail denied(kind, "$raw: cannot resolve (${why.message()})"),
+    }
+    let is_dir = try { std.sys.Fs.lstat(real)?.kind == std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false }
+    if !is_dir {
+        fail denied(kind, "$raw: not a directory")
+    }
+    if std.os.target() == std.os.Os.MacOs && !is_sbpl_safe(real) {
+        fail denied(kind, "$raw: path contains characters unsafe for Seatbelt rules")
+    }
+    if overlaps_guard(real, guards.workspace) {
+        fail denied(kind, "$raw: overlaps the workspace")
+    }
+    if guards.vault_dir is .Some(vault) {
+        if overlaps_guard(real, vault) {
+            fail denied(kind, "$raw: overlaps the Aether credential vault")
+        }
+    }
+    if guards.home is .Some(home) {
+        for rel in protected_credential_paths() {
+            let guarded = child_path(home, rel)
+            if overlaps_guard(real, guarded) {
+                fail denied(kind, "$raw: overlaps protected credential path $guarded")
+            }
+        }
+    }
+    for other in guards.disjoint_from {
+        if overlaps_guard(real, other) {
+            fail denied(kind, "$raw: overlaps another operator root $other")
+        }
+    }
+    real
+}

@@ -1,0 +1,591 @@
+namespace aether_cli
+
+pub const BENCH_STARTUP_RUNS: u64 = 20
+pub const BENCH_SWARM_SESSIONS: u64 = 10
+pub const BENCH_SWARM_TURNS: u64 = 5
+pub const BENCH_RPC_TIMEOUT_NS: u64 = 10_000_000_000
+
+@derive(std.Eq, std.Show, Copy)
+pub struct CompactionSample {
+    pub raw_bytes: u64,
+    pub compacted_bytes: u64,
+    pub raw_tokens: u64,
+    pub compacted_tokens: u64,
+    pub error_preserved: bool,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct SessionSample {
+    pub raw_reprocessed_tokens: u64,
+    pub aether_tokens: u64,
+    pub stability_percent: f64,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct HandoffSample {
+    pub capsule_tokens: u64,
+    pub receipt_hit: bool,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct DagSample {
+    pub elapsed_us: u64,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct ParallelSample {
+    pub sequential_ms: f64,
+    pub parallel_ms: f64,
+    pub outputs: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct LongRunSample {
+    pub compactions: u64,
+    pub epoch: u64,
+    pub post_compact_stability_percent: f64,
+    pub commit_avg_us: u64,
+    pub assemble_p50_us: u64,
+    pub assemble_p95_us: u64,
+    pub evicted_ram: u64,
+    pub reopened_messages: u64,
+    pub rss_before_mb: f64,
+    pub rss_after_mb: f64,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct SteerSample {
+    pub prefix_preserved: bool,
+    pub conflicts: u64,
+    pub drifts: u64,
+    pub detect_us: u64,
+    pub ledger_len: u64,
+    pub pruned_blobs: u64,
+}
+
+pub fn fixed_decimals(value: f64, decimals: u64) -> str {
+    let negative: bool = value < 0.0
+    let magnitude: f64 = if negative { 0.0 - value } else { value }
+    let scale: u64 = 1
+    for _ in 0..decimals {
+        scale *= 10
+    }
+    let scaled: u64 = (magnitude * scale.to_f64() + 0.5).to_u64()
+    let out: str = if negative && scaled > 0 { "-" } else { "" }
+    let whole: u64 = scaled / scale
+    out.push("$whole")
+    if decimals > 0 {
+        out.push(".")
+        let digits: str = "${scaled % scale}"
+        for _ in digits.len()..decimals {
+            out.push("0")
+        }
+        out.push(digits)
+    }
+    out
+}
+
+@derive(std.Eq, std.Show)
+pub struct BenchSection {
+    pub id: u64,
+    pub name: str,
+    pub measured: bool,
+    pub line: str,
+}
+
+priv fn measured(id: u64, name: str, line: str) -> BenchSection {
+    BenchSection { id, name: name.clone(), measured: true, line: line.clone() }
+}
+
+priv fn skipped(id: u64, name: str, reason: str) -> BenchSection {
+    BenchSection { id, name: name.clone(), measured: false, line: "[$id] $name: skipped ($reason)" }
+}
+
+pub fn startup_line(samples: Vec<f64>) -> str {
+    let sorted: Vec<f64> = []
+    for sample in samples {
+        let at: u64 = sorted.len()
+        sorted.push(sample)
+        while at > 0 && sorted[at - 1] > sample {
+            sorted[at] = sorted[at - 1]
+            at -= 1
+        }
+        sorted[at] = sample
+    }
+    let count: u64 = sorted.len()
+    let min_ms: str = fixed_decimals(sorted[0], 2)
+    let p50: str = fixed_decimals(sorted[count / 2], 2)
+    let p95: str = fixed_decimals(sorted[(count * 95) / 100], 2)
+    "[1] Cold Startup (${count}x self --version): min=${min_ms}ms p50=${p50}ms p95=${p95}ms"
+}
+
+priv fn mebibytes(bytes: u64) -> f64 {
+    bytes.to_f64() / 1048576.0
+}
+
+priv fn section_startup(exe: str) -> BenchSection needs { std.sys.Clock, std.sys.Process } fails { CliError } {
+    let samples: Vec<f64> = []
+    for _ in 0..BENCH_STARTUP_RUNS {
+        let cmd: std.sys.Command = std.sys.command(exe)
+        std.sys.arg(mut cmd, "--version")
+        let started: u64 = std.sys.Clock.now()
+        let out: std.sys.Output = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            std.sys.IoError { kind, path } => fail CliError { message: io_text(kind, path) },
+        }
+        if !(out.status == std.sys.Exit.Code { code: 0 }) { fail CliError { message: "self --version failed" } }
+        samples.push((std.sys.Clock.now() - started).to_f64() / 1000000.0)
+    }
+    measured(1, "cold_startup", startup_line(samples))
+}
+
+priv fn section_rss() -> BenchSection {
+    if std.perf.peak_rss_bytes() is .Some(bytes) {
+        let mb: str = fixed_decimals(mebibytes(bytes), 2)
+        return measured(2, "process_rss", "[2] Live Process Max RSS (process peak RSS): $mb MB (idle CLI processes: 0)")
+    }
+    skipped(2, "process_rss", "peak RSS is unavailable on this platform")
+}
+
+priv fn section_turn_zero() -> BenchSection fails { CliError } {
+    let (prompt, tools, total) = aether_core.turn_zero_overhead_tokens()
+    let extra: u64 = bench_native_wrapper_extra_bytes()?
+    measured(3, "turn_zero_overhead", "[3] Turn-0 Fixed Overhead: direct=$total tokens (prompt=$prompt, 1 tool=$tools) | Native wrapper extra=$extra bytes (tau=1.000)")
+}
+
+pub fn compaction_line(s: CompactionSample) -> str {
+    let byte_cut: str = fixed_decimals((1.0 - s.compacted_bytes.to_f64() / s.raw_bytes.to_f64()) * 100.0, 1)
+    let token_cut: str = fixed_decimals((1.0 - s.compacted_tokens.to_f64() / s.raw_tokens.to_f64()) * 100.0, 1)
+    "[4] T2-Style Read(66%)+Cargo+Diff Compaction: ${s.raw_bytes}B -> ${s.compacted_bytes}B ($byte_cut% byte cut) | ${s.raw_tokens} -> ${s.compacted_tokens} tokens ($token_cut% cut) | error_preserved=${s.error_preserved}"
+}
+
+pub fn branch_session_line(s: SessionSample) -> str {
+    let reduction: str = fixed_decimals(s.raw_reprocessed_tokens.to_f64() / std.num.max(s.aether_tokens, 1u64).to_f64(), 1)
+    let stability: str = fixed_decimals(s.stability_percent, 1)
+    "[5] 20-Turn Branch+Spill Session: raw_reprocessed~${s.raw_reprocessed_tokens} tok vs aether=${s.aether_tokens} tok (${reduction}x lower) | avg prefix stability=$stability%"
+}
+
+pub fn handoff_line(s: HandoffSample) -> str {
+    "[6] Limit-Hit Handoff & Receipt Idempotency: TaskState capsule=${s.capsule_tokens} tokens (vs 181k-367k full reload) | receipt_hit=${s.receipt_hit}"
+}
+
+pub fn idle_gate_line(dispatched: u64) -> str {
+    "[7] Deterministic Routine Pre-Gate (100 unchanged ticks): llm_calls_dispatched=$dispatched (0-token skip)"
+}
+
+pub fn dag_line(s: DagSample) -> str {
+    let us: f64 = std.num.max(s.elapsed_us, 1u64).to_f64()
+    let total: str = fixed_decimals(us / 1000.0, 2)
+    let ops: str = fixed_decimals(1100.0 / (us / 1000000.0), 0)
+    let per_op: str = fixed_decimals(us / 1100.0, 2)
+    "[8] DAG Throughput (1,100 append/rewind ops): total=${total}ms ($ops ops/s, $per_op us/op)"
+}
+
+pub fn parallel_line(s: ParallelSample) -> str {
+    let speedup: f64 = s.sequential_ms / (if s.parallel_ms > 0.1 { s.parallel_ms } else { 0.1 })
+    "[9] Parallel Tool Batch (8x 50ms tasks): seq=${fixed_decimals(s.sequential_ms, 1)}ms vs parallel=${fixed_decimals(s.parallel_ms, 1)}ms (${fixed_decimals(speedup, 2)}x speedup, outputs=${s.outputs})"
+}
+
+pub fn long_run_line(s: LongRunSample) -> str {
+    let stability: str = fixed_decimals(s.post_compact_stability_percent, 1)
+    let before: str = fixed_decimals(s.rss_before_mb, 2)
+    let after: str = fixed_decimals(s.rss_after_mb, 2)
+    "[10] Long-Run 200-Turn + BG Compaction: compactions=${s.compactions} epoch=${s.epoch} post_compact_stability(T+2..T+10)=$stability% | commit_avg=${s.commit_avg_us}us | assemble p50=${s.assemble_p50_us}us p95=${s.assemble_p95_us}us | evicted_ram=${s.evicted_ram} | reopened_msgs=${s.reopened_messages} | rss=$before->$after MB"
+}
+
+pub fn steer_line(s: SteerSample) -> str {
+    "[11] Steer, Conflict/Drift & Hygiene: steer_prefix_preserved=${s.prefix_preserved} | conflicts=${s.conflicts} drifts=${s.drifts} (${s.detect_us}us) | ledger_len=${s.ledger_len} (<=256) | pruned_blobs=${s.pruned_blobs}"
+}
+
+priv fn substrate_sections(mut sections: Vec<BenchSection>, launcher: aether_exec.supervisor.SupervisorLauncher) needs { ExecHost } fails { CliError } {
+    let home: std.r#test.TempDir = try {
+        std.r#test.TempDir.with_prefix("aether-bench")?
+    } catch {
+        std.sys.IoError { kind, path } => fail io_failure("create bench dir", kind, path),
+    }
+    defer std.r#test.TempDir.close_quiet(move home)
+    let dir: str = home.path().clone()
+    sections.push(measured(4, "compaction", compaction_line(bench_compaction(dir)?)))
+    sections.push(measured(5, "branch_session", branch_session_line(bench_branch_session(dir)?)))
+    sections.push(measured(6, "handoff_receipts", handoff_line(bench_handoff()?)))
+    sections.push(measured(7, "idle_gate", idle_gate_line(bench_idle_gate(dir)?)))
+    sections.push(measured(8, "dag_throughput", dag_line(bench_dag()?)))
+    sections.push(measured(9, "parallel_batch", parallel_line(bench_parallel_batch(dir, launcher)?)))
+    let (long, steer) = bench_long_run_and_steer(dir)?
+    sections.push(measured(10, "long_run", long_run_line(long)))
+    sections.push(measured(11, "steer_hygiene", steer_line(steer)))
+}
+
+pub fn bench_report_json(sections: Vec<BenchSection>) -> str {
+    let out: str = "{\n  \"sections\": ["
+    let first: bool = true
+    for section in sections {
+        out.push(if first { "\n    " } else { ",\n    " })
+        first = false
+        let status: str = if section.measured { "measured" } else { "skipped" }
+        let name: str = std.json.encode(section.name.clone())
+        let line: str = std.json.encode(section.line.clone())
+        out.push("{\"id\": ${section.id}, \"name\": $name, \"status\": \"$status\", \"line\": $line}")
+    }
+    out.push("\n  ]\n}")
+    out
+}
+
+pub fn mock_tool_call_sse(idx: u64) -> str {
+    let command: str = "printf 'swarm-tool-$idx' >> bench_tool_calls.log"
+    let args: str = "{\"cmd\":${std.json.encode(command)}}"
+    let encoded: str = std.json.encode(args)
+    let call: str = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":$encoded,\"name\":\"sh\"},\"id\":\"call_$idx\",\"index\":0,\"type\":\"function\"}]},\"index\":0}]}"
+    let tail: str = r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#
+    "data: $call\n\n$tail\n\ndata: [DONE]\n\n"
+}
+
+pub fn mock_text_completion_sse() -> str {
+    let delta: str = r#"data: {"choices":[{"delta":{"content":"bench-turn-done"},"index":0}]}"#
+    let stop: str = r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#
+    let usage: str = r#"data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3}}"#
+    "$delta\n\n$stop\n\n$usage\n\ndata: [DONE]\n\n"
+}
+
+priv fn io_failure(what: str, kind: std.sys.IoKind, path: str) -> CliError {
+    CliError { message: "$what: ${io_text(kind, path)}" }
+}
+
+priv fn serve_one(conn: std.os.Fd, hits: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let request: std.bytes.Bytes = std.bytes.Bytes.new()
+    let got: u64 = std.sys.Net.recv(conn, mut request)?
+    if got >= 4 {
+        let head: [u8] = request.view_of()
+        if head[0] == 83u8 && head[1] == 84u8 && head[2] == 79u8 && head[3] == 80u8 { return false }
+    }
+    let sse: str = if hits % 2 == 0 { mock_tool_call_sse(hits) } else { mock_text_completion_sse() }
+    let response: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${sse.len()}\r\nConnection: close\r\n\r\n$sse"
+    let bytes: Vec<u8> = std.bytes.of_str(response)
+    std.sys.Net.send(conn, bytes.view_of())?
+    true
+}
+
+priv fn mock_llm_loop(listener: std.os.Fd) needs { std.sys.Net } {
+    let hits: u64 = 0
+    loop {
+        let proceed: bool = try {
+            let conn: std.os.Fd = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move conn)
+            serve_one(conn, hits)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !proceed { break }
+        hits += 1
+    }
+}
+
+priv fn stop_mock_llm(port: u16) needs { std.sys.Net } {
+    try {
+        let conn: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move conn)
+        let stop: Vec<u8> = std.bytes.of_str("STOP")
+        std.sys.Net.send(conn, stop.view_of())?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+}
+
+priv fn child_command(exe: str, args: Vec<str>, home: str) -> std.sys.Command needs { std.sys.Env } {
+    let cmd: std.sys.Command = std.sys.command(exe)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let (name, value) = pair
+        if name != "AETHER_HOME" { env.push("$name=$value") }
+    }
+    env.push("AETHER_HOME=$home")
+    cmd.env = .Some(env)
+    cmd
+}
+
+priv fn take_line(mut pending: str) -> Option<str> {
+    let at: u64 = pending.find("\n") catch { std.NotFound => return .None }
+    let line: str = pending[0..at].clone()
+    let rest: str = pending[(at + 1)..pending.len()].clone()
+    pending = rest
+    .Some(line)
+}
+
+priv fn response_matches(line: str, id: u64) -> Option<std.json.Value> fails { CliError } {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(line)
+    match parsed {
+        .Ok(value) => {
+            let want: str = "$id"
+            let got: std.json.Value = value.get("id") catch { std.NotFound => return .None }
+            let found: bool = false
+            if got is .Number(number) { found = number.text == want }
+            if found { .Some(value.clone()) } else { .None }
+        }
+        .Err(e) => fail CliError { message: "invalid RPC response JSON: ${e}" },
+    }
+}
+
+priv fn rpc_call(
+    mut child: std.sys.IoChild,
+    mut pending: str,
+    id: u64,
+    method: str,
+    params: str,
+) -> std.json.Value fails { CliError } {
+    let request: str = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}\n"
+    let bytes: Vec<u8> = std.bytes.of_str(request)
+    try {
+        child.write_all(bytes.view_of())?
+    } catch {
+        std.sys.IoError { kind, path } => fail io_failure("write to aether serve", kind, path),
+    }
+    loop {
+        while take_line(mut pending) is .Some(line) {
+            if response_matches(line, id)? is .Some(value) { return value.clone() }
+        }
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let count: u64 = 0
+        try {
+            count = child.read_stdout_within(mut chunk, BENCH_RPC_TIMEOUT_NS)?
+        } catch {
+            std.sys.IoError { kind, path } => fail io_failure("timed out waiting for aether serve RPC response", kind, path),
+        }
+        if count == 0 { fail CliError { message: "aether serve closed stdout unexpectedly" } }
+        try {
+            pending.push(std.text.from_utf8_slice(chunk.view_of())?)
+        } catch {
+            std.Malformed { .. } => fail CliError { message: "invalid RPC response JSON: not UTF-8" },
+        }
+    }
+}
+
+priv fn result_number(value: std.json.Value, key: str) -> u64 {
+    try {
+        if value.get("result")?.get(key)? is .Number(number) { return std.num.parse_u64(number.text) ?? 0 }
+    } catch {
+        std.NotFound => return 0,
+    }
+    0
+}
+
+priv fn result_succeeded(value: std.json.Value) -> bool {
+    try {
+        if value.get("result")?.get("success")? is .Bool(flag) { return flag }
+    } catch {
+        std.NotFound => return false,
+    }
+    false
+}
+
+@derive(std.Eq, std.Show)
+pub struct SwarmSample {
+    pub rss_empty: u64,
+    pub rss_one: u64,
+    pub rss_all: u64,
+    pub sessions: u64,
+    pub live_one_active: u64,
+    pub live_all_active: u64,
+    pub peak_all_active: u64,
+    pub turns_completed: u64,
+    pub state_archived: u64,
+    pub sessions_archived: u64,
+}
+
+pub fn swarm_line(s: SwarmSample) -> str {
+    let extra: u64 = if s.rss_all > s.rss_one { s.rss_all - s.rss_one } else { 0u64 }
+    let active: u64 = if s.live_all_active > s.live_one_active { s.live_all_active - s.live_one_active } else { 0u64 }
+    let idle_kib: str = fixed_decimals(extra.to_f64() / (9.0 * 1024.0), 1)
+    let active_kib: str = fixed_decimals(active.to_f64() / (9.0 * 1024.0), 1)
+    let mb0: str = fixed_decimals(mebibytes(s.rss_empty), 2)
+    let mb1: str = fixed_decimals(mebibytes(s.rss_one), 2)
+    let mb10: str = fixed_decimals(mebibytes(s.rss_all), 2)
+    let live: str = fixed_decimals(mebibytes(s.live_all_active), 2)
+    let peak: str = fixed_decimals(mebibytes(s.peak_all_active), 2)
+    "[12] 10-Session Concurrent Serve Memory (live PID):\n  0-turn empty: idle=$mb0 MB | 1-sess=$mb1 MB | ${s.sessions}-sess=$mb10 MB (+$idle_kib KiB/session)\n  5-turn real-tool (50 turns total): 10-sess live=$live MB | 10-sess peak=$peak MB | +$active_kib KiB/session | turns_completed=${s.turns_completed}\n  eof_archived: state_archived=${s.state_archived} session_jsonl_archived=${s.sessions_archived}"
+}
+
+priv fn count_files_with_suffix(dir: str, suffix: str) -> u64 needs { std.sys.Fs } {
+    let count: u64 = 0
+    try {
+        for entry in std.sys.Fs.list(dir)? {
+            if entry.name.ends_with(suffix) { count += 1 }
+        }
+    } catch {
+        std.sys.IoError { .. } => return 0,
+    }
+    count
+}
+
+priv fn exited_cleanly(exited: Result<Option<std.sys.Exit>, std.sys.IoError>) -> Option<bool> {
+    if exited is .Ok(status) {
+        if status is .Some(exit) { return .Some(exit == std.sys.Exit.Code { code: 0 }) }
+    }
+    .None
+}
+
+priv fn add_bench_key(exe: str, home: str) needs { std.sys.Env, std.sys.Process } fails { CliError } {
+    let args: Vec<str> = ["auth", "add-key", "--provider", "benchmock", "--key-stdin"]
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    options.stdout = .Null
+    options.stderr = .Null
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(child_command(exe, args, home), options)?
+    } catch {
+        std.sys.IoError { kind, path } => fail io_failure("spawn aether auth add-key for swarm memory bench", kind, path),
+    }
+    let key: Vec<u8> = std.bytes.of_str("bench-mock-key\n")
+    let sent: Result<(), std.sys.IoError> = try child.write_all(key.view_of())
+    child.close_stdin()
+    let exited: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(BENCH_RPC_TIMEOUT_NS)
+    std.sys.IoChild.abort(move child)
+    if !(exited_cleanly(exited) == .Some(true)) || sent.is_err() {
+        fail CliError { message: "aether auth add-key failed" }
+    }
+}
+
+priv fn drive_serve(
+    mut child: std.sys.IoChild,
+) -> SwarmSample fails { CliError } {
+    let pending: str = ""
+    let _ = rpc_call(mut child, mut pending, 1, "initialize", "{}")?
+    let rss_empty: u64 = result_number(rpc_call(mut child, mut pending, 2, "server/metrics", "{}")?, "live_rss_bytes")
+    let _ = rpc_call(mut child, mut pending, 10, "session/create", "{\"session_id\":\"swarm-1\"}")?
+    let rss_one: u64 = result_number(rpc_call(mut child, mut pending, 11, "server/metrics", "{}")?, "live_rss_bytes")
+    for i in 2..=BENCH_SWARM_SESSIONS {
+        let _ = rpc_call(mut child, mut pending, 10 + i, "session/create", "{\"session_id\":\"swarm-$i\"}")?
+    }
+    let idle: std.json.Value = rpc_call(mut child, mut pending, 30, "server/metrics", "{}")?
+    let turns: u64 = 0
+    let live_one_active: u64 = 0
+    for session in 1..=BENCH_SWARM_SESSIONS {
+        for turn in 1..=BENCH_SWARM_TURNS {
+            let params: str = "{\"session_id\":\"swarm-$session\",\"provider\":\"benchmock\",\"prompt\":\"turn $turn for session $session: run the tool then report done\"}"
+            let resp: std.json.Value = rpc_call(mut child, mut pending, 1000 + session * 10 + turn, "turn/run", params)?
+            if !result_succeeded(resp) {
+                fail CliError { message: "swarm-$session turn $turn did not complete successfully" }
+            }
+            turns += 1
+        }
+        if session == 1 {
+            live_one_active = result_number(rpc_call(mut child, mut pending, 2000, "server/metrics", "{}")?, "live_rss_bytes")
+        }
+    }
+    let done: std.json.Value = rpc_call(mut child, mut pending, 2001, "server/metrics", "{}")?
+    SwarmSample {
+        rss_empty,
+        rss_one,
+        rss_all: result_number(idle, "live_rss_bytes"),
+        sessions: result_number(idle, "sessions"),
+        live_one_active,
+        live_all_active: result_number(done, "live_rss_bytes"),
+        peak_all_active: result_number(done, "peak_rss_bytes"),
+        turns_completed: turns,
+        state_archived: 0,
+        sessions_archived: 0,
+    }
+}
+
+priv fn serve_session(exe: str, home: str) -> SwarmSample needs { std.sys.Env, std.sys.Process } fails { CliError } {
+    let workspace: str = std.path.join_in(std.path.host_flavor(), home, "ws")
+    let args: Vec<str> = ["serve", "--cleanup-on-eof", "--sandbox", "none", "--workspace", workspace]
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(child_command(exe, args, home), options)?
+    } catch {
+        std.sys.IoError { kind, path } => fail io_failure("spawn aether serve for swarm memory bench", kind, path),
+    }
+    let outcome: Result<SwarmSample, CliError> = try drive_serve(mut child)
+    child.close_stdin()
+    let exited: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(BENCH_RPC_TIMEOUT_NS)
+    std.sys.IoChild.abort(move child)
+    let sample: SwarmSample = outcome?
+    let .Some(clean) = exited_cleanly(exited) else { fail CliError { message: "timed out waiting for aether serve EOF exit" } }
+    if !clean { fail CliError { message: "aether serve exited with failure" } }
+    sample
+}
+
+priv fn swarm_in(exe: str, home: str, port: u16) -> SwarmSample needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let config_dir: str = std.path.join_in(std.path.host_flavor(), home, "config")
+    try {
+        std.sys.Fs.make_dir_all(std.path.join_in(std.path.host_flavor(), home, "ws"))?
+        std.sys.Fs.make_dir_all(config_dir)?
+        let providers: str = "[providers.benchmock]\nid = \"benchmock\"\nwire = \"open_ai_chat\"\nbase_url = \"http://127.0.0.1:$port/v1\"\ndefault_model = \"bench-mock-model\"\nheader_name = \"authorization\"\nheader_prefix = \"Bearer \"\n"
+        std.sys.write_text(std.path.join_in(std.path.host_flavor(), config_dir, "providers.toml"), providers)?
+    } catch {
+        std.sys.IoError { kind, path } => fail io_failure("prepare swarm home", kind, path),
+    }
+    add_bench_key(exe, home)?
+    let sample: SwarmSample = serve_session(exe, home)?
+    sample.state_archived = count_files_with_suffix(std.path.join_in(std.path.host_flavor(), home, "data/state/archived"), ".task.json")
+    sample.sessions_archived = count_files_with_suffix(std.path.join_in(std.path.host_flavor(), home, "data/sessions/archived"), ".jsonl")
+    sample
+}
+
+pub fn run_swarm_serve_memory_bench(
+    exe: str,
+) -> SwarmSample needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } fails { CliError } {
+    let home: std.r#test.TempDir = try {
+        std.r#test.TempDir.with_prefix("aether-bench")?
+    } catch {
+        std.sys.IoError { kind, path } => fail io_failure("create swarm home", kind, path),
+    }
+    defer std.r#test.TempDir.close_quiet(move home)
+    let listener: std.os.Fd = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    } catch {
+        std.sys.IoError { kind, path } => fail io_failure("bind mock tool-turn LLM server", kind, path),
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        std.sys.IoError { kind, path } => fail io_failure("mock tool-turn LLM server local_addr", kind, path),
+    }
+    let root: str = home.path().clone()
+    let outcome: Option<SwarmSample> = .None
+    let failure: str = ""
+    scope {
+        let server = fork { mock_llm_loop(listener) }
+        let ran: Result<SwarmSample, CliError> = try swarm_in(exe, root, port)
+        stop_mock_llm(port)
+        std.tasks.Task.join_ok(move server)
+        match ran {
+            .Ok(sample) => {
+                outcome = .Some(sample.clone())
+            }
+            .Err(e) => {
+                failure = e.message.clone()
+            }
+        }
+    }
+    let .Some(sample) = outcome else { fail CliError { message: failure.clone() } }
+    sample.clone()
+}
+
+pub fn run_bench_suite(
+    exe: str,
+    launcher: aether_exec.supervisor.SupervisorLauncher,
+    json: bool,
+) needs { ExecHost, std.sys.Net, std.sys.Stdio } fails { CliError } {
+    let sections: Vec<BenchSection> = []
+    if !json {
+        print_line("=== AETHER HARNESS BENCHMARK SUITE (MEASURED ON HOST) ===")?
+    }
+    sections.push(section_startup(exe)?)
+    sections.push(section_rss())
+    sections.push(section_turn_zero()?)
+    substrate_sections(mut sections, launcher)?
+    sections.push(measured(12, "swarm_serve_memory", swarm_line(run_swarm_serve_memory_bench(exe)?)))
+    if json {
+        print_line(bench_report_json(sections))?
+    } else {
+        for section in sections {
+            print_line(section.line)?
+        }
+    }
+}

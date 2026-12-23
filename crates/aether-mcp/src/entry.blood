@@ -1,0 +1,288 @@
+namespace aether_mcp;
+
+priv const RANDOM_ID_BYTES: u64 = 6
+priv const COOLDOWN_FILE: str = "pool-cooldowns.json"
+
+pub struct McpToolsConfig {
+    pub workspace: str,
+    pub sandbox: aether_policy.SandboxConfig,
+    pub sandbox_policy: aether_policy.SandboxPolicy,
+    pub capability: str,
+    pub trust_hooks: bool = false,
+    pub sh_timeout: u64 = 0,
+    pub exec_detach_after: u64 = 0,
+    pub read_roots: Vec<str> = [],
+    pub write_scratch: Option<str> = .None,
+    pub vault_dir: str,
+    pub blobs_dir: str,
+    pub sessions_dir: str,
+    pub state_dir: str,
+    pub ledger: Option<str> = .None,
+    pub exec_status_dir: Option<str> = .None,
+    pub supervisor: Option<aether_exec.supervisor.SupervisorLauncher> = .None,
+}
+
+pub struct WrapClaudeConfig {
+    pub prompt: str,
+    pub model: str,
+    pub effort: str,
+    pub workspace: str,
+    pub sandbox_name: str,
+    pub sandbox_policy_name: str,
+    pub capability: str = "",
+    pub operator_args: Vec<str> = [],
+    pub json_output: bool = false,
+    pub sh_timeout: u64 = 0,
+    pub exec_detach_after: u64 = 0,
+    pub events_path: Option<str> = .None,
+    pub resume: Option<str> = .None,
+    pub claude_args: Vec<str> = [],
+    pub baton_threshold: u64 = 0,
+    pub baton_max: Option<u64> = .None,
+    pub state_dir: str,
+    pub ledger: Option<str> = .None,
+    pub done_check: Vec<str> = [],
+    pub done_check_file: Option<str> = .None,
+    pub done_check_max_retries: u64 = 6,
+    pub receipt_cache: bool = false,
+    pub substrate_events: Option<str> = .None,
+    pub claude_account_dirs: Vec<str> = [],
+    pub claude_bin: Option<str> = .None,
+}
+
+priv fn random_id(prefix: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(RANDOM_ID_BYTES)?
+    "$prefix-${aether_exec.hex_encode(bytes)}"
+}
+
+priv fn non_empty_env(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(value) = std.sys.Env.var(name) else { return .None }
+    if value.is_empty() {
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn tools_failure(message: str) -> aether_mcp.mcp.McpServerError {
+    aether_mcp.mcp.McpServerError { message: message.clone() }
+}
+
+priv fn new_session_id() -> str needs { std.sys.Random } fails { aether_mcp.mcp.McpServerError } {
+    try {
+        random_id("mcp")?
+    } catch {
+        err => fail tools_failure("session id: $err"),
+    }
+}
+
+priv fn open_blobs(dir: str) -> aether_core.BlobStore needs { std.sys.Fs } fails { aether_mcp.mcp.McpServerError } {
+    try {
+        aether_core.BlobStore.new(dir)?
+    } catch {
+        err => fail tools_failure(err.message()),
+    }
+}
+
+priv fn open_tree(dir: str, sid: str) -> aether_core.SessionTree needs { std.sys.Fs } fails { aether_mcp.mcp.McpServerError } {
+    try {
+        aether_core.SessionTree.open_or_create(dir, sid)?
+    } catch {
+        err => fail tools_failure(err.message()),
+    }
+}
+
+priv fn open_receipts(path: str) -> aether_core.ToolReceiptLedger needs { std.sys.Fs } fails { aether_mcp.mcp.McpServerError } {
+    try {
+        aether_core.ToolReceiptLedger.open_or_create(path)?
+    } catch {
+        err => fail tools_failure(err.message()),
+    }
+}
+
+priv fn open_task_state(path: str, sid: str) -> aether_core.TaskState needs { std.sys.Fs } fails { aether_mcp.mcp.McpServerError } {
+    try {
+        aether_core.TaskState.load_or_create(path, sid, "mcp-tools")?
+    } catch {
+        err => fail tools_failure(err.message()),
+    }
+}
+
+priv fn load_hooks(workspace: str, trust: bool) -> aether_exec.hook_runner.HookRunner needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } fails { aether_mcp.mcp.McpServerError } {
+    try {
+        aether_exec.hook_runner.HookRunner.load_from_workspace(workspace, trust)?
+    } catch {
+        aether_policy.HookError.Io(err) => fail tools_failure("io error: $err"),
+        aether_policy.HookError.Toml(detail) => fail tools_failure("toml error: $detail"),
+        aether_policy.HookError.Blocked(detail) => fail tools_failure("hook blocked execution: $detail"),
+        aether_policy.HookError.Cancelled(scope) => fail tools_failure("hook cancelled ($scope)"),
+        aether_policy.HookError.CancelUnconfirmed(detail) => fail tools_failure("hook cancellation unconfirmed: $detail"),
+    }
+}
+
+priv fn attempt_identity(sid: str) -> aether_core.AttemptIdentity needs { std.sys.Random } fails { aether_mcp.mcp.McpServerError } {
+    try {
+        aether_core.AttemptIdentity.new(sid, "mcp_1", "turn_1")?
+    } catch {
+        err => fail tools_failure(err.message()),
+    }
+}
+
+pub fn run_mcp_tools(config: McpToolsConfig) -> str needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    std.os.Libc,
+    std.sys.ProcSys,
+    aether_exec.supervisor.ProcInfo,
+    aether_exec.supervisor.Posix,
+    aether_exec.win32.Kernel32,
+} fails { aether_mcp.mcp.McpServerError } {
+    std.sys.Stdio.eprintln("[aether] sandbox: ${config.capability}")
+    let sid = new_session_id()?
+    let blobs = open_blobs(config.blobs_dir)?
+    let tree = open_tree(config.sessions_dir, sid)?
+    let receipts = open_receipts(std.path.join_in(std.path.host_flavor(), config.state_dir, "$sid.receipts.jsonl"))?
+    let ledger_path = config.ledger.clone() ?? non_empty_env(aether_exec.shell.AETHER_LEDGER_PATH_ENV) ?? aether_core.workspace_ledger_path(config.state_dir, config.workspace)
+    let job_dir = non_empty_env(aether_exec.shell.AETHER_JOB_DIR_ENV) ?? std.path.join_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), config.state_dir, "jobs"), sid)
+    let state = open_task_state(ledger_path, sid)?
+    let hooks = load_hooks(config.workspace, config.trust_hooks)?
+    let identity = attempt_identity(sid)?
+    let settings = aether_exec.executor.ExecSettings.new(config.workspace, config.sandbox_policy, config.sandbox, move hooks, move blobs)
+    settings.with_vault_dir(config.vault_dir)
+    settings.with_operator_roots(config.read_roots, config.write_scratch)
+    settings.with_exec_status_dir(config.exec_status_dir)
+    settings.with_ledger_path(.Some(ledger_path.clone()))
+    settings.with_job_dir(.Some(job_dir))
+    if config.supervisor is .Some(launcher) {
+        settings.with_supervisor(launcher)
+    } else {
+        settings.with_supervisor(aether_exec.supervisor.SupervisorLauncher.resolve_for_cli_binary())
+    }
+    let shared_tree = std.sync.Shared.new_mutex<aether_core.SessionTree>(move tree)
+    defer std.sync.Shared.release_mutex(move shared_tree)
+    let shared_state = std.sync.Shared.new_mutex<aether_core.TaskState>(move state)
+    defer std.sync.Shared.release_mutex(move shared_state)
+    let shared_receipts = std.sync.Shared.new_mutex<aether_core.ToolReceiptLedger>(move receipts)
+    defer std.sync.Shared.release_mutex(move shared_receipts)
+    let failure: Option<str> = .None
+    provide {
+        aether_exec.services.Seatbelt.Live,
+        aether_exec.services.Approver.AllowAll,
+        aether_exec.services.SessionOps.Tree(shared_tree.share()),
+        aether_exec.services.TaskJournal.Ledger(shared_state.share()),
+        aether_exec.services.ReceiptLedger.Durable(shared_receipts.share()),
+    } {
+        let executor = aether_exec.executor.ToolExecutor.new(move settings, identity.attempt_id)
+        executor.set_default_shell_timeout(.Some(config.sh_timeout))
+        executor.set_default_detach_after(.Some(config.exec_detach_after))
+        let shared_executor = aether_agent.live.share_executor(move executor)
+        defer aether_agent.live.release_executor(move shared_executor)
+        provide { aether_mcp.ToolHost.Live(shared_executor.share(), config.sandbox_policy), aether_mcp.mcp.McpOutput.Stdio } {
+            try {
+                aether_mcp.mcp.run_mcp_tools_server()?
+            } catch {
+                aether_mcp.mcp.McpServerError { message } => failure = .Some(message.clone()),
+            }
+        }
+        aether_exec.services.TaskJournal.persist(ledger_path)
+    }
+    if failure is .Some(message) {
+        fail tools_failure(message)
+    }
+    sid
+}
+
+priv fn wrap_failure(message: str) -> aether_mcp.mcp.WrapError {
+    aether_mcp.mcp.WrapError { message: message.clone() }
+}
+
+priv fn open_exit_hook(config: WrapClaudeConfig) -> aether_agent.exit_hook.ExitHook needs { std.sys.Fs } fails { aether_mcp.mcp.WrapError } {
+    try {
+        aether_agent.exit_hook.ExitHook.from_cli(config.workspace, config.done_check, config.done_check_file, config.done_check_max_retries)?
+            .with_receipt_cache(config.receipt_cache)
+    } catch {
+        aether_agent.exit_hook.HookError { message } => fail wrap_failure(message),
+    }
+}
+
+priv fn open_event_sink(path: Option<str>) -> Option<aether_agent.substrate.EventSink> needs { std.sys.Fs } fails { aether_mcp.mcp.WrapError } {
+    let .Some(target) = path else { return .None }
+    try {
+        .Some(aether_agent.substrate.EventSink.open(target)?)
+    } catch {
+        aether_agent.substrate.SubstrateError { message } => fail wrap_failure(message),
+    }
+}
+
+priv fn new_run_id() -> str needs { std.sys.Random } fails { aether_mcp.mcp.WrapError } {
+    try {
+        random_id("wc")?
+    } catch {
+        err => fail wrap_failure("run id: $err"),
+    }
+}
+
+pub fn run_wrap_claude_command(config: WrapClaudeConfig) needs {
+    aether_agent.exit_hook.Runner,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} fails { aether_mcp.mcp.WrapError } {
+    let run_id = new_run_id()?
+    let ledger_path = config.ledger.clone() ?? aether_core.run_ledger_path(config.state_dir, run_id)
+    let job_dir = std.path.join_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), config.state_dir, "jobs"), run_id)
+    let hook = open_exit_hook(config)?
+    let sink = open_event_sink(config.substrate_events)?
+    let pool = aether_agent.substrate.ClaudeAccountPool.from_cli_or_env(config.claude_account_dirs, std.path.join_in(std.path.host_flavor(), config.state_dir, COOLDOWN_FILE))
+    let options = aether_mcp.mcp.WrapClaudeOptions {
+        prompt: config.prompt.clone(),
+        model: config.model.clone(),
+        effort: config.effort.clone(),
+        workspace: config.workspace.clone(),
+        sandbox_name: config.sandbox_name.clone(),
+        sandbox_policy_name: config.sandbox_policy_name.clone(),
+        json_output: config.json_output,
+        sh_timeout: config.sh_timeout,
+        exec_detach_after: config.exec_detach_after,
+        events_path: config.events_path.clone(),
+        resume: config.resume.clone(),
+        claude_args: config.claude_args.clone(),
+        capability: config.capability.clone(),
+        operator_args: config.operator_args.clone(),
+        baton_threshold: config.baton_threshold,
+        baton_max: config.baton_max,
+        ledger_path: .Some(ledger_path),
+        job_dir: .Some(job_dir),
+    }
+    let shared_hook = std.sync.Shared.new_mutex<aether_agent.exit_hook.ExitHook>(move hook)
+    defer std.sync.Shared.release_mutex(move shared_hook)
+    let shared_pool = std.sync.Shared.new_mutex<aether_agent.substrate.ClaudeAccountPool>(move pool)
+    defer std.sync.Shared.release_mutex(move shared_pool)
+    provide {
+        aether_mcp.mcp.WrapOutput.Stdio,
+        aether_mcp.Substrate.Live(sink),
+        aether_mcp.DoneCheck.Live(shared_hook.share(), config.workspace.clone()),
+        aether_mcp.ClaudeAccounts.Live(shared_pool.share()),
+        aether_mcp.TaskLedger.Live,
+    } {
+        if config.claude_bin is .Some(bin) {
+            aether_mcp.mcp.run_wrap_claude_with(bin, options)?
+        } else {
+            aether_mcp.mcp.run_wrap_claude(options)?
+        }
+    }
+}
+
+pub fn run_mcp_command(args: Vec<str>) -> u8 needs { http.Client, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    provide { aether_mcp.mcp_bridge.McpHttp.Live } {
+        aether_mcp.mcp_bridge.run_cli(args)
+    }
+}

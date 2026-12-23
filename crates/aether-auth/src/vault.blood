@@ -1,0 +1,466 @@
+namespace aether_auth;
+
+@derive(Eq)
+pub struct SecretText {
+    priv text: str,
+}
+
+pub fn SecretText.new(text: str) -> SecretText {
+    SecretText { text: text.clone() }
+}
+
+pub fn SecretText.expose(s: SecretText) -> str {
+    s.text.clone()
+}
+
+pub fn SecretText.is_empty(s: SecretText) -> bool {
+    s.text.is_empty()
+}
+
+impl std.Show for SecretText {
+    fn show(x: Self, mut s: str) {
+        s.push("[REDACTED]")
+    }
+}
+
+priv fn scrub_secrets(text: str, secrets: [str]) -> str {
+    let out: str = text.clone()
+    for secret in secrets {
+        if secret.len() >= 4 {
+            out = out.replace(secret, "[REDACTED]")
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct TokenSet {
+    pub access_token: SecretText,
+    pub refresh_token: Option<SecretText>,
+    pub expires_at_epoch_s: Option<u64>,
+    pub token_type: Option<str>,
+    pub scope: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct AccountRecord {
+    pub id: str,
+    pub provider: str,
+    pub label: str,
+    pub method: AuthMethod,
+    pub token: Option<TokenSet>,
+    pub external_cmd: Option<str>,
+    pub model_override: Option<str>,
+    pub oauth_client_id: Option<str>,
+}
+
+@derive(std.Json)
+priv struct TokenWire {
+    access_token: str,
+    refresh_token: Option<str>,
+    expires_at_epoch_s: Option<u64>,
+    token_type: Option<str>,
+    scope: Option<str>,
+}
+
+@derive(std.Json)
+priv struct AccountWire {
+    id: str,
+    provider: str,
+    label: str,
+    method: AuthMethod,
+    token: Option<TokenWire>,
+    external_cmd: Option<str>,
+    model_override: Option<str>,
+    oauth_client_id: Option<str>,
+}
+
+@derive(std.Json)
+priv struct VaultPayload {
+    accounts: Map<str, AccountWire>,
+}
+
+@derive(std.Json)
+priv struct EncryptedVaultFile {
+    version: u8,
+    nonce_b64: str,
+    ciphertext_b64: str,
+}
+
+pub struct CredentialVault {
+    priv root: str,
+}
+
+priv const VAULT_NONCE_BYTES: u64 = 12
+priv const VAULT_KEY_BYTES: u64 = 32
+priv const OWNER_ONLY_MODE: u32 = 384
+
+pub fn CredentialVault.new(dir: str) -> CredentialVault {
+    CredentialVault { root: dir.clone() }
+}
+
+pub fn CredentialVault.dir(v: CredentialVault) -> str {
+    v.root.clone()
+}
+
+priv fn vault_file(v: CredentialVault, name: str) -> str {
+    std.path.join_in(std.path.host_flavor(), v.root, name)
+}
+
+pub fn CredentialVault.load_or_create_host_id(v: CredentialVault) -> str needs { std.sys.Fs, std.sys.Random } fails { AuthError } {
+    let lock = prepare_lock(v)?
+    try {
+        std.sys.Fs.with_lock(lock, std.os.FlockMode.Exclusive) { => host_id_locked(v)? }?
+    } catch {
+        std.sys.IoError { kind, path } => fail auth_io(std.sys.IoError { kind, path }),
+        e => fail e,
+    }
+}
+
+pub fn CredentialVault.load_accounts(v: CredentialVault) -> Vec<AccountRecord> needs { std.sys.Fs, std.sys.Random } fails { AuthError } {
+    let present = path_present(vault_file(v, "vault.enc.json"))?
+    if !present {
+        let none: Vec<AccountRecord> = []
+        return none
+    }
+    let lock = prepare_lock(v)?
+    try {
+        std.sys.Fs.with_lock(lock, std.os.FlockMode.Exclusive) { => accounts_locked(v)? }?
+    } catch {
+        std.sys.IoError { kind, path } => fail auth_io(std.sys.IoError { kind, path }),
+        e => fail e,
+    }
+}
+
+pub fn CredentialVault.upsert_account(v: CredentialVault, record: AccountRecord) needs { std.sys.Fs, std.sys.Random } fails { AuthError } {
+    let lock = prepare_lock(v)?
+    try {
+        std.sys.Fs.with_lock(lock, std.os.FlockMode.Exclusive) { => upsert_locked(v, record)? }?
+    } catch {
+        std.sys.IoError { kind, path } => fail auth_io(std.sys.IoError { kind, path }),
+        e => fail e,
+    }
+}
+
+pub fn CredentialVault.remove_account(v: CredentialVault, id: str) -> bool needs { std.sys.Fs, std.sys.Random } fails { AuthError } {
+    let lock = prepare_lock(v)?
+    try {
+        std.sys.Fs.with_lock(lock, std.os.FlockMode.Exclusive) { => remove_locked(v, id)? }?
+    } catch {
+        std.sys.IoError { kind, path } => fail auth_io(std.sys.IoError { kind, path }),
+        e => fail e,
+    }
+}
+
+priv fn prepare_lock(v: CredentialVault) -> str needs { std.sys.Fs } fails { AuthError } {
+    let lock_path = vault_file(v, "vault.lock")
+    try {
+        std.sys.Fs.make_dir_all(v.root)?
+        create_private_if_missing(lock_path)?
+    } catch {
+        std.sys.IoError { kind, path } => fail auth_io(std.sys.IoError { kind, path }),
+    }
+    lock_path
+}
+
+priv fn create_private_if_missing(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let present = std.sys.Fs.exists(path)?
+    if present {
+        return
+    }
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, OWNER_ONLY_MODE)?
+        std.sys.Fs.close_quiet(move fd)
+    } catch {
+        std.sys.IoError { kind, path: at } => {
+            let raced = std.sys.Fs.exists(path)?
+            if !raced {
+                fail std.sys.IoError { kind, path: at }
+            }
+        },
+    }
+}
+
+priv fn path_present(path: str) -> bool needs { std.sys.Fs } fails { AuthError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail auth_io(std.sys.IoError { kind, path: at }),
+    }
+}
+
+priv fn read_vault_text(path: str) -> str needs { std.sys.Fs } fails { AuthError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail auth_io(std.sys.IoError { kind, path: at }),
+        std.Malformed { .. } => fail .Io { message: "stream did not contain valid UTF-8" },
+    }
+}
+
+priv fn write_restricted(path: str, bytes: [u8]) needs { std.sys.Fs } fails { AuthError } {
+    try {
+        let dir = std.path.parent_in(std.path.host_flavor(), path) ?? "."
+        std.sys.Fs.make_dir_all(dir)?
+        let staged = std.sys.AtomicFile.create(path, OWNER_ONLY_MODE)?
+        let failed: Option<std.sys.IoError> = try {
+            std.sys.AtomicFile.write_all(staged, bytes)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if failed is .Some(e) {
+            std.sys.AtomicFile.abort(move staged)
+            fail e.clone()
+        }
+        std.sys.AtomicFile.commit_durable(move staged, std.os.SyncMode.Stable)?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail auth_io(std.sys.IoError { kind, path: at }),
+    }
+}
+
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { AuthError } {
+    try {
+        std.sys.Random.bytes(n)?
+    } catch {
+        e => fail .Crypto { message: "operating system random source failed: $e" },
+    }
+}
+
+priv fn host_id_locked(v: CredentialVault) -> str needs { std.sys.Fs, std.sys.Random } fails { AuthError } {
+    let host_path = vault_file(v, "host_id")
+    let present = path_present(host_path)?
+    if present {
+        let text = read_vault_text(host_path)?
+        let existing = text.trim()
+        if !existing.is_empty() {
+            return existing.clone()
+        }
+    }
+    let id = try {
+        std.Uuid.v4()?
+    } catch {
+        e => fail .Crypto { message: "operating system random source failed: $e" },
+    }
+    let generated = "urn:uuid:${id.text()}"
+    write_restricted(host_path, generated)?
+    generated
+}
+
+priv fn verify_owner_only_mode(path: str) needs { std.sys.Fs } fails { AuthError } {
+    if std.os.target() is .Windows { return }
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail auth_io(std.sys.IoError { kind, path: at }),
+    }
+    if (st.mode & 63) != 0 {
+        fail .Crypto { message: "insecure permissions on \"$path\"; expected 0600" }
+    }
+}
+
+priv fn load_or_create_key(v: CredentialVault) -> Vec<u8> needs { std.sys.Fs, std.sys.Random } fails { AuthError } {
+    let key_path = vault_file(v, "vault.key")
+    let present = path_present(key_path)?
+    if present {
+        verify_owner_only_mode(key_path)?
+        let text = read_vault_text(key_path)?
+        let trimmed = text.trim()
+        let key = decode_b64(trimmed)?
+        if key.len() != VAULT_KEY_BYTES {
+            fail .Crypto { message: "invalid vault key length" }
+        }
+        return key
+    }
+    let key = random_bytes(VAULT_KEY_BYTES)?
+    let encoded = std.enc.base64_str(key, std.enc.Base64.Standard)
+    write_restricted(key_path, encoded)?
+    key
+}
+
+priv fn decode_b64(text: str) -> Vec<u8> fails { AuthError } {
+    try {
+        std.enc.base64_decode_vec(text, std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => fail .Crypto { message: "invalid base64" },
+    }
+}
+
+priv fn record_to_wire(r: AccountRecord) -> AccountWire {
+    let token: Option<TokenWire> = match r.token {
+        .None => .None,
+        .Some(t) => .Some(token_to_wire(t)),
+    }
+    AccountWire {
+        id: r.id.clone(),
+        provider: r.provider.clone(),
+        label: r.label.clone(),
+        method: r.method,
+        token,
+        external_cmd: r.external_cmd.clone(),
+        model_override: r.model_override.clone(),
+        oauth_client_id: r.oauth_client_id.clone(),
+    }
+}
+
+priv fn token_to_wire(t: TokenSet) -> TokenWire {
+    let refresh: Option<str> = match t.refresh_token {
+        .None => .None,
+        .Some(s) => .Some(s.expose()),
+    }
+    TokenWire {
+        access_token: t.access_token.expose(),
+        refresh_token: refresh,
+        expires_at_epoch_s: t.expires_at_epoch_s,
+        token_type: t.token_type.clone(),
+        scope: t.scope.clone(),
+    }
+}
+
+priv fn token_from_wire(t: TokenWire) -> TokenSet {
+    let refresh: Option<SecretText> = match t.refresh_token {
+        .None => .None,
+        .Some(s) => .Some(SecretText.new(s)),
+    }
+    TokenSet {
+        access_token: SecretText.new(t.access_token),
+        refresh_token: refresh,
+        expires_at_epoch_s: t.expires_at_epoch_s,
+        token_type: t.token_type.clone(),
+        scope: t.scope.clone(),
+    }
+}
+
+priv fn record_from_wire(w: AccountWire) -> AccountRecord {
+    let token: Option<TokenSet> = match w.token {
+        .None => .None,
+        .Some(t) => .Some(token_from_wire(t)),
+    }
+    AccountRecord {
+        id: w.id.clone(),
+        provider: w.provider.clone(),
+        label: w.label.clone(),
+        method: w.method,
+        token,
+        external_cmd: w.external_cmd.clone(),
+        model_override: w.model_override.clone(),
+        oauth_client_id: w.oauth_client_id.clone(),
+    }
+}
+
+priv fn accounts_locked(v: CredentialVault) -> Vec<AccountRecord> needs { std.sys.Fs, std.sys.Random } fails { AuthError } {
+    let out: Vec<AccountRecord> = []
+    let vault_path = vault_file(v, "vault.enc.json")
+    let present = path_present(vault_path)?
+    if !present {
+        return out
+    }
+    let has_key = path_present(vault_file(v, "vault.key"))?
+    if !has_key {
+        fail .Crypto { message: "vault.enc.json exists without vault.key; refusing to overwrite" }
+    }
+    let key = load_or_create_key(v)?
+    let raw = read_vault_text(vault_path)?
+    let enc = try {
+        std.json.decode<EncryptedVaultFile>(raw)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail .Json { message: "expected $expected at byte $at" },
+    }
+    if enc.version != 1 {
+        fail .Crypto { message: "unsupported vault version: ${enc.version}" }
+    }
+    let nonce = decode_b64(enc.nonce_b64)?
+    if nonce.len() != VAULT_NONCE_BYTES {
+        fail .Crypto { message: "invalid vault nonce length: ${nonce.len()} (expected 12)" }
+    }
+    let sealed = decode_b64(enc.ciphertext_b64)?
+    let plain = std.bytes.Bytes.new()
+    let empty: Vec<u8> = []
+    try {
+        std.crypto.aes_gcm_open(key, nonce, empty, sealed, mut plain)?
+    } catch {
+        _ => fail .Crypto { message: "decrypt failed: aead::Error" },
+    }
+    let payload = try {
+        let text = plain.to_str()?
+        std.json.decode<VaultPayload>(text)?
+    } catch {
+        std.Malformed { .. } => fail .Json { message: "vault payload is not valid UTF-8" },
+        std.json.Bad { at, expected, .. } => fail .Json { message: "expected $expected at byte $at" },
+    }
+    let ids = sorted_keys(payload.accounts)
+    for id in ids {
+        if payload.accounts.get_view(id) is .Some(w) {
+            out.push(record_from_wire(w))
+        }
+    }
+    out
+}
+
+priv fn sorted_keys(m: Map<str, AccountWire>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for k in m.keys_view() {
+        ids.push(k.clone())
+    }
+    ids.sort()
+    ids
+}
+
+priv fn records_by_id(records: Vec<AccountRecord>) -> Map<str, AccountWire> {
+    let map: Map<str, AccountWire> = Map.new()
+    for r in records {
+        map.insert(r.id.clone(), record_to_wire(r))
+    }
+    map
+}
+
+priv fn upsert_locked(v: CredentialVault, record: AccountRecord) needs { std.sys.Fs, std.sys.Random } fails { AuthError } {
+    let records = accounts_locked(v)?
+    let map = records_by_id(records)
+    map.insert(record.id.clone(), record_to_wire(record))
+    save_locked(v, map)?
+}
+
+priv fn remove_locked(v: CredentialVault, id: str) -> bool needs { std.sys.Fs, std.sys.Random } fails { AuthError } {
+    let records = accounts_locked(v)?
+    let map = records_by_id(records)
+    let removed = map.remove(id)
+    if removed.is_none() {
+        return false
+    }
+    save_locked(v, map)?
+    true
+}
+
+priv fn save_locked(v: CredentialVault, move accounts: Map<str, AccountWire>) needs { std.sys.Fs, std.sys.Random } fails { AuthError } {
+    let key = load_or_create_key(v)?
+    let nonce = random_bytes(VAULT_NONCE_BYTES)?
+    let ordered: Map<str, AccountWire> = Map.new()
+    let ids = sorted_keys(accounts)
+    for id in ids {
+        if accounts.remove(id) is .Some(w) {
+            ordered.insert(id.clone(), move w)
+        }
+    }
+    let payload = VaultPayload { accounts: ordered }
+    let plain = std.json.encode(payload)
+    let sealed = std.bytes.Bytes.new()
+    let empty: Vec<u8> = []
+    try {
+        std.crypto.aes_gcm_seal(key, nonce, empty, plain, mut sealed)?
+    } catch {
+        _ => fail .Crypto { message: "encrypt failed: aead::Error" },
+    }
+    let enc = EncryptedVaultFile {
+        version: 1,
+        nonce_b64: std.enc.base64_str(nonce, std.enc.Base64.Standard),
+        ciphertext_b64: std.enc.base64_str(sealed.view_of(), std.enc.Base64.Standard),
+    }
+    let encoded = std.json.encode(enc)
+    let pretty = try {
+        std.json.format_pretty(encoded)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail .Json { message: "expected $expected at byte $at" },
+    }
+    write_restricted(vault_file(v, "vault.enc.json"), pretty)?
+}

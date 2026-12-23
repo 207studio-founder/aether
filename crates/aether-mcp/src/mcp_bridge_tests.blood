@@ -1,0 +1,501 @@
+namespace aether_mcp.mcp_bridge;
+
+priv const TOKEN: str = "tok-SECRET-9f3a/Zq+7"
+priv const MOCK_URL: str = "http://127.0.0.1:9/mcp"
+
+@derive(Copy)
+priv struct Behavior {
+    sse: bool = false,
+    paged: bool = false,
+    status: Option<u16> = .None,
+    rpc_error: Option<i64> = .None,
+    refuse: bool = false,
+}
+
+priv struct Recorded {
+    method: str,
+    auth: Option<str>,
+    session: Option<str>,
+    protocol: Option<str>,
+    body: str,
+}
+
+priv service McpMockLog {
+    fn records() -> Vec<Recorded>;
+}
+
+priv fn header_value(post: McpPost, name: str) -> Option<str> {
+    for pair in post.headers {
+        if pair.0 == name {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn catalog_entry(i: u64) -> str {
+    match i {
+        0 => r#"{"name":"echo","description":"Echo the supplied arguments back","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}"#,
+        1 => r#"{"name":"fail","description":"Always reports a tool error","inputSchema":{"type":"object"}}"#,
+        2 => r#"{"name":"leak","description":"Echoes the bearer token it was called with","inputSchema":{"type":"object"}}"#,
+        3 => r#"{"name":"leak_err","description":"Reports the bearer token as a tool error","inputSchema":{"type":"object"}}"#,
+        _ => r#"{"name":"weather","description":"Fetch the\nweather   forecast","inputSchema":{"type":"object"}}"#,
+    }
+}
+
+priv fn catalog(from: u64, to: u64) -> str {
+    let parts: Vec<str> = []
+    for i in from..to {
+        parts.push(catalog_entry(i))
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn rpc_result(id: u64, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+priv fn tool_reply(id: u64, request: std.json.Value, bearer: str) -> str {
+    let params = request.get_view("params") ?? std.json.Value.Null
+    let name = aether_mcp.str_member(params, "name") ?? ""
+    let arguments = match params.get_view("arguments") {
+        .Some(a) => aether_agent.canonical_json(a),
+        .None => "null",
+    }
+    let (text, is_error) = match name {
+        "echo" => ("echo:$arguments", false),
+        "fail" => ("boom", true),
+        "leak" => ("saw $bearer", false),
+        "leak_err" => ("denied for $bearer", true),
+        _ => ("unexpected $name", true),
+    }
+    rpc_result(id, "{\"content\":[{\"type\":\"text\",\"text\":${aether_core.encode_str(text)}}],\"isError\":$is_error}")
+}
+
+priv fn answer(request: std.json.Value, bearer: str, behavior: Behavior) -> Option<str> {
+    let .Some(id) = aether_mcp.u64_member(request, "id") else { return .None }
+    let method = aether_mcp.str_member(request, "method") ?? ""
+    if method == "initialize" {
+        return .Some(rpc_result(id, r#"{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"0"}}"#))
+    }
+    if method == "tools/list" {
+        if behavior.rpc_error is .Some(code) {
+            return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":\"list refused\"}}")
+        }
+        if !behavior.paged {
+            return .Some(rpc_result(id, "{\"tools\":${catalog(0, 5)}}"))
+        }
+        let params = request.get_view("params") ?? std.json.Value.Null
+        if (aether_mcp.str_member(params, "cursor") ?? "") == "p2" {
+            return .Some(rpc_result(id, "{\"tools\":${catalog(2, 5)}}"))
+        }
+        return .Some(rpc_result(id, "{\"tools\":${catalog(0, 2)},\"nextCursor\":\"p2\"}"))
+    }
+    if method == "tools/call" {
+        return .Some(tool_reply(id, request, bearer))
+    }
+    .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}")
+}
+
+priv fn mock_exchange(
+    log: std.sync.Shared<std.sync.Mutex<Vec<Recorded>>>,
+    behavior: Behavior,
+    post: McpPost,
+) -> McpReply fails { McpTransportError } {
+    if behavior.refuse {
+        fail McpTransportError { detail: "connection refused" }
+    }
+    let request = std.json.Value.parse(post.body) ?? std.json.Value.Null
+    let auth: Option<str> = match post.bearer {
+        .Some(t) => Option.Some("Bearer $t"),
+        .None => Option.None,
+    }
+    let entry = Recorded {
+        method: aether_mcp.str_member(request, "method") ?? "",
+        auth,
+        session: header_value(post, "mcp-session-id"),
+        protocol: header_value(post, "mcp-protocol-version"),
+        body: post.body.clone(),
+    }
+    std.sync.Shared.with_mutex<Vec<Recorded>, ()>(log, |mut entries: Vec<Recorded>| {
+        entries.push(entry.clone())
+    })
+    let bearer = post.bearer ?? ""
+    if behavior.status is .Some(status) {
+        let body = std.bytes.of_str("request rejected for bearer $bearer")
+        return McpReply { status, session: .None, content_type: "text/plain", body }
+    }
+    let .Some(reply) = answer(request, bearer, behavior) else {
+        return McpReply { status: 202, session: .None, content_type: "text/plain", body: [] }
+    }
+    let session: Option<str> = if (aether_mcp.str_member(request, "method") ?? "") == "initialize" {
+        .Some("sess-1")
+    } else {
+        .None
+    }
+    if behavior.sse {
+        let note = r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info"}}"#
+        let body = std.bytes.of_str(": keepalive\r\n\r\nevent: message\r\ndata: $note\r\n\r\nevent: message\r\ndata: $reply\r\n\r\n")
+        return McpReply { status: 200, session, content_type: "text/event-stream", body }
+    }
+    McpReply { status: 200, session, content_type: "application/json", body: std.bytes.of_str(reply) }
+}
+
+priv layer McpHttp.Mock(move behavior: Behavior): McpHttp, McpMockLog {
+    let log: std.sync.Shared<std.sync.Mutex<Vec<Recorded>>> = std.sync.Shared.new_mutex<Vec<Recorded>>(Vec.new<Recorded>())
+    fn exchange(post: McpPost) -> McpReply fails { McpTransportError } {
+        mock_exchange(log, behavior, post)?
+    }
+    fn records() -> Vec<Recorded> {
+        std.sync.Shared.with_mutex<Vec<Recorded>, Vec<Recorded>>(log, |mut entries: Vec<Recorded>| {
+            entries.clone()
+        })
+    }
+}
+
+priv struct Run {
+    code: u8,
+    out: str,
+    err: str,
+}
+
+priv fn argv(a: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in a {
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn env_of(pairs: [(str, str)]) -> std.sys.EnvMap {
+    let parsed: Option<std.sys.EnvMap> = try std.sys.EnvMap.from(pairs)
+    parsed ?? std.sys.EnvMap.empty()
+}
+
+priv fn pairs1(a: str, b: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    out.push((a.clone(), b.clone()))
+    out
+}
+
+priv fn run_in(args: Vec<str>) -> Run needs { McpHttp, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let code = run_cli(args)
+    let out: Option<str> = try std.sys.Stdio.Capture.stdout_text()
+    let err: Option<str> = try std.sys.Stdio.Capture.stderr_text()
+    Run { code, out: out ?? "", err: err ?? "" }
+}
+
+priv fn run_with(move behavior: Behavior, args: Vec<str>, envs: Vec<(str, str)>, stdin: str) -> (Run, Vec<Recorded>) {
+    provide { McpHttp.Mock(move behavior), std.sys.Env.Fixed(env_of(envs)), std.sys.Stdio.Capture, std.sys.MemFs } {
+        std.sys.Stdio.Capture.feed_text(stdin)
+        let run = run_in(args)
+        (run, McpMockLog.records())
+    }
+}
+
+priv fn url_args(rest: [str]) -> Vec<str> {
+    let out = argv(["--url", MOCK_URL])
+    for item in rest {
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn simple(move behavior: Behavior, rest: [str]) -> (Run, Vec<Recorded>) {
+    run_with(move behavior, url_args(rest), [], "")
+}
+
+priv fn count_method(records: Vec<Recorded>, method: str) -> u64 {
+    let n: u64 = 0
+    for r in records {
+        if r.method == method {
+            n += 1
+        }
+    }
+    n
+}
+
+test "list_prints_one_tab_separated_line_per_tool" {
+    let (run, _) = simple(Behavior {}, ["list"])
+    assert run.code == 0
+    assert run.out.lines().len() == 5
+    assert run.out.contains("echo\tEcho the supplied arguments back\n")
+    assert run.out.contains("weather\tFetch the weather forecast\n")
+    assert run.err.is_empty()
+}
+
+test "list_filters_case_insensitively_across_name_and_description" {
+    let (upper, _) = simple(Behavior {}, ["list", "FORECAST"])
+    assert upper.code == 0
+    assert upper.out == "weather\tFetch the weather forecast\n"
+    let (two, _) = simple(Behavior {}, ["list", "Weather", "fore"])
+    assert two.out == "weather\tFetch the weather forecast\n"
+    let (echo, _) = simple(Behavior {}, ["list", "echo"])
+    assert echo.out.lines().len() == 2
+    assert echo.out.starts_with("echo\t") && echo.out.contains("leak\t")
+    let (none, _) = simple(Behavior {}, ["list", "nomatch-term"])
+    assert none.code == 0
+    assert none.out.is_empty()
+}
+
+test "list_follows_pagination_cursors" {
+    let (run, records) = simple(Behavior { paged: true }, ["list"])
+    assert run.code == 0
+    assert run.out.lines().len() == 5
+    assert count_method(records, "tools/list") == 2
+}
+
+test "list_reads_sse_framed_responses" {
+    let (list, _) = simple(Behavior { sse: true }, ["list", "weather"])
+    assert list.code == 0
+    assert list.out == "weather\tFetch the weather forecast\n"
+    let (call, _) = simple(Behavior { sse: true }, ["call", "echo", "--json", r#"{"text":"hi"}"#])
+    assert call.code == 0
+    assert call.out == "echo:{\"text\":\"hi\"}\n"
+}
+
+test "help_prints_name_description_and_compact_schema" {
+    let (run, _) = simple(Behavior {}, ["help", "echo"])
+    assert run.code == 0
+    let schema = r#"{"properties":{"text":{"type":"string"}},"required":["text"],"type":"object"}"#
+    assert run.out == "name: echo\ndescription: Echo the supplied arguments back\ninputSchema: $schema\n"
+}
+
+test "help_for_missing_tool_exits_3" {
+    let (run, _) = simple(Behavior {}, ["help", "nope"])
+    assert run.code == 3
+    assert run.out.is_empty()
+    assert run.err.contains("tool not found: nope")
+}
+
+test "call_with_inline_json_sends_arguments_and_prints_text" {
+    let (run, records) = simple(Behavior {}, ["call", "echo", "--json", r#"{"text":"hi"}"#])
+    assert run.code == 0
+    assert run.out == "echo:{\"text\":\"hi\"}\n"
+    let sent: str = ""
+    for r in records {
+        if r.method == "tools/call" {
+            sent = r.body.clone()
+        }
+    }
+    assert sent.contains(r#""params":{"arguments":{"text":"hi"},"name":"echo"}"#)
+}
+
+test "call_defaults_arguments_to_empty_object" {
+    let (run, _) = simple(Behavior {}, ["call", "echo"])
+    assert run.code == 0
+    assert run.out == "echo:{}\n"
+}
+
+test "call_reads_arguments_from_at_file" {
+    provide { McpHttp.Mock(Behavior {}), std.sys.Env.Fixed(env_of([])), std.sys.Stdio.Capture, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.write_text("/d/args file.json", "\u{feff}{\"text\": \"from-file\"}\r\n")?
+        let run = run_in(url_args(["call", "echo", "--json", "@/d/args file.json"]))
+        assert run.code == 0
+        assert run.out == "echo:{\"text\":\"from-file\"}\n"
+    }
+}
+
+test "call_reads_arguments_from_stdin" {
+    let (run, _) = run_with(Behavior {}, url_args(["call", "echo", "--json", "-"]), [], "{\"text\":\"from-stdin\"}\n")
+    assert run.code == 0
+    assert run.out == "echo:{\"text\":\"from-stdin\"}\n"
+}
+
+test "call_unknown_tool_exits_3_without_calling" {
+    let (run, records) = simple(Behavior {}, ["call", "nope"])
+    assert run.code == 3
+    assert run.err.contains("tool not found: nope")
+    assert count_method(records, "tools/call") == 0
+}
+
+test "tool_error_exits_1_and_prints_to_stderr" {
+    let (run, _) = simple(Behavior {}, ["call", "fail"])
+    assert run.code == 1
+    assert run.out.is_empty()
+    assert run.err == "boom\n"
+}
+
+test "http_403_and_401_exit_2" {
+    let (forbidden, _) = simple(Behavior { status: .Some(403) }, ["list"])
+    assert forbidden.code == 2
+    assert forbidden.out.is_empty()
+    assert forbidden.err.contains("HTTP 403")
+    let (unauthorized, _) = simple(Behavior { status: .Some(401) }, ["list"])
+    assert unauthorized.code == 2
+    assert unauthorized.out.is_empty()
+    assert unauthorized.err.contains("HTTP 401")
+}
+
+test "other_http_errors_and_transport_errors_exit_1" {
+    let (server, _) = simple(Behavior { status: .Some(500) }, ["list"])
+    assert server.code == 1
+    assert server.err.contains("HTTP 500")
+    let (dead, _) = simple(Behavior { refuse: true }, ["list"])
+    assert dead.code == 1
+    assert dead.err.contains("transport error")
+}
+
+test "json_rpc_error_exits_1_and_permission_codes_exit_2" {
+    let codes: Vec<(i64, u8)> = []
+    codes.push((-32603, 1))
+    codes.push((403, 2))
+    codes.push((401, 2))
+    for pair in codes {
+        let (run, _) = simple(Behavior { rpc_error: .Some(pair.0) }, ["list"])
+        assert run.code == pair.1
+        assert run.out.is_empty()
+        assert run.err.contains("JSON-RPC error ${pair.0}: list refused")
+    }
+}
+
+test "invalid_json_arguments_exit_64_before_any_request" {
+    for bad in ["{not json", "[1,2]", "\"text\"", ""] {
+        let (run, records) = simple(Behavior {}, ["call", "echo", "--json", bad.clone()])
+        assert run.code == 64
+        assert run.out.is_empty()
+        assert run.err.starts_with("error: ")
+        assert records.is_empty()
+    }
+    let (piped, _) = run_with(Behavior {}, url_args(["call", "echo", "--json", "-"]), [], "oops")
+    assert piped.code == 64
+    let (missing, records) = simple(Behavior {}, ["call", "echo", "--json", "@/definitely/missing/args.json"])
+    assert missing.code == 64
+    assert missing.err.contains("cannot read")
+    assert records.is_empty()
+}
+
+test "usage_errors_exit_64" {
+    let (no_url, _) = run_with(Behavior {}, argv(["list"]), [], "")
+    assert no_url.code == 64
+    assert no_url.err.contains("AETHER_MCP_URL")
+    let (scheme, _) = run_with(Behavior {}, argv(["--url", "ftp://127.0.0.1/mcp", "list"]), [], "")
+    assert scheme.code == 64
+    let (junk, _) = run_with(Behavior {}, argv(["--url", "not a url", "list"]), [], "")
+    assert junk.code == 64
+    let (bogus, _) = run_with(Behavior {}, argv(["--url", "http://127.0.0.1:1/", "bogus"]), [], "")
+    assert bogus.code == 64
+    let (bare_help, _) = run_with(Behavior {}, argv(["--url", "http://127.0.0.1:1/", "help"]), [], "")
+    assert bare_help.code == 64
+    let (usage, _) = run_with(Behavior {}, argv(["--help"]), [], "")
+    assert usage.code == 0
+    assert usage.out.contains("list") && usage.out.contains("help") && usage.out.contains("call")
+}
+
+test "url_comes_from_env_when_flag_is_absent" {
+    let (run, _) = run_with(Behavior {}, argv(["list", "weather"]), pairs1("AETHER_MCP_URL", MOCK_URL), "")
+    assert run.code == 0
+    assert run.out.lines().len() == 1
+}
+
+priv fn all_bearer(records: Vec<Recorded>) -> bool {
+    let expected = "Bearer $TOKEN"
+    for r in records {
+        if (r.auth ?? "") != expected {
+            return false
+        }
+    }
+    !records.is_empty()
+}
+
+test "token_is_read_from_named_env_var_and_sent_as_bearer" {
+    let (plain, first) = run_with(Behavior {}, url_args(["list"]), pairs1("AETHER_MCP_TOKEN", TOKEN), "")
+    assert plain.code == 0
+    assert all_bearer(first)
+    let (custom, second) = run_with(Behavior {}, url_args(["--token-env", "CUSTOM_TOK", "list"]), pairs1("CUSTOM_TOK", TOKEN), "")
+    assert custom.code == 0
+    assert all_bearer(second)
+    let envs = pairs1("AETHER_MCP_TOKEN_ENV", "OTHER_TOK")
+    envs.push(("OTHER_TOK", TOKEN.clone()))
+    let (indirect, third) = run_with(Behavior {}, url_args(["list"]), envs, "")
+    assert indirect.code == 0
+    assert all_bearer(third)
+    let (unset, _) = run_with(Behavior {}, url_args(["--token-env", "UNSET_TOK", "list"]), [], "")
+    assert unset.code == 64
+    assert unset.err.contains("UNSET_TOK")
+}
+
+test "no_authorization_header_without_token" {
+    let (run, records) = simple(Behavior {}, ["list"])
+    assert run.code == 0
+    for r in records {
+        assert r.auth.is_none()
+    }
+}
+
+test "session_and_protocol_headers_follow_initialize" {
+    let (run, records) = simple(Behavior {}, ["list"])
+    assert run.code == 0
+    assert records.len() == 3
+    assert records[0].method == "initialize"
+    assert records[1].method == "notifications/initialized"
+    assert records[2].method == "tools/list"
+    assert records[0].session.is_none()
+    assert records[0].body.contains(r#""clientInfo":{"name":"aether""#)
+    for i in 1..records.len() {
+        assert (records[i].session ?? "") == "sess-1"
+        assert (records[i].protocol ?? "") == "2025-03-26"
+    }
+}
+
+test "tool_output_never_leaks_the_token" {
+    let (ok, _) = run_with(Behavior {}, url_args(["call", "leak"]), pairs1("AETHER_MCP_TOKEN", TOKEN), "")
+    assert ok.code == 0
+    assert ok.out == "saw [REDACTED]\n"
+    assert !ok.err.contains(TOKEN)
+    let (bad, _) = run_with(Behavior {}, url_args(["call", "leak_err"]), pairs1("AETHER_MCP_TOKEN", TOKEN), "")
+    assert bad.code == 1
+    assert bad.err == "denied for [REDACTED]\n"
+    assert !bad.out.contains(TOKEN)
+}
+
+test "http_error_body_never_leaks_the_token" {
+    let (run, _) = run_with(Behavior { status: .Some(403) }, url_args(["list"]), pairs1("AETHER_MCP_TOKEN", TOKEN), "")
+    assert run.code == 2
+    assert run.err.contains("HTTP 403")
+    assert run.err.contains("[REDACTED]")
+    assert !run.out.contains(TOKEN) && !run.err.contains(TOKEN)
+    assert !run.err.contains(TOKEN[0..TOKEN.len() / 2])
+}
+
+test "redactor_covers_raw_and_json_escaped_forms" {
+    let secret = "a\"b\\c"
+    let redactor = redactor_new(.Some(secret.clone()))
+    let escaped = aether_core.encode_str(secret)
+    let cleaned = redact(redactor, "raw $secret and json $escaped")
+    assert !cleaned.contains(secret)
+    assert !cleaned.contains("a\\\"b\\\\c")
+    assert cleaned.split(REDACTED).len() == 3
+    assert redact(redactor_new(.Some("")), "keep") == "keep"
+    assert redact(redactor_new(.None), "keep") == "keep"
+}
+
+test "shim_name_detection_is_case_insensitive_and_extension_agnostic" {
+    for name in ["mcp", "mcp.exe", "MCP.EXE", "Mcp", "/usr/local/bin/mcp", "bin/mcp.exe"] {
+        assert is_shim_name(name)
+    }
+    for name in ["aether", "aether.exe", "mcp-tools", "apply_patch", "mcpx.exe", ""] {
+        assert !is_shim_name(name)
+    }
+}
+
+priv fn stub_post(want_id: u64) -> McpPost {
+    let headers: Vec<(str, str)> = []
+    headers.push(("accept", "application/json, text/event-stream"))
+    McpPost { url: MOCK_URL.clone(), headers, bearer: .Some("t"), body: "{}", want_id: .Some(want_id) }
+}
+
+test "live_adapter_returns_status_and_body_through_the_http_client" {
+    let route = http.StubRoute.text(http.Method.Post, http.StubMatch.Url { url: MOCK_URL.clone() }, 403, "nope")
+    let config = http.ClientStubConfig.with_route(http.ClientStubConfig.empty(), move route)
+    provide { http.Client.Stub(move config) } {
+        provide { McpHttp.Live } {
+            let reply = McpHttp.exchange(stub_post(1))?
+            assert reply.status == 403
+            assert lossy_text(reply.body, false) == "nope"
+        }
+    }
+}

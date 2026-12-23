@@ -1,0 +1,199 @@
+namespace aether_core
+
+pub struct JsonError {
+    pub message: str,
+}
+
+pub fn JsonError.of(message: str) -> JsonError { JsonError { message: message.clone() } }
+
+pub fn parse_value(text: str) -> std.json.Value fails { JsonError } {
+    try { std.json.Value.parse(text)? } catch {
+        e => fail JsonError.of(e.format())
+    }
+}
+
+pub fn write_value(mut w: std.json.Writer, v: std.json.Value) {
+    match v {
+        .Null => w.null(),
+        .Bool { value } => w.bool(value),
+        .Number { value } => write_number(mut w, value.text),
+        .Str { value } => w.str(value),
+        .List { items } => {
+            w.begin_array()
+            for i in 0..items.len() {
+                write_value(mut w, items[i])
+            }
+            w.end_array()
+        },
+        .Object { keys, values } => {
+            w.begin_object()
+            let order: Vec<u64> = sorted_members(keys)
+            for i in order {
+                w.key(keys[i])
+                write_value(mut w, values[i])
+            }
+            w.end_object()
+        },
+    }
+}
+
+priv fn write_number(mut w: std.json.Writer, text: str) {
+    try { w.raw(text)? } catch {
+        std.json.Bad { .. } => w.null()
+    }
+}
+
+priv fn sorted_members(keys: buf<str>) -> Vec<u64> {
+    let last: Map<str, u64> = []
+    for i in 0..keys.len() {
+        last.insert(keys[i].clone(), i)
+    }
+    let names: Vec<str> = last.keys()
+    names.sort_by({ a, b => std.text.cmp(a, b) })
+    let order: Vec<u64> = []
+    for name in names {
+        if last.lookup(name) is .Some(i) {
+            order.push(i)
+        }
+    }
+    order
+}
+
+pub fn encode_value(v: std.json.Value) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    write_value(mut w, v)
+    w.finish()
+}
+
+pub fn value_object(keys: Vec<str>, values: Vec<std.json.Value>) -> std.json.Value
+    requires keys.len() == values.len()
+{
+    let k: str = "{"
+    for i in 0..keys.len() {
+        if i > 0 { k.push(",") }
+        k.push(encode_str(keys[i]))
+        k.push(":")
+        k.push(encode_value(values[i]))
+    }
+    k.push("}")
+    try { std.json.Value.parse(k)? } catch {
+        std.json.Bad { .. } => std.json.Value.Null
+    }
+}
+
+pub fn value_str(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+pub fn value_u64(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+pub fn encode_str(s: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.str(s)
+    w.finish()
+}
+
+priv fn member(v: std.json.Value, key: str) -> std.json.Value fails { JsonError } {
+    match v.get_view(key) {
+        .Some(found) => found.to_owned(),
+        .None => fail JsonError.of("missing field `$key`"),
+    }
+}
+
+priv fn is_present(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(found) => !found.is_null(),
+        .None => false,
+    }
+}
+
+priv fn expect_object(v: std.json.Value) fails { JsonError } {
+    if !v.is_object() { fail JsonError.of("invalid type: expected an object") }
+}
+
+priv fn as_string(v: std.json.Value, key: str) -> str fails { JsonError } {
+    match v {
+        .Str { value } => value.clone(),
+        _ => fail JsonError.of("invalid type for `$key`: expected a string"),
+    }
+}
+
+priv fn as_boolean(v: std.json.Value, key: str) -> bool fails { JsonError } {
+    match v {
+        .Bool { value } => value,
+        _ => fail JsonError.of("invalid type for `$key`: expected a boolean"),
+    }
+}
+
+priv fn as_unsigned(v: std.json.Value, key: str) -> u64 fails { JsonError } {
+    match v.as_u64() {
+        .Some(n) => n,
+        .None => fail JsonError.of("invalid type for `$key`: expected u64"),
+    }
+}
+
+priv fn as_items(v: std.json.Value, key: str) -> Vec<std.json.Value> fails { JsonError } {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(items[i].clone())
+            }
+            out
+        },
+        _ => fail JsonError.of("invalid type for `$key`: expected an array"),
+    }
+}
+
+priv fn str_field(v: std.json.Value, key: str) -> str fails { JsonError } {
+    let found: std.json.Value = member(v, key)?
+    as_string(found, key)?
+}
+
+priv fn bool_field(v: std.json.Value, key: str) -> bool fails { JsonError } {
+    let found: std.json.Value = member(v, key)?
+    as_boolean(found, key)?
+}
+
+priv fn u64_field(v: std.json.Value, key: str) -> u64 fails { JsonError } {
+    let found: std.json.Value = member(v, key)?
+    as_unsigned(found, key)?
+}
+
+priv fn items_field(v: std.json.Value, key: str) -> Vec<std.json.Value> fails { JsonError } {
+    let found: std.json.Value = member(v, key)?
+    as_items(found, key)?
+}
+
+priv fn items_field_or_empty(v: std.json.Value, key: str) -> Vec<std.json.Value> fails { JsonError } {
+    if v.get_view(key) is .None { return [] }
+    items_field(v, key)?
+}
+
+priv fn opt_str_field(v: std.json.Value, key: str) -> Option<str> fails { JsonError } {
+    if !is_present(v, key) { return .None }
+    .Some(str_field(v, key)?)
+}
+
+priv fn strs_field(v: std.json.Value, key: str) -> Vec<str> fails { JsonError } {
+    let out: Vec<str> = []
+    for item in items_field(v, key)? {
+        out.push(as_string(item, key)?)
+    }
+    out
+}
+
+priv fn write_opt_str(mut w: std.json.Writer, key: str, v: Option<str>) {
+    w.key(key)
+    match v {
+        .Some(s) => w.str(s),
+        .None => w.null(),
+    }
+}
+
+priv fn write_strs(mut w: std.json.Writer, key: str, v: Vec<str>) {
+    w.key(key)
+    w.begin_array()
+    for s in v {
+        w.str(s)
+    }
+    w.end_array()
+}

@@ -1,0 +1,186 @@
+namespace aether_exec.services
+
+pub fn canonical_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(path)? { return .None }
+        .Some(std.sys.Fs.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+pub fn canonical_or_same(path: str) -> str needs { std.sys.Fs } {
+    canonical_path(path) ?? path.clone()
+}
+
+pub fn path_under(path: str, base: str) -> bool {
+    if path == base { return true }
+    if base.ends_with("/") { return path.starts_with(base) }
+    path.starts_with("$base/")
+}
+
+pub shareable service Seatbelt {
+    fn available() -> bool;
+}
+
+pub layer Seatbelt.Live: Seatbelt needs { std.sys.Fs, std.sys.Process } {
+    let usable: bool = aether_policy.macos_seatbelt_available()
+    fn available() -> bool {
+        usable
+    }
+}
+
+pub layer Seatbelt.Off: Seatbelt {
+    fn available() -> bool {
+        false
+    }
+}
+
+pub struct ApprovalDecision {
+    pub allow: bool
+    pub reason: Option<str> = .None
+}
+
+pub struct ApprovalError {
+    pub message: str
+}
+
+pub shareable service Approver {
+    fn decide(tool: str, arguments: std.json.Value) -> ApprovalDecision fails { ApprovalError };
+}
+
+pub layer Approver.AllowAll: Approver {
+    fn decide(tool: str, arguments: std.json.Value) -> ApprovalDecision fails { ApprovalError } {
+        ApprovalDecision { allow: true }
+    }
+}
+
+pub struct SessionError {
+    pub message: str
+}
+
+pub shareable service SessionOps {
+    fn checkpoint(label: str) -> str fails { SessionError };
+    fn rewind(target: str, note: str) -> str fails { SessionError };
+    fn mask(node_id: str) -> u64 fails { SessionError };
+    fn render_tree() -> str;
+}
+
+pub shareable service TaskJournal {
+    fn changed_file(path: str, hash: str);
+    fn working_target(path: str, hash: Option<str>);
+    fn verified_fact(statement: str, command: str, output_hash: str);
+    fn dead_end(command: str, reason: str, output_hash: str);
+    fn persist(ledger_path: str);
+}
+
+pub shareable service ReceiptLedger {
+    fn compute_key(turn_id: str, tool: str, arguments: std.json.Value, call_seq: u64) -> str;
+    fn lookup(key: str) -> Option<aether_core.ToolResult>;
+    fn record(key: str, attempt_id: str, result: aether_core.ToolResult);
+    fn len() -> u64;
+}
+
+pub layer SessionOps.Tree(move tree: std.sync.Shared<std.sync.Mutex<aether_core.SessionTree>>): SessionOps needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn checkpoint(label: str) -> str fails { SessionError } {
+        try {
+            std.sync.Shared.with_mutex(tree, { mut t => t.checkpoint(label)? })
+        } catch {
+            e => fail SessionError { message: e.message() },
+        }
+    }
+    fn rewind(target: str, note: str) -> str fails { SessionError } {
+        try {
+            std.sync.Shared.with_mutex(tree, { mut t => t.rewind(target, note)? })
+        } catch {
+            e => fail SessionError { message: e.message() },
+        }
+    }
+    fn mask(node_id: str) -> u64 fails { SessionError } {
+        try {
+            std.sync.Shared.with_mutex(tree, { mut t => mask_and_bump(mut t, node_id)? })
+        } catch {
+            e => fail SessionError { message: e.message() },
+        }
+    }
+    fn render_tree() -> str {
+        std.sync.Shared.with_mutex(tree, { mut t => t.render_tree() })
+    }
+}
+
+priv fn mask_and_bump(mut t: aether_core.SessionTree, node_id: str) -> u64 needs { std.sys.Fs } fails { aether_core.SessionError } {
+    t.mask_node(node_id, true)?
+    t.bump_compact_epoch()
+}
+
+pub layer TaskJournal.Ledger(move state: std.sync.Shared<std.sync.Mutex<aether_core.TaskState>>): TaskJournal needs { std.sys.Fs, std.sys.Clock } {
+    fn changed_file(path: str, hash: str) {
+        std.sync.Shared.with_mutex(state, { mut s => s.record_changed_file(path, hash) })
+    }
+    fn working_target(path: str, hash: Option<str>) {
+        std.sync.Shared.with_mutex(state, { mut s => s.record_working_target(path, .None, hash) })
+    }
+    fn verified_fact(statement: str, command: str, output_hash: str) {
+        std.sync.Shared.with_mutex(state, { mut s => note_fact(mut s, statement, command, output_hash) })
+    }
+    fn dead_end(command: str, reason: str, output_hash: str) {
+        std.sync.Shared.with_mutex(state, { mut s => note_dead_end(mut s, command, reason, output_hash) })
+    }
+    fn persist(ledger_path: str) {
+        std.sync.Shared.with_mutex(state, { mut s => merge_ledger(mut s, ledger_path) })
+    }
+}
+
+priv fn note_fact(mut s: aether_core.TaskState, statement: str, command: str, output_hash: str) needs { std.sys.Clock } {
+    let _ = s.record_verified_fact(statement, .Some(command.clone()), .Some(output_hash.clone()), .None, .Harness)
+}
+
+priv fn note_dead_end(mut s: aether_core.TaskState, command: str, reason: str, output_hash: str) needs { std.sys.Clock } {
+    let _ = s.record_dead_end(command, .Some(reason.clone()), .Some(output_hash.clone()), .Harness)
+}
+
+priv fn merge_ledger(mut s: aether_core.TaskState, path: str) needs { std.sys.Fs, std.sys.Clock } {
+    let merged: Result<aether_core.TaskState, aether_core.TaskStateError> = try s.save_locked_merge(path)
+    if merged is .Ok(state) { s = state.clone() }
+}
+
+pub layer ReceiptLedger.Durable(move ledger: std.sync.Shared<std.sync.Mutex<aether_core.ToolReceiptLedger>>): ReceiptLedger needs { std.sys.Fs } {
+    fn compute_key(turn_id: str, tool: str, arguments: std.json.Value, call_seq: u64) -> str {
+        aether_core.ToolReceiptLedger.compute_key(turn_id, tool, arguments, call_seq)
+    }
+    fn lookup(key: str) -> Option<aether_core.ToolResult> {
+        std.sync.Shared.with_mutex(ledger, { mut l => cached_result(l, key) })
+    }
+    fn record(key: str, attempt_id: str, result: aether_core.ToolResult) {
+        std.sync.Shared.with_mutex(ledger, { mut l => store_result(mut l, key, attempt_id, result) })
+    }
+    fn len() -> u64 {
+        std.sync.Shared.with_mutex(ledger, { mut l => l.len() })
+    }
+}
+
+pub layer ReceiptLedger.Memory: ReceiptLedger needs { std.sys.Fs } {
+    let ledger: std.sync.Shared<std.sync.Mutex<aether_core.ToolReceiptLedger>> = std.sync.Shared.new_mutex<aether_core.ToolReceiptLedger>(aether_core.ToolReceiptLedger.in_memory())
+    fn compute_key(turn_id: str, tool: str, arguments: std.json.Value, call_seq: u64) -> str {
+        aether_core.ToolReceiptLedger.compute_key(turn_id, tool, arguments, call_seq)
+    }
+    fn lookup(key: str) -> Option<aether_core.ToolResult> {
+        std.sync.Shared.with_mutex(ledger, { mut l => cached_result(l, key) })
+    }
+    fn record(key: str, attempt_id: str, result: aether_core.ToolResult) {
+        std.sync.Shared.with_mutex(ledger, { mut l => store_result(mut l, key, attempt_id, result) })
+    }
+    fn len() -> u64 {
+        std.sync.Shared.with_mutex(ledger, { mut l => l.len() })
+    }
+}
+
+priv fn cached_result(l: aether_core.ToolReceiptLedger, key: str) -> Option<aether_core.ToolResult> {
+    let .Some(receipt) = l.lookup(key) else { return .None }
+    .Some(receipt.result.clone())
+}
+
+priv fn store_result(mut l: aether_core.ToolReceiptLedger, key: str, attempt_id: str, result: aether_core.ToolResult) needs { std.sys.Fs } {
+    let receipt = aether_core.ToolReceipt { key: key.clone(), attempt_id: attempt_id.clone(), tool_name: result.name.clone(), result: result.clone() }
+    let _: Result<(), aether_core.TaskStateError> = try l.record(move receipt)
+}

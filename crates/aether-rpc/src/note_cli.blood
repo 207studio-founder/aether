@@ -1,0 +1,164 @@
+namespace aether_rpc;
+
+pub const NOTE_USAGE: str = "Usage: note [--ledger PATH] <subcommand> ...
+  note fact <text...> [--cmd CMD] [--hash HASH]
+  note dead-end <text...> [--reason REASON]
+  note hyp <text...>
+  note resolve <id-or-substr> [resolution...]
+  note target <path> [summary...]
+  note show"
+
+priv const LEDGER_PATH_ENV: str = "AETHER_LEDGER_PATH"
+
+pub fn is_note_shim_name(arg0: str) -> bool {
+    is_shim_name(arg0, "note")
+}
+
+pub fn run_note_cli_from_env() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let args: Vec<str> = std.os.args()
+    try {
+        let out: str = run_note_cli(args, .None)?
+        if !out.is_empty() {
+            let line: str = "$out\n"
+            try { std.sys.Stdio.write_out(std.bytes.of_str(line))? } catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("note: cannot write to stdout"),
+            }
+        }
+        0u8
+    } catch {
+        CliError { message } => {
+            std.sys.Stdio.eprintln("note: $message")
+            1u8
+        }
+    }
+}
+
+priv struct WordsAndFlags {
+    pub words: Vec<str>,
+    pub first: Option<str>,
+    pub second: Option<str>,
+}
+
+priv fn split_flags(args: Vec<str>, from: u64, first: str, second: str) -> WordsAndFlags fails { CliError } {
+    let found: WordsAndFlags = WordsAndFlags { words: [], first: .None, second: .None }
+    loop (i: u64 = from) {
+        if i >= args.len() { break }
+        let arg: str = args[i].clone()
+        if arg != first && (second.is_empty() || arg != second) {
+            found.words.push(arg)
+            continue(i + 1)
+        }
+        if i + 1 >= args.len() { cli_fail("missing value for $arg")? }
+        if arg == first {
+            found.first = .Some(args[i + 1].clone())
+        } else {
+            found.second = .Some(args[i + 1].clone())
+        }
+        continue(i + 2)
+    }
+    found
+}
+
+priv fn resolve_ledger_path(explicit: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    if explicit is .Some(p) { return p.clone() }
+    let from_env: str = std.sys.Env.var(LEDGER_PATH_ENV) ?? ""
+    if !from_env.is_empty() { return from_env }
+    let workspace: str = workspace_from_env() ?? ""
+    if workspace.is_empty() { cli_fail("cannot resolve workspace for ledger")? }
+    aether_core.workspace_ledger_path(AppPaths.resolve().state_dir, workspace)
+}
+
+priv fn open_ledger(path: str) -> aether_core.TaskState needs { std.sys.Fs } fails { CliError } {
+    try { aether_core.TaskState.load_or_create(path, "ledger", "")? } catch {
+        e => fail CliError { message: "failed to load ledger $path: ${e.message()}" },
+    }
+}
+
+priv fn commit_ledger(ledger: aether_core.TaskState, path: str) needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
+    try {
+        let _merged: aether_core.TaskState = ledger.save_locked_merge(path)?
+    } catch {
+        e => fail CliError { message: "failed to save ledger: ${e.message()}" },
+    }
+}
+
+priv fn file_hash(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let bytes: Vec<u8> = std.sys.Fs.read(path)?
+        .Some(std.enc.hex_32(std.hash.blake3(bytes)))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+pub fn run_note_cli(args: Vec<str>, explicit_ledger: Option<str>) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { CliError }
+{
+    let ledger_override: Option<str> = explicit_ledger.clone()
+    let rest: Vec<str> = []
+    loop (i: u64 = 0) {
+        if i >= args.len() { break }
+        if args[i] == "--ledger" {
+            if i + 1 >= args.len() { cli_fail("missing value for --ledger")? }
+            ledger_override = .Some(args[i + 1].clone())
+            continue(i + 2)
+        }
+        rest.push(args[i].clone())
+        continue(i + 1)
+    }
+    if rest.is_empty() { return NOTE_USAGE.clone() }
+    let sub: str = rest[0].clone()
+    if sub == "-h" || sub == "--help" || sub == "help" { return NOTE_USAGE.clone() }
+
+    let path: str = resolve_ledger_path(ledger_override)?
+    let ledger: aether_core.TaskState = open_ledger(path)?
+
+    match sub {
+        "show" => ledger.render_handoff_capsule(2000),
+        "fact" => {
+            let parsed: WordsAndFlags = split_flags(rest, 1, "--cmd", "--hash")?
+            let text: str = trimmed(join_words(parsed.words, 0))
+            if text.is_empty() { cli_fail("usage: note fact <text...> [--cmd CMD] [--hash HASH]")? }
+            let id: str = ledger.record_verified_fact(text, parsed.first, parsed.second, .None, .Agent)
+            commit_ledger(ledger, path)?
+            "recorded $id"
+        },
+        "dead-end" | "deadend" => {
+            let parsed: WordsAndFlags = split_flags(rest, 1, "--reason", "")?
+            let text: str = trimmed(join_words(parsed.words, 0))
+            if text.is_empty() { cli_fail("usage: note dead-end <text...> [--reason REASON]")? }
+            let id: str = ledger.record_dead_end(text, parsed.first, .None, .Agent)
+            commit_ledger(ledger, path)?
+            "recorded $id"
+        },
+        "hyp" | "hypothesis" => {
+            let text: str = trimmed(join_words(rest, 1))
+            if text.is_empty() { cli_fail("usage: note hyp <text...>")? }
+            let id: str = ledger.record_hypothesis(text, .Agent)
+            commit_ledger(ledger, path)?
+            "recorded $id"
+        },
+        "resolve" => {
+            if rest.len() < 2 { cli_fail("usage: note resolve <id-or-substr> [resolution...]")? }
+            let query: str = rest[1].clone()
+            let resolution: Option<str> = if rest.len() > 2 { .Some(join_words(rest, 2)) } else { .None }
+            if !ledger.resolve_hypothesis(query, resolution) {
+                cli_fail("no active hypothesis matching `$query`")?
+            }
+            commit_ledger(ledger, path)?
+            "resolved `$query`"
+        },
+        "target" => {
+            if rest.len() < 2 { cli_fail("usage: note target <path> [summary...]")? }
+            let target: str = rest[1].clone()
+            let summary: Option<str> = if rest.len() > 2 { .Some(join_words(rest, 2)) } else { .None }
+            let workspace: str = workspace_from_env() ?? "."
+            let full: str = if std.path.is_abs_in(std.path.host_flavor(), target) { target.clone() } else { std.path.join_in(std.path.host_flavor(), workspace, target) }
+            ledger.record_working_target(target, summary, file_hash(full))
+            commit_ledger(ledger, path)?
+            "recorded target $target"
+        },
+        _ => fail CliError { message: "unknown subcommand `$sub`\n$NOTE_USAGE" },
+    }
+}

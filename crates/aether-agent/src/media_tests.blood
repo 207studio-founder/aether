@@ -1,0 +1,24 @@
+namespace aether_agent
+
+test "small images are inlined as base64 with extension mime and unknown extensions fail" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("media")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let jpg = std.path.join(root, "shot.JPG")
+        std.sys.Fs.write(jpg, std.bytes.of_str("abc"))?
+        let loaded = load_media_attachments([jpg.clone()], "anthropic")?
+        assert loaded.blocks.len() == 1
+        assert loaded.blocks[0].mime_type == "image/jpeg"
+        assert loaded.blocks[0].data_base64 == "YWJj"
+        assert loaded.notes.is_empty()
+
+        let other = std.path.join(root, "notes.txt")
+        std.sys.Fs.write(other, std.bytes.of_str("abc"))?
+        let message = try {
+            let ignored = load_media_attachments([other.clone()], "anthropic")?
+            "loaded ${ignored.blocks.len()}"
+        } catch { MediaError { message } => message.clone() }
+        assert message == "unsupported attachment extension: $other"
+    }
+}

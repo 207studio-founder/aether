@@ -1,0 +1,424 @@
+namespace aether_supervisor
+
+priv struct Driver {
+    ctrl: i32,
+    status: i32,
+    framer: aether_exec.supervisor.LineFramer,
+    queued: Vec<str>,
+}
+
+priv struct Harness {
+    opts: SupervisorOptions,
+    driver: Driver,
+}
+
+priv fn raw_pair() -> (i32, i32) needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (left, right) = std.sys.Unix.pair()?
+    (std.os.into_raw(move left), std.os.into_raw(move right))
+}
+
+priv fn harness() -> Harness needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (ctrl_mine, ctrl_theirs) = raw_pair()?
+    let (status_mine, status_theirs) = raw_pair()?
+    Harness {
+        opts: SupervisorOptions {
+            ctrl_fd: ctrl_theirs,
+            status_fd: status_theirs,
+            detach_stdio: false,
+        },
+        driver: Driver {
+            ctrl: ctrl_mine,
+            status: status_mine,
+            framer: aether_exec.supervisor.LineFramer.new(aether_exec.supervisor.MAX_SUPERVISOR_IPC_LINE),
+            queued: Vec.new(),
+        },
+    }
+}
+
+priv fn close_harness(h: Harness) needs { std.sys.Fs } {
+    close_raw(h.opts.ctrl_fd)
+    close_raw(h.opts.status_fd)
+    close_raw(h.driver.status)
+    if h.driver.ctrl >= 0i32 { close_raw(h.driver.ctrl) }
+}
+
+priv fn send(driver: Driver, cmd: aether_exec.supervisor.ControlCmd) needs { std.sys.Fs } {
+    let line: str = std.json.encode(cmd)
+    write_all_raw(driver.ctrl, std.bytes.of_str("$line\n"))
+}
+
+priv fn hang_up(mut driver: Driver) needs { std.sys.Fs } {
+    close_raw(driver.ctrl)
+    driver.ctrl = 0i32 - 1i32
+}
+
+priv fn next_event(mut driver: Driver) -> str needs { std.sys.Fs, std.sys.Poll } fails { std.sys.IoError, aether_exec.supervisor.SupervisorError } {
+    while driver.queued.is_empty() {
+        let poller: std.sys.Poller = std.sys.Poll.open()?
+        std.sys.Poll.register(mut poller, driver.status, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(8000000000))?
+        std.sys.Poll.close(mut poller)?
+        if ready == 0 { fail aether_exec.supervisor.SupervisorError { reason: "no supervisor event within 8s" } }
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+        let n: u64 = read_raw(driver.status, mut chunk)?
+        if n == 0 { fail aether_exec.supervisor.SupervisorError { reason: "status stream closed" } }
+        for line in driver.framer.push(chunk.view_of())? { driver.queued.push(line.clone()) }
+    }
+    let first: str = driver.queued[0].clone()
+    let rest: Vec<str> = []
+    for i in 1..driver.queued.len() { rest.push(driver.queued[i].clone()) }
+    driver.queued = move rest
+    first
+}
+
+priv fn event_or_blank(mut driver: Driver) -> str needs { std.sys.Fs, std.sys.Poll } {
+    try { next_event(mut driver)? } catch {
+        std.sys.IoError { .. } | aether_exec.supervisor.SupervisorError { .. } => ""
+    }
+}
+
+priv fn shell_spec(dir: str, script: str, timeout_ms: u64, drain_ms: u64) -> aether_exec.supervisor.SpawnSpec {
+    aether_exec.supervisor.SpawnSpec {
+        program: "/bin/sh",
+        args: ["-c", script.clone()],
+        cwd: dir.clone(),
+        env: [["PATH", "/usr/bin:/bin"]],
+        timeout_ms,
+        cancel_grace_ms: 2000,
+        drain_grace_ms: drain_ms,
+    }
+}
+
+priv fn exists(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(std.path.join(dir, name)) ?? false
+}
+
+priv fn wait_for_file(dir: str, name: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for i in 0..300u64 {
+        if exists(dir, name) { return true }
+        std.time.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn pause_ms(ms: i64) needs { std.sys.Clock } { std.time.sleep(std.time.millis(ms)) }
+
+priv const CANCELLED_WIRE: str = "{\"kind\":\"cancelled\",\"direct_child_reaped\":true,\"pgid_signaled\":true,\"full_tree_verified\":false,\"scope\":\"direct_child_and_pinned_pgid\"}"
+
+priv const TIMED_OUT_WIRE: str = "{\"kind\":\"timed_out\",\"direct_child_reaped\":true,\"pgid_signaled\":true,\"full_tree_verified\":false,\"scope\":\"direct_child_and_pinned_pgid\"}"
+
+priv const SPAWNED_WIRE: str = "{\"kind\":\"spawned\"}"
+
+priv const EXITED_WIRE: str = "{\"kind\":\"child_exited\"}"
+
+test "supervisor normal exit cleans silent background descendant" {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root: str = dir.path().clone()
+        let h: Harness = harness()?
+        send(h.driver, aether_exec.supervisor.ControlCmd.Spawn { spec: shell_spec(root, "(sleep 0.4; echo leaked > marker) </dev/null >/dev/null 2>&1 & echo done > out", 5000, 200) })
+        let started: u64 = std.sys.Clock.now()
+        assert supervise(h.opts) == 0u8
+        assert std.sys.Clock.now() - started < 2000000000u64
+        assert next_event(mut h.driver)? == SPAWNED_WIRE
+        assert next_event(mut h.driver)? == EXITED_WIRE
+        assert next_event(mut h.driver)?.starts_with("{\"kind\":\"reaped\",\"exit_code\":0,\"pgid_signaled\":true,")
+        assert std.sys.Fs.read_text(std.path.join(root, "out"))?.contains("done")
+        pause_ms(600)
+        assert !exists(root, "marker")
+        close_harness(h)
+    }
+}
+
+test "supervisor cancel kills grandchild and leaks no ipc fds" {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root: str = dir.path().clone()
+        let h: Harness = harness()?
+        let opts: SupervisorOptions = h.opts
+        let script: str = "(for fd in ${opts.ctrl_fd} ${opts.status_fd} ${h.driver.ctrl} ${h.driver.status}; do if [ -e /dev/fd/$$fd ]; then : > leaked_fd; fi; done; : > ready; sleep 0.6; : > marker) & wait"
+        send(h.driver, aether_exec.supervisor.ControlCmd.Spawn { spec: shell_spec(root, script, 10000, 200) })
+        scope {
+            let task = fork { supervise(opts) }
+            assert wait_for_file(root, "ready")
+            send(h.driver, aether_exec.supervisor.ControlCmd.Cancel)
+            assert std.tasks.Task.join_ok(move task) == 0u8
+        }
+        assert next_event(mut h.driver)? == SPAWNED_WIRE
+        assert next_event(mut h.driver)? == CANCELLED_WIRE
+        assert !exists(root, "leaked_fd")
+        pause_ms(700)
+        assert !exists(root, "marker")
+        close_harness(h)
+    }
+}
+
+test "supervisor cancel during a fork burst leaves the group empty" {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.tasks.PoolTasks } {
+        for _ in 0..12 {
+            let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
+            defer std.r#test.TempDir.close(move dir)?
+            let root: str = dir.path().clone()
+            let h: Harness = harness()?
+            let opts: SupervisorOptions = h.opts
+            let script: str = "echo $$$$ > leader; i=0; while [ $$i -lt 40 ]; do sleep 6 & i=$$((i+1)); [ $$i -eq 3 ] && : > burst; done; wait"
+            send(h.driver, aether_exec.supervisor.ControlCmd.Spawn { spec: shell_spec(root, script, 10000, 200) })
+            scope {
+                let task = fork { supervise(opts) }
+                assert wait_for_file(root, "burst")
+                send(h.driver, aether_exec.supervisor.ControlCmd.Cancel)
+                assert std.tasks.Task.join_ok(move task) == 0u8
+            }
+            assert next_event(mut h.driver)? == SPAWNED_WIRE
+            assert next_event(mut h.driver)? == CANCELLED_WIRE
+            let leader: i32 = std.num.parse_u64(std.sys.Fs.read_text(std.path.join(root, "leader"))?.trim())?.to_i64().to_i32()
+            assert aether_exec.supervisor.count_group_stragglers(leader, leader) == 0u32
+            close_harness(h)
+        }
+    }
+}
+
+test "supervisor timeout kills grandchild before marker" {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root: str = dir.path().clone()
+        let h: Harness = harness()?
+        send(h.driver, aether_exec.supervisor.ControlCmd.Spawn { spec: shell_spec(root, "(: > ready; sleep 1.6; : > marker) & wait", 1000, 200) })
+        assert supervise(h.opts) == 0u8
+        assert next_event(mut h.driver)? == SPAWNED_WIRE
+        assert next_event(mut h.driver)? == TIMED_OUT_WIRE
+        assert exists(root, "ready")
+        pause_ms(900)
+        assert !exists(root, "marker")
+        close_harness(h)
+    }
+}
+
+test "supervisor ctrl hangup cancels and kills descendants" {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root: str = dir.path().clone()
+        let h: Harness = harness()?
+        let opts: SupervisorOptions = h.opts
+        send(h.driver, aether_exec.supervisor.ControlCmd.Spawn { spec: shell_spec(root, "(: > ready; sleep 0.6; : > marker) & wait", 10000, 200) })
+        scope {
+            let task = fork { supervise(opts) }
+            assert wait_for_file(root, "ready")
+            hang_up(mut h.driver)
+            assert std.tasks.Task.join_ok(move task) == 0u8
+        }
+        assert next_event(mut h.driver)? == SPAWNED_WIRE
+        assert next_event(mut h.driver)? == CANCELLED_WIRE
+        pause_ms(700)
+        assert !exists(root, "marker")
+        close_harness(h)
+    }
+}
+
+test "supervisor duplicate cancel is idempotent" {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
+        defer std.r#test.TempDir.close(move dir)?
+        let h: Harness = harness()?
+        send(h.driver, aether_exec.supervisor.ControlCmd.Spawn { spec: shell_spec(dir.path(), "sleep 5", 0, 200) })
+        send(h.driver, aether_exec.supervisor.ControlCmd.Cancel)
+        send(h.driver, aether_exec.supervisor.ControlCmd.Cancel)
+        assert supervise(h.opts) == 0u8
+        close_raw(h.opts.status_fd)
+        assert next_event(mut h.driver)? == SPAWNED_WIRE
+        assert next_event(mut h.driver)? == CANCELLED_WIRE
+        let after: Option<str> = try next_event(mut h.driver)
+        assert after is .None
+        close_raw(h.opts.ctrl_fd)
+        close_raw(h.driver.ctrl)
+        close_raw(h.driver.status)
+    }
+}
+
+test "supervisor child runs in own pgid distinct from parent" {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root: str = dir.path().clone()
+        let h: Harness = harness()?
+        let parent: u32 = std.sys.Process.pid()
+        let script: str = "echo $$$$ $$(ps -o pgid= -p $$$$) $$(ps -o pgid= -p $parent) > ids"
+        send(h.driver, aether_exec.supervisor.ControlCmd.Spawn { spec: shell_spec(root, script, 5000, 100) })
+        assert supervise(h.opts) == 0u8
+        let ids: Vec<str> = std.text.split_whitespace(std.sys.Fs.read_text(std.path.join(root, "ids"))?)
+        assert ids.len() == 3
+        assert ids[0] == ids[1]
+        assert ids[1] != ids[2]
+        close_harness(h)
+    }
+}
+
+test "supervisor early child exit kills same pgid pipe holder and preserves exit code" {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root: str = dir.path().clone()
+        let h: Harness = harness()?
+        send(h.driver, aether_exec.supervisor.ControlCmd.Spawn { spec: shell_spec(root, "(sleep 0.6; : > marker) & exit 5", 5000, 100) })
+        assert supervise(h.opts) == 0u8
+        assert next_event(mut h.driver)? == SPAWNED_WIRE
+        assert next_event(mut h.driver)? == EXITED_WIRE
+        assert next_event(mut h.driver)?.starts_with("{\"kind\":\"reaped\",\"exit_code\":5,\"pgid_signaled\":true,")
+        pause_ms(800)
+        assert !exists(root, "marker")
+        close_harness(h)
+    }
+}
+
+test "supervisor closes non cloexec parent canary fd and ipc fds" {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root: str = dir.path().clone()
+        let h: Harness = harness()?
+        let canary: std.sys.PipePair = std.sys.PipePair { read: 0i32, write: 0i32 }
+        let _ = try { std.sys.ProcSys.pipe(mut canary)? } catch { std.os.Errno { code } => 0i32 - code }
+        assert canary.read > 2i32 && canary.write > 2i32
+        let script: str = "for fd in ${h.opts.ctrl_fd} ${h.opts.status_fd} ${canary.read} ${canary.write}; do if [ -e /dev/fd/$$fd ]; then exit 9; fi; done; exit 0"
+        send(h.driver, aether_exec.supervisor.ControlCmd.Spawn { spec: shell_spec(root, script, 5000, 100) })
+        assert supervise(h.opts) == 0u8
+        assert next_event(mut h.driver)? == SPAWNED_WIRE
+        assert next_event(mut h.driver)? == EXITED_WIRE
+        assert next_event(mut h.driver)?.starts_with("{\"kind\":\"reaped\",\"exit_code\":0,")
+        close_raw(canary.read)
+        close_raw(canary.write)
+        close_harness(h)
+    }
+}
+
+priv fn inherit_hostile_signals() needs { std.sys.ProcSys } {
+    let sigchld: i32 = if std.os.target() is .Linux { 17i32 } else { 20i32 }
+    let block: i32 = if std.os.target() is .Linux { 0i32 } else { 1i32 }
+    let set: std.sys.SigSet = std.sys.SigSet { words: [0; 16] }
+    let old: std.sys.SigSet = std.sys.SigSet { words: [0; 16] }
+    set.words[0] = (1u64 << 14u64) | (1u64 << (sigchld.to_u64() - 1u64))
+    let _ = std.sys.ProcSys.sigmask(block, mut set, mut old)
+    let _ = std.sys.ProcSys.signal(sigchld, 1)
+}
+
+test "supervisor recovers from inherited sigchld ign and blocked mask" {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root: str = dir.path().clone()
+        let h: Harness = harness()?
+        inherit_hostile_signals()
+        send(h.driver, aether_exec.supervisor.ControlCmd.Spawn { spec: shell_spec(root, "echo sigchld-ok > out; exit 7", 5000, 100) })
+        assert supervise(h.opts) == 0u8
+        assert next_event(mut h.driver)? == SPAWNED_WIRE
+        assert next_event(mut h.driver)? == EXITED_WIRE
+        assert next_event(mut h.driver)?.starts_with("{\"kind\":\"reaped\",\"exit_code\":7,")
+        close_harness(h)
+
+        let again: Harness = harness()?
+        let opts: SupervisorOptions = again.opts
+        inherit_hostile_signals()
+        send(again.driver, aether_exec.supervisor.ControlCmd.Spawn { spec: shell_spec(root, "(: > ready; sleep 0.6; : > marker) & wait", 10000, 200) })
+        scope {
+            let task = fork { supervise(opts) }
+            assert wait_for_file(root, "ready")
+            send(again.driver, aether_exec.supervisor.ControlCmd.Cancel)
+            assert std.tasks.Task.join_ok(move task) == 0u8
+        }
+        assert next_event(mut again.driver)? == SPAWNED_WIRE
+        assert next_event(mut again.driver)? == CANCELLED_WIRE
+        pause_ms(700)
+        assert !exists(root, "marker")
+        close_harness(again)
+    }
+}
+
+priv fn reap_after_exit(root: str, script: str, kill_first: bool) -> aether_exec.supervisor.SupervisorEvent
+    needs { aether_exec.supervisor.ProcInfo, std.sys.Unix, std.sys.ProcSys, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad }
+{
+    let h: Harness = harness()?
+    let opts: SupervisorOptions = h.opts
+    send(h.driver, aether_exec.supervisor.ControlCmd.Spawn { spec: shell_spec(root, script, 0, 5000) })
+    let line: str = ""
+    scope {
+        let task = fork { supervise(opts) }
+        let _spawned: str = event_or_blank(mut h.driver)
+        let _exited: str = event_or_blank(mut h.driver)
+        if kill_first { send(h.driver, aether_exec.supervisor.ControlCmd.KillGroup) }
+        send(h.driver, aether_exec.supervisor.ControlCmd.CleanupAndReap)
+        line = event_or_blank(mut h.driver)
+        let _ = std.tasks.Task.join_ok(move task)
+    }
+    close_harness(h)
+    std.json.decode<aether_exec.supervisor.SupervisorEvent>(line)?
+}
+
+test "reap event round trips lingering through supervisor" {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root: str = dir.path().clone()
+        let lingering_script: str = "sleep 5 >/dev/null 2>&1 & exit 3"
+        for kill_first in [false, true] {
+            let event: aether_exec.supervisor.SupervisorEvent = reap_after_exit(root, lingering_script, kill_first)?
+            assert event is .Reaped { exit_code: 3, pgid_signaled: true, .. }
+            if event is .Reaped { lingering, .. } { assert lingering >= 1 }
+        }
+        let clean: aether_exec.supervisor.SupervisorEvent = reap_after_exit(root, "exit 0", false)?
+        assert clean is .Reaped { exit_code: 0, lingering: 0, .. }
+    }
+}
+
+priv fn wait_for_count(pid: i32, want: u32) -> u32 needs { aether_exec.supervisor.ProcInfo, std.sys.Fs, std.sys.Clock } {
+    let got: u32 = 0
+    for i in 0..250u64 {
+        got = aether_exec.supervisor.count_group_stragglers(pid, pid)
+        if got == want { return got }
+        std.time.sleep(std.time.millis(20))
+    }
+    got
+}
+
+priv fn destroy_group(pid: i32) needs { std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.kill(0i32 - pid, SIGKILL)
+    let status: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 }
+    let _ = try { std.sys.ProcSys.wait(pid, mut status, 0i32)? } catch { std.os.Errno { code } => 0i32 - code }
+}
+
+test "straggler count includes running group members but not leader" {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys } {
+        let pid: i32 = spawn_supervised(shell_spec("/", "sleep 30 & sleep 30 & wait", 0, 0))?
+        let counted: u32 = wait_for_count(pid, 2)
+        destroy_group(pid)
+        assert counted == 2u32
+        assert wait_for_count(pid, 0) == 0u32
+    }
+}
+
+test "straggler count ignores exited leader and unreaped zombies" {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys } {
+        let quick: i32 = spawn_supervised(shell_spec("/", "exit 0", 0, 0))?
+        pause_ms(300)
+        assert aether_exec.supervisor.count_group_stragglers(quick, quick) == 0u32
+        destroy_group(quick)
+
+        let parent: i32 = spawn_supervised(shell_spec("/", "sh -c 'exit 0' & exec sleep 30", 0, 0))?
+        pause_ms(500)
+        let counted: u32 = aether_exec.supervisor.count_group_stragglers(parent, parent)
+        destroy_group(parent)
+        assert counted == 0u32
+    }
+}
+
+test "straggler count of unknown group is zero" {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32 } {
+        let unknown: i32 = std.i32.MAX - 7i32
+        assert aether_exec.supervisor.count_group_stragglers(unknown, unknown) == 0u32
+    }
+}

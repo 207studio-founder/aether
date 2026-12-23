@@ -1,0 +1,71 @@
+namespace aether_wire
+
+priv fn test_at(v: std.json.Value, path: str) -> std.json.Value {
+    let node = v.clone()
+    for step in path.split(".") {
+        let next: std.json.Value = if node.is_array() {
+            let idx: u64 = try { std.num.parse_u64(step)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            node.at(idx) ?? std.json.Value.Null
+        } else {
+            node.get(step) ?? std.json.Value.Null
+        }
+        node = next
+    }
+    node
+}
+
+priv fn test_str(v: std.json.Value, path: str) -> str {
+    test_at(v, path).as_str() ?? "<not a string>"
+}
+
+priv fn test_len(v: std.json.Value, path: str) -> u64 {
+    test_at(v, path).len()
+}
+
+priv fn test_has(v: std.json.Value, path: str) -> bool {
+    let steps = path.split(".")
+    let last = steps.len() - 1
+    let parent = v.clone()
+    for i in 0..last {
+        let prefix: str = steps[i].clone()
+        parent = test_at(parent, prefix)
+    }
+    parent.get_view(steps[last]).is_some()
+}
+
+priv fn test_json(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn test_frame(event: str, data: str) -> SseFrame {
+    SseFrame { event: .Some(event.clone()), data: data.clone() }
+}
+
+priv fn test_data(data: str) -> SseFrame {
+    SseFrame { data: data.clone() }
+}
+
+priv fn test_req(max_tokens: Option<u32>) -> CompletionRequest {
+    let messages: Vec<aether_core.Message> = [aether_core.Message.user_text("hi")]
+    CompletionRequest { model: "test-model", system_prompt: "sys", messages, max_tokens }
+}
+
+priv fn test_exec_tools() -> Vec<aether_core.ToolSpec> {
+    [aether_core.ToolSpec {
+        name: "exec",
+        description: "Execute shell command in workspace",
+        parameters: test_json(r#"{"type":"object","properties":{"cmd":{"type":"string"},"cwd":{"type":"string"},"timeout_s":{"type":"integer","minimum":0}},"required":["cmd"]}"#),
+    }]
+}
+
+priv fn test_tool_call(id: str, name: str, arguments: str) -> StreamEvent {
+    .ToolCall { call: aether_core.ToolCall { id: id.clone(), name: name.clone(), arguments: test_json(arguments) } }
+}
+
+priv fn test_usage(input: u64, output: u64, read: u64, write: u64) -> StreamEvent {
+    .Usage { usage: aether_core.Usage { input_tokens: input, output_tokens: output, cache_read_tokens: read, cache_write_tokens: write } }
+}
+
+priv fn test_text(text: str) -> StreamEvent {
+    .TextDelta { text: text.clone() }
+}

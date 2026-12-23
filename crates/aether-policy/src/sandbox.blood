@@ -1,0 +1,222 @@
+namespace aether_policy
+
+pub enum SandboxError {
+    UnsafePath(str),
+}
+
+impl std.Show for SandboxError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            SandboxError.UnsafePath(p) => s.push("unsafe workspace path for SBPL profile: $p"),
+        }
+    }
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json, std.Default)
+@std.Json(rename_all: "snake_case")
+pub enum SandboxConfig {
+    @std.Default(default)
+    Auto,
+    MacOsSeatbelt,
+    None,
+}
+
+priv fn is_sbpl_safe(path: str) -> bool {
+    for c in path.chars() {
+        let v: u32 = c
+        if v < 32 || (v >= 127 && v <= 159) || v == '"' || v == '\\' || v == '(' || v == ')' || v == ';' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn sanitize_sbpl_path(path: str) -> str fails { SandboxError } {
+    if !is_sbpl_safe(path) {
+        fail SandboxError.UnsafePath(path.clone())
+    }
+    path.clone()
+}
+
+pub fn build_macos_sbpl(workspace: str, policy: SandboxPolicy) -> str needs { std.sys.Fs } fails { SandboxError } {
+    build_macos_sbpl_with_extras(workspace, policy, .None, .None, [], .None, [])?
+}
+
+pub fn build_macos_sbpl_with_vault(workspace: str, policy: SandboxPolicy, vault_dir: Option<str>) -> str needs { std.sys.Fs } fails { SandboxError } {
+    build_macos_sbpl_with_extras(workspace, policy, vault_dir, .None, [], .None, [])?
+}
+
+priv fn build_macos_sbpl_scoped(workspace: str, policy: SandboxPolicy, vault_dir: Option<str>, scratch: Option<str>) -> str needs { std.sys.Fs } fails { SandboxError } {
+    build_macos_sbpl_with_extras(workspace, policy, vault_dir, scratch, [], .None, [])?
+}
+
+priv fn build_macos_sbpl_operator(workspace: str, policy: SandboxPolicy, vault_dir: Option<str>, scratch: Option<str>, read_roots: [str], write_scratch: Option<str>) -> str needs { std.sys.Fs } fails { SandboxError } {
+    build_macos_sbpl_with_extras(workspace, policy, vault_dir, scratch, read_roots, write_scratch, [])?
+}
+
+pub fn readonly_scratch_is_isolated(workspace: str, vault_dir: Option<str>, scratch: str) -> bool needs { std.sys.Fs } {
+    if !scratch.starts_with("/") || !is_sbpl_safe(scratch) {
+        return false
+    }
+    let real_dir = try { std.sys.Fs.lstat(scratch)?.kind == std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false }
+    let pinned = try { same_path(canonical(scratch)?, scratch) } catch { std.sys.IoError { .. } => false }
+    if !real_dir || !pinned {
+        return false
+    }
+    if paths_overlap(scratch, workspace) || paths_overlap(scratch, canonical_or_self(workspace)) {
+        return false
+    }
+    if vault_dir is .Some(vault) {
+        if paths_overlap(scratch, vault) || paths_overlap(scratch, canonical_or_self(vault)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_deny(mut profile: str, verb: str, filter: str, path: str) {
+    profile.push("(deny $verb ($filter \"$path\"))\n")
+}
+
+priv fn push_vault_denies(mut profile: str, path: str) {
+    if is_sbpl_safe(path) {
+        push_deny(mut profile, "file-read*", "subpath", path)
+        push_deny(mut profile, "file-write*", "subpath", path)
+    }
+}
+
+priv fn push_control_denies(mut profile: str, base: str) {
+    let aether = child_path(base, ".aether")
+    if is_sbpl_safe(aether) {
+        push_deny(mut profile, "file-write*", "subpath", aether)
+    }
+    let hooks = child_path(child_path(base, ".git"), "hooks")
+    if is_sbpl_safe(hooks) {
+        push_deny(mut profile, "file-write*", "subpath", hooks)
+    }
+    let config = child_path(child_path(base, ".git"), "config")
+    if is_sbpl_safe(config) {
+        push_deny(mut profile, "file-write*", "literal", config)
+    }
+}
+
+pub fn build_macos_sbpl_with_extras(
+    workspace: str,
+    policy: SandboxPolicy,
+    vault_dir: Option<str>,
+    scratch: Option<str>,
+    read_roots: [str],
+    write_scratch: Option<str>,
+    extra_write_dirs: [str],
+) -> str needs { std.sys.Fs } fails { SandboxError } {
+    let ws = sanitize_sbpl_path(workspace)?
+    let ws_canon_path = canonical_or_self(workspace)
+    let ws_canon = sanitize_sbpl_path(ws_canon_path)?
+    let operator_allow: str = ""
+    if write_scratch is .Some(dir) {
+        let safe = sanitize_sbpl_path(dir)?
+        operator_allow.push(" (subpath \"$safe\")")
+    }
+    for extra in extra_write_dirs {
+        let real = canonical_or_self(extra)
+        if readonly_scratch_is_isolated(workspace, vault_dir, real) && is_sbpl_safe(real) {
+            operator_allow.push(" (subpath \"$real\")")
+        }
+    }
+    let read_root_denies: str = ""
+    for root in read_roots {
+        let safe = sanitize_sbpl_path(root)?
+        push_deny(mut read_root_denies, "file-write*", "subpath", safe)
+    }
+    let profile: str = "(version 1)\n(allow default)\n"
+    if vault_dir is .Some(vault) {
+        push_vault_denies(mut profile, vault)
+        let real = canonical_or_self(vault)
+        if !same_path(real, vault) {
+            push_vault_denies(mut profile, real)
+        }
+    }
+    match policy {
+        SandboxPolicy.FullAccess => {
+            profile.push("(allow process-exec (with no-sandbox) (literal \"/bin/ps\"))\n")
+        },
+        SandboxPolicy.ReadOnly => {
+            let allow: str = "(literal \"/dev/null\")"
+            let pin: str = ""
+            if scratch is .Some(dir) {
+                if readonly_scratch_is_isolated(workspace, vault_dir, dir) {
+                    pin = sanitize_sbpl_path(dir)?
+                    allow.push(" (subpath \"$pin\")")
+                }
+            }
+            allow.push(operator_allow)
+            profile.push("(deny file-write*)\n(allow file-write* $allow)\n")
+            if !pin.is_empty() {
+                push_deny(mut profile, "file-write*", "literal", pin)
+            }
+        },
+        SandboxPolicy.WorkspaceWrite => {
+            let allow: str = "(subpath \"$ws\")"
+            if ws_canon != ws {
+                allow.push(" (subpath \"$ws_canon\")")
+            }
+            allow.push(operator_allow)
+            profile.push("(deny file-write*)\n(allow file-write* $allow (subpath \"/tmp\") (subpath \"/private/tmp\") (literal \"/dev/null\"))\n")
+            push_control_denies(mut profile, workspace)
+            if !same_path(ws_canon_path, workspace) {
+                push_control_denies(mut profile, ws_canon_path)
+            }
+        },
+    }
+    profile.push(read_root_denies)
+    profile
+}
+
+pub fn effective_capability_line(policy: SandboxPolicy, sandbox: SandboxConfig, seatbelt_available: bool, read_roots: u64, write_scratch: Option<str>) -> str {
+    let policy_name: str = match policy {
+        SandboxPolicy.ReadOnly => "read-only",
+        SandboxPolicy.WorkspaceWrite => "workspace-write",
+        SandboxPolicy.FullAccess => "full-access",
+    }
+    let seatbelt_on = std.os.target() == std.os.Os.MacOs && seatbelt_available && (sandbox == SandboxConfig.Auto || sandbox == SandboxConfig.MacOsSeatbelt)
+    let enforcement: str = if seatbelt_on {
+        match policy {
+            SandboxPolicy.FullAccess => "Seatbelt vault guard only",
+            _ => "Seatbelt enforced",
+        }
+    } else if sandbox == SandboxConfig.MacOsSeatbelt {
+        "Seatbelt unavailable · strict mode refuses exec"
+    } else {
+        match policy {
+            SandboxPolicy.ReadOnly => "command filtering only · no OS isolation",
+            SandboxPolicy.WorkspaceWrite => "path checks + destructive-command filter only · no OS isolation",
+            SandboxPolicy.FullAccess => "no OS isolation",
+        }
+    }
+    let line = "$policy_name · $enforcement"
+    if read_roots > 0 {
+        line.push(" · read-roots=$read_roots")
+    }
+    if write_scratch is .Some(dir) {
+        line.push(" · write-scratch=$dir")
+    }
+    line
+}
+
+pub fn macos_seatbelt_available() -> bool needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() != std.os.Os.MacOs {
+        return false
+    }
+    let present = try { std.sys.Fs.exists("/usr/bin/sandbox-exec")? } catch { std.sys.IoError { .. } => false }
+    if !present {
+        return false
+    }
+    let probe = std.sys.command("/usr/bin/sandbox-exec")
+    probe.args = ["-p", "(version 1)(allow default)", "/bin/sh", "-c", "true"]
+    probe.stdout = std.sys.Stream.Null
+    probe.stderr = std.sys.Stream.Null
+    try { std.sys.Process.run(probe)?.status == std.sys.Exit.Code { code: 0 } } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}

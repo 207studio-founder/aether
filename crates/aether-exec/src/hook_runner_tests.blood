@@ -1,0 +1,24 @@
+namespace aether_exec.hook_runner
+
+priv fn pre_outcome(cmd: str, root: str, payload: std.json.Value) -> str needs { aether_exec.shell.Effects } {
+    let runner = HookRunner { config: aether_policy.HooksConfig { pre_tool: [cmd.clone()], post_tool: [] }, workspace: .Some(root.clone()), supervisor: .InProcess }
+    try {
+        runner.run_pre(payload)?
+        "allowed"
+    } catch {
+        e => "$e",
+    }
+}
+
+test "hooks receive the payload on stdin and map exit codes" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off, aether_exec.shell.Cancellation.Never, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("hook")?
+        defer std.test.TempDir.close_quiet(move t)
+        let payload: std.json.Value = std.json.decode("{\"tool\":\"exec\"}")?
+        assert pre_outcome("cat > seen.json", t.path(), payload) == "allowed"
+        assert aether_exec.patch.read_utf8(std.path.join(t.path(), "seen.json"))? == "{\"tool\":\"exec\"}"
+        assert pre_outcome("exit 2", t.path(), payload) == "hook blocked execution: blocked by hook: exit 2"
+        assert pre_outcome("echo nope >&2; exit 2", t.path(), payload) == "hook blocked execution: nope"
+        assert pre_outcome("echo bad >&2; exit 7", t.path(), payload) == "hook blocked execution: hook exited with Some(7): bad"
+    }
+}

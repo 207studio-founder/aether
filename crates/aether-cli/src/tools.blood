@@ -1,0 +1,78 @@
+namespace aether_cli
+
+const PATCH_STDIN_MAX_BYTES: u64 = 67_108_864
+
+priv fn session_failure(e: aether_core.SessionError) -> CliError {
+    CliError { message: e.message() }
+}
+
+pub fn run_session(paths: aether_rpc.AppPaths, sub: SessionCmd) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    match sub {
+        .List => list_sessions(paths)?,
+        .Tree { session_id } => {
+            let tree: aether_core.SessionTree = try { aether_core.SessionTree.open_or_create(paths.sessions_dir, session_id)? } catch {
+                e => fail session_failure(e),
+            }
+            prompt_text(tree.render_tree())?
+        }
+        .Rewind { session_id, target, note } => {
+            let head: str = try {
+                let tree: aether_core.SessionTree = aether_core.SessionTree.open_or_create(paths.sessions_dir, session_id)?
+                tree.rewind(target, note)?
+            } catch {
+                e => fail session_failure(e),
+            }
+            print_line("rewound session $session_id to $target; new head=$head")?
+        }
+    }
+}
+
+priv fn transport_name(kind: aether_exec.driver.TransportKind) -> str {
+    match kind {
+        .DirectHttp => "DirectHttp",
+        .JsonRpc => "JsonRpc",
+        .StreamJson => "StreamJson",
+        .Acp => "Acp",
+        .Pty => "Pty",
+    }
+}
+
+priv fn boundary_name(kind: aether_exec.driver.AuthBoundary) -> str {
+    match kind {
+        .OfficialApiByok => "OfficialApiByok",
+        .OfficialCliNative => "OfficialCliNative",
+        .UserConfiguredOAuthPool => "UserConfiguredOAuthPool",
+    }
+}
+
+pub fn driver_line(m: aether_exec.driver.DriverManifest) -> str {
+    let id: str = m.id.clone()
+    while id.len() < 14 { id.push(" ") }
+    "$id transport=${transport_name(m.transport)} binary=${m.binary} boundary=${boundary_name(m.auth_boundary)} zero_idle=${m.zero_idle_reap}"
+}
+
+pub fn run_driver(sub: DriverCmd) needs { std.sys.Stdio } fails { CliError } {
+    let manifests: Map<str, aether_exec.driver.DriverManifest> = aether_exec.driver.builtin_manifests()
+    match sub {
+        .List => {
+            for m in manifests.values_view() {
+                print_line(driver_line(m))?
+            }
+        }
+        .Inspect { id } => {
+            let .Some(m) = manifests.get_view(id) else { fail CliError { message: "unknown driver: $id" } }
+            let text: str = try { std.json.format_pretty(std.json.encode(m))? } catch {
+                std.json.Bad { .. } => fail CliError { message: "driver manifest is not encodable" },
+            }
+            print_line(text)?
+        }
+    }
+}
+
+pub fn run_apply_patch(workspace: str, policy: SandboxPolicyArg) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let input: str = stdin_text(PATCH_STDIN_MAX_BYTES)?
+    let out: str = try { aether_exec.apply_patch_cli.run_apply_patch_stdin(workspace, policy.to_policy(), input)? } catch {
+        e => fail CliError { message: e.message.clone() },
+    }
+    print_line(out)?
+}

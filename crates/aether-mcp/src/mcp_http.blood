@@ -1,0 +1,112 @@
+namespace aether_mcp.mcp_bridge;
+
+pub const CONNECT_TIMEOUT_MS: u64 = 15000
+pub const REQUEST_TIMEOUT_MS: u64 = 300000
+pub const MAX_BODY_BYTES: u64 = 33554432
+
+pub struct McpPost {
+    pub url: str,
+    pub headers: Vec<(str, str)>,
+    pub bearer: Option<str>,
+    pub body: str,
+    pub want_id: Option<u64>,
+}
+
+pub struct McpReply {
+    pub status: u16,
+    pub session: Option<str>,
+    pub content_type: str,
+    pub body: Vec<u8>,
+}
+
+pub struct McpTransportError {
+    pub detail: str,
+}
+
+pub service McpHttp {
+    fn exchange(post: McpPost) -> McpReply fails { McpTransportError };
+}
+
+pub layer McpHttp.Live: McpHttp needs { http.Client } {
+    fn exchange(post: McpPost) -> McpReply fails { McpTransportError } {
+        live_exchange(post)?
+    }
+}
+
+priv fn client_error_detail(err: http.ClientError) -> str {
+    match err {
+        .Request { kind, .. } => "${kind}",
+        .Response { status, kind, .. } => "HTTP $status ${kind}",
+    }
+}
+
+priv fn invalid_header() -> McpTransportError {
+    McpTransportError { detail: "invalid request header" }
+}
+
+priv fn live_request(post: McpPost) -> http.ClientRequest fails { McpTransportError } {
+    let request = http.ClientRequest.post(post.url)
+        .with_json_body(post.body)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: CONNECT_TIMEOUT_MS,
+            headers_ms: REQUEST_TIMEOUT_MS,
+            total_ms: REQUEST_TIMEOUT_MS,
+            idle_ms: REQUEST_TIMEOUT_MS,
+        })
+        .with_max_response_bytes(MAX_BODY_BYTES + 1)
+    for pair in post.headers {
+        request = try {
+            request.with_header(pair.0, pair.1)?
+        } catch {
+            _ => fail invalid_header(),
+        }
+    }
+    if post.bearer is .Some(token) {
+        request = try {
+            request.with_bearer(token)?
+        } catch {
+            _ => fail invalid_header(),
+        }
+    }
+    request
+}
+
+priv fn live_exchange(post: McpPost) -> McpReply needs { http.Client } fails { McpTransportError } {
+    let request = live_request(post)?
+    let opened = try {
+        http.Client.open(request)?
+    } catch {
+        err => fail McpTransportError { detail: client_error_detail(err) },
+    }
+    let status = opened.status
+    let content_type = opened.header("content-type") ?? ""
+    let session = opened.header("mcp-session-id")
+    let (_, _, handle) = opened.into_parts()
+    let body: Vec<u8> = []
+    let is_stream = std.text.ascii_lower_str(content_type).contains("text/event-stream")
+    let failure: Option<str> = .None
+    loop {
+        let chunk = try {
+            http.Client.read_body(mut handle, 65536)?
+        } catch {
+            err => {
+                failure = .Some(client_error_detail(err))
+                break
+            },
+        }
+        for b in chunk.data {
+            body.push(b)
+        }
+        if body.len() > MAX_BODY_BYTES || chunk.done {
+            break
+        }
+        if is_stream && post.want_id is .Some(id) && sse_reply_complete(body, id) {
+            break
+        }
+    }
+    http.Client.close_body_quiet(move handle)
+    if failure is .Some(detail) {
+        fail McpTransportError { detail: detail.clone() }
+    }
+    McpReply { status, session, content_type, body }
+}

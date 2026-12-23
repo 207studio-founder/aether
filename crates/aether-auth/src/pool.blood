@@ -1,0 +1,664 @@
+namespace aether_auth;
+
+priv const MAX_COOLDOWN_SECS: u64 = 86400
+priv const EXTERNAL_CMD_TIMEOUT_SECS: u64 = 30
+priv const MAX_EXTERNAL_CMD_BYTES: u64 = 65536
+priv const EXTERNAL_CMD_CACHE_SECS: u64 = 300
+priv const EXPIRY_LEEWAY_SECS: u64 = 60
+priv const FLIGHT_POLL_MS: i64 = 2
+priv const COOLDOWN_FILE_MODE: u32 = 420
+
+@derive(Eq, Show)
+pub struct AcquiredAuth {
+    pub account_id: str,
+    pub provider: str,
+    pub method: AuthMethod,
+    pub billing_class: BillingClass,
+    pub header_name: str,
+    pub header_value: SecretText,
+    pub token: SecretText,
+}
+
+@derive(Eq, Show)
+pub struct AccountStatus {
+    pub id: str,
+    pub provider: str,
+    pub label: str,
+    pub method: AuthMethod,
+    pub billing_class: BillingClass,
+    pub cooldown_remaining_s: u64,
+    pub expires_in_s: Option<i64>,
+}
+
+priv struct AccountEntry {
+    record: AccountRecord,
+    flight: u64,
+    cooldown_until: Option<u64>,
+    cmd_cache_expires: Option<u64>,
+    generation: u64,
+}
+
+priv struct PoolState {
+    entries: Vec<AccountEntry>,
+    cursors: Map<str, u64>,
+    next_flight: u64,
+}
+
+pub struct AccountPool {
+    priv vault: CredentialVault,
+    priv provider_specs: Map<str, ProviderAuthSpec>,
+    priv state: std.sync.Mutex<PoolState>,
+    priv cooldown_store: Option<str>,
+    priv cursor_seed: u64,
+}
+
+priv struct Flight {
+    ticket: u64,
+    record: AccountRecord,
+    generation: u64,
+    cmd_cache_expires: Option<u64>,
+}
+
+priv enum FlightClaim {
+    Busy,
+    Missing,
+    CoolingDown,
+    Granted { flight: Flight },
+}
+
+priv fn new_entry(record: AccountRecord) -> AccountEntry {
+    AccountEntry { record: record.clone(), flight: 0, cooldown_until: .None, cmd_cache_expires: .None, generation: 1 }
+}
+
+pub fn AccountPool.load(vault: CredentialVault, specs: Map<str, ProviderAuthSpec>) -> AccountPool needs { std.sys.Fs, std.sys.Random } fails { AuthError } {
+    let records = vault.load_accounts()?
+    let entries: Vec<AccountEntry> = []
+    for record in records {
+        entries.push(new_entry(record))
+    }
+    AccountPool {
+        vault: vault.clone(),
+        provider_specs: specs.clone(),
+        state: std.sync.Mutex.new(PoolState { entries, cursors: Map.new(), next_flight: 1 }),
+        cooldown_store: .None,
+        cursor_seed: 0,
+    }
+}
+
+pub fn AccountPool.close(move pool: AccountPool) {
+    let AccountPool { vault: _, provider_specs: _, state, cooldown_store: _, cursor_seed: _ } = move pool
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+pub fn AccountPool.with_cooldown_store(move pool: AccountPool, path: str) -> AccountPool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    pool.cooldown_store = .Some(path.clone())
+    pool.cursor_seed = std.sys.Process.pid().to_u64()
+    sync_cooldowns_from_disk(pool)
+    pool
+}
+
+priv fn read_cooldown_map(path: str) -> Map<str, u64> needs { std.sys.Fs } {
+    try {
+        let raw = std.sys.Fs.read_text(path)?
+        std.json.decode<Map<str, u64>>(raw)?
+    } catch {
+        std.sys.IoError { .. } => Map.new(),
+        std.Malformed { .. } => Map.new(),
+        std.json.Bad { .. } => Map.new(),
+    }
+}
+
+priv fn cooldown_deadline(seconds: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(monotonic_ns(), seconds * NS_PER_S)
+}
+
+priv fn sync_cooldowns_from_disk(pool: AccountPool) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(path) = pool.cooldown_store else { return }
+    let disk = read_cooldown_map(path)
+    if disk.len() == 0 {
+        return
+    }
+    let now_epoch = epoch_seconds()
+    let now = monotonic_ns()
+    std.sync.Mutex.with(pool.state) { mut s =>
+        for entry in mut s.entries {
+            if disk.lookup(entry.record.id.clone()) is .Some(until_epoch) {
+                if until_epoch > now_epoch {
+                    let remaining = std.num.min(until_epoch - now_epoch, MAX_COOLDOWN_SECS)
+                    let deadline = now + remaining * NS_PER_S
+                    let later = match entry.cooldown_until {
+                        .None => true,
+                        .Some(current) => deadline > current,
+                    }
+                    if later {
+                        entry.cooldown_until = .Some(deadline)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn entry_index(entries: Vec<AccountEntry>, account_id: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].record.id == account_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_cooling(entry: AccountEntry, now: u64) -> bool {
+    match entry.cooldown_until {
+        .None => false,
+        .Some(until) => until > now,
+    }
+}
+
+priv fn cooldown_left_ns(entry: AccountEntry, now: u64) -> u64 {
+    match entry.cooldown_until {
+        .None => 0,
+        .Some(until) => if until > now { until - now } else { 0 },
+    }
+}
+
+pub fn AccountPool.spec(pool: AccountPool, provider: str) -> Option<ProviderAuthSpec> {
+    pool.provider_specs.lookup(provider.clone())
+}
+
+pub fn AccountPool.specs(pool: AccountPool) -> Map<str, ProviderAuthSpec> {
+    pool.provider_specs.clone()
+}
+
+pub fn AccountPool.add_or_update(pool: AccountPool, record: AccountRecord) needs { std.sys.Fs, std.sys.Random } fails { AuthError } {
+    pool.vault.upsert_account(record)?
+    std.sync.Mutex.with(pool.state) { mut s =>
+        if entry_index(s.entries, record.id) is .Some(i) {
+            s.entries[i].record = record.clone()
+            s.entries[i].cooldown_until = .None
+            s.entries[i].cmd_cache_expires = .None
+            s.entries[i].generation = std.u64.saturating_add(s.entries[i].generation, 1)
+        } else {
+            s.entries.push(new_entry(record))
+        }
+    }
+}
+
+pub fn AccountPool.remove(pool: AccountPool, account_id: str) -> bool needs { std.sys.Fs, std.sys.Random } fails { AuthError } {
+    let removed = pool.vault.remove_account(account_id)?
+    if removed {
+        std.sync.Mutex.with(pool.state) { mut s =>
+            let kept: Vec<AccountEntry> = []
+            for entry in s.entries {
+                if entry.record.id != account_id {
+                    kept.push(entry.clone())
+                }
+            }
+            s.entries = kept
+        }
+    }
+    removed
+}
+
+pub fn AccountPool.list_status(pool: AccountPool) -> Vec<AccountStatus> needs { std.sys.Clock } {
+    let now = monotonic_ns()
+    let now_epoch = epoch_seconds()
+    std.sync.Mutex.with(pool.state) { mut s =>
+        let out: Vec<AccountStatus> = []
+        for entry in s.entries {
+            let expires_in: Option<i64> = match entry.record.token {
+                .None => .None,
+                .Some(token) => match token.expires_at_epoch_s {
+                    .None => .None,
+                    .Some(expiry) => .Some(expiry.to_i64() - now_epoch.to_i64()),
+                },
+            }
+            out.push(AccountStatus {
+                id: entry.record.id.clone(),
+                provider: entry.record.provider.clone(),
+                label: entry.record.label.clone(),
+                method: entry.record.method,
+                billing_class: entry.record.method.billing_class(),
+                cooldown_remaining_s: cooldown_left_ns(entry, now) / NS_PER_S,
+                expires_in_s: expires_in,
+            })
+        }
+        out
+    }
+}
+
+pub fn AccountPool.provider_account_count(pool: AccountPool, provider: str) -> u64 {
+    std.sync.Mutex.with(pool.state) { mut s =>
+        let count: u64 = 0
+        for entry in s.entries {
+            if entry.record.provider == provider {
+                count += 1
+            }
+        }
+        count
+    }
+}
+
+priv fn resolve_billing_class(entries: Vec<AccountEntry>, provider: str, policy: BillingPolicy) -> Option<BillingClass> {
+    match policy {
+        .SubscriptionOnly => .Some(.Subscription),
+        .MeteredOnly => .Some(.Metered),
+        .StrictIsolated => {
+            let has_subscription = false
+            let has_metered = false
+            for entry in entries {
+                if entry.record.provider == provider {
+                    match entry.record.method.billing_class() {
+                        .Subscription => has_subscription = true,
+                        .Metered => has_metered = true,
+                    }
+                }
+            }
+            if has_subscription && has_metered {
+                .None
+            } else if has_subscription {
+                .Some(.Subscription)
+            } else {
+                .Some(.Metered)
+            }
+        },
+    }
+}
+
+priv fn in_billing_group(entry: AccountEntry, provider: str, class: BillingClass) -> bool {
+    entry.record.provider == provider && entry.record.method.billing_class() == class
+}
+
+pub fn AccountPool.provider_account_count_for_billing(pool: AccountPool, provider: str, policy: BillingPolicy) -> u64 {
+    std.sync.Mutex.with(pool.state) { mut s =>
+        let count: u64 = 0
+        if resolve_billing_class(s.entries, provider, policy) is .Some(class) {
+            for entry in s.entries {
+                if in_billing_group(entry, provider, class) {
+                    count += 1
+                }
+            }
+        }
+        count
+    }
+}
+
+pub fn AccountPool.healthy_account_count_for_billing(pool: AccountPool, provider: str, policy: BillingPolicy) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    sync_cooldowns_from_disk(pool)
+    let now = monotonic_ns()
+    std.sync.Mutex.with(pool.state) { mut s =>
+        let count: u64 = 0
+        if resolve_billing_class(s.entries, provider, policy) is .Some(class) {
+            for entry in s.entries {
+                if in_billing_group(entry, provider, class) && !is_cooling(entry, now) {
+                    count += 1
+                }
+            }
+        }
+        count
+    }
+}
+
+pub fn AccountPool.min_cooldown_remaining_for_billing(pool: AccountPool, provider: str, policy: BillingPolicy) -> Option<std.time.Duration> needs { std.sys.Fs, std.sys.Clock } {
+    sync_cooldowns_from_disk(pool)
+    let now = monotonic_ns()
+    std.sync.Mutex.with(pool.state) { mut s =>
+        let smallest: Option<std.time.Duration> = .None
+        if resolve_billing_class(s.entries, provider, policy) is .Some(class) {
+            for entry in s.entries {
+                if in_billing_group(entry, provider, class) {
+                    let left = cooldown_left_ns(entry, now).to_i64()
+                    let better = match smallest {
+                        .None => true,
+                        .Some(current) => left < current.ns,
+                    }
+                    if better {
+                        smallest = .Some(std.time.Duration { ns: left })
+                    }
+                }
+            }
+        }
+        smallest
+    }
+}
+
+pub fn AccountPool.report_rate_limit(pool: AccountPool, account_id: str, retry_after: std.time.Duration) needs { std.sys.Fs, std.sys.Clock } {
+    let clamped_ns = std.num.min(duration_ns(retry_after), MAX_COOLDOWN_SECS * NS_PER_S)
+    let deadline = std.u64.saturating_add(monotonic_ns(), clamped_ns)
+    std.sync.Mutex.with(pool.state) { mut s =>
+        if entry_index(s.entries, account_id) is .Some(i) {
+            s.entries[i].cooldown_until = .Some(deadline)
+        }
+    }
+    if pool.cooldown_store is .Some(path) {
+        let seconds = std.num.max(clamped_ns / NS_PER_S, 1)
+        persist_cooldown_entry(path, account_id, std.u64.saturating_add(epoch_seconds(), seconds))
+    }
+}
+
+priv fn persist_cooldown_entry(path: str, account_id: str, until_epoch_s: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let now = epoch_seconds()
+    let previous = read_cooldown_map(path)
+    let next: Map<str, u64> = Map.new()
+    for key in previous.keys_view() {
+        let until = previous.lookup(key.clone()) ?? 0
+        if until > now {
+            next.insert(key.clone(), until)
+        }
+    }
+    next.insert(account_id.clone(), until_epoch_s)
+    let encoded = std.json.encode(next)
+    let _written: Option<()> = try {
+        let pretty = std.json.format_pretty(encoded)?
+        let dir = std.path.parent_in(std.path.host_flavor(), path) ?? "."
+        std.sys.Fs.make_dir_all(dir)?
+        let staged = std.sys.AtomicFile.create(path, COOLDOWN_FILE_MODE)?
+        let failed: Option<std.sys.IoError> = try {
+            std.sys.AtomicFile.write_all(staged, pretty)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if failed is .Some(e) {
+            std.sys.AtomicFile.abort(move staged)
+            fail e.clone()
+        }
+        std.sys.AtomicFile.commit_durable(move staged, std.os.SyncMode.Ordered)?
+    }
+}
+
+priv fn no_account(provider: str) -> AuthError {
+    .NoAccountAvailable { provider: provider.clone() }
+}
+
+priv fn pick_candidate(pool: AccountPool, provider: str, policy: BillingPolicy) -> str needs { std.sys.Fs, std.sys.Clock } fails { AuthError } {
+    sync_cooldowns_from_disk(pool)
+    let now = monotonic_ns()
+    let seed = pool.cursor_seed
+    let picked: Result<str, AuthError> = std.sync.Mutex.with(pool.state) { mut s =>
+        let known = false
+        for entry in s.entries {
+            if entry.record.provider == provider {
+                known = true
+            }
+        }
+        if !known {
+            .Err(no_account(provider))
+        } else {
+            match resolve_billing_class(s.entries, provider, policy) {
+                .None => .Err(.MixedBillingPool { provider: provider.clone() }),
+                .Some(class) => {
+                    let healthy: Vec<str> = []
+                    for entry in s.entries {
+                        if in_billing_group(entry, provider, class) && !is_cooling(entry, now) {
+                            healthy.push(entry.record.id.clone())
+                        }
+                    }
+                    if healthy.is_empty() {
+                        .Err(no_account(provider))
+                    } else {
+                        let group: str = match class {
+                            .Subscription => "subscription",
+                            .Metered => "metered",
+                        }
+                        let key = "$provider:$group"
+                        let index: u64 = s.cursors.lookup(key.clone()) ?? seed
+                        s.cursors.insert(key.clone(), std.u64.wrapping_add(index, 1))
+                        .Ok(healthy[index % healthy.len()].clone())
+                    }
+                },
+            }
+        }
+    }
+    match picked {
+        .Ok(id) => id.clone(),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn try_claim(pool: AccountPool, account_id: str, refuse_cooling: bool, now: u64) -> FlightClaim {
+    std.sync.Mutex.with(pool.state) { mut s =>
+        match entry_index(s.entries, account_id) {
+            .None => .Missing,
+            .Some(i) => {
+                if s.entries[i].flight != 0 {
+                    .Busy
+                } else if refuse_cooling && is_cooling(s.entries[i], now) {
+                    .CoolingDown
+                } else {
+                    let ticket = s.next_flight
+                    s.next_flight = std.u64.wrapping_add(ticket, 1)
+                    s.entries[i].flight = ticket
+                    .Granted { flight: Flight { ticket, record: s.entries[i].record.clone(), generation: s.entries[i].generation, cmd_cache_expires: s.entries[i].cmd_cache_expires } }
+                }
+            },
+        }
+    }
+}
+
+priv fn claim_flight(pool: AccountPool, provider: str, account_id: str, refuse_cooling: bool) -> Flight needs { std.sys.Clock } fails { AuthError } {
+    loop {
+        match try_claim(pool, account_id, refuse_cooling, monotonic_ns()) {
+            .Granted { flight } => return flight.clone(),
+            .Busy => std.time.sleep(std.time.millis(FLIGHT_POLL_MS)),
+            .Missing | .CoolingDown => fail no_account(provider),
+        }
+    }
+}
+
+priv fn release_flight(pool: AccountPool, account_id: str, ticket: u64) {
+    std.sync.Mutex.with(pool.state) { mut s =>
+        if entry_index(s.entries, account_id) is .Some(i) {
+            if s.entries[i].flight == ticket {
+                s.entries[i].flight = 0
+            }
+        }
+    }
+}
+
+priv fn store_refreshed(pool: AccountPool, record: AccountRecord, generation: u64, clear_cooldown: bool) -> bool {
+    std.sync.Mutex.with(pool.state) { mut s =>
+        match entry_index(s.entries, record.id) {
+            .None => false,
+            .Some(i) => {
+                if s.entries[i].generation != generation {
+                    false
+                } else {
+                    s.entries[i].record = record.clone()
+                    if clear_cooldown {
+                        s.entries[i].cooldown_until = .None
+                    }
+                    true
+                }
+            },
+        }
+    }
+}
+
+priv fn persist_quietly(pool: AccountPool, record: AccountRecord) needs { std.sys.Fs, std.sys.Random } {
+    let _ = try pool.vault.upsert_account(record)
+}
+
+priv fn refresh_token_of(record: AccountRecord) -> Option<str> {
+    let .Some(token) = record.token else { return .None }
+    let .Some(refresh) = token.refresh_token else { return .None }
+    .Some(refresh.expose())
+}
+
+priv fn is_expiring_soon(expires_at_epoch_s: Option<u64>, leeway_s: u64) -> bool needs { std.sys.Clock } {
+    let .Some(expiry) = expires_at_epoch_s else { return false }
+    std.u64.saturating_add(epoch_seconds(), leeway_s) >= expiry
+}
+
+priv fn build_acquired_auth(spec: ProviderAuthSpec, record: AccountRecord, token: str) -> AcquiredAuth {
+    let google_api_key = spec.wire == .GoogleGenAi && record.method == .ApiKey
+    let header_name: str = if google_api_key { "x-goog-api-key" } else { spec.header_name.clone() }
+    let header_value: str = if google_api_key { token.clone() } else { "${spec.header_prefix}$token" }
+    AcquiredAuth {
+        account_id: record.id.clone(),
+        provider: record.provider.clone(),
+        method: record.method,
+        billing_class: record.method.billing_class(),
+        header_name,
+        header_value: SecretText.new(header_value),
+        token: SecretText.new(token),
+    }
+}
+
+priv fn refreshed_record(pool: AccountPool, spec: ProviderAuthSpec, flight: Flight, refresh: str, clear_cooldown: bool) -> AccountRecord needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { AuthError } {
+    let refreshed = refresh_oauth_token(spec, refresh, flight.record.oauth_client_id)?
+    let record = flight.record.clone()
+    record.token = .Some(refreshed)
+    if !store_refreshed(pool, record, flight.generation, clear_cooldown) {
+        fail no_account(record.provider)
+    }
+    persist_quietly(pool, record)
+    record
+}
+
+priv fn oauth_credential(pool: AccountPool, spec: ProviderAuthSpec, flight: Flight) -> AcquiredAuth needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { AuthError } {
+    let needs_refresh = match flight.record.token {
+        .None => true,
+        .Some(token) => is_expiring_soon(token.expires_at_epoch_s, EXPIRY_LEEWAY_SECS),
+    }
+    if !needs_refresh {
+        let .Some(current) = flight.record.token else { fail no_account(flight.record.provider) }
+        return build_acquired_auth(spec, flight.record, current.access_token.expose())
+    }
+    let .Some(refresh) = refresh_token_of(flight.record) else { fail .OAuth { message: "token expired and no refresh_token present" } }
+    let record = refreshed_record(pool, spec, flight, refresh, false)?
+    let .Some(fresh) = record.token else { fail no_account(record.provider) }
+    build_acquired_auth(spec, record, fresh.access_token.expose())
+}
+
+priv fn external_shell(command: str) -> std.sys.Command {
+    if std.os.windows() { return std.sys.Command.win_shell("cmd.exe", command) }
+    let shell = std.sys.command("/bin/sh")
+    std.sys.arg(mut shell, "-c")
+    std.sys.arg(mut shell, command)
+    shell
+}
+
+priv fn run_external_cmd(command: str) -> str needs { std.sys.Process } fails { AuthError } {
+    let shell = external_shell(command)
+    shell.timeout_ns = EXTERNAL_CMD_TIMEOUT_SECS * NS_PER_S
+    let output = try {
+        std.sys.run_bytes(shell, MAX_EXTERNAL_CMD_BYTES + 1)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is std.sys.IoKind.TimedOut {
+                fail .ExternalCmd { message: "command timed out" }
+            }
+            fail auth_io(std.sys.IoError { kind, path })
+        },
+    }
+    if output.timed_out {
+        fail .ExternalCmd { message: "command timed out" }
+    }
+    if output.truncated || output.stdout.len() > MAX_EXTERNAL_CMD_BYTES {
+        fail .ExternalCmd { message: "command output exceeded 64KB" }
+    }
+    let succeeded = match output.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !succeeded {
+        let errors = std.text.from_utf8_lossy(output.stderr)
+        fail .ExternalCmd { message: errors.trim().clone() }
+    }
+    let text = std.text.from_utf8_lossy(output.stdout)
+    let token: str = text.trim().clone()
+    if token.is_empty() {
+        fail .ExternalCmd { message: "command returned empty token" }
+    }
+    token
+}
+
+priv fn external_credential(pool: AccountPool, spec: ProviderAuthSpec, flight: Flight) -> AcquiredAuth needs { std.sys.Clock, std.sys.Process } fails { AuthError } {
+    let cache_valid = match flight.cmd_cache_expires {
+        .None => false,
+        .Some(expiry) => expiry > monotonic_ns(),
+    }
+    if cache_valid {
+        if flight.record.token is .Some(cached) {
+            return build_acquired_auth(spec, flight.record, cached.access_token.expose())
+        }
+    }
+    let .Some(command) = flight.record.external_cmd else { fail .ExternalCmd { message: "missing external_cmd" } }
+    let token = run_external_cmd(command)?
+    let record = flight.record.clone()
+    record.token = .Some(TokenSet {
+        access_token: SecretText.new(token),
+        refresh_token: .None,
+        expires_at_epoch_s: .None,
+        token_type: .Some("Bearer"),
+        scope: .None,
+    })
+    let expiry = cooldown_deadline(EXTERNAL_CMD_CACHE_SECS)
+    std.sync.Mutex.with(pool.state) { mut s =>
+        if entry_index(s.entries, record.id) is .Some(i) {
+            s.entries[i].record = record.clone()
+            s.entries[i].cmd_cache_expires = .Some(expiry)
+        }
+    }
+    build_acquired_auth(spec, record, token)
+}
+
+priv fn credential_for(pool: AccountPool, spec: ProviderAuthSpec, flight: Flight) -> AcquiredAuth needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { AuthError } {
+    match flight.record.method {
+        .ApiKey => {
+            let .Some(token) = flight.record.token else { fail no_account(flight.record.provider) }
+            build_acquired_auth(spec, flight.record, token.access_token.expose())
+        },
+        .OAuthPkce | .OAuthDevice => oauth_credential(pool, spec, flight)?,
+        .ExternalCmd => external_credential(pool, spec, flight)?,
+    }
+}
+
+priv fn spec_for(pool: AccountPool, provider: str) -> ProviderAuthSpec fails { AuthError } {
+    let .Some(spec) = pool.provider_specs.lookup(provider.clone()) else { fail .ProviderNotFound { provider: provider.clone() } }
+    spec
+}
+
+pub fn AccountPool.acquire(pool: AccountPool, provider: str) -> AcquiredAuth needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { AuthError } {
+    AccountPool.acquire_with_billing(pool, provider, .StrictIsolated)?
+}
+
+pub fn AccountPool.acquire_with_billing(pool: AccountPool, provider: str, policy: BillingPolicy) -> AcquiredAuth needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { AuthError } {
+    let spec = spec_for(pool, provider)?
+    let account_id = pick_candidate(pool, provider, policy)?
+    let flight = claim_flight(pool, provider, account_id, true)?
+    let ticket = flight.ticket
+    defer release_flight(pool, account_id, ticket)
+    credential_for(pool, spec, flight)?
+}
+
+priv fn oauth_record(pool: AccountPool, provider: str, account_id: str) -> bool {
+    std.sync.Mutex.with(pool.state) { mut s =>
+        match entry_index(s.entries, account_id) {
+            .None => false,
+            .Some(i) => s.entries[i].record.provider == provider,
+        }
+    }
+}
+
+pub fn AccountPool.force_refresh(pool: AccountPool, provider: str, account_id: str) -> AcquiredAuth needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { AuthError } {
+    let spec = spec_for(pool, provider)?
+    if !oauth_record(pool, provider, account_id) {
+        fail no_account(provider)
+    }
+    let flight = claim_flight(pool, provider, account_id, false)?
+    let ticket = flight.ticket
+    defer release_flight(pool, account_id, ticket)
+    let oauth = match flight.record.method {
+        .OAuthPkce | .OAuthDevice => true,
+        _ => false,
+    }
+    if !oauth || flight.record.provider != provider {
+        fail no_account(provider)
+    }
+    let .Some(refresh) = refresh_token_of(flight.record) else { fail .OAuth { message: "missing refresh_token for force refresh" } }
+    let record = refreshed_record(pool, spec, flight, refresh, true)?
+    let .Some(fresh) = record.token else { fail no_account(provider) }
+    build_acquired_auth(spec, record, fresh.access_token.expose())
+}

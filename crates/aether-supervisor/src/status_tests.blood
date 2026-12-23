@@ -1,0 +1,30 @@
+namespace aether_supervisor
+
+test "exec status files are read back and junk is skipped" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup-status")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root: str = dir.path().clone()
+        assert read_exec_statuses(std.path.join(root, "missing")).is_empty()
+        let .Some(file) = aether_exec.status.ExecStatusFile.start(root, "cargo test") else {
+            assert false
+            return
+        }
+        std.sys.write_text(std.path.join(root, "junk.exec-status.json"), "not json")?
+        std.sys.write_text(std.path.join(root, "other.txt"), "{}")?
+        let first: Vec<aether_exec.status.ExecStatusRecord> = read_exec_statuses(root)
+        assert first.len() == 1
+        assert first[0].cmd_key == aether_exec.status.exec_cmd_key("cargo test")
+        assert first[0].phase == .Running
+        assert first[0].last_output_unix_ms == .None
+        file.note_output_at(7)
+        file.mark_phase(.Reaping)
+        let seen: Vec<aether_exec.status.ExecStatusRecord> = read_exec_statuses(root)
+        assert seen.len() == 1
+        assert seen[0].phase == .Reaping
+        assert seen[0].last_output_unix_ms == .Some(7)
+        assert !std.json.encode(seen[0]).contains("cargo")
+        file.remove()
+        assert read_exec_statuses(root).is_empty()
+    }
+}

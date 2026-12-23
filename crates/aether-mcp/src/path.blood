@@ -1,0 +1,92 @@
+namespace aether_mcp;
+
+priv fn executable_suffixes() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if !(std.os.target() is .Windows) {
+        return out
+    }
+    let raw = std.sys.Env.var("PATHEXT") ?? ""
+    for part in raw.split(";") {
+        let ext = part.trim()
+        if !ext.is_empty() {
+            out.push(move ext)
+        }
+    }
+    if out.is_empty() {
+        for ext in [".EXE", ".CMD", ".BAT", ".COM"] {
+            out.push(ext.clone())
+        }
+    }
+    out
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn resolve_in_dirs(bin: str, dirs: Vec<str>, suffixes: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let lower = std.text.ascii_lower_str(bin)
+    let literal_ok: bool = suffixes.is_empty()
+    for ext in suffixes {
+        if lower.ends_with(std.text.ascii_lower_str(ext)) {
+            literal_ok = true
+        }
+    }
+    for dir in dirs {
+        if literal_ok {
+            let candidate = std.path.join_in(std.path.host_flavor(), dir, bin)
+            if is_file(candidate) {
+                return .Some(candidate)
+            }
+        }
+        for ext in suffixes {
+            let candidate = std.path.join_in(std.path.host_flavor(), dir, "$bin$ext")
+            if is_file(candidate) {
+                return .Some(candidate)
+            }
+        }
+    }
+    .None
+}
+
+pub fn resolve_in_path(bin: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(paths) = std.sys.Env.var("PATH") else { return .None }
+    let separator = if std.os.target() is .Windows { ";" } else { ":" }
+    resolve_in_dirs(bin, paths.split(separator), executable_suffixes())
+}
+
+pub fn batch_shim_target(text: str, dir: str) -> Option<str> {
+    for prefix in ["\"%dp0%\\", "\"%~dp0\\", "\"%~dp0"] {
+        for line in text.lines() {
+            let at = line.find(prefix) catch { std.NotFound { .. } => continue }
+            let rest: str = line[at + prefix.len()..line.len()].clone()
+            let end = rest.find("\"") catch { std.NotFound { .. } => continue }
+            let target: str = rest[0..end].clone()
+            let lower = std.text.ascii_lower_str(target)
+            if lower.ends_with(".exe") && !lower.ends_with("node.exe") {
+                return .Some(std.path.join_in(std.path.PathFlavor.Windows, dir, target))
+            }
+        }
+    }
+    .None
+}
+
+pub fn native_program(path: str) -> str needs { std.sys.Fs } {
+    let lower = std.text.ascii_lower_str(path)
+    if !lower.ends_with(".cmd") && !lower.ends_with(".bat") { return path.clone() }
+    let dir = std.path.parent_in(std.path.host_flavor(), path) ?? "."
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return path.clone(),
+        std.Malformed { .. } => return path.clone(),
+    }
+    match batch_shim_target(text, dir) {
+        .Some(target) => if is_file(target) { target } else { path.clone() },
+        .None => path.clone(),
+    }
+}

@@ -1,0 +1,51 @@
+namespace aether_auth;
+
+test "builtin_registry_and_billing_classes" {
+    let specs = ProviderAuthSpec.builtin_registry()
+    assert specs.len() == 5
+    for id in ["openai", "anthropic", "google", "openrouter", "ollama"] {
+        assert specs.contains(id)
+    }
+    let openai = specs.lookup("openai") ?? google_spec_at("")
+    assert openai.wire == .OpenAiResponses
+    assert openai.default_model == "gpt-6.1-terra"
+    assert openai.scopes.len() == 6
+    let anthropic = specs.lookup("anthropic") ?? openai.clone()
+    assert anthropic.header_name == "x-api-key"
+    assert anthropic.header_prefix == ""
+    assert AuthMethod.OAuthDevice.billing_class() == .Subscription
+    assert AuthMethod.ExternalCmd.billing_class() == .Metered
+    assert std.json.encode(AuthMethod.OAuthPkce) == "\"o_auth_pkce\""
+    assert std.json.encode(WireKind.OpenAiChat) == "\"open_ai_chat\""
+    assert std.json.encode(WireKind.GoogleGenAi) == "\"google_gen_ai\""
+    assert std.json.encode(BillingPolicy.SubscriptionOnly) == "\"subscription_only\""
+    assert BillingPolicy.default() == .StrictIsolated
+}
+
+test "toml_overrides_replace_and_add_providers" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("aether-auth")?
+        let dir = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = std.path.join(dir, "providers.toml")
+        assert ProviderAuthSpec.load_with_overrides(.None)?.len() == 5
+        assert ProviderAuthSpec.load_with_overrides(.Some(path.clone()))?.len() == 5
+
+        std.sys.write_text(path, "[providers.local]\nid = \"ignored\"\nwire = \"open_ai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ndefault_model = \"m\"\nheader_name = \"authorization\"\nheader_prefix = \"Bearer \"\nscopes = [\"a\"]\n[providers.local.extra_params]\nresource = \"r\"\n")?
+        let specs = ProviderAuthSpec.load_with_overrides(.Some(path.clone()))?
+        assert specs.len() == 6
+        let local = specs.lookup("local") ?? google_spec_at("")
+        assert local.id == "local"
+        assert local.scopes == ["a"]
+        assert local.extra_params.lookup("resource") == .Some("r")
+        assert local.client_id == .None
+
+        std.sys.write_text(path, "[providers.local]\nid = \"x\"\nwire = \"open_ai_chat\"\n")?
+        let incomplete = try ProviderAuthSpec.load_with_overrides(.Some(path.clone()))
+        assert incomplete.err() == .Some(.Toml { message: "missing field `base_url`" })
+
+        std.sys.write_text(path, "not = = toml")?
+        let broken = try ProviderAuthSpec.load_with_overrides(.Some(path.clone()))
+        assert broken.err() is .Some(.Toml { .. })
+    }
+}

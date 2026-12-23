@@ -1,0 +1,86 @@
+namespace aether_core
+
+priv fn minimal_state() -> TaskState {
+    let state: TaskState = TaskState.new("t-1", "Ship role profiles and session fork")
+    state.constraints.push("Zero new dependencies")
+    state.next_action = "Run cargo test"
+    state
+}
+
+test "minimal capsule renders in at most 63 tokens" {
+    let capsule: str = minimal_state().render_default_capsule()
+    assert capsule.contains("goal: Ship role profiles and session fork")
+    assert capsule.contains("next_action: Run cargo test")
+    assert estimate_tokens(capsule) <= 63
+    let bare: str = TaskState.new("t-1", "fix bug").render_default_capsule()
+    assert estimate_tokens(bare) <= 63
+}
+
+test "default capsule budget is 2000 tokens and matches explicit budget" {
+    let state: TaskState = minimal_state()
+    assert DEFAULT_CAPSULE_TOKENS == 2000
+    assert state.render_default_capsule() == state.render_handoff_capsule(2000)
+}
+
+test "capsule budget truncates oversized state" {
+    let state: TaskState = minimal_state()
+    for i in 0..30 {
+        state.record_decision("decision number $i with a fairly long explanation attached")
+    }
+    let full: str = state.render_handoff_capsule(2000)
+    let tight: str = state.render_handoff_capsule(63)
+    assert !full.contains("[truncated to capsule budget]")
+    assert tight.contains("[truncated to capsule budget]")
+    assert tight.len() < full.len()
+}
+
+test "working ledger records merges and filters unverified cross worker facts" {
+    provide { std.sys.Clock.Fixed } {
+        let a: TaskState = TaskState.new("t-a", "Audit protocol")
+        let _ = a.record_verified_fact(
+            "schema roundtrip passes",
+            .Some("check-schema"),
+            .Some("abcdef1234567890"),
+            .Some("state123456"),
+            .Harness,
+        )
+        let _ = a.record_verified_fact("unverified agent hunch", .None, .None, .None, .Agent)
+        let _ = a.record_dead_end("flag --legacy fails on darwin", .Some("exit 2"), .Some("deadbeef1234"), .Harness)
+        let hyp_id: str = a.record_hypothesis("parser drops trailing newline", .Agent)
+        a.record_working_target("src/parser.rs", .Some("line 40-90"), .Some("112233445566"))
+        let capsule: str = a.render_handoff_capsule(2000)
+        assert capsule.contains("verified_facts:")
+        assert capsule.contains("ev:abcdef1234")
+        assert capsule.contains("dead_ends:")
+        assert capsule.contains("active_hypotheses:")
+        assert capsule.contains(hyp_id)
+        assert capsule.contains("working_targets:")
+        assert capsule.contains("src/parser.rs")
+        assert a.resolve_hypothesis(hyp_id, .Some("confirmed fixed"))
+        let capsule_after: str = a.render_handoff_capsule(2000)
+        assert !capsule_after.contains("active_hypotheses:")
+        let peer: TaskState = TaskState.new("t-b", "Peer worker")
+        peer.merge_verified_from(a)
+        assert peer.verified_facts.len() == 1
+        assert peer.verified_facts[0].text == "schema roundtrip passes"
+        assert peer.dead_ends.len() == 1
+        assert peer.working_targets.len() == 1
+    }
+}
+
+test "pretty task state file matches the serde pretty shape" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("pretty")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("s.json")?
+        let state: TaskState = TaskState.new("t", "g")
+        state.record_changed_file("b", "2")
+        state.record_changed_file("a", "1")
+        state.save_atomic(path)?
+        let raw: str = std.sys.Fs.read_text(path)?
+        assert raw.starts_with("{\n  \"task_id\": \"t\",\n  \"goal\": \"g\",\n  \"latest_instruction\": \"g\",\n  \"constraints\": [],\n")
+        assert raw.contains("\n  \"changed_files\": {\n    \"a\": \"1\",\n    \"b\": \"2\"\n  },\n")
+        assert raw.ends_with("\n  \"next_action\": \"\",\n  \"revision\": 3\n}")
+        assert TaskState.load(path)? == state
+    }
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "aether_supervisor"
+    entry: "aether_supervisor.main"
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "aether_core", source: .Path { path: "../aether-core" } }
+        Dep { name: "aether_exec", source: .Path { path: "../aether-exec" }, allow_ffi: true }
+        Dep { name: "aether_policy", source: .Path { path: "../aether-policy" } }
+    ]
+}

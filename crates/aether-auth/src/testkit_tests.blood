@@ -1,0 +1,194 @@
+namespace aether_auth;
+
+@derive(Eq)
+priv struct FakeReply {
+    status: str,
+    body: str,
+}
+
+priv fn fake_reply(status: str, body: str) -> FakeReply {
+    FakeReply { status: status.clone(), body: body.clone() }
+}
+
+priv fn test_token(access: str, refresh: Option<str>, expires_at: Option<u64>) -> TokenSet {
+    let held: Option<SecretText> = match refresh {
+        .None => .None,
+        .Some(t) => .Some(SecretText.new(t)),
+    }
+    TokenSet { access_token: SecretText.new(access), refresh_token: held, expires_at_epoch_s: expires_at, token_type: .Some("Bearer"), scope: .None }
+}
+
+priv fn test_record(id: str, provider: str, method: AuthMethod, move token: Option<TokenSet>) -> AccountRecord {
+    AccountRecord {
+        id: id.clone(),
+        provider: provider.clone(),
+        label: id.clone(),
+        method,
+        token,
+        external_cmd: .None,
+        model_override: .None,
+        oauth_client_id: .None,
+    }
+}
+
+priv fn api_key_record(id: str, provider: str, key: str) -> AccountRecord {
+    test_record(id, provider, .ApiKey, .Some(test_token(key, .None, .None)))
+}
+
+priv fn google_spec_at(base: str) -> ProviderAuthSpec {
+    let specs = ProviderAuthSpec.builtin_registry()
+    let google = specs.lookup("google") ?? bearer_spec("google", .GoogleGenAi, "", "")
+    google.auth_url = .Some("https://auth.example.test/authorize")
+    google.device_url = .Some("$base/device")
+    google.token_url = .Some("$base/token")
+    google.client_id = .Some("cid")
+    google
+}
+
+priv fn specs_with_google_at(base: str) -> Map<str, ProviderAuthSpec> {
+    let specs = ProviderAuthSpec.builtin_registry()
+    specs.insert("google", google_spec_at(base))
+    specs
+}
+
+priv fn request_body(request: http.ClientRequest) -> str {
+    match request.body {
+        .Text { data } => data.clone(),
+        .Json { data } => data.clone(),
+        _ => "",
+    }
+}
+
+priv fn port_of(uri: str) -> u16 fails { std.Malformed } {
+    let url = std.url.parse(uri)?
+    url.port ?? 0u16
+}
+
+priv fn send_get(port: u16, target: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?
+    let request = "GET $target HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.Net.send(fd, request)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if failed is .Some(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e.clone()
+    }
+    fd
+}
+
+priv fn send_get_ok(redirect_uri: str, target: str) -> std.os.Fd needs { std.sys.Net } {
+    try {
+        send_get(port_of(redirect_uri)?, target)?
+    } catch {
+        std.sys.IoError { .. } => {
+            assert false
+            send_get_ok(redirect_uri, target)
+        },
+        std.Malformed { .. } => {
+            assert false
+            send_get_ok(redirect_uri, target)
+        },
+    }
+}
+
+priv fn read_reply(move fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let all = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let got: u64 = try {
+            std.sys.Net.recv(fd, mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if got == 0 {
+            break
+        }
+        all.push_bytes(chunk.view_of())
+    }
+    std.sys.Net.close_quiet(move fd)
+    std.text.from_utf8_lossy(all.view_of())
+}
+
+priv fn request_complete(text: str) -> bool {
+    if !text.contains("\r\n\r\n") {
+        return false
+    }
+    let head_end = text.find("\r\n\r\n") ?? 0
+    let declared: u64 = 0
+    for line in text[0..head_end].lines() {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("content-length:") {
+            declared = std.num.parse_u64(lower[15..lower.len()].trim()) ?? 0
+        }
+    }
+    text.len() >= head_end + 4 + declared
+}
+
+priv fn answer_one(stream: std.os.Fd, reply: FakeReply, delay_ms: i64) needs { std.sys.Net, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(stream, false)
+    let request = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let got: u64 = try {
+            std.sys.Net.recv(stream, mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if got == 0 {
+            break
+        }
+        request.push_bytes(chunk.view_of())
+        if request_complete(std.text.from_utf8_lossy(request.view_of())) {
+            break
+        }
+    }
+    std.time.sleep(std.time.millis(delay_ms))
+    let response = "HTTP/1.1 ${reply.status}\r\nContent-Type: application/json\r\nContent-Length: ${reply.body.len()}\r\nConnection: close\r\n\r\n${reply.body}"
+    let _ = try std.sys.Net.send(stream, response)
+    let _ = try std.sys.Net.shutdown_write(stream)
+}
+
+priv fn serve_fake(listener: std.os.Fd, replies: Vec<FakeReply>, delay_ms: i64, hits: std.sync.Atomic<u64>, stop: std.sync.Atomic<u32>) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        if stop.load(std.sync.Ordering.Acquire) == 1 {
+            break
+        }
+        let accepted: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move accepted {
+            .Err(_) => std.time.sleep(std.time.millis(2)),
+            .Ok(stream) => {
+                let index = hits.fetch_add(1, std.sync.Ordering.SeqCst)
+                let at = std.num.min(index, replies.len() - 1)
+                answer_one(stream, replies[at], delay_ms)
+                std.sys.Net.close_quiet(move stream)
+            },
+        }
+    }
+}
+
+priv fn fake_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if failed is .Some(e) {
+        std.sys.Net.close_quiet(move listener)
+        fail e.clone()
+    }
+    listener
+}
+
+priv fn loopback_client_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+}

@@ -1,0 +1,532 @@
+namespace aether_mcp.mcp;
+
+priv struct HostState {
+    cancelled: Vec<str> = [],
+}
+
+priv fn wants_cancel(state: std.sync.Shared<std.sync.Mutex<HostState>>, id: str) -> bool {
+    std.sync.Shared.with_mutex<HostState, bool>(state, |mut s: HostState| {
+        let found: bool = false
+        for entry in s.cancelled {
+            if entry == id {
+                found = true
+            }
+        }
+        found
+    })
+}
+
+priv fn shell_args(script: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("-c")
+    out.push(script.clone())
+    out
+}
+
+priv fn drain(mut child: std.sys.IoChild, mut into: std.bytes.Bytes) -> bool {
+    try {
+        child.read_stdout_within(mut into, 20000000)? == 0
+    } catch {
+        std.sys.IoError { kind, .. } => !(kind is .TimedOut),
+    }
+}
+
+priv fn tool_result(call: aether_core.ToolCall, output: str, is_error: bool) -> aether_core.ToolResult {
+    aether_core.ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: output.clone(), is_error }
+}
+
+priv fn run_shell(state: std.sync.Shared<std.sync.Mutex<HostState>>, root: str, call: aether_core.ToolCall) -> aether_core.ToolResult needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = aether_mcp.str_member(call.arguments, "cmd") ?? ""
+    let command = std.sys.command("sh")
+    command.args = shell_args("exec 2>&1\n$cmd")
+    command.cwd = root.clone()
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = true
+    options.stdin = .Null
+    let child = std.sys.spawn_io(command, options)?
+    let out = std.bytes.Bytes.new()
+    let cancelled: bool = false
+    loop {
+        if wants_cancel(state, call.id) {
+            cancelled = true
+            break
+        }
+        if drain(mut child, mut out) {
+            break
+        }
+    }
+    if cancelled {
+        child.abort()
+        return tool_result(call, "tool execution cancelled", true)
+    }
+    let exit = child.wait()?
+    let code: u64 = match exit {
+        .Code { code } => code.to_u64(),
+        _ => 255,
+    }
+    let text = out.into_str_lossy()
+    tool_result(call, "[exit=$code, 0ms]\n$text", code != 0)
+}
+
+priv layer aether_mcp.ToolHost.Shell(move root: str, read_only_policy: bool): aether_mcp.ToolHost needs { std.sys.Process, std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<HostState>> = std.sync.Shared.new_mutex<HostState>(HostState {})
+    fn execute(call: aether_core.ToolCall) -> aether_core.ToolResult {
+        try {
+            run_shell(state, root, call)?
+        } catch {
+            err => tool_result(call, "spawn failed: $err", true),
+        }
+    }
+    fn read_only() -> bool {
+        read_only_policy
+    }
+    fn is_mutating(cmd: str) -> bool {
+        cmd.contains("touch") || cmd.contains(">") || cmd.starts_with("sh ")
+    }
+    fn diet(cmd: str, output: str) -> str {
+        output.clone()
+    }
+    fn output_log_path(output: str) -> str {
+        let path = std.path.join(root, "log-${aether_exec.status.exec_cmd_key(output)}")
+        let _: Option<()> = try std.sys.write_text(path, output)
+        path
+    }
+    fn cancel(call_id: str) {
+        std.sync.Shared.with_mutex<HostState, ()>(state, |mut s: HostState| {
+            s.cancelled.push(call_id.clone())
+        })
+    }
+}
+
+priv struct Lines {
+    all: Vec<str> = [],
+}
+
+priv service McpCapture {
+    fn lines() -> Vec<str>;
+}
+
+priv layer McpOutput.Buffer: McpOutput, McpCapture {
+    let state: std.sync.Shared<std.sync.Mutex<Lines>> = std.sync.Shared.new_mutex<Lines>(Lines {})
+    fn write_line(line: str) fails { McpWriteError } {
+        std.sync.Shared.with_mutex<Lines, ()>(state, |mut s: Lines| {
+            s.all.push(line.clone())
+        })
+    }
+    fn lines() -> Vec<str> {
+        std.sync.Shared.with_mutex<Lines, Vec<str>>(state, |mut s: Lines| {
+            s.all.clone()
+        })
+    }
+}
+
+priv fn temp_root(tag: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let path = "/tmp/aether-mcp-test-$tag-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    let _: Option<()> = try std.sys.Fs.make_dir_all(path)
+    path
+}
+
+priv fn drop_root(path: str) needs { std.sys.Fs } {
+    let _: Option<()> = try std.sys.Fs.remove_tree(path)
+}
+
+priv fn call_line(id: u64, name: str, cmd: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":${aether_core.encode_str(name)},\"arguments\":{\"cmd\":${aether_core.encode_str(cmd)}}}}"
+}
+
+priv fn serve_lines(input: Vec<str>) needs { McpOutput, aether_mcp.ToolHost, std.tasks.Tasks } {
+    let events: std.sync.Channel<ServerEvent> = std.sync.Channel.new(0)
+    for line in input {
+        let _ = events.send(ServerEvent.Line { text: line.clone() })
+    }
+    let _ = events.send(ServerEvent.Eof { error: .None })
+    let served: Option<()> = try serve_mcp(events)
+    std.sync.Channel.close(events)
+    let _ = std.sync.Channel.into_vec(move events)
+    assert served.is_some()
+}
+
+priv fn run_server(root: str, read_only: bool, input: Vec<str>) -> Vec<std.json.Value> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    let replies: Vec<std.json.Value> = []
+    provide { aether_mcp.ToolHost.Shell(root.clone(), read_only), McpOutput.Buffer } {
+        serve_lines(input)
+        for line in McpCapture.lines() {
+            replies.push(std.json.Value.parse(line) ?? std.json.Value.Null)
+        }
+    }
+    replies
+}
+
+priv fn reply_id(line: std.json.Value) -> u64 {
+    aether_mcp.u64_member(line, "id") ?? 999999
+}
+
+priv fn ids(replies: Vec<std.json.Value>) -> str {
+    let out: Vec<str> = []
+    for r in replies {
+        out.push("${reply_id(r)}")
+    }
+    std.text.join(out, ",")
+}
+
+priv fn at_path(value: std.json.Value, path: str) -> std.json.Value {
+    let current = value.clone()
+    for part in path.split(".") {
+        let next = if current.is_array() {
+            let index: Option<u64> = try std.num.parse_u64(part)
+            current.at_view(index ?? 0) ?? std.json.Value.Null
+        } else {
+            current.get_view(part) ?? std.json.Value.Null
+        }
+        let owned = next.to_owned()
+        current = move owned
+    }
+    current
+}
+
+priv fn str_at(value: std.json.Value, path: str) -> str {
+    at_path(value, path).as_str() ?? ""
+}
+
+priv fn output_text(line: std.json.Value) -> str {
+    str_at(line, "result.content.0.text")
+}
+
+priv fn is_error(line: std.json.Value) -> bool {
+    at_path(line, "result.isError").as_bool() ?? false
+}
+
+priv fn by_id(replies: Vec<std.json.Value>, id: u64) -> std.json.Value {
+    for r in replies {
+        if reply_id(r) == id {
+            return r.clone()
+        }
+    }
+    std.json.Value.Null
+}
+
+priv fn lines2(a: str, b: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(a.clone())
+    out.push(b.clone())
+    out
+}
+
+test "mcp_tools_server_lists_and_runs_sh" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("list")
+        let input: Vec<str> = []
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+        input.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+        input.push(call_line(3, "mcp__aether__exec", "echo MCP_ECHO_OK"))
+        let replies = run_server(root, false, input)
+        assert replies.len() == 3
+        assert str_at(by_id(replies, 1), "result.serverInfo.name") == "aether"
+        let tools = at_path(by_id(replies, 2), "result.tools")
+        assert tools.len() == 1
+        assert str_at(tools, "0.name") == "exec"
+        assert at_path(tools, "0._meta.anthropic/alwaysLoad").as_bool() ?? false
+        assert at_path(tools, "0.annotations").is_null()
+        assert !is_error(by_id(replies, 3))
+        assert output_text(by_id(replies, 3)).contains("MCP_ECHO_OK")
+        drop_root(root)
+    }
+}
+
+test "mcp_tools_list_marks_read_only_policy" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("ro")
+        let input: Vec<str> = []
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}")
+        let replies = run_server(root, true, input)
+        assert replies.len() == 1
+        let tools = at_path(replies[0], "result.tools")
+        assert tools.len() == 1
+        assert at_path(tools, "0._meta.anthropic/alwaysLoad").as_bool() ?? false
+        assert at_path(tools, "0.annotations.readOnlyHint").as_bool() ?? false
+        drop_root(root)
+    }
+}
+
+test "mcp_tools_call_accepts_bare_and_prefixed_names" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("names")
+        let input: Vec<str> = []
+        input.push(call_line(1, "exec", "echo BARE_OK"))
+        input.push(call_line(2, "mcp__aether__exec", "echo PREFIXED_OK"))
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{}}")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"nope\"}")
+        let replies = run_server(root, false, input)
+        assert replies.len() == 4
+        assert output_text(by_id(replies, 1)).contains("BARE_OK")
+        assert output_text(by_id(replies, 2)).contains("PREFIXED_OK")
+        assert (at_path(by_id(replies, 3), "error.code").as_i64() ?? 0) == -32602
+        assert (at_path(by_id(replies, 4), "error.code").as_i64() ?? 0) == -32601
+        drop_root(root)
+    }
+}
+
+test "mcp_tools_server_reports_parse_errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("parse")
+        let input: Vec<str> = []
+        input.push("not json")
+        let replies = run_server(root, false, input)
+        assert replies.len() == 1
+        assert at_path(replies[0], "id").is_null()
+        assert (at_path(replies[0], "error.code").as_i64() ?? 0) == -32700
+        drop_root(root)
+    }
+}
+
+test "non_mutating_calls_run_concurrently" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("conc")
+        let input = lines2(call_line(10, "exec", "sleep 2 && echo SLOW_DONE"), call_line(11, "exec", "echo FAST_DONE"))
+        let replies = run_server(root, false, input)
+        assert ids(replies) == "11,10"
+        assert output_text(replies[0]).contains("FAST_DONE")
+        assert output_text(replies[1]).contains("SLOW_DONE")
+        drop_root(root)
+    }
+}
+
+test "mutating_calls_serialize_in_arrival_order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("serial")
+        let input = lines2(call_line(20, "exec", "sleep 1 && touch m1 && echo WRITE_ONE"), call_line(21, "exec", "touch m2 && echo WRITE_TWO"))
+        input.push(call_line(22, "exec", "ls m1 m2"))
+        let replies = run_server(root, false, input)
+        assert ids(replies) == "20,21,22"
+        assert output_text(replies[0]).contains("WRITE_ONE")
+        assert output_text(replies[1]).contains("WRITE_TWO")
+        assert !is_error(replies[2])
+        assert std.sys.Fs.exists(std.path.join(root, "m1"))?
+        assert std.sys.Fs.exists(std.path.join(root, "m2"))?
+        drop_root(root)
+    }
+}
+
+priv fn feed_then_cancel(events: std.sync.Channel<ServerEvent>) needs { std.sys.Clock } {
+    let _ = events.send(ServerEvent.Line { text: call_line(30, "exec", "sleep 60 && echo NEVER_PRINTED") })
+    std.sys.Clock.sleep(std.time.millis(500))
+    let _ = events.send(ServerEvent.Line { text: "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":30}}" })
+    let _ = events.send(ServerEvent.Eof { error: .None })
+}
+
+priv fn serve_with_cancel() needs { McpOutput, aether_mcp.ToolHost, std.tasks.Tasks, std.sys.Clock } {
+    let events: std.sync.Channel<ServerEvent> = std.sync.Channel.new(0)
+    let ok: bool = false
+    scope {
+        let feeder = fork { feed_then_cancel(events) }
+        let served: Option<()> = try serve_mcp(events)
+        ok = served.is_some()
+        std.tasks.Task.join_ok(move feeder)
+    }
+    std.sync.Channel.close(events)
+    let _ = std.sync.Channel.into_vec(move events)
+    assert ok
+}
+
+test "cancelled_notification_cancels_inflight_call" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("cancel")
+        let started = std.sys.Clock.now()
+        provide { aether_mcp.ToolHost.Shell(root.clone(), false), McpOutput.Buffer } {
+            serve_with_cancel()
+            let written = McpCapture.lines()
+            assert written.len() == 1
+            let reply = std.json.Value.parse(written[0]) ?? std.json.Value.Null
+            assert reply_id(reply) == 30
+            assert is_error(reply)
+            assert !output_text(reply).contains("NEVER_PRINTED")
+        }
+        assert std.sys.Clock.now() - started < 40000000000
+        drop_root(root)
+    }
+}
+
+test "mutating_call_classification" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { aether_mcp.ToolHost.Shell("/tmp", false) } {
+            let hi = std.json.Value.parse(r#"{"cmd":"echo hi"}"#) ?? std.json.Value.Null
+            let touch = std.json.Value.parse(r#"{"cmd":"touch x"}"#) ?? std.json.Value.Null
+            let empty = std.json.Value.parse("{}") ?? std.json.Value.Null
+            assert !is_mutating_call("exec", hi)
+            assert !is_mutating_call("sh", hi)
+            assert is_mutating_call("exec", touch)
+            assert is_mutating_call("exec", empty)
+            assert is_mutating_call("patch", hi)
+        }
+    }
+}
+
+priv fn repeated_calls(count: u64, cmd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in 1..=count {
+        out.push(call_line(id, "exec", cmd))
+    }
+    out
+}
+
+priv fn hinted(line: std.json.Value) -> bool {
+    output_text(line).contains("identical command and output")
+}
+
+test "stale_hint_marks_third_identical_call_without_touching_is_error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("stale")
+        let replies = run_server(root, false, repeated_calls(4, "touch stale_marker; echo same_output"))
+        assert ids(replies) == "1,2,3,4"
+        assert !hinted(replies[0]) && !hinted(replies[1])
+        assert output_text(replies[2]).ends_with(STALE_HINT) && output_text(replies[2]).contains("same_output")
+        assert output_text(replies[3]).ends_with(STALE_HINT) && output_text(replies[3]).contains("same_output")
+        for line in replies {
+            assert !is_error(line)
+        }
+        drop_root(root)
+    }
+}
+
+test "stale_hint_ignores_exit_header_timing_differences" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("timing")
+        let replies = run_server(root, false, repeated_calls(3, "touch quiet_marker"))
+        assert output_text(replies[0]).starts_with("[exit=0, ")
+        assert !hinted(replies[1])
+        assert output_text(replies[2]).ends_with(STALE_HINT)
+        drop_root(root)
+    }
+}
+
+test "stale_hint_never_fires_when_output_keeps_changing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("tick")
+        let replies = run_server(root, false, repeated_calls(5, "echo tick >> counter.log; wc -l < counter.log"))
+        assert replies.len() == 5
+        for line in replies {
+            assert !hinted(line)
+            assert !is_error(line)
+        }
+        drop_root(root)
+    }
+}
+
+test "stale_hint_is_scoped_per_server_and_resets_on_different_call" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("scoped")
+        let input = lines2(call_line(1, "exec", "touch a; echo same"), call_line(2, "exec", "touch a; echo same"))
+        input.push(call_line(3, "exec", "touch b; echo other"))
+        input.push(call_line(4, "exec", "touch a; echo same"))
+        input.push(call_line(5, "exec", "touch a; echo same"))
+        let replies = run_server(root, false, input)
+        assert replies.len() == 5
+        for line in replies {
+            assert !hinted(line)
+        }
+        drop_root(root)
+    }
+}
+
+priv fn filled(n: u64, c: str) -> str {
+    let out = ""
+    for _ in 0..n {
+        out.push(c)
+    }
+    out
+}
+
+test "repeat_guard_collapses_only_consecutive_identical_successful_reads" {
+    let big = filled(2048, "x")
+    let guard = result_memory()
+    assert !observe_repeat(mut guard, "exec:a", true, big)
+    assert observe_repeat(mut guard, "exec:a", true, big)
+    assert observe_repeat(mut guard, "exec:a", true, big)
+    assert !observe_repeat(mut guard, "exec:b", true, big)
+    assert !observe_repeat(mut guard, "exec:a", true, big)
+    assert observe_repeat(mut guard, "exec:a", true, big)
+    assert !observe_repeat(mut guard, "exec:a", false, big)
+    assert !observe_repeat(mut guard, "exec:a", false, big)
+    assert !observe_repeat(mut guard, "exec:a", true, big)
+    assert !observe_repeat(mut guard, "exec:a", true, "${big}y")
+    assert !observe_repeat(mut guard, "exec:small", true, "tiny")
+    assert !observe_repeat(mut guard, "exec:small", true, "tiny")
+}
+
+test "unchanged_notice_is_one_line_and_points_at_the_log" {
+    let folded = "[folded: raw 9B/2 lines -> full output at /tmp/aether-out/feedc0ffee12.log]\na\nb"
+    let path = aether_exec.compact.overflow_path_in_header(folded) ?? ""
+    let notice = unchanged_notice(folded, path)
+    assert !notice.contains("\n")
+    assert notice.starts_with("[unchanged: same read-only command, exit=0")
+    assert notice.ends_with("-> full output at /tmp/aether-out/feedc0ffee12.log]")
+}
+
+test "mcp_tools_never_collapses_identical_failures" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("fail")
+        let script = "i=0\nwhile [ $$i -lt 40 ]; do echo \"error: case $$i failed with a long enough diagnostic line\"; i=$$((i+1)); done\nexit 101\n"
+        std.sys.write_text(std.path.join(root, "build.sh"), script)?
+        let replies = run_server(root, false, lines2(call_line(1, "exec", "cat build.sh; exit 101"), call_line(2, "exec", "cat build.sh; exit 101")))
+        assert replies.len() == 2
+        for line in replies {
+            assert is_error(line)
+            assert output_text(line).starts_with("[exit=101, ")
+            assert !output_text(line).starts_with("[unchanged")
+        }
+        drop_root(root)
+    }
+}
+
+test "mcp_tools_collapses_one_of_two_identical_successful_reads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("collapse")
+        let raw = ""
+        for i in 0..400 {
+            raw.push("row_${i}_payload ${filled(i % 7, "z")}\n")
+        }
+        std.sys.write_text(std.path.join(root, "big.txt"), raw)?
+        let replies = run_server(root, false, lines2(call_line(1, "exec", "cat big.txt"), call_line(2, "exec", "cat big.txt")))
+        let notices: u64 = 0
+        let notice = ""
+        for line in replies {
+            assert !is_error(line)
+            if output_text(line).starts_with("[unchanged: ") {
+                notices += 1
+                notice = output_text(line)
+            } else {
+                assert output_text(line).contains("row_399_payload")
+            }
+        }
+        assert notices == 1
+        let marker = "full output at "
+        let at = notice.find(marker)?
+        let path = notice[at + marker.len()..notice.len() - 1].clone()
+        assert std.sys.Fs.read_text(path)?.contains("row_399_payload")
+        drop_root(root)
+    }
+}
+
+test "public_server_entry_reads_stdin_and_writes_framed_replies_to_stdout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("stdin")
+        provide { std.sys.Stdio.Capture, aether_mcp.ToolHost.Shell(root.clone(), false), McpOutput.Stdio } {
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
+            run_mcp_tools_server()?
+            let written = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert written.ends_with("\n")
+            let replies = written.lines()
+            assert replies.len() == 1
+            assert replies[0].contains("\"serverInfo\"")
+        }
+        drop_root(root)
+    }
+}
+
+test "npm_batch_shims_unwrap_to_the_native_executable" {
+    let shim = "@ECHO off\r\nCALL :find_dp0\r\n\"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\"   %*\r\n"
+    assert aether_mcp.batch_shim_target(shim, "C:\\npm") == .Some("C:\\npm\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe")
+    let script = "IF EXIST \"%dp0%\\node.exe\" (\r\n\"%_prog%\"  \"%dp0%\\node_modules\\x\\cli.js\" %*\r\n"
+    assert aether_mcp.batch_shim_target(script, "C:\\npm") is .None
+}

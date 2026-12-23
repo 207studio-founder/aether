@@ -1,0 +1,1528 @@
+namespace aether_rpc;
+
+pub const MAX_RPC_LINE_BYTES: u64 = 8388608
+pub const MAX_MEDIA_BYTES: u64 = 4194304
+pub const MAX_MEDIA_ITEMS: u64 = 8
+pub const CANCEL_WAIT_MS: u64 = 2500
+pub const SHUTDOWN_CANCEL_WAIT_MS: u64 = 2500
+pub const RPC_SERVER_VERSION: str = "0.1.0"
+
+priv const STEER_QUEUE: u64 = 32
+priv const EVENT_QUEUE: u64 = 256
+priv const STDIN_POLL_NS: u64 = 20000000
+priv const RSS_SAMPLE_NS: u64 = 50000000
+
+@derive(Eq, Copy)
+pub struct RpcLimits {
+    pub default_max_turns: Option<u64>,
+    pub default_max_tokens: Option<u32>,
+    pub default_shell_timeout_s: Option<u64>,
+    pub max_rpc_line_bytes: Option<u64>,
+    pub effort_mode: aether_agent.EffortMode,
+    pub cleanup_on_eof: bool,
+}
+
+pub fn RpcLimits.default() -> RpcLimits {
+    RpcLimits {
+        default_max_turns: .None,
+        default_max_tokens: .None,
+        default_shell_timeout_s: .None,
+        max_rpc_line_bytes: .Some(MAX_RPC_LINE_BYTES),
+        effort_mode: .Fixed,
+        cleanup_on_eof: false,
+    }
+}
+
+pub struct ServerConfig {
+    pub paths: AppPaths,
+    pub default_workspace: str,
+    pub sandbox: aether_policy.SandboxConfig,
+    pub trust_hooks: bool,
+    pub limits: RpcLimits,
+}
+
+pub struct ServeError {
+    pub message: str,
+}
+
+priv struct Fault {
+    pub code: i32,
+    pub message: str,
+}
+
+priv struct SessionEntry {
+    pub system_prompt: Option<str>,
+    pub sandbox_policy: aether_policy.SandboxPolicy,
+    pub require_approval: bool,
+}
+
+priv struct ActiveTurn {
+    pub session_id: str,
+    pub id_json: str,
+    pub is_notification: bool,
+}
+
+priv enum Frame {
+    Line { bytes: Vec<u8> }
+    TooLong
+}
+
+priv struct LineFramer {
+    pub pending: Vec<u8>,
+    pub discarding: bool,
+}
+
+priv struct Server {
+    pub sessions: Map<str, SessionEntry>,
+    pub created: Set<str>,
+    pub created_order: Vec<str>,
+    pub active: Option<ActiveTurn>,
+    pub pending_approval: Option<str>,
+    pub framer: LineFramer,
+    pub frames: Vec<Frame>,
+    pub next_frame: u64,
+    pub out: Vec<str>,
+    pub eof: bool,
+    pub read_error: Option<str>,
+    pub should_exit: bool,
+}
+
+priv fn new_server() -> Server {
+    Server {
+        sessions: [],
+        created: Set.new(),
+        created_order: [],
+        active: .None,
+        pending_approval: .None,
+        framer: LineFramer { pending: [], discarding: false },
+        frames: [],
+        next_frame: 0,
+        out: [],
+        eof: false,
+        read_error: .None,
+        should_exit: false,
+    }
+}
+
+priv fn framer_feed(mut framer: LineFramer, chunk: [u8], limit: Option<u64>, mut frames: Vec<Frame>) {
+    for i in 0..chunk.len() {
+        let b: u8 = chunk[i]
+        if framer.discarding {
+            if b == '\n' {
+                framer.discarding = false
+                frames.push(Frame.TooLong)
+            }
+            continue
+        }
+        framer.pending.push(b)
+        if limit is .Some(max) && framer.pending.len() > max {
+            framer.pending.clear()
+            if b == '\n' {
+                frames.push(Frame.TooLong)
+            } else {
+                framer.discarding = true
+            }
+            continue
+        }
+        if b == '\n' {
+            let line: Vec<u8> = std.mem.replace(mut framer.pending, [])
+            frames.push(Frame.Line { bytes: move line })
+        }
+    }
+}
+
+priv fn framer_finish(mut framer: LineFramer, mut frames: Vec<Frame>) {
+    if framer.discarding {
+        framer.discarding = false
+        frames.push(Frame.TooLong)
+        return
+    }
+    if !framer.pending.is_empty() {
+        let line: Vec<u8> = std.mem.replace(mut framer.pending, [])
+        frames.push(Frame.Line { bytes: move line })
+    }
+}
+
+priv fn raw_json(mut w: std.json.Writer, json: str) {
+    try { w.raw(json)? } catch {
+        std.json.Bad { .. } => w.str(json),
+    }
+}
+
+priv fn opt_str_field(mut w: std.json.Writer, name: str, value: Option<str>) {
+    w.key(name)
+    match value {
+        .Some(v) => w.str(v),
+        .None => w.null(),
+    }
+}
+
+priv fn opt_u64_field(mut w: std.json.Writer, name: str, value: Option<u64>) {
+    w.key(name)
+    match value {
+        .Some(v) => w.u64(v),
+        .None => w.null(),
+    }
+}
+
+priv fn bool_field(mut w: std.json.Writer, name: str, value: bool) {
+    w.key(name)
+    w.bool(value)
+}
+
+priv fn raw_field(mut w: std.json.Writer, name: str, json: str) {
+    w.key(name)
+    raw_json(mut w, json)
+}
+
+priv fn begin_notification(mut w: std.json.Writer, method: str) {
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_str("method", method)
+    w.key("params")
+    w.begin_object()
+}
+
+priv fn end_notification(mut w: std.json.Writer) {
+    w.end_object()
+    w.end_object()
+}
+
+priv fn result_line(id_json: str, result_json: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    raw_field(mut w, "id", id_json)
+    raw_field(mut w, "result", result_json)
+    w.end_object()
+    w.finish()
+}
+
+priv fn error_line(id_json: str, code: i32, message: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    raw_field(mut w, "id", id_json)
+    w.key("error")
+    w.begin_object()
+    w.key("code")
+    w.i64(code.to_i64())
+    w.field_str("message", message)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn agent_event_notification(session_id: str, event: aether_agent.AgentEvent) -> str {
+    let method: str = match event {
+        .TextDelta { .. } => "turn/delta",
+        .ToolStart { .. } => "tool/start",
+        .ToolEnd { .. } => "tool/end",
+        .MeterLine { .. } => "meter/update",
+        .Usage { .. } => "usage/update",
+        .TurnDone { .. } => "turn/done",
+        .Steered { .. } => "turn/steered",
+        .ContextCompacted { .. } => "context/compacted",
+        .LoopFallback { .. } => "turn/loop_fallback",
+        .DoneCheck { .. } => "turn/done_check",
+        .StreamRetry { .. } => "turn/stream_retry",
+        .KvCacheMiss { .. } => "cache/miss",
+        .Error { .. } => "turn/error",
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    begin_notification(mut w, method)
+    w.field_str("session_id", session_id)
+    match event {
+        .TextDelta { delta } => w.field_str("delta", delta),
+        .ToolStart { name, id, arguments } => {
+            w.field_str("name", name)
+            w.field_str("id", id)
+            w.key("arguments")
+            w.value(arguments)
+        },
+        .ToolEnd { name, id, is_error, output } => {
+            w.field_str("name", name)
+            w.field_str("id", id)
+            bool_field(mut w, "is_error", is_error)
+            w.field_str("output", output)
+        },
+        .MeterLine { line } => w.field_str("meter", line),
+        .Usage {
+            provider, model, effort, route_reason, input_tokens, output_tokens,
+            cache_read_tokens, cache_write_tokens, context_tokens, cost_usd,
+        } => {
+            w.field_str("provider", provider)
+            w.field_str("model", model)
+            opt_str_field(mut w, "effort", effort)
+            w.field_str("route_reason", route_reason)
+            w.field_u64("input_tokens", input_tokens)
+            w.field_u64("output_tokens", output_tokens)
+            w.field_u64("cache_read_tokens", cache_read_tokens)
+            w.field_u64("cache_write_tokens", cache_write_tokens)
+            w.field_u64("context_tokens", context_tokens)
+            w.key("cost_usd")
+            w.f64(cost_usd)
+        },
+        .TurnDone { final_text, turns, meter_line } => {
+            w.field_str("final_text", final_text)
+            w.field_u64("turns", turns)
+            w.field_str("meter", meter_line)
+        },
+        .Steered { text, count } => {
+            w.field_str("text", text)
+            w.field_u64("count", count)
+        },
+        .ContextCompacted { before_tokens, after_tokens, compacted_count } => {
+            w.field_u64("before_tokens", before_tokens)
+            w.field_u64("after_tokens", after_tokens)
+            w.field_u64("compacted_count", compacted_count)
+        },
+        .LoopFallback { kind, stage, summary } => {
+            w.field_str("kind", kind)
+            w.field_u64("stage", stage.to_u64())
+            w.field_str("summary", summary)
+        },
+        .DoneCheck { passed, attempt, summary } => {
+            bool_field(mut w, "passed", passed)
+            w.field_u64("attempt", attempt)
+            w.field_str("summary", summary)
+        },
+        .StreamRetry { attempt, max_retries, wait_ms, failover, reason } => {
+            w.field_u64("attempt", attempt)
+            w.field_u64("max_retries", max_retries)
+            w.field_u64("wait_ms", wait_ms)
+            bool_field(mut w, "failover", failover)
+            w.field_str("reason", reason)
+        },
+        .KvCacheMiss {
+            step, provider, model, reason, expected_cached, actual_cached, missed_tokens, prev_cached,
+        } => {
+            w.field_u64("step", step)
+            w.field_str("provider", provider)
+            w.field_str("model", model)
+            w.field_str("reason", reason)
+            w.field_u64("expected_cached", expected_cached)
+            w.field_u64("actual_cached", actual_cached)
+            w.field_u64("missed_tokens", missed_tokens)
+            w.field_u64("prev_cached", prev_cached)
+        },
+        .Error { message } => w.field_str("error", message),
+    }
+    end_notification(mut w)
+    w.finish()
+}
+
+pub fn outcome_error_code(error: str) -> i32 {
+    if error == aether_agent.TURN_CANCELLED_ERR {
+        -32004i32
+    } else if error.starts_with(aether_agent.TURN_CANCEL_UNCONFIRMED_PREFIX) {
+        -32005i32
+    } else {
+        -32002i32
+    }
+}
+
+priv fn stop_reason_for_error(error: str) -> str {
+    if error == aether_agent.TURN_CANCELLED_ERR {
+        "cancelled"
+    } else if error.starts_with(aether_agent.TURN_CANCEL_UNCONFIRMED_PREFIX) {
+        "cancel_unconfirmed"
+    } else if error.contains("exceeded max_turns") {
+        "max_turns"
+    } else {
+        "error"
+    }
+}
+
+priv fn turn_outcome_line(session_id: str, result: TurnResult) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    begin_notification(mut w, "turn/outcome")
+    w.field_str("session_id", session_id)
+    match result.outcome {
+        .Completed { summary } => {
+            bool_field(mut w, "success", true)
+            w.field_str("stop_reason", "completed")
+            w.field_u64("turns", summary.turns)
+        },
+        .Failed { error } => {
+            bool_field(mut w, "success", false)
+            w.field_str("stop_reason", stop_reason_for_error(error))
+            w.field_str("error", error)
+        },
+    }
+    end_notification(mut w)
+    w.finish()
+}
+
+priv fn turn_completion_line(turn: ActiveTurn, result: TurnResult) -> str {
+    match result.outcome {
+        .Failed { error } => error_line(turn.id_json, outcome_error_code(error), error),
+        .Completed { summary } => {
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("session_id", turn.session_id)
+            bool_field(mut w, "success", true)
+            w.field_str("stop_reason", "completed")
+            w.field_str("final_text", summary.final_text)
+            w.field_str("meter", summary.meter)
+            w.field_u64("turns", summary.turns)
+            w.field_u64("context_tokens", summary.context_tokens)
+            w.key("cost_usd")
+            w.f64(summary.cost_usd)
+            w.key("usage")
+            w.begin_object()
+            w.field_u64("input_tokens", summary.usage.input_tokens)
+            w.field_u64("output_tokens", summary.usage.output_tokens)
+            w.field_u64("cache_read_tokens", summary.usage.cache_read_tokens)
+            w.field_u64("cache_write_tokens", summary.usage.cache_write_tokens)
+            w.end_object()
+            w.end_object()
+            result_line(turn.id_json, w.finish())
+        },
+    }
+}
+
+priv fn param(params: std.json.Value, key: str) -> Option<std.json.Value> {
+    if params.get_view(key) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+priv fn param_str(params: std.json.Value, key: str) -> Option<str> {
+    if params.get_view(key) is .Some(v) { v.as_str() } else { .None }
+}
+
+priv fn param_bool(params: std.json.Value, key: str) -> Option<bool> {
+    if params.get_view(key) is .Some(v) { v.as_bool() } else { .None }
+}
+
+priv fn non_empty_param(params: std.json.Value, key: str) -> Option<str> {
+    let text: str = trimmed(param_str(params, key) ?? "")
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+priv fn parse_limit_u64(params: std.json.Value, field: str, fallback: Option<u64>) -> Option<u64> fails { Fault } {
+    try { aether_agent.limits.parse_json_u64_limit(param(params, field), field, fallback)? } catch {
+        aether_agent.limits.LimitError { message } => fail Fault { code: -32602i32, message },
+    }
+}
+
+priv fn parse_limit_u32(params: std.json.Value, field: str, fallback: Option<u32>) -> Option<u32> fails { Fault } {
+    try { aether_agent.limits.parse_json_u32_limit(param(params, field), field, fallback)? } catch {
+        aether_agent.limits.LimitError { message } => fail Fault { code: -32602i32, message },
+    }
+}
+
+priv fn parse_sandbox_policy(raw: Option<str>) -> aether_policy.SandboxPolicy fails { Fault } {
+    let name: str = trimmed(raw ?? "")
+    if name.is_empty() || name == "workspace_write" || name == "workspace-write" { return .WorkspaceWrite }
+    if name == "read_only" || name == "read-only" { return .ReadOnly }
+    if name == "full_access" || name == "full-access" { return .FullAccess }
+    fail Fault { code: -32602i32, message: "invalid sandbox_policy: $name" }
+}
+
+priv fn parse_billing_policy(raw: Option<str>) -> aether_auth.BillingPolicy fails { Fault } {
+    let mode: str = raw ?? ""
+    if mode == "" || mode == "isolated" || mode == "strict_isolated" { return .StrictIsolated }
+    if mode == "subscription" || mode == "subscription_only" { return .SubscriptionOnly }
+    if mode == "metered" || mode == "metered_only" || mode == "api_key" { return .MeteredOnly }
+    fail Fault {
+        code: -32602i32,
+        message: "unsupported billing_mode '$mode': expected 'subscription', 'metered', or 'isolated'",
+    }
+}
+
+priv fn bad_params(message: str) -> () fails { Fault } {
+    fail Fault { code: -32602i32, message: message.clone() }
+}
+
+priv fn parse_turn_media(params: std.json.Value, raw_prompt: str, provider: str) -> (Vec<aether_agent.MediaBlock>, str)
+    needs { Engine }
+    fails { Fault }
+{
+    let blocks: Vec<aether_agent.MediaBlock> = []
+    let notes: Vec<str> = []
+    if param(params, "media") is .Some(media) {
+        if !media.is_array() { bad_params("media must be an array")? }
+        if media.len() > MAX_MEDIA_ITEMS { bad_params("too many media items (max $MAX_MEDIA_ITEMS)")? }
+        for i in 0..media.len() {
+            if media.at_view(i) is .Some(item) {
+                let mime: str = trimmed(param_str(item, "mime_type") ?? "")
+                if mime != "image/png" && mime != "image/jpeg" && mime != "image/webp" && mime != "image/gif" {
+                    bad_params("unsupported media mime_type: $mime")?
+                }
+                let data: str = trimmed(param_str(item, "data_base64") ?? "")
+                if data.is_empty() { bad_params("media data_base64 cannot be empty")? }
+                let decoded: Vec<u8> = try {
+                    std.enc.base64_decode_vec(std.bytes.of_str(data), std.enc.Base64.Standard)?
+                } catch {
+                    std.Malformed { .. } => fail Fault { code: -32602i32, message: "invalid base64 in media attachment" },
+                }
+                if decoded.len() > MAX_MEDIA_BYTES { bad_params("media attachment exceeded 4MB limit")? }
+                blocks.push(aether_agent.MediaBlock { mime_type: mime, data_base64: data })
+            }
+        }
+    }
+    if param(params, "attachments") is .Some(attachments) {
+        if !attachments.is_array() { bad_params("attachments must be an array")? }
+        if attachments.len() + blocks.len() > MAX_MEDIA_ITEMS {
+            bad_params("too many attachments (max $MAX_MEDIA_ITEMS)")?
+        }
+        let paths: Vec<str> = []
+        for i in 0..attachments.len() {
+            if attachments.at_view(i) is .Some(entry) {
+                let path: str = trimmed(entry.as_str() ?? "")
+                if path.is_empty() { bad_params("attachment path must be a non-empty string")? }
+                paths.push(path)
+            }
+        }
+        try {
+            let loaded: aether_agent.MediaAttachments = Engine.load_attachments(paths, provider)?
+            for block in loaded.blocks { blocks.push(block.clone()) }
+            for note in loaded.notes { notes.push(note.clone()) }
+        } catch {
+            EngineError { message } => fail Fault { code: -32602i32, message },
+        }
+    }
+    let prompt: str = if notes.is_empty() {
+        raw_prompt.clone()
+    } else {
+        let joined: str = std.text.join(notes, "\n")
+        if raw_prompt.trim().is_empty() { joined } else { "$raw_prompt\n\n$joined" }
+    }
+    (blocks, prompt)
+}
+
+priv fn random_suffix(len: u64) -> str needs { std.sys.Random } fails { Fault } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes((len + 1) / 2)? } catch {
+        std.os.Errno { .. } => fail Fault { code: -32000i32, message: "random source unavailable" },
+    }
+    let hex: str = std.enc.hex_str(raw)
+    hex[0..len].clone()
+}
+
+priv fn require_session_id(sid: str) -> () fails { Fault } {
+    try { aether_core.validate_session_id(sid)? } catch {
+        e => fail Fault { code: -32602i32, message: e.message() },
+    }
+}
+
+priv fn task_state_path(paths: AppPaths, sid: str) -> str {
+    std.path.join_in(std.path.host_flavor(), paths.state_dir, "$sid.task.json")
+}
+
+priv fn path_present(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn session_exists_on_disk(paths: AppPaths, sid: str) -> bool needs { std.sys.Fs } {
+    path_present(std.path.join_in(std.path.host_flavor(), paths.sessions_dir, "$sid.jsonl")) || path_present(task_state_path(paths, sid))
+}
+
+priv fn move_if_present(from_dir: str, to_dir: str, name: str) needs { std.sys.Fs } {
+    let source: str = std.path.join_in(std.path.host_flavor(), from_dir, name)
+    if !path_present(source) { return }
+    let _moved: bool = try {
+        std.sys.Fs.rename(source, std.path.join_in(std.path.host_flavor(), to_dir, name))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn archive_temp_sessions(paths: AppPaths, sids: Vec<str>) needs { std.sys.Fs } {
+    if sids.is_empty() { return }
+    let sessions_archive: str = std.path.join_in(std.path.host_flavor(), paths.sessions_dir, "archived")
+    let state_archive: str = std.path.join_in(std.path.host_flavor(), paths.state_dir, "archived")
+    let _made: bool = try {
+        std.sys.Fs.make_dir_all(sessions_archive)?
+        std.sys.Fs.make_dir_all(state_archive)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    for sid in sids {
+        move_if_present(paths.sessions_dir, sessions_archive, "$sid.jsonl")
+        move_if_present(paths.state_dir, state_archive, "$sid.task.json")
+        move_if_present(paths.state_dir, state_archive, "$sid.receipts.jsonl")
+        move_if_present(paths.state_dir, state_archive, "$sid.usage.jsonl")
+    }
+}
+
+priv fn open_session(
+    mut server: Server,
+    config: ServerConfig,
+    sid: str,
+    workspace: str,
+    goal: str,
+    sandbox_policy: aether_policy.SandboxPolicy,
+    require_approval: bool,
+    system_prompt: Option<str>,
+)
+    needs { Engine, std.sys.Fs }
+    fails { Fault }
+{
+    require_session_id(sid)?
+    let state_path: str = task_state_path(config.paths, sid)
+    let is_new: bool = !path_present(state_path)
+    try {
+        let state: aether_core.TaskState = aether_core.TaskState.load_or_create(state_path, sid, goal)?
+        if is_new { state.save_atomic(state_path)? }
+    } catch {
+        e => fail Fault { code: -32000i32, message: e.message() },
+    }
+    let spec: SessionSpec = SessionSpec {
+        session_id: sid.clone(),
+        workspace: workspace.clone(),
+        goal: goal.clone(),
+        sandbox: config.sandbox,
+        sandbox_policy,
+        require_approval,
+        trust_hooks: config.trust_hooks,
+        default_shell_timeout_s: config.limits.default_shell_timeout_s,
+        effort_mode: config.limits.effort_mode,
+        paths: AppPaths {
+            providers_toml: config.paths.providers_toml.clone(),
+            vault_dir: config.paths.vault_dir.clone(),
+            blobs_dir: config.paths.blobs_dir.clone(),
+            sessions_dir: config.paths.sessions_dir.clone(),
+            state_dir: config.paths.state_dir.clone(),
+        },
+    }
+    try { Engine.open_session(spec)? } catch {
+        EngineError { message } => fail Fault { code: -32000i32, message },
+    }
+    let entry: SessionEntry = SessionEntry {
+        system_prompt: match system_prompt {
+            .Some(p) => .Some(p.clone()),
+            .None => .None,
+        },
+        sandbox_policy,
+        require_approval,
+    }
+    server.sessions.insert(sid.clone(), move entry)
+    if server.created.insert(sid.clone()) { server.created_order.push(sid.clone()) }
+}
+
+priv fn do_initialize(config: ServerConfig) -> str needs { Engine } {
+    let idle_ms: Option<u64> = Engine.stream_idle_timeout_ms()
+    let idle_s: Option<u64> = match idle_ms {
+        .Some(ms) => .Some(std.num.max(ms / 1000, 1)),
+        .None => .None,
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", "aether")
+    w.field_str("version", RPC_SERVER_VERSION)
+    w.field_str("protocol", "ndjson-rpc-2.0")
+    w.key("capabilities")
+    w.begin_object()
+    bool_field(mut w, "streaming", true)
+    bool_field(mut w, "dag_sessions", true)
+    bool_field(mut w, "task_state_handoff", true)
+    bool_field(mut w, "idempotent_receipts", true)
+    bool_field(mut w, "system_prompt", true)
+    bool_field(mut w, "reasoning_effort", true)
+    bool_field(mut w, "turn_cancel", true)
+    bool_field(mut w, "turn_steer", true)
+    bool_field(mut w, "interactive_approval", true)
+    bool_field(mut w, "structured_usage", true)
+    bool_field(mut w, "sandbox_policy", true)
+    bool_field(mut w, "external_mcp", false)
+    bool_field(mut w, "skills", false)
+    bool_field(mut w, "auto_compaction", true)
+    bool_field(mut w, "media_attachments", true)
+    bool_field(mut w, "auth_management", true)
+    bool_field(mut w, "billing_isolation", true)
+    bool_field(mut w, "configurable_limits", true)
+    bool_field(mut w, "turn_outcome", true)
+    bool_field(mut w, "kv_cache_monitor", true)
+    bool_field(mut w, "cleanup_on_eof", config.limits.cleanup_on_eof)
+    bool_field(mut w, "server_metrics", true)
+    raw_field(mut w, "transports", "[\"direct_http\",\"json_rpc\",\"stream_json\",\"acp\",\"pty\"]")
+    w.end_object()
+    w.key("limits")
+    w.begin_object()
+    opt_u64_field(mut w, "default_max_turns", config.limits.default_max_turns)
+    w.key("default_max_tokens")
+    match config.limits.default_max_tokens {
+        .Some(v) => w.u64(v.to_u64()),
+        .None => w.null(),
+    }
+    opt_u64_field(mut w, "default_shell_timeout_s", config.limits.default_shell_timeout_s)
+    opt_u64_field(mut w, "max_rpc_line_bytes", config.limits.max_rpc_line_bytes)
+    opt_u64_field(mut w, "stream_idle_timeout_s", idle_s)
+    opt_u64_field(mut w, "stream_idle_timeout_ms", idle_ms)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn do_metrics(server: Server, config: ServerConfig, gauge: RssGauge) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("sessions", server.sessions.len())
+    bool_field(mut w, "active_turn", server.active.is_some())
+    w.field_u64("live_rss_bytes", gauge.live.load(std.sync.Ordering.SeqCst))
+    w.field_u64("peak_rss_bytes", gauge.peak.load(std.sync.Ordering.SeqCst))
+    bool_field(mut w, "cleanup_on_eof", config.limits.cleanup_on_eof)
+    w.end_object()
+    w.finish()
+}
+
+priv fn do_prompt_inspect() -> str {
+    let (prompt_tokens, tool_tokens, total_tokens) = aether_core.turn_zero_overhead_tokens()
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("prompt_tokens", prompt_tokens)
+    w.field_u64("tool_tokens", tool_tokens)
+    w.field_u64("total_turn0_tokens", total_tokens)
+    w.field_str("system_prompt", aether_core.SYSTEM_PROMPT)
+    w.end_object()
+    w.finish()
+}
+
+priv fn do_providers() -> str needs { Engine } {
+    let providers: Vec<aether_auth.ProviderAuthSpec> = Engine.providers()
+    let ids: Vec<str> = []
+    for p in providers { ids.push(p.id.clone()) }
+    ids.sort_by({ a, b => std.text.cmp(a, b) })
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    for id in ids {
+        for p in providers {
+            if p.id != id { continue }
+            w.begin_object()
+            w.field_str("id", p.id)
+            raw_field(mut w, "wire", std.json.encode(p.wire))
+            w.field_str("default_model", p.default_model)
+            bool_field(mut w, "supports_oauth_pkce", p.auth_url.is_some())
+            bool_field(mut w, "supports_oauth_device", p.device_url.is_some())
+            bool_field(mut w, "supports_api_key", true)
+            w.end_object()
+            break
+        }
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn do_add_key(params: std.json.Value) -> str needs { Engine, std.sys.Random } fails { Fault } {
+    let provider: str = non_empty_param(params, "provider") ?? ""
+    let api_key: str = non_empty_param(params, "api_key") ?? non_empty_param(params, "key") ?? ""
+    let label: str = non_empty_param(params, "label") ?? "default"
+    if provider.is_empty() || api_key.is_empty() { bad_params("provider and non-empty api_key are required")? }
+    if Engine.default_model(provider).is_none() { bad_params("unknown provider: $provider")? }
+    let suffix: str = random_suffix(6)?
+    let account: str = "$provider-$suffix"
+    try { Engine.add_api_key(account, provider, label, api_key)? } catch {
+        EngineError { message } => fail Fault { code: -32000i32, message: "failed to save credentials: $message" },
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", account)
+    w.field_str("provider", provider)
+    w.field_str("label", label)
+    w.field_str("method", "api_key")
+    w.end_object()
+    w.finish()
+}
+
+priv fn do_remove_account(params: std.json.Value) -> str needs { Engine } fails { Fault } {
+    let account: str = non_empty_param(params, "id") ?? ""
+    if account.is_empty() { bad_params("id is required")? }
+    let removed: bool = try { Engine.remove_account(account)? } catch {
+        EngineError { message } => fail Fault { code: -32000i32, message: "failed to remove account: $message" },
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    bool_field(mut w, "ok", true)
+    bool_field(mut w, "removed", removed)
+    w.end_object()
+    w.finish()
+}
+
+priv fn do_account_status() -> str needs { Engine } {
+    let accounts: Vec<aether_auth.AccountStatus> = Engine.account_status()
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    for a in accounts {
+        w.begin_object()
+        w.field_str("id", a.id)
+        w.field_str("provider", a.provider)
+        w.field_str("label", a.label)
+        raw_field(mut w, "method", std.json.encode(a.method))
+        raw_field(mut w, "billing_class", std.json.encode(a.billing_class))
+        w.field_u64("cooldown_remaining_s", a.cooldown_remaining_s)
+        w.key("expires_in_s")
+        match a.expires_in_s {
+            .Some(v) => w.i64(v),
+            .None => w.null(),
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn do_session_create(mut server: Server, config: ServerConfig, params: std.json.Value) -> str
+    needs { Engine, std.sys.Fs, std.sys.Random }
+    fails { Fault }
+{
+    let sid: str = match param_str(params, "session_id") {
+        .Some(s) => s.clone(),
+        .None => {
+            let suffix: str = random_suffix(8)?
+            "s-$suffix"
+        },
+    }
+    require_session_id(sid)?
+    let policy: aether_policy.SandboxPolicy = parse_sandbox_policy(param_str(params, "sandbox_policy"))?
+    let workspace: str = param_str(params, "workspace") ?? config.default_workspace.clone()
+    let goal: str = param_str(params, "goal") ?? "rpc session"
+    let system_prompt: Option<str> = non_empty_param(params, "system_prompt")
+    let approval: bool = param_bool(params, "require_approval") ?? false
+    open_session(mut server, config, sid, workspace, goal, policy, approval, system_prompt)?
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("session_id", sid)
+    w.field_str("sandbox_policy", aether_policy.SandboxPolicy.wire_name(policy))
+    bool_field(mut w, "require_approval", approval)
+    w.end_object()
+    w.finish()
+}
+
+priv fn require_inspectable(server: Server, config: ServerConfig, sid: str) -> bool needs { std.sys.Fs } fails { Fault } {
+    require_session_id(sid)?
+    if server.active is .Some(turn) && turn.session_id == sid {
+        fail Fault { code: -32003i32, message: "cannot inspect session while turn is active" }
+    }
+    if server.sessions.contains(sid) { return true }
+    if !session_exists_on_disk(config.paths, sid) { bad_params("unknown session: $sid")? }
+    false
+}
+
+priv fn string_object(key: str, value: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str(key, value)
+    w.end_object()
+    w.finish()
+}
+
+priv fn do_session_tree(server: Server, config: ServerConfig, params: std.json.Value) -> str
+    needs { Engine, std.sys.Fs }
+    fails { Fault }
+{
+    let sid: str = param_str(params, "session_id") ?? ""
+    let _live: bool = require_inspectable(server, config, sid)?
+    try { string_object("tree", Engine.session_tree(config.paths.sessions_dir, sid)?) } catch {
+        EngineError { message } => fail Fault { code: -32000i32, message },
+    }
+}
+
+priv fn do_session_rewind(server: Server, config: ServerConfig, params: std.json.Value) -> str
+    needs { Engine, std.sys.Fs }
+    fails { Fault }
+{
+    let sid: str = param_str(params, "session_id") ?? ""
+    let target: str = param_str(params, "target") ?? ""
+    let note: str = param_str(params, "note") ?? "rpc rewind"
+    let _live: bool = require_inspectable(server, config, sid)?
+    try {
+        string_object("new_head", Engine.rewind_session(config.paths.sessions_dir, sid, target, note)?)
+    } catch {
+        EngineError { message } => fail Fault { code: -32001i32, message },
+    }
+}
+
+priv fn do_task_state(server: Server, config: ServerConfig, params: std.json.Value) -> str
+    needs { Engine, std.sys.Fs }
+    fails { Fault }
+{
+    let sid: str = param_str(params, "session_id") ?? ""
+    let live: bool = require_inspectable(server, config, sid)?
+    let state_json: str = ""
+    let capsule: str = ""
+    if live {
+        try {
+            let view: TaskStateView = Engine.live_task_state(sid)?
+            state_json = view.state_json.clone()
+            capsule = view.handoff_capsule.clone()
+        } catch {
+            EngineError { message } => fail Fault { code: -32000i32, message },
+        }
+    } else {
+        try {
+            let state: aether_core.TaskState =
+                aether_core.TaskState.load_or_create(task_state_path(config.paths, sid), sid, "")?
+            state_json = state.to_json()
+            capsule = state.render_handoff_capsule(2000)
+        } catch {
+            e => fail Fault { code: -32000i32, message: e.message() },
+        }
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    raw_field(mut w, "state", state_json)
+    w.field_str("handoff_capsule", capsule)
+    w.end_object()
+    w.finish()
+}
+
+priv struct Links {
+    pub turns: std.sync.Channel<TurnRequest>,
+    pub steer: std.sync.Channel<str>,
+    pub decisions: std.sync.Channel<aether_exec.services.ApprovalDecision>,
+    pub cancel: std.sync.Atomic<bool>,
+    pub gauge: RssGauge,
+}
+
+priv fn send_decision(links: Links, allow: bool, reason: Option<str>) -> bool {
+    let decision: aether_exec.services.ApprovalDecision = aether_exec.services.ApprovalDecision {
+        allow,
+        reason: match reason {
+            .Some(r) => .Some(r.clone()),
+            .None => .None,
+        },
+    }
+    match links.decisions.try_send(move decision) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn do_approval(mut server: Server, links: Links, params: std.json.Value) -> str fails { Fault } {
+    let approval: str = param_str(params, "approval_id") ?? ""
+    let reason: Option<str> = non_empty_param(params, "reason")
+    if approval.is_empty() || param_bool(params, "allow").is_none() {
+        bad_params("approval_id and allow(bool) are required")?
+    }
+    let allow: bool = param_bool(params, "allow") ?? false
+    if !(server.pending_approval is .Some(pending) && pending == approval) {
+        bad_params("unknown approval_id: $approval")?
+    }
+    server.pending_approval = .None
+    let _sent: bool = send_decision(links, allow, reason)
+    "{\"ok\":true}"
+}
+
+priv fn deny_pending(mut server: Server, links: Links, reason: str) {
+    if server.pending_approval.is_none() { return }
+    server.pending_approval = .None
+    let _sent: bool = send_decision(links, false, .Some(reason.clone()))
+}
+
+priv fn push_input(mut server: Server, config: ServerConfig, bytes: [u8]) {
+    framer_feed(mut server.framer, bytes, config.limits.max_rpc_line_bytes, mut server.frames)
+}
+
+priv fn push_eof(mut server: Server) {
+    framer_finish(mut server.framer, mut server.frames)
+    server.eof = true
+}
+
+priv fn announce_approval(mut server: Server, tool: str, arguments_json: str) needs { std.sys.Random } {
+    if server.active is .Some(turn) {
+        let suffix: str = try { random_suffix(12)? } catch {
+            Fault { .. } => "000000000000",
+        }
+        let approval: str = "apr_$suffix"
+        let w: std.json.Writer = std.json.Writer.new()
+        begin_notification(mut w, "approval/request")
+        w.field_str("approval_id", approval)
+        w.field_str("session_id", turn.session_id)
+        w.field_str("tool", tool)
+        raw_field(mut w, "arguments", arguments_json)
+        end_notification(mut w)
+        server.out.push(w.finish())
+        server.pending_approval = .Some(approval)
+    }
+}
+
+priv fn absorb_event(mut server: Server, config: ServerConfig, move event: ServerEvent) -> Option<TurnResult>
+    needs { std.sys.Random }
+{
+    match move event {
+        .Input { bytes } => push_input(mut server, config, bytes),
+        .Eof => push_eof(mut server),
+        .ReadFailed { message } => {
+            server.read_error = .Some(message.clone())
+            server.eof = true
+        },
+        .Notify { line } => server.out.push(line.clone()),
+        .ApprovalRequested { tool, arguments_json } => announce_approval(mut server, tool, arguments_json),
+        .TurnFinished { result } => return .Some(result),
+    }
+    .None
+}
+
+priv fn next_event(events: std.sync.Channel<ServerEvent>, timeout_ns: u64) -> Option<ServerEvent> {
+    match events.recv_timeout(timeout_ns) {
+        .Ok(event) => .Some(event),
+        .Err(e) => if e is .Closed { .Some(ServerEvent.Eof) } else { .None },
+    }
+}
+
+priv fn await_turn_completion(
+    mut server: Server,
+    config: ServerConfig,
+    events: std.sync.Channel<ServerEvent>,
+    timeout_ms: u64,
+) -> Option<TurnResult>
+    needs { std.sys.Random, std.sys.Clock }
+{
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1000000
+    let closed: bool = false
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline || closed { break }
+        if next_event(events, deadline - now) is .Some(event) {
+            let was_eof: bool = server.eof
+            if absorb_event(mut server, config, event) is .Some(result) { return .Some(result) }
+            closed = !was_eof && server.eof && events.is_closed()
+        }
+    }
+    .None
+}
+
+priv fn complete_turn(mut server: Server, turn: ActiveTurn, result: TurnResult) {
+    server.out.push(turn_outcome_line(turn.session_id, result))
+    if !turn.is_notification { server.out.push(turn_completion_line(turn, result)) }
+}
+
+priv fn copy_turn(turn: ActiveTurn) -> ActiveTurn {
+    ActiveTurn {
+        session_id: turn.session_id.clone(),
+        id_json: turn.id_json.clone(),
+        is_notification: turn.is_notification,
+    }
+}
+
+priv fn take_active(mut server: Server) -> Option<ActiveTurn> {
+    std.mem.replace(mut server.active, .None)
+}
+
+priv fn do_cancel(
+    mut server: Server,
+    config: ServerConfig,
+    links: Links,
+    events: std.sync.Channel<ServerEvent>,
+    params: std.json.Value) -> str
+    needs { std.sys.Random, std.sys.Clock }
+    fails { Fault }
+{
+    let target: Option<str> = non_empty_param(params, "session_id")
+    let matches_active: bool = match server.active {
+        .Some(turn) => match target {
+            .Some(s) => s == turn.session_id,
+            .None => true,
+        },
+        .None => false,
+    }
+    let idle: str = "{\"ok\":true,\"cancelled\":false,\"termination_confirmed\":true}"
+    if !matches_active { return idle }
+    let turn: ActiveTurn = match server.active {
+        .Some(t) => copy_turn(t),
+        .None => return idle,
+    }
+    server.active = .None
+    links.cancel.store(true, std.sync.Ordering.SeqCst)
+    deny_pending(mut server, links, "turn cancelled")
+    let done: Option<TurnResult> = await_turn_completion(mut server, config, events, CANCEL_WAIT_MS)
+    if done.is_none() {
+        server.active = .Some(turn)
+        fail Fault {
+            code: -32005i32,
+            message: "turn cancellation requested but termination not confirmed within timeout",
+        }
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    bool_field(mut w, "ok", true)
+    if done is .Some(result) {
+        complete_turn(mut server, turn, result)
+        match result.outcome {
+            .Completed { .. } => {
+                bool_field(mut w, "cancelled", false)
+                bool_field(mut w, "termination_confirmed", true)
+                bool_field(mut w, "already_completed", true)
+            },
+            .Failed { error } => {
+                if error == aether_agent.TURN_CANCELLED_ERR {
+                    bool_field(mut w, "cancelled", true)
+                    bool_field(mut w, "termination_confirmed", true)
+                    w.field_str("termination_scope", aether_policy.CancelScope.as_str(result.cancel_scope))
+                    bool_field(mut w, "full_tree_verified", aether_policy.CancelScope.full_tree_verified(result.cancel_scope))
+                } else if error.starts_with(aether_agent.TURN_CANCEL_UNCONFIRMED_PREFIX) {
+                    let message: str = error.clone()
+                    w.end_object()
+                    fail Fault { code: -32005i32, message }
+                } else {
+                    bool_field(mut w, "cancelled", false)
+                    bool_field(mut w, "termination_confirmed", true)
+                    w.field_str("error", error)
+                }
+            },
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn do_steer(server: Server, links: Links, params: std.json.Value) -> str fails { Fault } {
+    let text: str = non_empty_param(params, "text")
+        ?? non_empty_param(params, "message")
+        ?? non_empty_param(params, "prompt")
+        ?? ""
+    if text.is_empty() { bad_params("non-empty text is required for turn/steer")? }
+    let target: str = non_empty_param(params, "session_id") ?? ""
+    let session: str = match server.active {
+        .Some(turn) => if target.is_empty() || target == turn.session_id { turn.session_id.clone() } else { "" },
+        .None => "",
+    }
+    if session.is_empty() { fail Fault { code: -32003i32, message: "no matching active turn to steer" } }
+    let queued: bool = match links.steer.try_send(move text) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if !queued { fail Fault { code: -32003i32, message: "turn steer queue is full or unavailable" } }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    bool_field(mut w, "ok", true)
+    bool_field(mut w, "queued", true)
+    w.field_str("session_id", session)
+    w.end_object()
+    w.finish()
+}
+
+priv fn drain_channels(links: Links) {
+    loop {
+        match links.steer.try_recv() {
+            .Ok(_) => {},
+            .Err(_) => break,
+        }
+    }
+    loop {
+        match links.decisions.try_recv() {
+            .Ok(_) => {},
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn start_turn(
+    mut server: Server,
+    config: ServerConfig,
+    links: Links,
+    params: std.json.Value,
+    id_json: str,
+    is_notification: bool,
+)
+    needs { Engine, std.sys.Fs }
+    fails { Fault }
+{
+    let sid: str = param_str(params, "session_id") ?? ""
+    if server.active.is_some() { fail Fault { code: -32003i32, message: "another turn is already active" } }
+    require_session_id(sid)?
+    let raw_prompt: str = param_str(params, "prompt") ?? ""
+    let provider: str = param_str(params, "provider") ?? "openai"
+    let model: str = param_str(params, "model") ?? Engine.default_model(provider) ?? "gpt-6.1-terra"
+    let effort: Option<str> = match non_empty_param(params, "reasoning_effort") {
+        .Some(e) => .Some(e.clone()),
+        .None => non_empty_param(params, "effort"),
+    }
+    let service_tier: Option<str> = non_empty_param(params, "service_tier")
+    let billing_mode: Option<str> = param_str(params, "billing_mode")
+    let billing: aether_auth.BillingPolicy = parse_billing_policy(billing_mode)?
+    let max_turns: Option<u64> = parse_limit_u64(params, "max_turns", config.limits.default_max_turns)?
+    let max_tokens: Option<u32> = parse_limit_u32(params, "max_tokens", config.limits.default_max_tokens)?
+    let shell_timeout: Option<u64> = parse_limit_u64(params, "shell_timeout_s", config.limits.default_shell_timeout_s)?
+    let idle_timeout: Option<Option<u64>> = if param(params, "stream_idle_timeout_s").is_none() {
+        .None
+    } else {
+        .Some(parse_limit_u64(params, "stream_idle_timeout_s", .None)?)
+    }
+    let turn_id: Option<str> = non_empty_param(params, "turn_id")
+    let turn_system_prompt: Option<str> = non_empty_param(params, "system_prompt")
+    let threshold: u64 = match param(params, "compaction_threshold_tokens") {
+        .Some(v) => v.as_u64() ?? 80000,
+        .None => 80000,
+    }
+    let (media, prompt) = parse_turn_media(params, raw_prompt, provider)?
+
+    if !server.sessions.contains(sid) {
+        let policy: aether_policy.SandboxPolicy = parse_sandbox_policy(param_str(params, "sandbox_policy"))?
+        let approval: bool = param_bool(params, "require_approval") ?? false
+        open_session(
+            mut server, config, sid, config.default_workspace, prompt, policy, approval, turn_system_prompt,
+        )?
+    }
+    let system_prompt: Option<str> = match turn_system_prompt {
+        .Some(p) => .Some(p.clone()),
+        .None => match server.sessions.get_view(sid) {
+            .Some(entry) => match entry.system_prompt {
+                .Some(p) => .Some(p.clone()),
+                .None => .None,
+            },
+            .None => .None,
+        },
+    }
+    let request: TurnRequest = TurnRequest {
+        session_id: sid.clone(),
+        prompt,
+        media: move media,
+        provider,
+        model,
+        billing_policy: billing,
+        max_turns,
+        max_tokens,
+        shell_timeout_s: shell_timeout,
+        restore_shell_timeout_s: config.limits.default_shell_timeout_s,
+        reasoning_effort: effort,
+        service_tier,
+        stream_idle_timeout_s: idle_timeout,
+        system_prompt,
+        turn_id,
+        compaction_threshold_tokens: threshold,
+    }
+    drain_channels(links)
+    links.cancel.store(false, std.sync.Ordering.SeqCst)
+    let sent: bool = match links.turns.try_send(move request) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if !sent { fail Fault { code: -32000i32, message: "turn worker unavailable" } }
+    server.active = .Some(ActiveTurn { session_id: sid.clone(), id_json: id_json.clone(), is_notification })
+}
+
+priv fn do_shutdown(
+    mut server: Server,
+    config: ServerConfig,
+    links: Links,
+    events: std.sync.Channel<ServerEvent>,
+) -> str
+    needs { std.sys.Random, std.sys.Clock }
+    fails { Fault }
+{
+    server.should_exit = true
+    let failure: str = ""
+    if take_active(mut server) is .Some(turn) {
+        links.cancel.store(true, std.sync.Ordering.SeqCst)
+        deny_pending(mut server, links, "shutdown requested")
+        match await_turn_completion(mut server, config, events, SHUTDOWN_CANCEL_WAIT_MS) {
+            .Some(result) => {
+                if result.outcome is .Failed { error } && error.starts_with(aether_agent.TURN_CANCEL_UNCONFIRMED_PREFIX) {
+                    failure = error.clone()
+                }
+                if !turn.is_notification { server.out.push(turn_completion_line(turn, result)) }
+            },
+            .None => {
+                failure = "shutdown requested but active turn termination not confirmed within timeout"
+            },
+        }
+    }
+    if !failure.is_empty() { fail Fault { code: -32005i32, message: failure } }
+    "{\"ok\":true}"
+}
+
+priv fn handle_line(
+    mut server: Server,
+    config: ServerConfig,
+    links: Links,
+    events: std.sync.Channel<ServerEvent>,
+    bytes: [u8],
+)
+    needs { Engine, std.sys.Fs, std.sys.Random, std.sys.Clock }
+{
+    let text: str = try { std.text.from_utf8_slice(bytes)? } catch {
+        std.Malformed { .. } => {
+            server.out.push(error_line("null", -32700i32, "invalid UTF-8 in JSON-RPC request"))
+            return
+        },
+    }
+    let line: str = trimmed(text)
+    if line.is_empty() { return }
+    let request: std.json.Value = try { std.json.Value.parse(line)? } catch {
+        e => {
+            let detail: str = e.format()
+            server.out.push(error_line("null", -32700i32, "parse error: $detail"))
+            return
+        }
+    }
+    let method: str = param_str(request, "method") ?? ""
+    let version: std.json.Value = param(request, "jsonrpc") ?? std.json.Value.Null
+    if param_str(request, "method").is_none() || !(version.is_null() || version.is_str()) {
+        let detail: str = if param_str(request, "method").is_none() {
+            "missing field `method`"
+        } else {
+            "invalid type for field `jsonrpc`"
+        }
+        server.out.push(error_line("null", -32700i32, "parse error: $detail"))
+        return
+    }
+    let id: std.json.Value = param(request, "id") ?? std.json.Value.Null
+    let is_notification: bool = id.is_null()
+    let id_json: str = id.encode()
+    if version.as_str() is .Some(v) && v != "2.0" {
+        if !is_notification {
+            server.out.push(error_line(id_json, -32600i32, "unsupported jsonrpc version: $v"))
+        }
+        return
+    }
+    let params: std.json.Value = param(request, "params") ?? std.json.Value.Null
+    let response: str = try {
+        let result: str = match method {
+            "initialize" => do_initialize(config),
+            "server/metrics" => do_metrics(server, config, links.gauge),
+            "prompt/inspect" => do_prompt_inspect(),
+            "driver/list" => std.json.encode(aether_exec.driver.builtin_manifests()),
+            "auth/providers" => do_providers(),
+            "auth/add_key" => do_add_key(params)?,
+            "auth/remove" => do_remove_account(params)?,
+            "auth/status" => do_account_status(),
+            "session/create" => do_session_create(mut server, config, params)?,
+            "session/tree" => do_session_tree(server, config, params)?,
+            "session/rewind" => do_session_rewind(server, config, params)?,
+            "task/state" => do_task_state(server, config, params)?,
+            "approval/respond" => do_approval(mut server, links, params)?,
+            "turn/cancel" => do_cancel(mut server, config, links, events, params)?,
+            "turn/steer" => do_steer(server, links, params)?,
+            "turn/run" => {
+                start_turn(mut server, config, links, params, id_json, is_notification)?
+                ""
+            },
+            "shutdown" => do_shutdown(mut server, config, links, events)?,
+            _ => fail Fault { code: -32601i32, message: "method not found: $method" },
+        }
+        if result.is_empty() { "" } else { result_line(id_json, result) }
+    } catch {
+        Fault { code, message } => error_line(id_json, code, message),
+    }
+    if !is_notification && !response.is_empty() { server.out.push(response) }
+}
+
+priv fn flush_output(mut server: Server, write: |str| -> bool) -> () fails { ServeError } {
+    for line in server.out {
+        let framed: str = "$line\n"
+        if !write(framed) { fail ServeError { message: "failed to write JSON-RPC output" } }
+    }
+    server.out.clear()
+}
+
+priv fn serve_loop(
+    config: ServerConfig,
+    links: Links,
+    events: std.sync.Channel<ServerEvent>,
+    write: |str| -> bool)
+    needs { Engine, std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { ServeError }
+{
+    let server: Server = new_server()
+    loop {
+        flush_output(mut server, write)?
+        if server.should_exit { break }
+        if server.next_frame < server.frames.len() {
+            let at: u64 = server.next_frame
+            server.next_frame += 1
+            let line: Vec<u8> = []
+            let too_long: bool = false
+            match server.frames[at] {
+                .Line { bytes } => { line = bytes.clone() },
+                .TooLong => { too_long = true },
+            }
+            if too_long {
+                let limit: str = match config.limits.max_rpc_line_bytes {
+                    .Some(n) => "$n byte",
+                    .None => "configured",
+                }
+                server.out.push(error_line("null", -32600i32, "request line exceeded $limit limit"))
+            } else {
+                handle_line(mut server, config, links, events, line)
+            }
+            continue
+        }
+        server.frames.clear()
+        server.next_frame = 0
+        if server.read_error is .Some(message) { fail ServeError { message: message.clone() } }
+        if server.eof {
+            if take_active(mut server) is .Some(_turn) {
+                links.cancel.store(true, std.sync.Ordering.SeqCst)
+                deny_pending(mut server, links, "rpc stream closed")
+                let _done: Option<TurnResult> =
+                    await_turn_completion(mut server, config, events, SHUTDOWN_CANCEL_WAIT_MS)
+                flush_output(mut server, write)?
+            }
+            if config.limits.cleanup_on_eof {
+                server.sessions = []
+                Engine.close_sessions()
+                archive_temp_sessions(config.paths, server.created_order)
+            }
+            break
+        }
+        let event: ServerEvent = try { events.recv()? } catch {
+            std.sync.ChannelClosed { .. } => ServerEvent.Eof,
+        }
+        if absorb_event(mut server, config, event) is .Some(result) {
+            if take_active(mut server) is .Some(turn) {
+                server.pending_approval = .None
+                complete_turn(mut server, turn, result)
+            }
+        }
+    }
+}
+
+priv fn next_turn(links: Links) -> Option<TurnRequest> needs { std.sys.Fs } {
+    loop {
+        links.gauge.sample()
+        match links.turns.recv_timeout(RSS_SAMPLE_NS) {
+            .Ok(request) => return .Some(request),
+            .Err(e) => if e is .Closed { return .None },
+        }
+    }
+}
+
+priv fn finish_turn(links: Links, events: std.sync.Channel<ServerEvent>, move result: TurnResult) needs { std.sys.Fs } {
+    links.gauge.sample()
+    let _sent: bool = send_server_event(events, ServerEvent.TurnFinished { result: move result })
+}
+
+priv fn run_turns(links: Links, events: std.sync.Channel<ServerEvent>) needs { TurnHost, std.sys.Fs } {
+    loop {
+        let .Some(request) = next_turn(links) else { break }
+        let result: TurnResult = TurnHost.run_turn(request, events, links.steer, links.decisions, links.cancel)
+        finish_turn(links, events, move result)
+    }
+}
+
+priv fn serve_front(
+    config: ServerConfig,
+    links: Links,
+    events: std.sync.Channel<ServerEvent>,
+    write: |str| -> bool,
+) -> Option<str> needs { Engine, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let failure: Option<str> = .None
+    try { serve_loop(config, links, events, write)? } catch {
+        ServeError { message } => { failure = .Some(message.clone()) }
+    }
+    links.cancel.store(true, std.sync.Ordering.SeqCst)
+    std.sync.Channel.close(links.turns)
+    std.sync.Channel.close(events)
+    failure
+}
+
+pub fn new_server_events() -> std.sync.Channel<ServerEvent> {
+    std.sync.Channel.new(EVENT_QUEUE)
+}
+
+pub fn serve_events(config: ServerConfig, events: std.sync.Channel<ServerEvent>, write: |str| -> bool)
+    needs { Engine, TurnHost, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+    fails { ServeError }
+{
+    let links: Links = new_links()
+    let failure: Option<str> = .None
+    scope {
+        let front = fork { serve_front(config, links, events, write) }
+        run_turns(links, events)
+        failure = match std.tasks.Task.join(move front) {
+            .Ok(found) => found,
+            .Err(_) => .Some("rpc server task failed"),
+        }
+    }
+    release_links(move links)
+    if failure is .Some(message) { fail ServeError { message: message.clone() } }
+}
+
+priv fn new_links() -> Links needs { std.sys.Fs } {
+    let links: Links = Links {
+        turns: std.sync.Channel.new(1),
+        steer: std.sync.Channel.new(STEER_QUEUE),
+        decisions: std.sync.Channel.new(1),
+        cancel: std.sync.Atomic.new(false),
+        gauge: RssGauge.new(),
+    }
+    links.gauge.sample()
+    links
+}
+
+priv fn release_links(move links: Links) {
+    let Links { turns, steer, decisions, cancel: _, gauge: _ } = move links
+    std.sync.Channel.release(move turns)
+    std.sync.Channel.release(move steer)
+    std.sync.Channel.release(move decisions)
+}
+
+priv fn stdin_is_regular_file() -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat("/dev/fd/0")?.kind is .File } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn read_stdin_pipe(events: std.sync.Channel<ServerEvent>) needs { std.sys.Stdio, std.sys.Clock, aether_exec.win32.Kernel32 } {
+    let idle: u64 = 0
+    try {
+        loop {
+            if events.is_closed() { break }
+            if !aether_exec.win32.stdin_ready() {
+                std.time.sleep(std.time.millis(if idle < 1000 { 1 } else { 10 }))
+                idle += 1
+                continue
+            }
+            idle = 0
+            let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+            if std.sys.Stdio.read_in(mut chunk)? == 0 {
+                let _sent: bool = send_server_event(events, ServerEvent.Eof)
+                break
+            }
+            if !send_server_event(events, ServerEvent.Input { bytes: std.bytes.Bytes.into_vec(move chunk) }) { break }
+        }
+    } catch {
+        std.sys.IoError { path, .. } => {
+            let _sent: bool = send_server_event(events, ServerEvent.ReadFailed { message: "stdin read failed $path" })
+        },
+    }
+}
+
+priv fn read_stdin(events: std.sync.Channel<ServerEvent>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Clock, aether_exec.win32.Kernel32 } {
+    if std.os.target() is .Windows {
+        read_stdin_pipe(events)
+        return
+    }
+    try {
+        let poller: std.sys.Poller = std.sys.Poll.open()?
+        let pollable: bool = !stdin_is_regular_file() && try {
+            std.sys.Poll.register(mut poller, 0i32, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let ready: Vec<std.sys.PollEvent> = []
+        loop {
+            if events.is_closed() { break }
+            if pollable {
+                ready.clear()
+                if std.sys.Poll.wait(mut poller, mut ready, .Some(STDIN_POLL_NS))? == 0 { continue }
+            }
+            let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+            if std.sys.Stdio.read_in(mut chunk)? == 0 {
+                let _sent: bool = send_server_event(events, ServerEvent.Eof)
+                break
+            }
+            if !send_server_event(events, ServerEvent.Input { bytes: std.bytes.Bytes.into_vec(move chunk) }) { break }
+        }
+        std.sys.Poll.close(mut poller)?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            let _sent: bool = send_server_event(events, ServerEvent.ReadFailed { message: "stdin read failed $path" })
+        },
+    }
+}
+
+priv fn write_stdout(line: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(line))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

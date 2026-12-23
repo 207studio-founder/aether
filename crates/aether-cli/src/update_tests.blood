@@ -1,0 +1,455 @@
+namespace aether_cli
+
+priv const BASE: str = "http://127.0.0.1:8099"
+priv const LINUX: str = "x86_64-unknown-linux-gnu"
+priv const LINUX_ASSET: str = "aether-x86_64-unknown-linux-gnu"
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+priv fn mock_release(manifest: str, asset_name: str, asset: str, latest: Option<str>) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    http.ClientStubCtrl.on_get("/manifest.json", 200, manifest)
+    let path: str = "/$asset_name"
+    http.ClientStubCtrl.on_get(path, 200, asset)
+    if latest is .Some(body) {
+        http.ClientStubCtrl.on_get("/repos/207studio-oss/aether/releases/latest", 200, body)
+    } else {
+        http.ClientStubCtrl.on_get("/repos/207studio-oss/aether/releases/latest", 404, "")
+    }
+}
+
+priv fn asset_hits(asset_name: str) -> u64 needs { http.ClientStubCtrl } {
+    let suffix: str = "/$asset_name"
+    let hits: u64 = 0
+    for req in http.ClientStubCtrl.requests() {
+        if req.url.ends_with(suffix) { hits += 1 }
+    }
+    hits
+}
+
+priv fn manifest_for(tag: str, version: str, hash: str, extra: str, target: str, name: str, sha: str) -> str {
+    let head: str = "{\"tag\":\"$tag\",\"version\":\"$version\",\"git_hash\":\"$hash\",$extra"
+    let tail: str = "\"assets\":{\"$target\":{\"name\":\"$name\",\"sha256\":\"$sha\"}}}"
+    "$head$tail"
+}
+
+priv fn zeros() -> str {
+    "0000000000000000000000000000000000000000000000000000000000000000"
+}
+
+priv fn context(version: str, hash: str, epoch: u64, target: str, exe: str, base: Option<str>, api: str) -> UpdateContext {
+    UpdateContext {
+        current_version: version.clone(),
+        current_hash: hash.clone(),
+        current_commit_epoch: epoch,
+        target: target.clone(),
+        target_exe: exe.clone(),
+        base_override: base.clone(),
+        github_api_base: api.clone(),
+        smoke_verify: false,
+    }
+}
+
+priv fn linux_context(version: str, hash: str, epoch: u64, exe: str) -> UpdateContext {
+    context(version, hash, epoch, LINUX, exe, .Some(BASE), GITHUB_API_BASE)
+}
+
+priv fn number_is(r: UpdateReport, key: str, want: u64) -> bool {
+    r.fields.lookup(key) == .Some(ReportValue.Number { value: want })
+}
+
+priv fn must_update(args: UpdateArgs, cx: UpdateContext) -> UpdateReport needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let outcome: Result<UpdateReport, CliError> = try run_update_impl(args, cx)
+    let out: UpdateReport = report()
+    match outcome {
+        .Ok(found) => {
+            out = found.clone()
+        }
+        .Err(e) => {
+            put_text(mut out, "status", "error: ${e.message}")
+        }
+    }
+    out
+}
+
+priv fn update_error(args: UpdateArgs, cx: UpdateContext) -> str needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let outcome: Result<UpdateReport, CliError> = try run_update_impl(args, cx)
+    match outcome {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn seed_exe(dir: std.r#test.TempDir, content: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let exe: str = std.path.join(dir.path(), "aether")
+    std.sys.write_text(exe, content)?
+    exe
+}
+
+priv fn file_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn accepts_repo(repo: str) -> bool {
+    validate_repo(repo) catch { CliError { .. } => return false }
+    true
+}
+
+priv fn accepts_tag(tag: str) -> bool {
+    validate_tag(tag) catch { CliError { .. } => return false }
+    true
+}
+
+priv fn accepts_asset(name: str) -> bool {
+    validate_asset_name(name) catch { CliError { .. } => return false }
+    true
+}
+
+priv fn accepts_base(base: str) -> bool {
+    let _ = asset_base_url("o/r", "nightly", .Some(base.clone())) catch { CliError { .. } => return false }
+    true
+}
+
+test "validators reject traversal and insecure urls" {
+    assert accepts_repo("207studio-oss/aether")
+    assert !accepts_repo("bad")
+    assert !accepts_repo("../evil/repo")
+    assert accepts_tag("nightly")
+    assert accepts_tag("v0.2.0")
+    assert !accepts_tag("../etc")
+    assert accepts_asset("aether-x86_64-pc-windows-msvc.exe")
+    assert !accepts_asset("../aether-evil")
+    assert !accepts_asset("other-bin")
+    assert !accepts_base("http://evil.example")
+    assert accepts_base("https://mirror.example/rel/")
+    assert accepts_base("http://127.0.0.1:8080")
+}
+
+test "update skips download when already current and supports check" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-up")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let exe: str = seed_exe(dir, "old-binary")?
+        let digest: str = sha256_hex(bytes_of("new-binary-payload"))
+        let extra: str = "\"commit\":\"abc1234000000000000000000000000000000000\",\"published_at\":\"2026-12-22T00:00:00Z\","
+        let manifest: str = manifest_for("nightly", "0.1.0", "abc1234", extra, "aarch64-apple-darwin", "aether-aarch64-apple-darwin", digest)
+        mock_release(manifest, "aether-aarch64-apple-darwin", "new-binary-payload", .None)
+
+        let same: UpdateReport = must_update(
+            UpdateArgs { nightly: true },
+            context("0.1.0", "abc1234", 0, "aarch64-apple-darwin", exe, .Some(BASE), GITHUB_API_BASE),
+        )
+        assert same.text("status") == "up_to_date"
+        assert asset_hits("aether-aarch64-apple-darwin") == 0
+
+        let avail: UpdateReport = must_update(
+            UpdateArgs { nightly: true, check: true },
+            context("0.1.0", "old0000", 0, "aarch64-apple-darwin", exe, .Some(BASE), GITHUB_API_BASE),
+        )
+        assert avail.text("status") == "update_available"
+        assert asset_hits("aether-aarch64-apple-darwin") == 0
+        assert file_text(exe)? == "old-binary"
+    }
+}
+
+test "update verifies sha256 and replaces atomically" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-up")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let exe: str = seed_exe(dir, "old-binary")?
+        let digest: str = sha256_hex(bytes_of("fresh-verified-binary"))
+        let name: str = "aether-x86_64-pc-windows-msvc.exe"
+        mock_release(manifest_for("nightly", "0.1.0", "def5678", "", "x86_64-pc-windows-msvc", name, digest), name, "fresh-verified-binary", .None)
+
+        let res: UpdateReport = must_update(
+            UpdateArgs { nightly: true },
+            context("0.1.0", "old1111", 0, "x86_64-pc-windows-gnu", exe, .Some(BASE), GITHUB_API_BASE),
+        )
+        assert res.text("status") == "updated"
+        assert res.text("target") == "x86_64-pc-windows-msvc"
+        assert asset_hits(name) == 1
+        assert file_text(exe)? == "fresh-verified-binary"
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+        assert std.sys.Fs.stat(exe)?.mode.to_u64() % 512 == 493
+    }
+}
+
+test "update fails closed on sha256 mismatch without touching binary" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-up")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let exe: str = seed_exe(dir, "trusted-original")?
+        mock_release(manifest_for("nightly", "0.1.0", "bad9999", "", LINUX, LINUX_ASSET, zeros()), LINUX_ASSET, "tampered-binary", .None)
+
+        let err: str = update_error(UpdateArgs { nightly: true }, linux_context("0.1.0", "old1111", 0, exe))
+        assert err.contains("SHA-256 mismatch")
+        assert file_text(exe)? == "trusted-original"
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "normal forward upgrade with lower local semver and epoch still succeeds" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-up")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let exe: str = seed_exe(dir, "old-binary")?
+        let digest: str = sha256_hex(bytes_of("upgraded-binary"))
+        let manifest: str = manifest_for("nightly", "0.2.0", "newhash1", "\"commit_epoch\":2000000,", LINUX, LINUX_ASSET, digest)
+        mock_release(manifest, LINUX_ASSET, "upgraded-binary", .None)
+
+        let res: UpdateReport = must_update(UpdateArgs { nightly: true }, linux_context("0.1.0", "oldhash0", 1_000_000, exe))
+        assert res.text("status") == "updated"
+        assert asset_hits(LINUX_ASSET) == 1
+        assert file_text(exe)? == "upgraded-binary"
+    }
+}
+
+test "downgrade blocked by higher local semver in check and install modes" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-up")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let exe: str = seed_exe(dir, "local-ahead-binary")?
+        mock_release(manifest_for("nightly", "0.1.0", "remoteold", "", LINUX, LINUX_ASSET, zeros()), LINUX_ASSET, "irrelevant", .None)
+
+        let checked: UpdateReport = must_update(UpdateArgs { nightly: true, check: true }, linux_context("0.2.0", "localnew", 0, exe))
+        assert checked.text("status") == "local_ahead"
+        assert checked.fields.lookup("downgrade") is .Some(.Flag(true))
+        assert asset_hits(LINUX_ASSET) == 0
+
+        let err: str = update_error(UpdateArgs { nightly: true }, linux_context("0.2.0", "localnew", 0, exe))
+        assert err.contains("refusing to downgrade")
+        assert asset_hits(LINUX_ASSET) == 0
+        assert file_text(exe)? == "local-ahead-binary"
+    }
+}
+
+test "downgrade blocked by newer local commit epoch with same semver" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-up")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let exe: str = seed_exe(dir, "local-ahead-binary")?
+        let manifest: str = manifest_for("nightly", "0.1.0", "remoteold", "\"commit_epoch\":1000000,", LINUX, LINUX_ASSET, zeros())
+        mock_release(manifest, LINUX_ASSET, "irrelevant", .None)
+
+        let checked: UpdateReport = must_update(UpdateArgs { nightly: true, check: true }, linux_context("0.1.0", "localnew", 2_000_000, exe))
+        assert checked.text("status") == "local_ahead"
+        assert number_is(checked, "current_commit_epoch", 2_000_000)
+        assert number_is(checked, "remote_commit_epoch", 1_000_000)
+        assert asset_hits(LINUX_ASSET) == 0
+
+        let err: str = update_error(UpdateArgs { nightly: true }, linux_context("0.1.0", "localnew", 2_000_000, exe))
+        assert err.contains("refusing to downgrade")
+        assert asset_hits(LINUX_ASSET) == 0
+    }
+}
+
+test "downgrade blocked via published_at fallback when commit epoch absent" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-up")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let exe: str = seed_exe(dir, "local-ahead-binary")?
+        let manifest: str = manifest_for("nightly", "0.1.0", "remoteold", "\"published_at\":\"2020-01-01T00:00:00Z\",", LINUX, LINUX_ASSET, zeros())
+        mock_release(manifest, LINUX_ASSET, "irrelevant", .None)
+
+        let checked: UpdateReport = must_update(UpdateArgs { nightly: true, check: true }, linux_context("0.1.0", "localnew", 1_600_000_000, exe))
+        assert checked.text("status") == "local_ahead"
+        assert number_is(checked, "remote_commit_epoch", 1_577_836_800)
+
+        let err: str = update_error(UpdateArgs { nightly: true }, linux_context("0.1.0", "localnew", 1_600_000_000, exe))
+        assert err.contains("refusing to downgrade")
+        assert asset_hits(LINUX_ASSET) == 0
+        assert file_text(exe)? == "local-ahead-binary"
+    }
+}
+
+test "force overrides downgrade guard and completes update" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-up")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let exe: str = seed_exe(dir, "local-ahead-binary")?
+        let digest: str = sha256_hex(bytes_of("forced-downgrade-binary"))
+        mock_release(manifest_for("nightly", "0.1.0", "remoteold", "", LINUX, LINUX_ASSET, digest), LINUX_ASSET, "forced-downgrade-binary", .None)
+
+        let res: UpdateReport = must_update(UpdateArgs { nightly: true, force: true }, linux_context("0.2.0", "localnew", 0, exe))
+        assert res.text("status") == "updated"
+        assert asset_hits(LINUX_ASSET) == 1
+        assert file_text(exe)? == "forced-downgrade-binary"
+    }
+}
+
+test "stable check on 404 reports no stable release without download" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-up")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let exe: str = seed_exe(dir, "old-binary")?
+        mock_release("", LINUX_ASSET, "", .None)
+
+        let res: UpdateReport = must_update(
+            UpdateArgs { stable: true, check: true },
+            context("0.1.0", "abc1234", 0, LINUX, exe, .None, BASE),
+        )
+        assert res.text("status") == "no_stable_release"
+        assert res.text("channel") == "stable"
+        assert res.text("recommended_channel") == "nightly"
+        assert asset_hits(LINUX_ASSET) == 0
+    }
+}
+
+test "stable install on 404 fails closed without download" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-up")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let exe: str = seed_exe(dir, "old-binary")?
+        mock_release("", LINUX_ASSET, "", .None)
+
+        let err: str = update_error(UpdateArgs { stable: true }, context("0.1.0", "abc1234", 0, LINUX, exe, .None, BASE))
+        assert err.contains("no stable (v*) release has been published yet")
+        assert err.contains("--nightly")
+        assert asset_hits(LINUX_ASSET) == 0
+        assert file_text(exe)? == "old-binary"
+    }
+}
+
+test "default channel rejects non version tags" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/repos/207studio-oss/aether/releases/latest", 200, "{\"tag_name\":\"nightly\"}")
+        let outcome: Result<TagResolution, CliError> = try resolve_effective_tag(UpdateArgs {}, BASE)
+        let message: str = ""
+        if outcome is .Err(e) { message = e.message.clone() }
+        assert message.contains("stable v*")
+    }
+}
+
+test "default channel on 200 resolves tag name and installs from manifest" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-up")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let exe: str = seed_exe(dir, "old-binary")?
+        let digest: str = sha256_hex(bytes_of("stable-release-binary"))
+        let manifest: str = manifest_for("v0.2.0", "0.2.0", "stablehash", "", LINUX, LINUX_ASSET, digest)
+        mock_release(manifest, LINUX_ASSET, "stable-release-binary", .Some("{\"tag_name\":\"v0.2.0\"}"))
+
+        let res: UpdateReport = must_update(UpdateArgs {}, context("0.1.0", "abc1234", 0, LINUX, exe, .Some(BASE), BASE))
+        assert res.text("status") == "updated"
+        assert res.text("tag") == "v0.2.0"
+        assert asset_hits(LINUX_ASSET) == 1
+        assert file_text(exe)? == "stable-release-binary"
+    }
+}
+
+priv struct SwitchCase {
+    tag: str,
+    channel: str,
+    version: str,
+    epoch: str,
+    published: str,
+    expected: str,
+}
+
+priv fn switch_case(tag: str, channel: str, version: str, epoch: str, published: str, expected: str) -> SwitchCase {
+    SwitchCase {
+        tag: tag.clone(),
+        channel: channel.clone(),
+        version: version.clone(),
+        epoch: epoch.clone(),
+        published: published.clone(),
+        expected: expected.clone(),
+    }
+}
+
+priv fn switch_args(case: SwitchCase, check: bool, force: bool) -> UpdateArgs {
+    let tag: Option<str> = .None
+    if case.channel == "tag" { tag = .Some(case.tag.clone()) }
+    UpdateArgs { check, force, stable: case.channel == "stable", nightly: case.channel == "nightly", tag }
+}
+
+test "channel switches preserve check status and require force to install older builds" {
+    let target: str = "aarch64-apple-darwin"
+    let name: str = "aether-aarch64-apple-darwin"
+    let cases: Vec<SwitchCase> = [
+        switch_case("v0.9.0", "default", "0.9.0", "null", "", "local_ahead"),
+        switch_case("v1.0.0", "stable", "1.0.0", "99", "", "local_ahead"),
+        switch_case("nightly", "nightly", "1.0.0-rc.10", "200", "", "local_ahead"),
+        switch_case("pinned", "tag", "1.0.0", "100", "", "update_available"),
+        switch_case("pinned", "tag", "1.0.0", "null", "", "update_available"),
+        switch_case("nightly", "nightly", "1.0.0", "0", "1970-01-01T00:00:50Z", "local_ahead"),
+        switch_case("v1.1.0", "stable", "1.1.0", "1", "", "update_available"),
+        switch_case("pinned", "tag", "0.9.0", "null", "", "local_ahead"),
+    ]
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        for case in cases {
+            let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-up")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let exe: str = seed_exe(dir, "old")?
+            let extra: str = "\"commit_epoch\":${case.epoch},\"published_at\":\"${case.published}\","
+            let manifest: str = manifest_for(case.tag, case.version, "remote", extra, target, name, sha256_hex(bytes_of("new")))
+            let latest: Option<str> = .None
+            if case.channel == "stable" || case.channel == "default" {
+                latest = .Some("{\"tag_name\":\"${case.tag}\"}")
+            }
+            mock_release(manifest, name, "new", latest)
+            let cx: UpdateContext = context("1.0.0", "local", 100, target, exe, .Some(BASE), BASE)
+            for force in [false, true] {
+                let result: UpdateReport = must_update(switch_args(case, true, force), cx)
+                assert result.text("status") == case.expected
+                assert result.text("tag") == case.tag
+                if case.expected == "local_ahead" {
+                    assert result.text("message").contains("--nightly") == (case.channel == "default")
+                }
+            }
+            if case.expected == "local_ahead" {
+                let error: str = update_error(switch_args(case, false, false), cx)
+                assert error.contains("--force")
+                assert error.contains("--nightly") == (case.channel == "default")
+            }
+            assert asset_hits(name) == 0
+            assert file_text(exe)? == "old"
+            let installed: UpdateReport = must_update(switch_args(case, false, case.expected == "local_ahead"), cx)
+            assert installed.text("status") == "updated"
+            assert asset_hits(name) == 1
+        }
+    }
+}
+
+test "semver and rfc3339 parsing behave as expected" {
+    assert semver_cmp("0.1.0", "0.2.0") == .Some(Ordering.Less)
+    assert semver_cmp("0.2.0", "0.1.0") == .Some(Ordering.Greater)
+    assert semver_cmp("v0.1.0", "0.1.0") == .Some(Ordering.Equal)
+    assert semver_cmp("0.1.0", "0.1.0-beta") == .Some(Ordering.Greater)
+    assert semver_cmp("0.1.0-alpha", "0.1.0-beta") == .Some(Ordering.Less)
+    assert semver_cmp("1.0.0-rc.10", "1.0.0-rc.2") == .Some(Ordering.Greater)
+    assert semver_cmp("1.0.0+nightly", "1.0.0") == .Some(Ordering.Equal)
+    assert semver_cmp("not-a-version", "0.1.0") == .None
+
+    assert parse_rfc3339_epoch("1970-01-01T00:00:00Z") == .Some(0u64)
+    assert parse_rfc3339_epoch("2020-01-01T00:00:00Z") == .Some(1_577_836_800u64)
+    assert parse_rfc3339_epoch("not-a-timestamp") == .None
+}
+
+test "smoke verification runs the staged binary before installing it" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-up")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let exe: str = seed_exe(dir, "old-binary")?
+        for case in [("#!/bin/sh\necho 'aether 9.9.9'\n", "updated"), ("#!/bin/sh\necho 'other 1'\n", "refused")] {
+            let (script, outcome) = case
+            std.sys.write_text(exe, "old-binary")?
+            let manifest: str = manifest_for("nightly", "0.2.0", "smoke", "", LINUX, LINUX_ASSET, sha256_hex(bytes_of(script)))
+            mock_release(manifest, LINUX_ASSET, script, .None)
+            let cx: UpdateContext = linux_context("0.1.0", "old", 0, exe)
+            cx.smoke_verify = true
+            if outcome == "updated" {
+                let res: UpdateReport = must_update(UpdateArgs { nightly: true }, cx)
+                assert res.text("verified_version") == "aether 9.9.9"
+                assert file_text(exe)? == script
+            } else {
+                assert update_error(UpdateArgs { nightly: true }, cx).contains("unexpected --version output")
+                assert file_text(exe)? == "old-binary"
+            }
+            assert std.sys.Fs.list(dir.path())?.len() == 1
+        }
+    }
+}

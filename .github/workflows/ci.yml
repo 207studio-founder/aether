@@ -10,78 +10,95 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
-  CARGO_PROFILE_DEV_DEBUG: "0"
-  CARGO_PROFILE_TEST_DEBUG: "0"
-
 jobs:
-  test-and-lint:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
+  macos-build-and-ir:
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: 207studio-oss/houston@v1
-        with:
-          cache-key: aether-ci
-          cap: 3G
-          max-sessions: "1"
-          min-free-disk: "1G"
-          fast-linker: ${{ runner.os != 'macOS' && 'true' || 'false' }}
-          remote-url: ${{ vars.HSTN_REMOTE_URL }}
-          remote-token: ${{ secrets.HSTN_REMOTE_TOKEN }}
-          remote-write: ${{ github.ref == 'refs/heads/main' && '1' || '0' }}
-      - name: Build helper binaries
-        run: hstn cargo build --workspace --bins
-      - name: Run workspace tests
-        run: hstn cargo test --workspace
-      - name: Run clippy with -D warnings
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Verify zero-comment Rust discipline
+      - name: Install Blood
         run: |
-          if grep -rnE '//|/\*' crates/ \
-            | grep -vE '(https?://|blob://|"://"|127\.0\.0\.1)' \
-            | grep -vE '^[^:]+:[0-9]+:[[:space:]]*"[^"]*/\*[^"]*",?$'; then
-            echo "Found disallowed Rust comments"
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          rm -f install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Verify zero-comment Blood discipline
+        run: |
+          if grep -rnE '(^|[[:space:]])//|/\*' crates/ \
+            | grep -vE '(https?://|blob://|"://"|127\.0\.0\.1|\\\\\?\\)' \
+            | grep -vE '"[^"]*(//|/\*)[^"]*"'; then
+            echo "Found disallowed Blood comments"
             exit 1
           fi
-      - name: Build release binary & verify microbenchmarks
+      - name: Check and test workspace
         run: |
-          hstn cargo build --release --target-dir target
-          EXE=aether
-          if [ "$RUNNER_OS" = "Windows" ]; then EXE=aether.exe; fi
-          "./target/release/$EXE" --version
-          "./target/release/$EXE" bench
-          "./target/release/$EXE" doctor
-      - name: Stage release binary for nightly publish
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+          blood --version
+          blood check
+          blood test
+      - name: Build macOS binary and verify
         run: |
-          TARGET=$(rustc -vV | awk '/^host:/{print $2}')
-          EXT=""
-          if [ "$RUNNER_OS" = "Windows" ]; then EXT=".exe"; fi
           mkdir -p dist-nightly
-          cp "target/release/aether$EXT" "dist-nightly/aether-$TARGET$EXT"
-      - name: Upload nightly binary artifact
+          blood build aether_cli.main --release -o dist-nightly/aether-aarch64-apple-darwin
+          ./dist-nightly/aether-aarch64-apple-darwin --version
+          ./dist-nightly/aether-aarch64-apple-darwin inspect-prompt
+          ./dist-nightly/aether-aarch64-apple-darwin bench
+          ./dist-nightly/aether-aarch64-apple-darwin doctor
+      - name: Emit Windows x64 LLVM IR
+        run: |
+          blood build aether_cli.main --emit ir --target x86_64-pc-windows-msvc -o dist-win-ir
+      - name: Upload Windows IR artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: win-ir
+          path: dist-win-ir/
+          if-no-files-found: error
+          retention-days: 1
+      - name: Upload macOS nightly binary
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v7
         with:
-          name: nightly-${{ matrix.os }}
+          name: nightly-macos
+          path: dist-nightly/
+          if-no-files-found: error
+          retention-days: 3
+
+  windows-link-and-test:
+    needs: [macos-build-and-ir]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: win-ir
+          path: win-ir
+      - name: Link native Windows x64 binary
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          cmd /c "`"$vcvars`" >nul 2>&1 && set" | ForEach-Object {
+            if ($_ -match "^([^=]+)=(.*)$") { [System.Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process") }
+          }
+          powershell -NoProfile -ExecutionPolicy Bypass -File win-ir\bootstrap.ps1
+          New-Item -ItemType Directory -Force -Path dist-nightly | Out-Null
+          Copy-Item win-ir\blood0.exe dist-nightly\aether-x86_64-pc-windows-msvc.exe
+      - name: Verify native Windows binary
+        shell: pwsh
+        run: |
+          .\dist-nightly\aether-x86_64-pc-windows-msvc.exe --version
+          .\dist-nightly\aether-x86_64-pc-windows-msvc.exe inspect-prompt
+          .\dist-nightly\aether-x86_64-pc-windows-msvc.exe doctor
+          .\dist-nightly\aether-x86_64-pc-windows-msvc.exe bench
+      - name: Upload Windows nightly binary
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-windows
           path: dist-nightly/
           if-no-files-found: error
           retention-days: 3
 
   publish-nightly:
-    needs: [test-and-lint]
+    needs: [macos-build-and-ir, windows-link-and-test]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -97,7 +114,7 @@ jobs:
         run: |
           cd dist
           sha256sum aether-* > SHA256SUMS.txt
-          VERSION=$(awk -F'"' '/^version =/{print $2; exit}' ../Cargo.toml)
+          VERSION="0.1.0"
           GIT_HASH=$(git rev-parse --short=7 HEAD)
           COMMIT=$(git rev-parse HEAD)
           COMMIT_EPOCH=$(git show -s --format=%ct HEAD)
@@ -134,12 +151,13 @@ jobs:
         run: |
           GIT_HASH=$(git rev-parse --short=7 HEAD)
           SUBJECT=$(git log -1 --pretty=%s)
-          NOTES=$(printf 'Rolling CI build from `main` commit `%s` — %s\n\nUpdate to the latest nightly build:\n```sh\naether update --nightly\n```\n' "$GIT_HASH" "$SUBJECT")
+          NOTES=$(printf 'Rolling Blood 0.0.19 CI build from `main` commit `%s` — %s\n\nUpdate to the latest nightly build:\n```sh\naether update --nightly\n```\n' "$GIT_HASH" "$SUBJECT")
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -f nightly "${{ github.sha }}"
           git push -f origin refs/tags/nightly
           if gh release view nightly >/dev/null 2>&1; then
+            gh release delete-asset nightly aether-x86_64-unknown-linux-gnu --yes 2>/dev/null || true
             gh release upload nightly dist/* --clobber
             gh release edit nightly --title "Aether nightly ($GIT_HASH)" --notes "$NOTES" --prerelease
           else

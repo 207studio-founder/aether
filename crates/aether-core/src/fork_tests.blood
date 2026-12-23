@@ -1,0 +1,372 @@
+namespace aether_core
+
+priv fn filler(tag: str) -> str {
+    let out: str = "$tag "
+    for _ in 0..80 {
+        out.push("word ")
+    }
+    out
+}
+
+priv fn seed_parent(dir: str, id: str, count: u64) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { SessionError }
+{
+    let tree: SessionTree = SessionTree.open_or_create(dir, id)?
+    let texts: Vec<str> = []
+    for i in 0..count {
+        let number: str = ""
+        std.text.push_pad_start(mut number, std.text.show(i), 3, std.text.Char('0'))
+        let text: str = filler("m$number")
+        let message: Message = if i % 2 == 0 { Message.user_text(text) } else { Message.assistant_text(text) }
+        let _ = tree.append_message(move message)?
+        texts.push(text)
+    }
+    texts
+}
+
+priv fn chain_messages(dir: str, id: str) -> Vec<Message> needs { std.sys.Fs } fails { SessionError } {
+    let tree: SessionTree = SessionTree.open_or_create(dir, id)?
+    let out: Vec<Message> = []
+    for node in tree.active_chain() {
+        if node.payload is .Message { message } { out.push(message.clone()) }
+    }
+    out
+}
+
+priv fn snapshot_of(path: str) -> (Vec<u8>, i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    (std.sys.Fs.read(path)?, std.sys.Fs.stat(path)?.modified.ns)
+}
+
+priv fn chain_identity(tree: SessionTree) -> Vec<str> {
+    let out: Vec<str> = []
+    for node in tree.active_chain() {
+        let digest: str = std.enc.hex_32(node.prefix_hash)
+        out.push("${node.id}:$digest")
+    }
+    out
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(path)?
+}
+
+priv fn lock_busy_session(dir: str, id: str) -> str needs { std.sys.Fs } {
+    let held: Result<SessionWriteLock, SessionError> = try SessionWriteLock.acquire(dir, id)
+    match move held {
+        .Ok(lock) => {
+            SessionWriteLock.release(move lock)
+            ""
+        },
+        .Err(e) => match e {
+            .LockBusy { busy } => busy.session_id.clone(),
+            _ => "",
+        },
+    }
+}
+
+priv fn relock(dir: str, id: str) -> bool needs { std.sys.Fs } fails { SessionError } {
+    let lock: SessionWriteLock = SessionWriteLock.acquire(dir, id)?
+    SessionWriteLock.release(move lock)
+    true
+}
+
+priv fn full_request(parent: str) -> ForkRequest {
+    let request: ForkRequest = ForkRequest.new(parent)
+    request.context = .Full
+    request
+}
+
+test "request defaults and serde shape" {
+    let request: ForkRequest = ForkRequest.new("s1")
+    assert request.context == .Thin
+    assert request.max_tokens == 4000
+    assert !request.ephemeral
+    assert ForkRequest.from_json("{\"parent_session_id\":\"s1\"}")? == request
+    let full: ForkRequest = ForkRequest.from_json(
+        "{\"parent_session_id\":\"s1\",\"context\":\"full\",\"max_tokens\":9,\"ephemeral\":true}",
+    )?
+    assert full.context == .Full
+    assert full.max_tokens == 9
+    assert full.ephemeral
+    assert full.to_json() == "{\"parent_session_id\":\"s1\",\"context\":\"full\",\"max_tokens\":9,\"ephemeral\":true}"
+    assert DEFAULT_EPHEMERAL_MAX_AGE_SECS == 86400
+}
+
+test "fork id is f plus 12 lowercase hex" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("forkid")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let _ = seed_parent(dir.path(), "p", 2)?
+        let result: ForkResult = fork_session(dir.path(), ForkRequest.new("p"), .None)?
+        assert result.session_id.len() == 14
+        assert is_fork_id(result.session_id)
+        validate_session_id(result.session_id)?
+        assert exists(dir.join("${result.session_id}.jsonl")?)?
+        assert result.parent == "p"
+        assert ForkResult.from_json(result.to_json())? == result
+    }
+}
+
+test "full fork copies active chain only and preserves hashes" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("full")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let tree: SessionTree = SessionTree.open_or_create(dir.path(), "p")?
+        let _ = tree.append_message(Message.user_text("fix bug"))?
+        let _ = tree.checkpoint("base")?
+        let _ = tree.append_message(Message.assistant_text("bad idea"))?
+        let _ = tree.rewind("base", "dead end")?
+        let _ = tree.append_message(Message.assistant_text("good idea"))?
+        assert tree.branches().len() == 2
+        let parent_chain: Vec<str> = chain_identity(tree)
+        let head: Option<str> = tree.head()
+        let result: ForkResult = fork_session(dir.path(), full_request("p"), .None)?
+        assert result.at == head
+        assert result.nodes == parent_chain.len()
+        assert result.context_tokens > 0
+        let fork: SessionTree = SessionTree.open_or_create(dir.path(), result.session_id)?
+        assert chain_identity(fork) == parent_chain
+        assert fork.branches().len() == 1
+        assert fork.head() == head
+    }
+}
+
+test "thin fork uses capsule plus recent tail within budget" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("thin")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let texts: Vec<str> = seed_parent(dir.path(), "p", 60)?
+        let state: TaskState = TaskState.new("t-1", "Ship fork")
+        state.next_action = "run tests"
+        let request: ForkRequest = ForkRequest.new("p")
+        request.max_tokens = 1000
+        let result: ForkResult = fork_session(dir.path(), request, .Some(state.clone()))?
+        assert result.context_tokens <= 1000
+        assert result.nodes >= 2 && result.nodes < 60
+        let messages: Vec<Message> = chain_messages(dir.path(), result.session_id)?
+        assert messages.len() == result.nodes
+        assert messages[0].text_content().starts_with("[TASK_STATE")
+        assert messages[0].text_content().contains("goal: Ship fork")
+        assert messages[messages.len() - 1].text_content() == texts[texts.len() - 1]
+        let tail_start: u64 = 60 - (messages.len() - 1)
+        assert messages[1].text_content() == texts[tail_start]
+        assert message_tokens(messages) == result.context_tokens
+    }
+}
+
+test "thin fork default budget is 4000 tokens" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("budget")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let _ = seed_parent(dir.path(), "p", 200)?
+        let result: ForkResult = fork_session(dir.path(), ForkRequest.new("p"), .None)?
+        assert result.context_tokens <= 4000
+        assert result.context_tokens > 3000
+    }
+}
+
+test "thin fork without task state reuses compaction summary as capsule" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("summary")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let tree: SessionTree = SessionTree.open_or_create(dir.path(), "p")?
+        for i in 0..8 {
+            let _ = tree.append_message(Message.user_text("turn $i"))?
+        }
+        let _ = tree.compact_active_chain(2, "[COMPACTED_CONTEXT]\ngoal: kept")?
+        let _ = tree.append_message(Message.assistant_text("after compaction"))?
+        let result: ForkResult = fork_session(dir.path(), ForkRequest.new("p"), .None)?
+        let messages: Vec<Message> = chain_messages(dir.path(), result.session_id)?
+        assert messages[0].text_content().starts_with("[COMPACTED_CONTEXT]")
+        let summaries: u64 = 0
+        for m in messages {
+            if m.text_content().starts_with("[COMPACTED_CONTEXT]") { summaries += 1 }
+        }
+        assert summaries == 1
+        assert messages[messages.len() - 1].text_content() == "after compaction"
+    }
+}
+
+test "thin fork never starts tail with orphan tool result" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("orphan")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let tree: SessionTree = SessionTree.open_or_create(dir.path(), "p")?
+        let _ = tree.append_message(Message.user_text("run it"))?
+        let blocks: Vec<ContentBlock> = []
+        blocks.push(ContentBlock.ToolUse(ToolCall { id: "c1", name: "exec", arguments: parse_value("{\"cmd\":\"ls\"}")? }))
+        let _ = tree.append_message(Message.assistant_blocks(move blocks))?
+        let outputs: Vec<ToolResult> = []
+        outputs.push(ToolResult { tool_call_id: "c1", name: "exec", output: "a b c", is_error: false })
+        let results: Message = Message.tool_results(move outputs)
+        let done: Message = Message.assistant_text("done")
+        let budget: u64 = results.estimated_tokens() + done.estimated_tokens()
+        let _ = tree.append_message(move results)?
+        let _ = tree.append_message(move done)?
+        let request: ForkRequest = ForkRequest.new("p")
+        request.max_tokens = budget
+        let result: ForkResult = fork_session(dir.path(), request, .None)?
+        let messages: Vec<Message> = chain_messages(dir.path(), result.session_id)?
+        assert messages.len() == 1
+        assert messages[0].text_content() == "done"
+    }
+}
+
+test "fork is read only on parent and tolerates half written tail" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("readonly")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let _ = seed_parent(dir.path(), "p", 6)?
+        let parent: str = dir.join("p.jsonl")?
+        let raw: Vec<u8> = std.sys.Fs.read(parent)?
+        for b in std.bytes.of_str("{\"op\":\"node\",\"id\":\"n0007-dead\",\"par") {
+            raw.push(b)
+        }
+        std.sys.Fs.write(parent, raw)?
+        let (before_bytes, before_time) = snapshot_of(parent)?
+        let held: SessionWriteLock = SessionWriteLock.acquire(dir.path(), "p")?
+        defer SessionWriteLock.release(move held)
+        for thin in 0..2 {
+            let request: ForkRequest = if thin == 0 { full_request("p") } else { ForkRequest.new("p") }
+            let result: ForkResult = fork_session(dir.path(), request, .None)?
+            assert result.nodes == 6
+            let (after_bytes, after_time) = snapshot_of(parent)?
+            assert after_bytes == before_bytes
+            assert after_time == before_time
+            assert chain_messages(dir.path(), result.session_id)?.len() == 6
+        }
+    }
+}
+
+test "fork ignores unterminated but parseable tail line" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("unterminated")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let _ = seed_parent(dir.path(), "p", 3)?
+        let parent: str = dir.join("p.jsonl")?
+        let raw: Vec<u8> = std.sys.Fs.read(parent)?
+        raw.truncate(raw.len() - 1)
+        std.sys.Fs.write(parent, raw)?
+        let result: ForkResult = fork_session(dir.path(), full_request("p"), .None)?
+        assert result.nodes == 2
+    }
+}
+
+test "fork of missing parent errors and creates nothing" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("ghost")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let missing: bool = try {
+            let _ = fork_session(dir.path(), ForkRequest.new("ghost"), .None)?
+            false
+        } catch {
+            SessionError.Io { error } => error.kind is std.sys.IoKind.NotFound,
+            _ => ?
+        }
+        assert missing
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+        let invalid: bool = try {
+            let _ = fork_session(dir.path(), ForkRequest.new("../x"), .None)?
+            false
+        } catch {
+            SessionError.InvalidSessionId { .. } => true,
+            _ => ?
+        }
+        assert invalid
+    }
+}
+
+test "write lock is exclusive typed busy and released on drop" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("lock")?
+        defer std.test.TempDir.close_quiet(move dir)
+        {
+            let first: SessionWriteLock = SessionWriteLock.acquire(dir.path(), "s1")?
+            defer SessionWriteLock.release(move first)
+            assert first.session_id() == "s1"
+            assert first.path().ends_with("s1.lock")
+            assert lock_busy_session(dir.path(), "s1") == "s1"
+            assert relock(dir.path(), "s2")?
+        }
+        assert relock(dir.path(), "s1")?
+    }
+}
+
+priv fn second_writer_is_busy(dir: str) -> bool needs { std.sys.Fs } {
+    let held: Result<(SessionTree, SessionWriteLock), SessionError> = try SessionTree.open_or_create_locked(dir, "s1")
+    match move held {
+        .Ok(pair) => {
+            let (_, lock) = move pair
+            SessionWriteLock.release(move lock)
+            false
+        },
+        .Err(e) => e is .LockBusy { .. },
+    }
+}
+
+test "open or create locked blocks second writer" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("writers")?
+        defer std.test.TempDir.close_quiet(move dir)
+        {
+            let (tree, lock) = SessionTree.open_or_create_locked(dir.path(), "s1")?
+            defer SessionWriteLock.release(move lock)
+            let _ = tree.append_message(Message.user_text("hi"))?
+            assert second_writer_is_busy(dir.path())
+        }
+        let (reopened, lock) = SessionTree.open_or_create_locked(dir.path(), "s1")?
+        defer SessionWriteLock.release(move lock)
+        assert reopened.node_count() == 1
+    }
+}
+
+test "sweep removes only expired ephemeral forks" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sweep")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let _ = seed_parent(dir.path(), "p", 4)?
+        let ephemeral: ForkRequest = ForkRequest.new("p")
+        ephemeral.ephemeral = true
+        let temp: ForkResult = fork_session(dir.path(), ephemeral, .None)?
+        let keep: ForkResult = fork_session(dir.path(), ForkRequest.new("p"), .None)?
+        let temp_jsonl: str = dir.join("${temp.session_id}.jsonl")?
+        let temp_marker: str = dir.join("${temp.session_id}.ephemeral")?
+        let keep_jsonl: str = dir.join("${keep.session_id}.jsonl")?
+        assert exists(temp_marker)?
+        assert !exists(dir.join("${keep.session_id}.ephemeral")?)?
+        assert sweep_expired_ephemeral_forks(dir.path(), DEFAULT_EPHEMERAL_MAX_AGE_SECS)? == 0
+        assert exists(temp_jsonl)?
+        {
+            let guard: SessionWriteLock = SessionWriteLock.acquire(dir.path(), temp.session_id)?
+            defer SessionWriteLock.release(move guard)
+            assert sweep_expired_ephemeral_forks(dir.path(), 0)? == 0
+            assert exists(temp_jsonl)?
+        }
+        assert sweep_expired_ephemeral_forks(dir.path(), 0)? == 1
+        assert !exists(temp_jsonl)?
+        assert !exists(temp_marker)?
+        assert !exists(dir.join("${temp.session_id}.lock")?)?
+        assert exists(keep_jsonl)?
+        assert exists(dir.join("p.jsonl")?)?
+        assert sweep_expired_ephemeral_forks(dir.path(), 0)? == 0
+    }
+}
+
+test "sweep respects marker age and missing dir" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("age")?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert sweep_expired_ephemeral_forks(dir.join("none")?, 0)? == 0
+        let created: u64 = now_ms() - 2 * 86400000
+        std.sys.Fs.write(dir.join("f_0123456789ab.jsonl")?, std.bytes.of_str(""))?
+        std.sys.Fs.write(
+            dir.join("f_0123456789ab.ephemeral")?,
+            std.bytes.of_str("{\"parent\":\"p\",\"created_ms\":$created}"),
+        )?
+        std.sys.Fs.write(dir.join("notafork.ephemeral")?, std.bytes.of_str("{}"))?
+        assert sweep_expired_ephemeral_forks(dir.path(), DEFAULT_EPHEMERAL_MAX_AGE_SECS)? == 1
+        assert !exists(dir.join("f_0123456789ab.jsonl")?)?
+        assert exists(dir.join("notafork.ephemeral")?)?
+    }
+}

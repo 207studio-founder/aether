@@ -1,0 +1,28 @@
+namespace aether_cli
+
+test "badges are colored only when color is on" {
+    assert Ui { color: false }.ok_badge() == "[OK]"
+    assert Ui { color: true }.fail_badge() == "\x1b[31m[FAIL]\x1b[0m"
+}
+
+test "plain progress lines go to stderr" {
+    provide { std.sys.Stdio.Capture } {
+        let ui: Ui = Ui { color: false }
+        ui.print_banner("1.2.3", "openai", "m")
+        ui.print_tool_start("sh", "c1")
+        ui.print_tool_end("sh", true)
+        ui.print_error("boom")
+        assert std.sys.Stdio.Capture.stderr_text()? == "AETHER v1.2.3 | openai / m\n\n[tool start sh c1]\n[tool end sh err=true]\n\n[error] boom\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "color is off when NO_COLOR is set or nothing is a terminal" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        assert !Ui.detect().color
+        std.sys.Stdio.Capture.set_tty(true)
+        assert Ui.detect().color
+        std.sys.Env.Test.set("NO_COLOR", "1")
+        assert !Ui.detect().color
+    }
+}

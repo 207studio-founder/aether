@@ -1,0 +1,91 @@
+namespace aether_exec.driver
+
+priv fn shell_manifest(script: str) -> DriverManifest {
+    builtin("test", "/bin/sh", .Pty, ["-c", script.clone()], .OfficialApiByok, false, false, false)
+}
+
+priv fn drain(mut d: SubprocessDriver) -> Vec<DriverEvent> needs { aether_exec.shell.Effects } {
+    let events: Vec<DriverEvent> = []
+    for _ in 0..400 {
+        match d.next_event(20) {
+            .Event(event) => events.push(copy_event(event)),
+            .Pending => continue,
+            .Closed => return events,
+        }
+    }
+    events
+}
+
+test "builtin manifests cover the five transports" {
+    let all = builtin_manifests()
+    assert all.len() == 8
+    let seen: Set<str> = Set.new()
+    for id in ["aether-direct", "claude", "codex", "gemini", "pi", "opencode", "antigravity", "aider"] {
+        let found = all.get_cloned(id)
+        assert found.is_some()
+        let .Some(m) = found else { continue }
+        assert m.zero_idle_reap
+        let _ = seen.insert(std.json.encode(m.transport))
+    }
+    assert seen.len() == 5
+}
+
+test "manifest toml errors and transport lines" {
+    let rejected = try {
+        let _ = DriverManifest.from_toml("id = \"x\"\n")?
+        ""
+    } catch {
+        e => e.message(),
+    }
+    assert rejected.starts_with("toml error: missing field `")
+    let usage = parse_transport_line(.StreamJson, "{\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cached_tokens\":4}}")
+    let exact = usage is .Some(.Usage(u)) && u.input_tokens == 6 && u.cache_read_tokens == 4 && u.output_tokens == 5
+    assert exact
+    let tool = parse_transport_line(.Acp, "{\"tool\":\"exec\"}")
+    let named = tool is .Some(.ToolNotice(name)) && name == "exec"
+    assert named
+    let raw = parse_transport_line(.Pty, "  keep me ")
+    let kept = raw is .Some(.TextDelta(text)) && text == "  keep me \n"
+    assert kept
+    assert parse_transport_line(.JsonRpc, "   ").is_none()
+    assert compose_prompt("x", .Native) == "x"
+    assert compose_prompt("x", .Managed) == "x"
+}
+
+test "driver feeds the prompt and streams lines until exit" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off, aether_exec.shell.Cancellation.Never, std.sys.Host } {
+        let d = SubprocessDriver.new(shell_manifest("cat; printf '\\ntail'"))
+        d.with_supervisor(.InProcess)
+        d.run_once(DriverSessionSpec { cwd: "/", mode: .Native, prompt: "hello" })?
+        let events = drain(mut d)
+        let text = ""
+        let code: i32 = 0 - 1
+        for event in events {
+            if event is .TextDelta(part) { text.push(part) }
+            if event is .Done(c) { code = c }
+        }
+        assert text == "hello\ntail\n"
+        assert code == 0
+        assert d.active_process_count() == 0
+        d.close()?
+    }
+}
+
+test "driver close kills the child tree" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off, aether_exec.shell.Cancellation.Never, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("drv")?
+        defer std.test.TempDir.close_quiet(move t)
+        let d = SubprocessDriver.new(shell_manifest("(sleep 0.6; echo leaked > marker) & echo up; wait"))
+        d.with_supervisor(.InProcess)
+        d.run_once(DriverSessionSpec { cwd: t.path().clone(), mode: .Native, prompt: "" })?
+        let first = d.next_event(3000)
+        let started = first is .Event(.TextDelta(part)) && part == "up\n"
+        assert started
+        assert d.active_process_count() == 1
+        d.close()?
+        assert d.active_process_count() == 0
+        std.time.sleep(std.time.millis(900))
+        assert !std.sys.Fs.exists(std.path.join(t.path(), "marker"))?
+    }
+}
+

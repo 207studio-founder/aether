@@ -1,0 +1,61 @@
+namespace aether_rpc;
+
+pub struct AppPaths {
+    pub providers_toml: str,
+    pub vault_dir: str,
+    pub blobs_dir: str,
+    pub sessions_dir: str,
+    pub state_dir: str,
+}
+
+pub fn AppPaths.from_roots(config_dir: str, data_dir: str) -> AppPaths {
+    AppPaths {
+        providers_toml: join_path(config_dir, "providers.toml"),
+        vault_dir: join_path(data_dir, "vault"),
+        blobs_dir: join_path(data_dir, "blobs"),
+        sessions_dir: join_path(data_dir, "sessions"),
+        state_dir: join_path(data_dir, "state"),
+    }
+}
+
+pub fn AppPaths.resolve() -> AppPaths needs { std.sys.Env } {
+    if std.sys.Env.var("AETHER_HOME") is .Some(home) {
+        return AppPaths.from_roots(join_path(home, "config"), join_path(home, "data"))
+    }
+    let cfg: str = join_path(platform_dir(true) ?? ".", "aether")
+    let data: str = join_path(platform_dir(false) ?? ".", "aether")
+    AppPaths.from_roots(cfg, data)
+}
+
+priv fn join_path(base: str, name: str) -> str {
+    if base.is_empty() { name.clone() } else { std.path.join_in(std.path.host_flavor(), base, name) }
+}
+
+priv fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
+    let value: str = std.sys.Env.var(name) ?? ""
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+priv fn home_join(suffix: str) -> Option<str> needs { std.sys.Env } {
+    let home: str = env_non_empty("HOME") ?? ""
+    if home.is_empty() { return .None }
+    .Some(join_path(home, suffix))
+}
+
+priv fn xdg_dir(name: str, fallback: str) -> Option<str> needs { std.sys.Env } {
+    let value: str = env_non_empty(name) ?? ""
+    if value.starts_with("/") { return .Some(value) }
+    home_join(fallback)
+}
+
+priv fn platform_dir(config: bool) -> Option<str> needs { std.sys.Env } {
+    match std.os.target() {
+        .MacOs => home_join("Library/Application Support"),
+        .Windows => env_non_empty(if config { "APPDATA" } else { "LOCALAPPDATA" }),
+        _ => if config {
+            xdg_dir("XDG_CONFIG_HOME", ".config")
+        } else {
+            xdg_dir("XDG_DATA_HOME", ".local/share")
+        },
+    }
+}

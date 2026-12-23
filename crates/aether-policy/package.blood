@@ -1,0 +1,4 @@
+Package {
+    name: "aether_policy"
+    deps: [Dep { name: "toml", source: .Blood }]
+}

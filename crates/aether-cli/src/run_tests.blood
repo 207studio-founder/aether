@@ -1,0 +1,111 @@
+namespace aether_cli
+
+priv fn text_only_llm(listener: std.os.Fd, body: str) needs { std.sys.Net } {
+    try {
+        let conn: std.os.Fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(conn, mut got)?
+        std.sys.Net.send(conn, std.bytes.of_str(body).view_of())?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+}
+
+priv fn mock_paths(home: str, port: u16) -> aether_rpc.AppPaths needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths: aether_rpc.AppPaths = aether_rpc.AppPaths.from_roots(std.path.join(home, "config"), std.path.join(home, "data"))
+    std.sys.Fs.make_dir_all(std.path.join(home, "config"))?
+    std.sys.Fs.make_dir_all(std.path.join(home, "ws"))?
+    let toml: str = "[providers.mock]\nid = \"mock\"\nwire = \"open_ai_chat\"\nbase_url = \"http://127.0.0.1:$port/v1\"\ndefault_model = \"mock-model\"\nheader_name = \"authorization\"\nheader_prefix = \"Bearer \"\n"
+    std.sys.write_text(paths.providers_toml, toml)?
+    paths
+}
+
+priv fn mock_run_args(home: str, extra: Vec<str>) -> RunArgs {
+    let args: Vec<str> = ["run", "say hello", "--provider", "mock", "--max-turns", "4", "--sandbox", "none", "--sh-timeout", "20", "--workspace", std.path.join(home, "ws")]
+    for arg in extra { args.push(arg.clone()) }
+    run_of(args)
+}
+
+bundle E2eHost = {
+    std.sys.Env.Snapshot,
+    std.sys.Stdio.Capture,
+    std.tasks.PoolTasks,
+    std.os.Libc,
+    std.sys.ProcSys,
+    aether_exec.supervisor.Posix,
+    aether_exec.win32.Kernel32,
+    aether_exec.supervisor.ProcInfo,
+    http.DnsLookup,
+}
+
+test "json run executes the requested tool and reports the final answer" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-run")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home: str = std.sys.Fs.resolve(dir.path())?
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let paths: aether_rpc.AppPaths = mock_paths(home, port)?
+        let events: str = std.path.join(home, "events.jsonl")
+        provide { E2eHost } {
+            provide { http.Client.Reactor(provider_client_config()) } {
+                run_auth(paths, .AddKey { provider: "mock", key: .Some("sk-mock-e2e-key"), key_stdin: false, label: "e2e" })?
+                std.sys.Stdio.Capture.clear_stdout()
+                let failure: str = ""
+                scope {
+                    let server = fork { mock_llm_loop(listener) }
+                    let ran: Result<(), CliError> = try run_agent(paths, mock_run_args(home, ["--json", "--events", events.clone()]), .InProcess)
+                    if ran is .Err(e) { failure = e.message.clone() }
+                    stop_mock_llm(port)
+                    std.tasks.Task.join_ok(move server)
+                }
+                assert failure == ""
+                let summary: std.json.Value = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?.trim())?
+                assert summary.get("final_text")? == std.json.Value.Str { value: "bench-turn-done" }
+                assert summary.get("turns")? == std.json.Value.from_u64(2)
+                assert std.sys.Fs.read_text(std.path.join(std.path.join(home, "ws"), "bench_tool_calls.log"))? == "swarm-tool-0"
+                let log: str = std.sys.Fs.read_text(events)?
+                for name in ["session_start", "tool_start", "tool_end", "turn_usage", "session_end"] {
+                    assert log.contains("\"event\":\"$name\"")
+                }
+                assert !std.sys.Stdio.Capture.stderr_text()?.contains("sk-mock-e2e-key")
+            }
+        }
+    }
+}
+
+test "provider error fails the run with the provider message" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-run-err")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home: str = std.sys.Fs.resolve(dir.path())?
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let paths: aether_rpc.AppPaths = mock_paths(home, std.sys.Net.local_port(listener)?)?
+        provide { E2eHost } {
+            provide { http.Client.Reactor(provider_client_config()) } {
+                run_auth(paths, .AddKey { provider: "mock", key: .Some("sk-mock-e2e-key"), key_stdin: false, label: "e2e" })?
+                let body: str = "{\"error\":{\"message\":\"mock bad request\"}}"
+                let failure: str = ""
+                scope {
+                    let server = fork { text_only_llm(listener, "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n$body") }
+                    let ran: Result<(), CliError> = try run_agent(paths, mock_run_args(home, []), .InProcess)
+                    if ran is .Err(e) { failure = e.message.clone() }
+                    std.tasks.Task.join_ok(move server)
+                }
+                assert failure.contains("mock bad request")
+            }
+        }
+    }
+}
+
+test "critic specs need both halves" {
+    assert parse_critic(.None)? == .None
+    assert parse_critic(.Some(" openai : gpt "))? == .Some(aether_agent.CriticRoute { provider: "openai", model: "gpt" })
+    for bad in ["openai", ":m", "p:"] {
+        let parsed: Result<Option<aether_agent.CriticRoute>, CliError> = try parse_critic(.Some(bad.clone()))
+        assert parsed.is_err()
+    }
+}

@@ -1,0 +1,38 @@
+namespace aether_wire
+
+test "sse_decoder_handles_split_chunks_crlf_and_multiline_data" {
+    let dec = SseDecoder.new()
+    let raw: str = "event: message\r\ndata: {\"a\":1,\r\ndata: \"b\":2}\r\n\r\n: keepalive\r\ndata: [DONE]\n\n"
+    let bytes = std.bytes.of_str(raw)
+    let frames: Vec<SseFrame> = []
+    loop (at: u64 = 0) {
+        if at >= bytes.len() { break }
+        let end = std.num.min<u64>(at + 5, bytes.len())
+        for f in dec.push(bytes.view_of()[at..end])? {
+            frames.push(f.clone())
+        }
+        continue(end)
+    }
+    for f in dec.finish()? {
+        frames.push(f.clone())
+    }
+    assert frames.len() == 2
+    assert frames[0].event == .Some("message")
+    assert frames[0].data == "{\"a\":1,\n\"b\":2}"
+    assert frames[1].data == "[DONE]"
+}
+
+test "sse_decoder_rejects_invalid_utf8_and_oversized_lines" {
+    let dec = SseDecoder.new()
+    let bad = std.bytes.Bytes.new()
+    bad.push_str("data: ")
+    bad.push_byte(255)
+    bad.push_str("\n\n")
+    let first = try dec.push(bad.view_of())
+    assert first is .Err(WireError.InvalidUtf8)
+
+    let dec2 = SseDecoder.new()
+    let big: Vec<u8> = Vec.filled(3 * 1024 * 1024, 'a')
+    let second = try dec2.push(big.view_of())
+    assert second is .Err(WireError.FrameTooLarge)
+}

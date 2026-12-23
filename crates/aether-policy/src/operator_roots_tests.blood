@@ -1,0 +1,55 @@
+namespace aether_policy
+
+priv fn authorized(raw: str, kind: OperatorRootKind, guards: OperatorRootGuards) -> str needs { std.sys.Fs } {
+    let outcome = try authorize_operator_root(raw, kind, guards)
+    match outcome {
+        .Ok(found) => found.clone(),
+        .Err(e) => "$e",
+    }
+}
+
+test "operator_roots_reject_workspace_vault_credentials_and_overlaps" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let root = std.sys.Fs.resolve(t.path())?
+        let home = "$root/home"
+        let ws = "$home/ws"
+        let vault = "$root/vault"
+        let refs = "$root/refs"
+        let ssh = "$home/.ssh"
+        let codex = "$home/.codex"
+        let file = "$root/file.txt"
+        make_dirs([ws.clone(), vault.clone(), refs.clone(), ssh.clone(), codex.clone(), "$ws/sub", "$refs/nested", "$root/bad(dir)"])?
+        std.sys.write_text(file, "x")?
+        std.sys.write_text("$codex/auth.json", "{}")?
+        let link = "$root/refs-link"
+        std.sys.Fs.symlink(refs, link)?
+        let guards = OperatorRootGuards { workspace: ws.clone(), vault_dir: .Some(vault.clone()), home: .Some(home.clone()), disjoint_from: [] }
+        assert authorized(refs, OperatorRootKind.ReadRoot, guards) == refs
+        assert authorized(link, OperatorRootKind.ReadRoot, guards) == refs
+        let cases: Vec<(str, str)> = [
+            ("$ws/sub", "overlaps the workspace"),
+            (home.clone(), "overlaps the workspace"),
+            (vault.clone(), "credential vault"),
+            (ssh.clone(), "protected credential path"),
+            (codex.clone(), "protected credential path"),
+            (file.clone(), "not a directory"),
+            ("$root/missing", "cannot resolve"),
+        ]
+        for (bad, why) in cases {
+            let got = authorized(bad, OperatorRootKind.ReadRoot, guards)
+            assert got.starts_with("external read root not authorized:")
+            assert got.contains(why)
+        }
+        if std.os.target() == std.os.Os.MacOs {
+            assert authorized("$root/bad(dir)", OperatorRootKind.ReadRoot, guards).contains("unsafe for Seatbelt rules")
+            assert authorized("$home/.SSH", OperatorRootKind.ReadRoot, guards).contains("protected credential path")
+            assert authorized("$root/VAULT", OperatorRootKind.ReadRoot, guards).contains("credential vault")
+        }
+        let scratch_guards = OperatorRootGuards { workspace: ws.clone(), vault_dir: .Some(vault.clone()), home: .Some(home.clone()), disjoint_from: [refs.clone()] }
+        let got = authorized("$refs/nested", OperatorRootKind.WriteScratch, scratch_guards)
+        assert got.starts_with("write scratch not authorized:")
+        assert got.contains("overlaps another operator root")
+    }
+}

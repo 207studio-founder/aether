@@ -1,0 +1,92 @@
+namespace aether_wire
+
+priv const MAX_SSE_LINE_BYTES: u64 = 2 * 1024 * 1024
+priv const MAX_SSE_FRAME_BYTES: u64 = 4 * 1024 * 1024
+
+@derive(Eq)
+pub struct SseFrame {
+    pub event: Option<str> = .None,
+    pub data: str,
+}
+
+pub struct SseDecoder {
+    buf: std.bytes.Bytes,
+    scan_offset: u64,
+    pending_event: Option<str>,
+    pending_data: Vec<str>,
+    pending_bytes: u64,
+}
+
+pub fn SseDecoder.new() -> SseDecoder {
+    SseDecoder { buf: std.bytes.Bytes.new(), scan_offset: 0, pending_event: .None, pending_data: [], pending_bytes: 0 }
+}
+
+pub fn SseDecoder.push(mut d: SseDecoder, chunk: [u8]) -> Vec<SseFrame> fails { WireError } {
+    if std.u64.saturating_add(d.buf.len(), chunk.len()) > MAX_SSE_LINE_BYTES { fail WireError.FrameTooLarge }
+    d.buf.push_bytes(chunk)
+    let data = std.mem.replace(mut d.buf, std.bytes.Bytes.new())
+    let view = data.view_of()
+    let out: Vec<SseFrame> = []
+    let start: u64 = 0
+    for i in d.scan_offset..view.len() {
+        if view[i] != '\n' { continue }
+        let end = if i > start && view[i - 1] == '\r' { i - 1 } else { i }
+        let line = decode_line(view[start..end])?
+        start = i + 1
+        if line.is_empty() {
+            if flush_sse_frame(mut d) is .Some(frame) { out.push(frame) }
+            continue
+        }
+        accept_sse_line(mut d, line)?
+    }
+    d.buf.push_bytes(view[start..view.len()])
+    d.scan_offset = d.buf.len()
+    out
+}
+
+pub fn SseDecoder.finish(mut d: SseDecoder) -> Vec<SseFrame> fails { WireError } {
+    let out: Vec<SseFrame> = []
+    if !d.buf.is_empty() {
+        let data = std.mem.replace(mut d.buf, std.bytes.Bytes.new())
+        d.scan_offset = 0
+        let view = data.view_of()
+        let end = view.len()
+        while end > 0 && view[end - 1] == '\r' { end -= 1 }
+        let line = decode_line(view[0..end])?
+        if line.starts_with("data:") || line.starts_with("event:") {
+            accept_sse_line(mut d, line)?
+        }
+    }
+    if flush_sse_frame(mut d) is .Some(frame) { out.push(frame) }
+    out
+}
+
+priv fn decode_line(bytes: [u8]) -> str fails { WireError } {
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => fail WireError.InvalidUtf8,
+    }
+}
+
+priv fn accept_sse_line(mut d: SseDecoder, line: str) fails { WireError } {
+    if line.starts_with("event:") {
+        d.pending_event = .Some(std.text.trim_start(line[6..line.len()]).clone())
+    } else if line.starts_with("data:") {
+        let from: u64 = if line.starts_with("data: ") { 6 } else { 5 }
+        let value = line[from..line.len()]
+        d.pending_bytes = std.u64.saturating_add(d.pending_bytes, value.len())
+        if d.pending_bytes > MAX_SSE_FRAME_BYTES { fail WireError.FrameTooLarge }
+        d.pending_data.push(value.clone())
+    }
+}
+
+priv fn flush_sse_frame(mut d: SseDecoder) -> Option<SseFrame> {
+    if d.pending_data.is_empty() && d.pending_event.is_none() { return .None }
+    let event = std.mem.replace(mut d.pending_event, .None)
+    let data = std.text.join(d.pending_data, "\n")
+    d.pending_data.clear()
+    d.pending_bytes = 0
+    if data.is_empty() && event.is_none() { return .None }
+    .Some(SseFrame { event, data })
+}

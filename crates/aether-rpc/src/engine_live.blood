@@ -1,0 +1,557 @@
+namespace aether_rpc;
+
+priv const FRONTEND_POLL_MS: u64 = 5
+
+priv linear struct LiveSession {
+    pub id: str,
+    pub require_approval: bool,
+    pub effort_mode: aether_agent.EffortMode,
+    pub agent: aether_agent.AgentLoop,
+    pub tree: std.sync.Shared<std.sync.Mutex<aether_core.SessionTree>>,
+    pub task_state: std.sync.Shared<std.sync.Mutex<aether_core.TaskState>>,
+    pub receipts: std.sync.Shared<std.sync.Mutex<aether_core.ToolReceiptLedger>>,
+    pub executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>>,
+}
+
+priv fn close_session(move session: LiveSession) needs { std.sys.Fs } {
+    let LiveSession { id: _, require_approval: _, effort_mode: _, agent: _, tree, task_state, receipts, executor } = move session
+    aether_agent.live.release_executor(move executor)
+    std.sync.Shared.release_mutex(move tree)
+    std.sync.Shared.release_mutex(move task_state)
+    std.sync.Shared.release_mutex(move receipts)
+}
+
+priv fn discard_unclosed(move sessions: Vec<LiveSession>) needs { std.sys.Fs } {
+    for session in move sessions { close_session(move session) }
+}
+
+priv fn drop_sessions_share(move sessions: std.sync.Shared<std.sync.Mutex<Vec<LiveSession>>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move sessions) { move v => discard_unclosed(move v) }
+}
+
+priv fn release_sessions(move sessions: std.sync.Shared<std.sync.Mutex<Vec<LiveSession>>>) needs { std.sys.Fs } {
+    loop {
+        match move std.sync.Shared.with_mutex(sessions, { mut v => take_any(mut v) }) {
+            .Some(session) => close_session(move session),
+            .None => break,
+        }
+    }
+    drop_sessions_share(move sessions)
+}
+
+priv fn session_index(sessions: Vec<LiveSession>, id: str) -> Option<u64> {
+    for i in 0..sessions.len() {
+        if sessions[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn take_session(mut sessions: Vec<LiveSession>, id: str) -> Option<LiveSession> {
+    let .Some(at) = session_index(sessions, id) else { return .None }
+    try { .Some(sessions.swap_remove(at)?) } catch {
+        NotFound => .None,
+    }
+}
+
+priv fn take_any(mut sessions: Vec<LiveSession>) -> Option<LiveSession> {
+    try { .Some(sessions.pop()?) } catch {
+        NotFound => .None,
+    }
+}
+
+priv fn put_session(mut sessions: Vec<LiveSession>, move session: LiveSession) { sessions.push(move session) }
+
+priv fn duration_ms(span: std.time.Duration) -> u64 {
+    let base: std.time.Timestamp = std.time.Timestamp { ns: 0 }
+    let later = try std.time.add(base, span)
+    match later {
+        .Ok(end) => (end.ns / 1000000).to_u64(),
+        .Err(_) => std.u64.MAX,
+    }
+}
+
+priv fn engine_fail(message: str) -> () fails { EngineError } {
+    fail EngineError { message: message.clone() }
+}
+
+priv fn open_tree(sessions_dir: str, session_id: str) -> aether_core.SessionTree
+    needs { std.sys.Fs }
+    fails { EngineError }
+{
+    try { aether_core.SessionTree.open_or_create(sessions_dir, session_id)? } catch {
+        e => fail EngineError { message: e.message() },
+    }
+}
+
+priv fn build_session(spec: SessionSpec, supervisor: aether_exec.supervisor.SupervisorLauncher) -> LiveSession
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 }
+    fails { EngineError }
+{
+    try { aether_core.validate_session_id(spec.session_id)? } catch {
+        e => fail EngineError { message: e.message() },
+    }
+    let blobs: aether_core.BlobStore = try { aether_core.BlobStore.new(spec.paths.blobs_dir)? } catch {
+        e => fail EngineError { message: e.message() },
+    }
+    let tree: aether_core.SessionTree = open_tree(spec.paths.sessions_dir, spec.session_id)?
+    let ledger_path: str = std.path.join_in(std.path.host_flavor(), spec.paths.state_dir, "${spec.session_id}.receipts.jsonl")
+    let receipts: aether_core.ToolReceiptLedger = try { aether_core.ToolReceiptLedger.open_or_create(ledger_path)? } catch {
+        e => fail EngineError { message: e.message() },
+    }
+    let state_path: str = task_state_path(spec.paths, spec.session_id)
+    let is_new: bool = !path_present(state_path)
+    let state: aether_core.TaskState = try {
+        let loaded: aether_core.TaskState =
+            aether_core.TaskState.load_or_create(state_path, spec.session_id, spec.goal)?
+        if is_new { loaded.save_atomic(state_path)? }
+        loaded
+    } catch {
+        e => fail EngineError { message: e.message() },
+    }
+    let hooks: aether_exec.hook_runner.HookRunner = try {
+        aether_exec.hook_runner.HookRunner.load_from_workspace(spec.workspace, spec.trust_hooks)?
+    } catch {
+        e => fail EngineError { message: "$e" },
+    }
+    let identity: aether_core.AttemptIdentity = try {
+        aether_core.AttemptIdentity.new(spec.session_id, "run_1", "turn_1")?
+    } catch {
+        e => fail EngineError { message: e.message() },
+    }
+    let attempt_id: str = identity.attempt_id.clone()
+    let settings: aether_exec.executor.ExecSettings = aether_exec.executor.ExecSettings.new(
+        spec.workspace, spec.sandbox_policy, spec.sandbox, move hooks, move blobs,
+    )
+    settings.with_vault_dir(spec.paths.vault_dir)
+    settings.with_supervisor(supervisor)
+    let executor: aether_exec.executor.ToolExecutor = aether_exec.executor.ToolExecutor.new(move settings, attempt_id)
+    executor.set_default_shell_timeout(spec.default_shell_timeout_s)
+    let agent: aether_agent.AgentLoop = aether_agent.AgentLoop.new(move identity, .Some(state_path))
+    LiveSession {
+        id: spec.session_id.clone(),
+        require_approval: spec.require_approval,
+        effort_mode: spec.effort_mode,
+        agent: agent.with_effort_mode(spec.effort_mode),
+        tree: std.sync.Shared.new_mutex<aether_core.SessionTree>(move tree),
+        task_state: std.sync.Shared.new_mutex<aether_core.TaskState>(move state),
+        receipts: std.sync.Shared.new_mutex<aether_core.ToolReceiptLedger>(move receipts),
+        executor: aether_agent.live.share_executor(move executor),
+    }
+}
+
+priv fn render_live(sessions: Vec<LiveSession>, id: str) -> Option<str> {
+    let .Some(at) = session_index(sessions, id) else { return .None }
+    .Some(std.sync.Shared.with_mutex(sessions[at].tree, { mut t => t.render_tree() }))
+}
+
+priv fn rewind_tree(mut tree: aether_core.SessionTree, target: str, note: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { EngineError }
+{
+    try { tree.rewind(target, note)? } catch {
+        e => fail EngineError { message: e.message() },
+    }
+}
+
+priv fn rewind_live(sessions: Vec<LiveSession>, id: str, target: str, note: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { EngineError }
+{
+    let .Some(at) = session_index(sessions, id) else { return .None }
+    let outcome: Result<str, EngineError> =
+        std.sync.Shared.with_mutex(sessions[at].tree, { mut t => try rewind_tree(mut t, target, note) })
+    .Some(outcome?)
+}
+
+priv fn view_state(state: aether_core.TaskState) -> TaskStateView {
+    TaskStateView { state_json: state.to_json(), handoff_capsule: state.render_handoff_capsule(2000) }
+}
+
+priv fn view_live(sessions: Vec<LiveSession>, id: str) -> Option<TaskStateView> {
+    let .Some(at) = session_index(sessions, id) else { return .None }
+    .Some(std.sync.Shared.with_mutex(sessions[at].task_state, { mut s => view_state(s) }))
+}
+
+priv fn drain(steer: std.sync.Channel<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    loop {
+        match steer.try_recv() {
+            .Ok(text) => out.push(text.clone()),
+            .Err(_) => break,
+        }
+    }
+    out
+}
+
+priv layer RpcFrontend(
+    session_id: str,
+    events: std.sync.Channel<ServerEvent>,
+    steer: std.sync.Channel<str>,
+    cancel: std.sync.Atomic<bool>,
+): aether_agent.Frontend needs { std.sys.Clock } {
+    fn is_cancelled() -> bool { turn_cancelled(cancel) }
+
+    fn sleep_unless_cancelled(ms: u64) -> bool {
+        let deadline: u64 = std.sys.Clock.now() + ms * 1000000
+        loop {
+            if turn_cancelled(cancel) { return false }
+            if std.sys.Clock.now() >= deadline { break }
+            std.sys.Clock.sleep(std.time.millis(FRONTEND_POLL_MS.to_i64()))
+        }
+        true
+    }
+
+    fn drain_steers() -> Vec<str> { drain(steer) }
+
+    fn emit(move event: aether_agent.AgentEvent) {
+        let _sent: bool = emit_agent_event(events, session_id, event)
+    }
+}
+
+priv layer RpcApprover(
+    require_approval: bool,
+    events: std.sync.Channel<ServerEvent>,
+    decisions: std.sync.Channel<aether_exec.services.ApprovalDecision>,
+    cancel: std.sync.Atomic<bool>,
+): aether_exec.services.Approver {
+    fn decide(tool: str, arguments: std.json.Value) -> aether_exec.services.ApprovalDecision
+        fails { aether_exec.services.ApprovalError }
+    {
+        if !require_approval { return aether_exec.services.ApprovalDecision { allow: true } }
+        request_approval(events, decisions, cancel, tool, arguments.encode())
+    }
+}
+
+priv layer RpcCancellation(cancel: std.sync.Atomic<bool>): aether_exec.shell.Cancellation {
+    fn requested() -> bool { turn_cancelled(cancel) }
+}
+
+priv fn agent_config(request: TurnRequest) -> aether_agent.AgentConfig {
+    aether_agent.AgentConfig {
+        provider: request.provider.clone(),
+        model: request.model.clone(),
+        billing_policy: request.billing_policy,
+        max_turns: request.max_turns,
+        max_tokens: request.max_tokens,
+        reasoning_effort: request.reasoning_effort.clone(),
+        service_tier: request.service_tier.clone(),
+        stream_idle_timeout_s: request.stream_idle_timeout_s.clone(),
+        system_prompt: request.system_prompt.clone(),
+        turn_id: request.turn_id.clone(),
+        compaction_threshold_tokens: .Some(request.compaction_threshold_tokens),
+    }
+}
+
+priv fn set_shell_timeout(executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>>, seconds: Option<u64>) {
+    std.sync.Shared.with_mutex(executor, { mut e => e.set_default_shell_timeout(seconds) })
+}
+
+priv fn drive_session(
+    mut session: LiveSession,
+    client: aether_wire.WireClient,
+    request: TurnRequest,
+) -> TurnResult needs { aether_agent.live.HostedEffects } {
+    set_shell_timeout(session.executor, request.shell_timeout_s)
+    let turn: aether_agent.live.HostedTurn = aether_agent.live.HostedTurn {
+        client,
+        config: agent_config(request),
+        prompt: request.prompt.clone(),
+        media: request.media.clone(),
+    }
+    let answer: Result<str, aether_agent.TurnError> = try aether_agent.live.run_hosted_turn(
+        mut session.agent, turn, session.tree, session.task_state, session.receipts, session.executor,
+    )
+    set_shell_timeout(session.executor, request.restore_shell_timeout_s)
+    let scope: aether_policy.CancelScope = session.agent.last_cancel_scope()
+    let outcome: TurnOutcome = match answer {
+        .Ok(text) => TurnOutcome.Completed { summary: summarize(session.agent, text) },
+        .Err(e) => TurnOutcome.Failed { error: e.message.clone() },
+    }
+    TurnResult { outcome, cancel_scope: scope }
+}
+
+priv fn run_session_turn(
+    mut session: LiveSession,
+    pool: std.sync.Shared<aether_auth.AccountPool>,
+    client: aether_wire.WireClient,
+    request: TurnRequest,
+    events: std.sync.Channel<ServerEvent>,
+    steer: std.sync.Channel<str>,
+    decisions: std.sync.Channel<aether_exec.services.ApprovalDecision>,
+    cancel: std.sync.Atomic<bool>,
+) -> TurnResult needs {
+    http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Random,
+    std.sys.Unix, std.os.Libc, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, std.tasks.Tasks,
+    aether_exec.win32.Kernel32,
+} {
+    provide {
+        aether_wire.AccountPool.Vault(std.sync.Shared.share(pool)),
+        RpcFrontend(request.session_id, events, steer, cancel),
+        RpcApprover(session.require_approval, events, decisions, cancel),
+        RpcCancellation(cancel),
+    } {
+        drive_session(mut session, client, request)
+    }
+}
+
+priv fn summarize(agent: aether_agent.AgentLoop, final_text: str) -> TurnSummary needs { std.sys.Clock } {
+    let meter: aether_core.Meter = agent.meter()
+    TurnSummary {
+        final_text: final_text.clone(),
+        meter: meter.format_line(),
+        turns: meter.turns,
+        usage: agent.last_turn_usage(),
+        context_tokens: meter.active_context_tokens,
+        cost_usd: meter.estimated_cost_usd(),
+    }
+}
+
+priv fn api_key_record(account_id: str, provider: str, label: str, api_key: str) -> aether_auth.AccountRecord {
+    aether_auth.AccountRecord {
+        id: account_id.clone(),
+        provider: provider.clone(),
+        label: label.clone(),
+        method: .ApiKey,
+        token: .Some(aether_auth.TokenSet {
+            access_token: aether_auth.SecretText.new(api_key),
+            refresh_token: .None,
+            expires_at_epoch_s: .None,
+            token_type: .Some("Bearer"),
+            scope: .None,
+        }),
+        external_cmd: .None,
+        model_override: .None,
+        oauth_client_id: .None,
+    }
+}
+
+priv fn store_key(pool: aether_auth.AccountPool, record: aether_auth.AccountRecord)
+    needs { std.sys.Fs, std.sys.Random }
+    fails { EngineError }
+{
+    try { pool.add_or_update(record)? } catch {
+        e => fail EngineError { message: e.message() },
+    }
+}
+
+priv fn drop_key(pool: aether_auth.AccountPool, account_id: str) -> bool
+    needs { std.sys.Fs, std.sys.Random }
+    fails { EngineError }
+{
+    try { pool.remove(account_id)? } catch {
+        e => fail EngineError { message: e.message() },
+    }
+}
+
+priv fn provider_list(pool: aether_auth.AccountPool) -> Vec<aether_auth.ProviderAuthSpec> {
+    let specs: Map<str, aether_auth.ProviderAuthSpec> = pool.specs()
+    let out: Vec<aether_auth.ProviderAuthSpec> = []
+    for spec in specs.values() { out.push(spec.clone()) }
+    out
+}
+
+pub fn environment_snapshot() -> std.sys.EnvMap needs { std.sys.Env } {
+    let case_mode: std.sys.EnvCase = if std.os.target() is .Windows { .AsciiFold } else { .Exact }
+    try { std.sys.EnvMap.from_entries_in(case_mode, std.sys.Env.vars_bytes())? } catch {
+        std.Malformed { .. } => std.sys.EnvMap.empty_in(case_mode),
+    }
+}
+
+priv layer LiveEngine(
+    move pool: std.sync.Shared<aether_auth.AccountPool>,
+    move sessions: std.sync.Shared<std.sync.Mutex<Vec<LiveSession>>>,
+    client: aether_wire.WireClient,
+    supervisor: aether_exec.supervisor.SupervisorLauncher,
+    environment: std.sys.EnvMap,
+): Engine needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32
+} {
+    defer aether_wire.release_account_pool(move pool)
+    defer drop_sessions_share(move sessions)
+
+    fn stream_idle_timeout_ms() -> Option<u64> {
+        let found: Option<std.time.Duration> = client.stream_idle_timeout()
+        let .Some(idle) = found else { return .None }
+        .Some(duration_ms(idle))
+    }
+
+    fn providers() -> Vec<aether_auth.ProviderAuthSpec> {
+        std.sync.Shared.with(pool, { p => provider_list(p) })
+    }
+
+    fn default_model(provider: str) -> Option<str> {
+        let spec: Option<aether_auth.ProviderAuthSpec> = std.sync.Shared.with(pool, { p => p.spec(provider) })
+        if spec is .Some(s) { return .Some(s.default_model.clone()) }
+        .None
+    }
+
+    fn add_api_key(account_id: str, provider: str, label: str, api_key: str) fails { EngineError } {
+        let record: aether_auth.AccountRecord = api_key_record(account_id, provider, label, api_key)
+        let outcome: Result<(), EngineError> = std.sync.Shared.with(pool, { p => try store_key(p, record) })
+        outcome?
+    }
+
+    fn remove_account(account_id: str) -> bool fails { EngineError } {
+        let outcome: Result<bool, EngineError> = std.sync.Shared.with(pool, { p => try drop_key(p, account_id) })
+        outcome?
+    }
+
+    fn account_status() -> Vec<aether_auth.AccountStatus> {
+        std.sync.Shared.with(pool, { p => p.list_status() })
+    }
+
+    fn open_session(spec: SessionSpec) fails { EngineError } {
+        let session: LiveSession = provide { std.sys.Env.Fixed(environment.clone()) } { build_session(spec, supervisor)? }
+        let replaced: Option<LiveSession> =
+            std.sync.Shared.with_mutex(sessions, { mut v => take_session(mut v, spec.session_id) })
+        std.sync.Shared.with_mutex(sessions, { mut v => put_session(mut v, move session) })
+        match move replaced {
+            .Some(old) => close_session(move old),
+            .None => {},
+        }
+    }
+
+    fn close_sessions() {
+        loop {
+            match move std.sync.Shared.with_mutex(sessions, { mut v => take_any(mut v) }) {
+                .Some(session) => close_session(move session),
+                .None => break,
+            }
+        }
+    }
+
+    fn session_tree(sessions_dir: str, session_id: str) -> str fails { EngineError } {
+        let live: Option<str> = std.sync.Shared.with_mutex(sessions, { mut v => render_live(v, session_id) })
+        if live is .Some(rendered) { return rendered.clone() }
+        open_tree(sessions_dir, session_id)?.render_tree()
+    }
+
+    fn rewind_session(sessions_dir: str, session_id: str, target: str, note: str) -> str fails { EngineError } {
+        let live: Result<Option<str>, EngineError> =
+            std.sync.Shared.with_mutex(sessions, { mut v => try rewind_live(v, session_id, target, note) })
+        if live? is .Some(head) { return head.clone() }
+        let tree: aether_core.SessionTree = open_tree(sessions_dir, session_id)?
+        rewind_tree(mut tree, target, note)?
+    }
+
+    fn live_task_state(session_id: str) -> TaskStateView fails { EngineError } {
+        let view: Option<TaskStateView> = std.sync.Shared.with_mutex(sessions, { mut v => view_live(v, session_id) })
+        if view is .Some(found) { return found.clone() }
+        engine_fail("unknown session: $session_id")?
+        TaskStateView { state_json: "", handoff_capsule: "" }
+    }
+
+    fn load_attachments(paths: Vec<str>, provider: str) -> aether_agent.MediaAttachments fails { EngineError } {
+        provide { std.sys.Env.Fixed(environment.clone()) } {
+            try { aether_agent.load_media_attachments(paths, provider)? } catch {
+                aether_agent.MediaError { message } => fail EngineError { message },
+            }
+        }
+    }
+}
+
+priv fn run_live_turn(
+    pool: std.sync.Shared<aether_auth.AccountPool>,
+    sessions: std.sync.Shared<std.sync.Mutex<Vec<LiveSession>>>,
+    client: aether_wire.WireClient,
+    request: TurnRequest,
+    events: std.sync.Channel<ServerEvent>,
+    links: Links,
+) -> TurnResult needs {
+    http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Random,
+    std.sys.Unix, std.os.Libc, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, std.tasks.Tasks,
+    aether_exec.win32.Kernel32,
+} {
+    let taken: Option<LiveSession> =
+        std.sync.Shared.with_mutex(sessions, { mut v => take_session(mut v, request.session_id) })
+    match move taken {
+        .None => TurnResult {
+            outcome: TurnOutcome.Failed { error: "unknown session: ${request.session_id}" },
+            cancel_scope: .NoSubprocess,
+        },
+        .Some(session) => {
+            let result: TurnResult = run_session_turn(
+                mut session, pool, client, request, events, links.steer, links.decisions, links.cancel,
+            )
+            let superseded: bool = std.sync.Shared.with_mutex(sessions, { mut v => session_index(v, request.session_id).is_some() })
+            if superseded {
+                close_session(move session)
+            } else {
+                std.sync.Shared.with_mutex(sessions, { mut v => put_session(mut v, move session) })
+            }
+            result
+        },
+    }
+}
+
+pub fn serve_events_live(
+    config: ServerConfig,
+    move pool: std.sync.Shared<aether_auth.AccountPool>,
+    client: aether_wire.WireClient,
+    supervisor: aether_exec.supervisor.SupervisorLauncher,
+    events: std.sync.Channel<ServerEvent>,
+    write: |str| -> bool,
+)
+    needs {
+        http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Random,
+        std.sys.Unix, std.os.Libc, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, std.tasks.Tasks, aether_exec.win32.Kernel32,
+    }
+    fails { ServeError }
+{
+    defer aether_wire.release_account_pool(move pool)
+    let sessions: std.sync.Shared<std.sync.Mutex<Vec<LiveSession>>> =
+        std.sync.Shared.new_mutex<Vec<LiveSession>>([])
+    defer release_sessions(move sessions)
+    let failure: Option<str> = .None
+    provide {
+        LiveEngine(
+            std.sync.Shared.share(pool), std.sync.Shared.share(sessions), client, supervisor, environment_snapshot(),
+        ),
+    } {
+        let links: Links = new_links()
+        scope {
+            let front = fork { serve_front(config, links, events, write) }
+            loop {
+                let .Some(request) = next_turn(links) else { break }
+                let result: TurnResult = run_live_turn(pool, sessions, client, request, events, links)
+                finish_turn(links, events, move result)
+            }
+            failure = match std.tasks.Task.join(move front) {
+                .Ok(found) => found,
+                .Err(_) => .Some("rpc server task failed"),
+            }
+        }
+        release_links(move links)
+    }
+    if failure is .Some(message) { fail ServeError { message: message.clone() } }
+}
+
+pub fn run_rpc_stdio_live(
+    config: ServerConfig,
+    move pool: std.sync.Shared<aether_auth.AccountPool>,
+    client: aether_wire.WireClient,
+)
+    needs {
+        http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Random,
+        std.sys.Unix, std.sys.Stdio, std.sys.Poll, std.os.Libc, aether_exec.supervisor.ProcInfo,
+        aether_exec.supervisor.Posix, std.tasks.Tasks, aether_exec.win32.Kernel32,
+    }
+    fails { ServeError }
+{
+    let events: std.sync.Channel<ServerEvent> = new_server_events()
+    let supervisor: aether_exec.supervisor.SupervisorLauncher =
+        aether_exec.supervisor.SupervisorLauncher.resolve_for_cli_binary()
+    let failure: Option<str> = .None
+    scope {
+        let reader = fork { read_stdin(events) }
+        try {
+            serve_events_live(config, move pool, client, supervisor, events, { line => write_stdout(line) })?
+        } catch {
+            ServeError { message } => { failure = .Some(message.clone()) }
+        }
+        std.sync.Channel.close(events)
+        std.tasks.Task.join_ok(move reader)
+    }
+    std.sync.Channel.release(move events)
+    if failure is .Some(message) { fail ServeError { message: message.clone() } }
+}

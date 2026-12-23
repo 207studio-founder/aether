@@ -1,0 +1,221 @@
+namespace aether_rpc;
+
+pub const BG_USAGE: str = "Usage: bg [--job-dir DIR] <subcommand> ...
+  bg start [--timeout SECS] [--cwd DIR] <cmd...>
+  bg status [job-id]
+  bg wait <job-id> [--timeout SECS]
+  bg tail <job-id> [lines]
+  bg kill <job-id>
+  bg list"
+
+priv const JOB_DIR_ENV: str = "AETHER_JOB_DIR"
+priv const BG_START_USAGE: str = "usage: bg start [--timeout SECS] [--cwd DIR] <cmd...>"
+
+pub fn is_bg_shim_name(arg0: str) -> bool {
+    is_shim_name(arg0, "bg")
+}
+
+pub fn run_bg_cli_from_env() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+    let args: Vec<str> = std.os.args()
+    try {
+        let out: str = run_bg_cli(args, .None)?
+        if !out.is_empty() {
+            let line: str = "$out\n"
+            try { std.sys.Stdio.write_out(std.bytes.of_str(line))? } catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("bg: cannot write to stdout"),
+            }
+        }
+        0u8
+    } catch {
+        CliError { message } => {
+            std.sys.Stdio.eprintln("bg: $message")
+            1u8
+        }
+    }
+}
+
+priv fn first_line(text: str, limit: u64) -> str {
+    let lines: Vec<str> = text.lines()
+    if lines.is_empty() { return "" }
+    aether_agent.take_chars(lines[0], limit)
+}
+
+priv fn job_elapsed_s(started_unix_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now: u64 = aether_exec.status.unix_ms_now()
+    if now > started_unix_ms { (now - started_unix_ms) / 1000 } else { 0 }
+}
+
+priv fn describe_job(rec: aether_exec.job_client.AsyncJobRecord) -> str needs { std.sys.Clock } {
+    if rec.state.is_terminal() { return aether_exec.job_client.format_job_completion(rec) }
+    aether_exec.job_client.format_job_ticket(rec, job_elapsed_s(rec.started_unix_ms))
+}
+
+priv fn parse_secs(value: str) -> u64 fails { CliError } {
+    try { std.num.parse_u64(value)? } catch {
+        _ => fail CliError { message: "invalid --timeout `$value`" }
+    }
+}
+
+priv fn resolve_job_dir(explicit: Option<str>) -> str needs { std.sys.Env } {
+    if explicit is .Some(p) { return p.clone() }
+    let from_env: str = std.sys.Env.var(JOB_DIR_ENV) ?? ""
+    if !from_env.is_empty() { return from_env }
+    std.path.join_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), AppPaths.resolve().state_dir, "jobs"), "default")
+}
+
+priv fn current_dir() -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.resolve(".")?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn job_policy() -> aether_policy.SandboxPolicy needs { std.sys.Env } {
+    let name: str = std.sys.Env.var("AETHER_SANDBOX_POLICY") ?? ""
+    if name == "read_only" { return .ReadOnly }
+    if name == "full_access" { return .FullAccess }
+    .WorkspaceWrite
+}
+
+priv fn start_job(job_dir: str, tail: Vec<str>, runner_exe: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 }
+    fails { CliError, aether_exec.job_client.JobError }
+{
+    let timeout_s: Option<u64> = .None
+    let cwd: Option<str> = .None
+    let parts: Vec<str> = []
+    loop (i: u64 = 0) {
+        if i >= tail.len() { break }
+        let arg: str = tail[i].clone()
+        if arg == "--timeout" {
+            if i + 1 >= tail.len() { cli_fail("missing value for --timeout")? }
+            timeout_s = .Some(parse_secs(tail[i + 1])?)
+            continue(i + 2)
+        }
+        if arg == "--cwd" {
+            if i + 1 >= tail.len() { cli_fail("missing value for --cwd")? }
+            cwd = .Some(tail[i + 1].clone())
+            continue(i + 2)
+        }
+        if arg == "--" {
+            for j in (i + 1)..tail.len() { parts.push(tail[j].clone()) }
+            break
+        }
+        parts.push(arg)
+        continue(i + 1)
+    }
+    let cmd: str = trimmed(join_words(parts, 0))
+    if cmd.is_empty() { cli_fail(BG_START_USAGE)? }
+    let workspace: str = workspace_from_env() ?? "."
+    let ledger: str = std.sys.Env.var(LEDGER_PATH_ENV) ?? ""
+    let spec: aether_exec.job_client.AsyncJobSpec = aether_exec.job_client.AsyncJobSpec {
+        id: aether_exec.job_client.new_job_id(),
+        cmd,
+        cwd: cwd ?? current_dir() ?? workspace.clone(),
+        workspace,
+        sandbox_policy: job_policy(),
+        sandbox: .None,
+        timeout_s,
+        ledger_path: if ledger.is_empty() { .None } else { .Some(ledger) },
+    }
+    let rec: aether_exec.job_client.AsyncJobRecord =
+        aether_exec.job_client.start_detached_job(job_dir, spec, runner_exe)?
+    aether_exec.job_client.format_job_ticket(rec, 0)
+}
+
+priv fn list_lines(job_dir: str, detailed: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let jobs: Vec<aether_exec.job_client.AsyncJobRecord> = aether_supervisor.list_jobs(job_dir)
+    if jobs.is_empty() { return "(no background jobs)" }
+    let lines: Vec<str> = []
+    for j in jobs {
+        let state: str = j.state.as_str()
+        if !detailed {
+            lines.push("${j.id} state=$state")
+            continue
+        }
+        let padded: str = state.clone()
+        while padded.len() < 7 { padded.push(" ") }
+        let exit: str = ""
+        if j.exit_code is .Some(c) { exit = " exit=$c" }
+        let cmd: str = first_line(j.cmd, 72)
+        lines.push("${j.id}  $padded$exit  $cmd")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn self_executable() -> str needs { std.sys.Process } fails { CliError } {
+    try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { kind, .. } => fail CliError { message: "current_exe: ${std.sys.io(kind, "")}" },
+    }
+}
+
+pub fn run_bg_cli(args: Vec<str>, explicit_dir: Option<str>) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 }
+    fails { CliError }
+{
+    run_bg_cli_with_runner(args, explicit_dir, self_executable()?)?
+}
+
+pub fn run_bg_cli_with_runner(args: Vec<str>, explicit_dir: Option<str>, runner_exe: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 }
+    fails { CliError }
+{
+    let dir_override: Option<str> = explicit_dir.clone()
+    let rest: Vec<str> = []
+    loop (i: u64 = 0) {
+        if i >= args.len() { break }
+        if args[i] == "--job-dir" {
+            if i + 1 >= args.len() { cli_fail("missing value for --job-dir")? }
+            dir_override = .Some(args[i + 1].clone())
+            continue(i + 2)
+        }
+        rest.push(args[i].clone())
+        continue(i + 1)
+    }
+    if rest.is_empty() { return BG_USAGE.clone() }
+    let sub: str = rest[0].clone()
+    if sub == "-h" || sub == "--help" || sub == "help" { return BG_USAGE.clone() }
+
+    let job_dir: str = resolve_job_dir(dir_override)
+    let tail: Vec<str> = rest.slice(1, rest.len())
+    let id: str = if tail.is_empty() { "" } else { tail[0].clone() }
+
+    try {
+        match sub {
+            "start" => start_job(job_dir, tail, runner_exe)?,
+            "list" => list_lines(job_dir, true),
+            "status" => if tail.is_empty() {
+                list_lines(job_dir, false)
+            } else {
+                describe_job(aether_exec.job_client.load_job(job_dir, id)?)
+            },
+            "wait" => {
+                if tail.is_empty() { cli_fail("usage: bg wait <job-id> [--timeout SECS]")? }
+                let timeout_ms: Option<u64> = .Some(300000)
+                loop (i: u64 = 1) {
+                    if i >= tail.len() { break }
+                    if tail[i] != "--timeout" { continue(i + 1) }
+                    if i + 1 >= tail.len() { cli_fail("missing value for --timeout")? }
+                    let secs: u64 = parse_secs(tail[i + 1])?
+                    timeout_ms = if secs > 0 { .Some(std.u64.saturating_mul(secs, 1000)) } else { .None }
+                    continue(i + 2)
+                }
+                describe_job(aether_exec.job_client.wait_job(job_dir, id, timeout_ms)?)
+            },
+            "tail" => {
+                if tail.is_empty() { cli_fail("usage: bg tail <job-id> [lines]")? }
+                let lines: u64 = if tail.len() > 1 { std.num.parse_u64(tail[1]) ?? 40 } else { 40 }
+                aether_exec.job_client.tail_job_log(job_dir, id, lines)?
+            },
+            "kill" => {
+                if tail.is_empty() { cli_fail("usage: bg kill <job-id>")? }
+                let rec: aether_exec.job_client.AsyncJobRecord = aether_supervisor.kill_job(job_dir, id)?
+                let state: str = rec.state.as_str()
+                "killed ${rec.id} (state=$state)"
+            },
+            _ => fail CliError { message: "unknown subcommand `$sub`\n$BG_USAGE" },
+        }
+    } catch {
+        aether_exec.job_client.JobError { message } => fail CliError { message },
+        _ => ?,
+    }
+}

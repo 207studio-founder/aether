@@ -1,0 +1,30 @@
+namespace aether_exec.job_client
+
+test "job records round trip with compatible field names and reject bad ids" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.Host, aether_exec.win32.Kernel32 } {
+        let t = std.test.TempDir.with_prefix("job")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let spec = AsyncJobSpec { id: "j-1", cmd: "sleep 1", cwd: dir.clone(), workspace: dir.clone(), sandbox_policy: .WorkspaceWrite, sandbox: .None }
+        let body = std.json.encode(spec)
+        assert body.contains("\"sandbox_policy\":\"workspace_write\",\"sandbox\":\"none\"")
+        let rec = start_detached_job(dir, spec, "/bin/sh")?
+        assert rec.pid.is_some()
+        let dead = load_job_raw(dir, "j-1")?
+        dead.state = .Running
+        dead.pid = .Some(999999u32)
+        dead.finished_unix_ms = .None
+        save_job_record(dir, "j-1", dead)?
+        let done = wait_job(dir, "j-1", .Some(5000))?
+        assert done.state == .Failed
+        assert done.exit_code == .Some(0 - 1)
+        assert format_job_ticket(done, 3).starts_with("[async job=j-1 state=failed elapsed=3s cmd=`sleep 1`]")
+        let bad = try {
+            validate_job_id("../x")?
+            ""
+        } catch {
+            JobError { message } => message.clone(),
+        }
+        assert bad == "invalid job id `../x`"
+    }
+}

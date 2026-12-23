@@ -1,0 +1,475 @@
+namespace aether_cli
+
+pub bundle ExecHost = {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.ProcSys,
+    std.os.Libc,
+    std.tasks.Tasks,
+    aether_exec.supervisor.ProcInfo,
+    aether_exec.supervisor.Posix,
+    aether_exec.win32.Kernel32,
+}
+
+bundle TreeHost = {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+}
+
+const LONG_RUN_STEPS: u64 = 200
+const LONG_RUN_COMPACT_TOKENS: u64 = 6000
+const LONG_RUN_COMPACT_GAP: u64 = 8
+
+priv fn bench_error(what: str, detail: str) -> CliError {
+    CliError { message: "bench $what: $detail" }
+}
+
+priv fn elapsed_us(started: u64, ended: u64) -> u64 {
+    std.u64.saturating_sub(ended, started) / 1000
+}
+
+priv fn bench_blobs(dir: str, name: str) -> aether_core.BlobStore needs { std.sys.Fs } fails { CliError } {
+    try { aether_core.BlobStore.new(std.path.join_in(std.path.host_flavor(), dir, name))? } catch {
+        e => fail bench_error("blob store", e.message()),
+    }
+}
+
+priv fn bench_tree(dir: str, name: str, id: str) -> aether_core.SessionTree needs { std.sys.Fs } fails { CliError } {
+    try { aether_core.SessionTree.open_or_create(std.path.join_in(std.path.host_flavor(), dir, name), id)? } catch {
+        e => fail bench_error("session tree", e.message()),
+    }
+}
+
+priv fn json_value(text: str) -> std.json.Value fails { CliError } {
+    try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail bench_error("json", "invalid literal"),
+    }
+}
+
+priv fn patch_output(gate: aether_policy.PolicyGate, op: aether_exec.patch.PatchOp, blobs: aether_core.BlobStore) -> str needs { std.sys.Fs } fails { CliError } {
+    let outcome: aether_exec.patch.PatchOutcome = try { aether_exec.patch.apply_patch(gate, op, blobs)? } catch {
+        e => fail bench_error("apply_patch", e.message()),
+    }
+    outcome.output.clone()
+}
+
+pub fn bench_native_wrapper_extra_bytes() -> u64 fails { CliError } {
+    try { aether_exec.driver.verify_native_zero_tax("refactor module", .Native)? } catch {
+        e => fail bench_error("native zero tax", e.message()),
+    }
+}
+
+pub fn bench_compaction(dir: str) -> CompactionSample needs { std.sys.Fs, std.sys.Env } fails { CliError } {
+    let blobs: aether_core.BlobStore = bench_blobs(dir, "blobs")?
+    let gate: aether_policy.PolicyGate = aether_policy.PolicyGate.new(dir, .WorkspaceWrite)
+    let source: str = ""
+    for i in 1..261u64 {
+        source.push("pub fn service_handler_$i(input: &str) -> usize { input.len() + $i }\n")
+    }
+    let _ = patch_output(gate, .Write { path: "service.rs", content: source.clone() }, blobs)?
+    let read: str = patch_output(gate, .Read { path: "service.rs", start_line: .None, end_line: .None }, blobs)?
+    let cargo: str = ""
+    for i in 1..221u64 {
+        cargo.push("   Compiling crate_$i v0.4.$i\n")
+    }
+    cargo.push("error[E0308]: mismatched types\n --> service.rs:14:9\n  |\n14|     \"bad\"\n")
+    cargo.push("test result: FAILED. 42 passed; 1 failed; 0 ignored\n")
+    let cargo_out: str = aether_exec.compact.compact_shell_output("cargo test", std.bytes.of_str(cargo).view_of(), 101, blobs)
+    let diff: str = "diff --git a/service.rs b/service.rs\nindex 111..222 100644\n--- a/service.rs\n+++ b/service.rs\n@@ -1,4 +1,4 @@\n"
+    for i in 1..141u64 {
+        diff.push("- old_line_$i();\n+ new_line_$i();\n")
+    }
+    let diff_out: str = aether_exec.compact.compact_shell_output("git diff", std.bytes.of_str(diff).view_of(), 0, blobs)
+    CompactionSample {
+        raw_bytes: source.len() * 2 + cargo.len() + diff.len(),
+        compacted_bytes: read.len() * 2 + cargo_out.len() + diff_out.len(),
+        raw_tokens: aether_core.estimate_tokens(source) * 2 + aether_core.estimate_tokens(cargo) + aether_core.estimate_tokens(diff),
+        compacted_tokens: aether_core.estimate_tokens(read) * 2 + aether_core.estimate_tokens(cargo_out) + aether_core.estimate_tokens(diff_out),
+        error_preserved: cargo_out.contains("error[E0308]") && cargo_out.contains("FAILED"),
+    }
+}
+
+priv fn tool_result(id: str, output: str) -> aether_core.ToolResult {
+    aether_core.ToolResult { tool_call_id: id.clone(), name: "sh", output: output.clone(), is_error: false }
+}
+
+pub fn bench_branch_session(dir: str) -> SessionSample needs { TreeHost } fails { CliError } {
+    let blobs: aether_core.BlobStore = bench_blobs(dir, "blobs")?
+    let tree: aether_core.SessionTree = bench_tree(dir, "sessions", "bench20")?
+    let assembler: aether_core.ContextAssembler = aether_core.ContextAssembler.new()
+    let line: str = "compiling dependency graph node...\n"
+    let big_log: str = line.repeat(1200)
+    let spilled: str = try { blobs.spill_if_large(std.bytes.of_str(big_log).view_of(), 3072)?.as_text() } catch {
+        e => fail bench_error("spill", e.message()),
+    }
+    let raw: u64 = 0
+    let used: u64 = 0
+    let stability: f64 = 0.0
+    try {
+        let _ = tree.append_message(aether_core.Message.user_text("Implement module and verify"))?
+        let _ = tree.checkpoint("base-clean")?
+        for turn in 1..21u64 {
+            if turn == 6 || turn == 13 {
+                let _ = tree.rewind("base-clean", "discarded branch at turn $turn")?
+            } else if turn == 10 {
+                let _ = tree.checkpoint("mid-clean")?
+            }
+            let _ = tree.append_message(aether_core.Message.assistant_text("turn $turn action"))?
+            let short: str = "ok turn $turn"
+            let heavy: bool = turn % 4 == 0
+            raw += aether_core.estimate_tokens(if heavy { big_log } else { short }) * (21 - turn)
+            let result: aether_core.ToolResult = tool_result("tc_$turn", if heavy { spilled } else { short })
+            let _ = tree.append_message(aether_core.Message.tool_results([result]))?
+            let ctx: aether_core.AssembledContext = assembler.assemble(tree)
+            used += ctx.estimated_tokens
+            stability += ctx.prefix_stability_ratio
+        }
+    } catch {
+        e => fail bench_error("branch session", e.message()),
+    }
+    SessionSample { raw_reprocessed_tokens: raw, aether_tokens: used, stability_percent: stability / 20.0 * 100.0 }
+}
+
+pub fn bench_handoff() -> HandoffSample needs { std.sys.Fs } fails { CliError } {
+    let state: aether_core.TaskState = aether_core.TaskState.new("bench-task", "Ship auth + wire + exec")
+    state.record_changed_file("crates/aether-auth/src/pool.rs", "0123456789abcdef")
+    state.record_verification("cargo test --workspace: passed")
+    state.record_evidence("blob://deadbeef1234")
+    state.next_action = "Run release bench"
+    let capsule: str = state.render_handoff_capsule(2000)
+    let ledger: aether_core.ToolReceiptLedger = aether_core.ToolReceiptLedger.in_memory()
+    let args: std.json.Value = json_value("{\"op\":\"write\",\"path\":\"a.rs\"}")?
+    let key: str = aether_core.ToolReceiptLedger.compute_key("t1", "patch", args, 0)
+    let result: aether_core.ToolResult = aether_core.ToolResult { tool_call_id: "c1", name: "patch", output: "wrote a.rs", is_error: false }
+    try {
+        ledger.record(aether_core.ToolReceipt { key: key.clone(), attempt_id: "att_1", tool_name: "patch", result })?
+    } catch {
+        e => fail bench_error("receipt ledger", e.message()),
+    }
+    HandoffSample { capsule_tokens: aether_core.estimate_tokens(capsule), receipt_hit: ledger.lookup(key).is_some() }
+}
+
+pub fn bench_idle_gate(dir: str) -> u64 needs { std.sys.Fs } fails { CliError } {
+    let state: Vec<u8> = std.bytes.of_str("state-v1")
+    try {
+        let gate: aether_core.DeterministicGate = aether_core.DeterministicGate.open_or_create(std.path.join_in(std.path.host_flavor(), dir, "dgate.json"))?
+        let _ = gate.has_material_change("routine-tick", state.view_of())?
+        let dispatched: u64 = 0
+        for _ in 0..100u64 {
+            if gate.has_material_change("routine-tick", state.view_of())? { dispatched += 1 }
+        }
+        dispatched
+    } catch {
+        e => fail bench_error("deterministic gate", e.message()),
+    }
+}
+
+pub fn bench_dag() -> DagSample needs { TreeHost } fails { CliError } {
+    let tree: aether_core.SessionTree = aether_core.SessionTree.in_memory("dag-bench", "")
+    try {
+        let root: str = tree.checkpoint("root")?
+        let started: u64 = std.sys.Clock.now()
+        for i in 0..1000u64 {
+            let _ = tree.append_message(aether_core.Message.user_text("op $i"))?
+            if i % 10 == 0 {
+                let _ = tree.rewind(root, "branch")?
+            }
+        }
+        DagSample { elapsed_us: elapsed_us(started, std.sys.Clock.now()) }
+    } catch {
+        e => fail bench_error("dag", e.message()),
+    }
+}
+
+priv fn sleep_calls(prefix: str) -> Vec<aether_core.ToolCall> fails { CliError } {
+    let calls: Vec<aether_core.ToolCall> = []
+    for i in 0..8u64 {
+        calls.push(aether_core.ToolCall {
+            id: "$prefix$i",
+            name: "sh",
+            arguments: json_value("{\"cmd\":\"sleep 0.05 && echo ${prefix}_$i\"}")?,
+        })
+    }
+    calls
+}
+
+priv fn require_ok(results: Vec<aether_core.ToolResult>) -> u64 fails { CliError } {
+    for r in results {
+        if r.is_error { fail bench_error("parallel batch", r.output) }
+    }
+    results.len()
+}
+
+pub fn bench_parallel_batch(dir: str, launcher: aether_exec.supervisor.SupervisorLauncher) -> ParallelSample needs { ExecHost } fails { CliError } {
+    let blobs: aether_core.BlobStore = bench_blobs(dir, "blobs")?
+    let tree = std.sync.Shared.new_mutex(aether_core.SessionTree.in_memory("batch-bench", ""))
+    defer std.sync.Shared.release_mutex(move tree)
+    let state = std.sync.Shared.new_mutex(aether_core.TaskState.new("batch-bench", "parallel batch"))
+    defer std.sync.Shared.release_mutex(move state)
+    let sequential: Vec<aether_core.ToolCall> = sleep_calls("s")?
+    let parallel: Vec<aether_core.ToolCall> = sleep_calls("p")?
+    provide {
+        aether_exec.services.Seatbelt.Off,
+        aether_exec.shell.Cancellation.Never,
+        aether_exec.services.Approver.AllowAll,
+        aether_exec.services.SessionOps.Tree(std.sync.Shared.share(tree)),
+        aether_exec.services.TaskJournal.Ledger(std.sync.Shared.share(state)),
+        aether_exec.services.ReceiptLedger.Memory,
+    } {
+        let settings = aether_exec.executor.ExecSettings.new(dir, .WorkspaceWrite, .None, aether_exec.hook_runner.HookRunner.disabled(), blobs)
+        settings.with_supervisor(launcher)
+        let executor = aether_exec.executor.ToolExecutor.new(move settings, "bench_attempt")
+        defer aether_exec.executor.ToolExecutor.close(move executor)
+        let seq_started: u64 = std.sys.Clock.now()
+        let seq_results: Vec<aether_core.ToolResult> = []
+        for call in sequential {
+            seq_results.push(executor.execute_one(call))
+        }
+        let par_started: u64 = std.sys.Clock.now()
+        let par_results: Vec<aether_core.ToolResult> = executor.execute_batch(parallel)
+        let ended: u64 = std.sys.Clock.now()
+        let _ = require_ok(seq_results)?
+        ParallelSample {
+            sequential_ms: elapsed_us(seq_started, par_started).to_f64() / 1000.0,
+            parallel_ms: elapsed_us(par_started, ended).to_f64() / 1000.0,
+            outputs: require_ok(par_results)?,
+        }
+    }
+}
+
+struct LongRun {
+    tree: aether_core.SessionTree,
+    state: aether_core.TaskState,
+    assembler: aether_core.ContextAssembler,
+}
+
+struct LongRunStats {
+    assemble_us: Vec<u64> = [],
+    commit_us: Vec<u64> = [],
+    stabilities: Vec<f64> = [],
+    evicted: u64 = 0,
+    since_compact: Option<u64> = .None,
+    last_compact_step: u64 = 0,
+    building: bool = false,
+}
+
+priv fn check_tool_pairs(ctx: aether_core.AssembledContext, step: u64) fails { CliError } {
+    let seen: Set<str> = Set.new()
+    for msg in ctx.messages {
+        for id in msg.tool_use_ids() {
+            seen.insert(id.clone())
+        }
+        for id in msg.tool_result_ids() {
+            if !seen.contains(id) { fail bench_error("long run", "orphaned tool_result $id at step $step") }
+        }
+    }
+}
+
+priv fn long_run_step(
+    mut run: LongRun,
+    mut stats: LongRunStats,
+    step: u64,
+    snapshots: std.sync.Channel<aether_core.CompactionSnapshot>,
+    prepared: std.sync.Channel<aether_core.PreparedCompaction>,
+) needs { TreeHost } fails { CliError } {
+    let call: aether_core.ToolCall = aether_core.ToolCall {
+        id: "long_c_$step",
+        name: "sh",
+        arguments: json_value("{\"cmd\":\"cargo test --step $step\"}")?,
+    }
+    let output: str = "step $step ok"
+    if step % 3 == 0 {
+        let trace: str = "trace_line_payload "
+        output.push("\n")
+        output.push(trace.repeat(220))
+    }
+    try {
+        let _ = run.tree.append_message(aether_core.Message.assistant_blocks([aether_core.ContentBlock.ToolUse(call)]))?
+        let _ = run.tree.append_message(aether_core.Message.tool_results([tool_result("long_c_$step", output)]))?
+    } catch {
+        e => fail bench_error("long run", e.message()),
+    }
+    let started: u64 = std.sys.Clock.now()
+    let ctx: aether_core.AssembledContext = run.assembler.assemble(run.tree)
+    stats.assemble_us.push(elapsed_us(started, std.sys.Clock.now()))
+    check_tool_pairs(ctx, step)?
+    if stats.since_compact is .Some(n) {
+        let turns: u64 = n + 1
+        stats.since_compact = .Some(turns)
+        if turns >= 2 && turns <= 10 { stats.stabilities.push(ctx.prefix_stability_ratio) }
+    }
+    if step - stats.last_compact_step < LONG_RUN_COMPACT_GAP || ctx.estimated_tokens < LONG_RUN_COMPACT_TOKENS { return }
+    if !stats.building {
+        if run.tree.prepare_compaction_snapshot(8, run.state) is .Some(snapshot) {
+            stats.building = snapshots.try_send(snapshot.clone()).is_ok()
+        }
+        return
+    }
+    let .Ok(ready) = prepared.try_recv() else { return }
+    stats.building = false
+    let commit_started: u64 = std.sys.Clock.now()
+    let report: Option<aether_core.CompactionReport> = try { run.tree.commit_prepared_compaction(ready, run.state.active_conflicts.len())? } catch {
+        e => fail bench_error("long run commit", e.message()),
+    }
+    if report is .Some(done) {
+        stats.commit_us.push(elapsed_us(commit_started, std.sys.Clock.now()))
+        stats.evicted += done.evicted_in_memory
+        stats.last_compact_step = step
+        stats.since_compact = .Some(0)
+    }
+}
+
+priv fn build_compactions(
+    snapshots: std.sync.Channel<aether_core.CompactionSnapshot>,
+    prepared: std.sync.Channel<aether_core.PreparedCompaction>,
+) {
+    loop {
+        let snapshot: aether_core.CompactionSnapshot = snapshots.recv() catch {
+            std.sync.ChannelClosed { .. } => return,
+        }
+        if prepared.try_send(aether_core.build_prepared_compaction(move snapshot)).is_err() { return }
+    }
+}
+
+priv fn run_long_steps(mut run: LongRun, mut stats: LongRunStats) needs { TreeHost, std.tasks.Tasks } fails { CliError } {
+    let snapshots: std.sync.Channel<aether_core.CompactionSnapshot> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move snapshots)
+    let prepared: std.sync.Channel<aether_core.PreparedCompaction> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move prepared)
+    let failure: Option<CliError> = .None
+    scope {
+        let builder = fork { build_compactions(snapshots, prepared) }
+        for step in 1..LONG_RUN_STEPS + 1 {
+            let stepped: Result<(), CliError> = try long_run_step(mut run, mut stats, step, snapshots, prepared)
+            if stepped is .Err(e) {
+                failure = .Some(e.clone())
+                break
+            }
+        }
+        std.sync.Channel.close(snapshots)
+        std.tasks.Task.join_ok(move builder)
+    }
+    if failure is .Some(e) { fail e.clone() }
+}
+
+priv fn open_long_run(dir: str) -> LongRun needs { TreeHost } fails { CliError } {
+    let tree: aether_core.SessionTree = bench_tree(dir, "sessions_long", "long200")?
+    let state: aether_core.TaskState = aether_core.TaskState.new("long200", "Keep standalone CLI independent")
+    let _ = state.ingest_instruction("always keep standalone CLI independent", "user")
+    try {
+        let _ = tree.append_message(aether_core.Message.user_text("Start 200-turn long task"))?
+    } catch {
+        e => fail bench_error("long run", e.message()),
+    }
+    LongRun { tree, state, assembler: aether_core.ContextAssembler.new() }
+}
+
+priv fn mean_u64(samples: Vec<u64>) -> u64 {
+    if samples.is_empty() { return 0 }
+    let total: u64 = 0
+    for s in samples { total += s }
+    total / samples.len()
+}
+
+priv fn mean_percent(samples: Vec<f64>) -> f64 {
+    if samples.is_empty() { return 100.0 }
+    let total: f64 = 0.0
+    for s in samples { total += s }
+    total / samples.len().to_f64() * 100.0
+}
+
+priv fn long_run_sample(dir: str, mut run: LongRun) -> LongRunSample needs { TreeHost, std.tasks.Tasks } fails { CliError } {
+    let before: f64 = mebibytes(aether_core.current_rss_bytes())
+    let stats: LongRunStats = LongRunStats {}
+    run_long_steps(mut run, mut stats)?
+    stats.assemble_us.sort()
+    let reopened: aether_core.SessionTree = bench_tree(dir, "sessions_long", "long200")?
+    let fresh: aether_core.ContextAssembler = aether_core.ContextAssembler.new()
+    LongRunSample {
+        compactions: stats.commit_us.len(),
+        epoch: run.tree.compact_epoch(),
+        post_compact_stability_percent: mean_percent(stats.stabilities),
+        commit_avg_us: mean_u64(stats.commit_us),
+        assemble_p50_us: stats.assemble_us[stats.assemble_us.len() / 2],
+        assemble_p95_us: stats.assemble_us[stats.assemble_us.len() * 95 / 100],
+        evicted_ram: stats.evicted,
+        reopened_messages: fresh.assemble(reopened).messages.len(),
+        rss_before_mb: before,
+        rss_after_mb: mebibytes(aether_core.current_rss_bytes()),
+    }
+}
+
+priv fn capped_ledger_len() -> u64 needs { std.sys.Fs } fails { CliError } {
+    let ledger: aether_core.ToolReceiptLedger = aether_core.ToolReceiptLedger.in_memory()
+    for i in 0..500u64 {
+        let key: str = aether_core.ToolReceiptLedger.compute_key("t_cap", "sh", json_value("{\"i\":$i}")?, i)
+        try {
+            ledger.record(aether_core.ToolReceipt { key, attempt_id: "att", tool_name: "sh", result: tool_result("c$i", "ok") })?
+        } catch {
+            e => fail bench_error("receipt ledger", e.message()),
+        }
+    }
+    ledger.len()
+}
+
+priv fn pruned_blob_count(dir: str) -> u64 needs { std.sys.Fs } fails { CliError } {
+    let store: aether_core.BlobStore = bench_blobs(dir, "prune_blobs")?
+    let keep: Set<str> = Set.new()
+    try {
+        for i in 0..6u64 {
+            let letter: str = ["a", "b", "c", "d", "e", "f"][i].clone()
+            let handle: str = store.put(std.bytes.of_str(letter.repeat(4096)).view_of())?
+            if i == 0 { keep.insert(handle) }
+        }
+        store.prune(8192, keep)?
+    } catch {
+        e => fail bench_error("blob prune", e.message()),
+    }
+}
+
+priv fn steer_sample(dir: str, mut run: LongRun) -> SteerSample needs { TreeHost } fails { CliError } {
+    let before: aether_core.AssembledContext = run.assembler.assemble(run.tree)
+    let tracked: str = std.path.join_in(std.path.host_flavor(), dir, "tracked.rs")
+    try {
+        let _ = run.tree.append_message(aether_core.Message.user_text("[Additional guidance]\nKeep CLI fast"))?
+    } catch {
+        e => fail bench_error("steer", e.message()),
+    }
+    let after: aether_core.AssembledContext = run.assembler.assemble(run.tree)
+    let preserved: bool = after.messages.len() >= before.messages.len()
+    if preserved {
+        for i in 0..before.messages.len() {
+            if after.messages[i] != before.messages[i] { preserved = false }
+        }
+    }
+    try {
+        aether_exec.patch.atomic_write_text(tracked, "fn v1() {}\n")?
+        run.state.record_changed_file("tracked.rs", "00000000000000000000000000000000")
+        aether_exec.patch.atomic_write_text(tracked, "fn v2() {}\n")?
+    } catch {
+        std.sys.IoError { kind, path } => fail bench_error("drift file", io_text(kind, path)),
+    }
+    let started: u64 = std.sys.Clock.now()
+    let conflicts: u64 = run.state.ingest_instruction("독립 CLI 유지 금지", "steer").len()
+    let drifts: u64 = run.state.detect_persistence_drift(dir).len()
+    let detect_us: u64 = elapsed_us(started, std.sys.Clock.now())
+    SteerSample {
+        prefix_preserved: preserved,
+        conflicts,
+        drifts,
+        detect_us,
+        ledger_len: capped_ledger_len()?,
+        pruned_blobs: pruned_blob_count(dir)?,
+    }
+}
+
+pub fn bench_long_run_and_steer(dir: str) -> (LongRunSample, SteerSample) needs { TreeHost, std.tasks.Tasks } fails { CliError } {
+    let run: LongRun = open_long_run(dir)?
+    let long: LongRunSample = long_run_sample(dir, mut run)?
+    let steer: SteerSample = steer_sample(dir, mut run)?
+    (long, steer)
+}

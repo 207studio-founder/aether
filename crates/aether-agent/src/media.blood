@@ -1,0 +1,185 @@
+namespace aether_agent
+
+const TARGET_BYTES: u64 = 1048576
+const HARD_LIMIT_BYTES: u64 = 4194304
+const INLINE_VIDEO_LIMIT_BYTES: u64 = 18874368
+
+pub struct MediaAttachments {
+    pub blocks: Vec<MediaBlock>
+    pub notes: Vec<str>
+}
+
+pub struct MediaError {
+    pub message: str
+}
+
+pub fn load_media_attachments(paths: Vec<str>, provider: str) -> MediaAttachments needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { MediaError } {
+    let blocks: Vec<MediaBlock> = []
+    let notes: Vec<str> = []
+    for path in paths {
+        let ext = extension_of(path)
+        if ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp" || ext == "gif" {
+            let raw_mime = if ext == "jpg" || ext == "jpeg" { "image/jpeg" } else if ext == "webp" { "image/webp" } else if ext == "gif" { "image/gif" } else { "image/png" }
+            blocks.push(compress_image_if_needed(path, raw_mime)?)
+        } else if ext == "mp4" || ext == "mov" || ext == "webm" || ext == "mkv" {
+            let meta = try { std.sys.Fs.stat(path)? } catch {
+                std.sys.IoError { kind, .. } => fail MediaError { message: "stat attachment $path: $kind" },
+            }
+            if provider == "google" && meta.len <= INLINE_VIDEO_LIMIT_BYTES {
+                let mime = if ext == "mov" { "video/quicktime" } else if ext == "webm" { "video/webm" } else { "video/mp4" }
+                let bytes = try { std.sys.Fs.read(path)? } catch {
+                    std.sys.IoError { kind, .. } => fail MediaError { message: "read video $path: $kind" },
+                }
+                blocks.push(MediaBlock { mime_type: mime, data_base64: base64(bytes.view_of()) })
+            } else {
+                let grid = compress_video_skydive_grid(path)?
+                blocks.push(MediaBlock { mime_type: "image/jpeg", data_base64: grid.data_base64.clone() })
+                let name = file_name_of(path)
+                let duration = fixed_decimal(grid.duration_s, 1)
+                let states = grid.delta_count
+                notes.push("[attached video $name: ${duration}s -> Skydive delta-dedup ($states unique visual states) packed into 1 single temporal delta grid (left-to-right, top-to-bottom); use ffmpeg -ss <t> via sh for full-res zoom if needed]")
+            }
+        } else {
+            fail MediaError { message: "unsupported attachment extension: $path" }
+        }
+    }
+    MediaAttachments { blocks, notes }
+}
+
+priv fn file_name_of(path: str) -> str {
+    let start = try { std.text.rfind(if std.os.windows() { path.replace("\\", "/") } else { path.clone() }, "/")? + 1 } catch { std.NotFound => 0 }
+    path[start..path.len()].clone()
+}
+
+priv fn extension_of(path: str) -> str {
+    let name = file_name_of(path)
+    let dot = try { std.text.rfind(name, ".")? } catch { std.NotFound => return "" }
+    if dot == 0 { return "" }
+    let out = std.bytes.Bytes.new()
+    for i in dot + 1..name.len() { out.push_byte(std.text.ascii_lower(name.byte(i))) }
+    out.to_str() ?? ""
+}
+
+priv fn base64(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .Standard)
+}
+
+priv fn run_tool(program: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for arg in args { cmd.args.push(arg.clone()) }
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn succeeded(out: std.sys.Output) -> bool {
+    if out.status is .Code { code } { code == 0 } else { false }
+}
+
+priv fn make_scratch_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { MediaError } {
+    let name = "aether-media-${random_hex(8)}"
+    let dir = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), name)
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { kind, .. } => fail MediaError { message: "tempdir: $kind" },
+    }
+    dir
+}
+
+priv fn remove_scratch_dir(dir: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => return }
+}
+
+priv fn probe_video_duration_secs(path: str) -> f64 needs { std.sys.Process } {
+    let out = try { run_tool("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", path.clone()])? } catch {
+        std.sys.IoError { .. } => return 10.0,
+    }
+    if !succeeded(out) { return 10.0 }
+    let secs = try { std.num.parse_f64(out.stdout.trim())? } catch { std.Malformed { .. } => return 10.0 }
+    if secs.is_finite() && secs > 0.0 { secs } else { 10.0 }
+}
+
+priv fn run_ffmpeg(args: Vec<str>, spawn_label: str, fail_label: str) needs { std.sys.Process } fails { MediaError } {
+    let out = try { run_tool("ffmpeg", args)? } catch {
+        std.sys.IoError { kind, .. } => fail MediaError { message: "spawn ffmpeg $spawn_label: $kind" },
+    }
+    if !succeeded(out) {
+        let err = out.stderr.trim()
+        fail MediaError { message: "ffmpeg $fail_label failed: $err" }
+    }
+}
+
+struct VideoGrid {
+    data_base64: str
+    delta_count: u64
+    duration_s: f64
+}
+
+priv fn compress_video_skydive_grid(path: str) -> VideoGrid needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { MediaError } {
+    let duration_s = probe_video_duration_secs(path)
+    let tmp = make_scratch_dir()?
+    defer remove_scratch_dir(tmp)
+    run_ffmpeg(["-v", "error", "-y", "-i", path.clone(), "-vf", "fps=2,mpdecimate=hi=64*12:lo=64*5:frac=0.15", "-fps_mode", "vfr", std.path.join_in(std.path.host_flavor(), tmp, "delta_%04d.png")], "for delta dedup", "delta dedup")?
+
+    let listing = try { std.sys.Fs.list(tmp)? } catch {
+        std.sys.IoError { kind, .. } => fail MediaError { message: "$kind" },
+    }
+    let deltas: Vec<str> = []
+    for entry in listing {
+        if entry.name.starts_with("delta_") && entry.name.ends_with(".png") { deltas.push(std.path.join_in(std.path.host_flavor(), tmp, entry.name)) }
+    }
+    deltas.sort()
+    let delta_count = deltas.len()
+
+    let grid_path = std.path.join_in(std.path.host_flavor(), tmp, "grid.jpg")
+    let pad = "scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2:color=0x0b1020"
+    if delta_count == 0 {
+        let floor = if duration_s > 0.5 { duration_s } else { 0.5 }
+        let sample_fps = std.num.clamp(9.0 / floor, 0.1, 30.0)
+        let fps = fixed_decimal(sample_fps, 4)
+        run_ffmpeg(["-v", "error", "-y", "-i", path.clone(), "-vf", "fps=$fps,$pad,tile=3x3:padding=6:margin=6:color=0x1e293b", "-frames:v", "1", "-q:v", "3", grid_path.clone()], "fallback grid", "fallback")?
+    } else {
+        let picked = if delta_count <= 9 { delta_count } else { 9 }
+        for idx in 0..picked {
+            let source = if delta_count <= 9 { idx } else { (idx * (delta_count - 1)) / 8 }
+            let target = std.path.join_in(std.path.host_flavor(), tmp, "pick_0$idx.png")
+            try { std.sys.Fs.copy_file(deltas[source], target)? } catch {
+                std.sys.IoError { kind, .. } => fail MediaError { message: "copy delta frame: $kind" },
+            }
+        }
+        let cols: u64 = if picked < 3 { picked } else { 3 }
+        let needed = (picked + cols - 1) / cols
+        let rows: u64 = if needed < 3 { needed } else { 3 }
+        run_ffmpeg(["-v", "error", "-y", "-i", std.path.join_in(std.path.host_flavor(), tmp, "pick_%02d.png"), "-vf", "$pad,tile=${cols}x$rows:padding=6:margin=6:color=0x1e293b", "-frames:v", "1", "-q:v", "3", grid_path.clone()], "tile grid", "tile grid")?
+    }
+
+    let bytes = try { std.sys.Fs.read(grid_path)? } catch {
+        std.sys.IoError { kind, .. } => fail MediaError { message: "read temporal delta grid: $kind" },
+    }
+    VideoGrid { data_base64: base64(bytes.view_of()), delta_count: if delta_count < 1 { 1 } else { delta_count }, duration_s }
+}
+
+priv fn try_shrink(program: str, args: Vec<str>, dst: str, original_len: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process } {
+    let out = try { run_tool(program, args)? } catch { std.sys.IoError { .. } => return .None }
+    if !succeeded(out) { return .None }
+    let bytes = try { std.sys.Fs.read(dst)? } catch { std.sys.IoError { .. } => return .None }
+    if bytes.is_empty() || bytes.len() > HARD_LIMIT_BYTES || bytes.len() >= original_len { return .None }
+    .Some(bytes)
+}
+
+priv fn shrink_image(path: str, original_len: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } {
+    let tmp = try { make_scratch_dir()? } catch { MediaError { .. } => return .None }
+    defer remove_scratch_dir(tmp)
+    let dst = std.path.join_in(std.path.host_flavor(), tmp, "compressed.jpg")
+    if try_shrink("sips", ["-Z", "2048", "-s", "format", "jpeg", "-s", "formatOptions", "82", path.clone(), "--out", dst.clone()], dst, original_len) is .Some(bytes) {
+        return .Some(bytes.clone())
+    }
+    try_shrink("ffmpeg", ["-v", "error", "-y", "-i", path.clone(), "-vf", "scale='min(2048,iw)':-2", "-q:v", "4", dst.clone()], dst, original_len)
+}
+
+priv fn compress_image_if_needed(path: str, raw_mime: str) -> MediaBlock needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { MediaError } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => fail MediaError { message: "read attachment $path: $kind" },
+    }
+    if bytes.len() <= TARGET_BYTES { return MediaBlock { mime_type: raw_mime.clone(), data_base64: base64(bytes.view_of()) } }
+    if shrink_image(path, bytes.len()) is .Some(small) { return MediaBlock { mime_type: "image/jpeg", data_base64: base64(small.view_of()) } }
+    if bytes.len() <= HARD_LIMIT_BYTES { return MediaBlock { mime_type: raw_mime.clone(), data_base64: base64(bytes.view_of()) } }
+    fail MediaError { message: "image attachment $path exceeds 4MB limit and could not be compressed" }
+}

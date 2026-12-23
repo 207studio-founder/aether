@@ -1,0 +1,233 @@
+namespace aether_policy
+
+priv fn outcome(gate: PolicyGate, path: str, is_write: bool) -> str needs { std.sys.Fs } {
+    try { PolicyGate.resolve_path(gate, path, is_write)? } catch {
+        PolicyError.ReadOnlyViolation(_) => "readonly",
+        PolicyError.ReadRootNotAuthorized(_) => "unauthorized",
+        PolicyError.ProtectedPath(_) => "protected",
+        PolicyError.PathEscape(d) => "other:$d",
+        PolicyError.BlockedCommand(d) => "other:$d",
+        PolicyError.WriteScratchNotAuthorized(d) => "other:$d",
+        PolicyError.Io(e) => "other:${e.path}",
+    }
+}
+
+priv fn refused_sbpl(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = build_macos_sbpl(path, SandboxPolicy.WorkspaceWrite)?
+        false
+    } catch { SandboxError.UnsafePath(_) => true }
+}
+
+test "policy_gate_enforces_boundaries" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let ro = PolicyGate.new(t.path(), SandboxPolicy.ReadOnly)
+        assert outcome(ro, "a.txt", true) == "readonly"
+        assert outcome(ro, "../../etc/passwd", false) == "unauthorized"
+        assert verdict(ro, destructive_root_delete(), false) == "blocked"
+        assert outcome(ro, ".aether/hooks.toml", true) == "readonly"
+        let ww = PolicyGate.new(t.path(), SandboxPolicy.WorkspaceWrite)
+        assert outcome(ww, ".aether/hooks.toml", true) == "protected"
+        assert outcome(ww, ".git/hooks/pre-commit", true) == "protected"
+    }
+}
+
+test "sbpl_workspace_write_profile_enforces_boundaries" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let sbpl = build_macos_sbpl(t.path(), SandboxPolicy.WorkspaceWrite)?
+        assert sbpl.contains("(deny file-write*)")
+        assert sbpl.contains("(allow file-write*")
+        assert refused_sbpl("/tmp/bad\"path")
+        assert refused_sbpl("/tmp/bad\\path")
+    }
+}
+
+test "sbpl_with_vault_enforces_strict_boundaries" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let sbpl = build_macos_sbpl_with_vault(t.path(), SandboxPolicy.WorkspaceWrite, .Some("${t.path()}/vault"))?
+        assert sbpl.contains("(deny file-read*")
+        assert sbpl.contains("(deny file-write*")
+        assert sbpl.contains(".git/config")
+    }
+}
+
+test "readonly_policy_blocks_redirects_and_interpreters" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let ro = PolicyGate.new(t.path(), SandboxPolicy.ReadOnly)
+        assert verdict(ro, "printf x >out.txt", false) == "readonly"
+        assert verdict(ro, "python3 -c \"open('x','w').write('1')\"", false) == "readonly"
+        assert verdict(ro, "cat README.md", false) == "allowed"
+    }
+}
+
+test "readonly_profile_without_scratch_is_byte_identical" {
+    provide { std.sys.Host } {
+        let ws = "/nonexistent-aether-ws/project"
+        let strict = "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write* (literal \"/dev/null\"))\n"
+        assert build_macos_sbpl(ws, SandboxPolicy.ReadOnly)? == strict
+        assert build_macos_sbpl_scoped(ws, SandboxPolicy.ReadOnly, .None, .None)? == strict
+        let vault = "/nonexistent-aether-vault"
+        assert build_macos_sbpl_with_vault(ws, SandboxPolicy.ReadOnly, .Some(vault.clone()))? == build_macos_sbpl_scoped(ws, SandboxPolicy.ReadOnly, .Some(vault.clone()), .None)?
+    }
+}
+
+test "operator_roots_add_scratch_allow_and_trailing_read_root_denies" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let root = std.sys.Fs.resolve(t.path())?
+        let ws = "$root/ws"
+        let vault = "$root/vault"
+        let refs = "$root/refs"
+        let scratch = "$root/build-scratch"
+        make_dirs([ws.clone(), vault.clone(), refs.clone(), scratch.clone()])?
+        let deny_refs = "(deny file-write* (subpath \"$refs\"))\n"
+        let allow_scratch = "(subpath \"$scratch\")"
+        for policy in [SandboxPolicy.ReadOnly, SandboxPolicy.WorkspaceWrite, SandboxPolicy.FullAccess] {
+            let base = build_macos_sbpl_with_vault(ws, policy, .Some(vault.clone()))?
+            let with_roots = build_macos_sbpl_operator(ws, policy, .Some(vault.clone()), .None, [refs.clone()], .Some(scratch.clone()))?
+            assert with_roots.ends_with(deny_refs)
+            assert with_roots.contains(allow_scratch) == (policy != SandboxPolicy.FullAccess)
+            assert !base.contains(refs)
+            assert build_macos_sbpl_operator(ws, policy, .Some(vault.clone()), .None, [], .None)? == base
+        }
+        let ro = build_macos_sbpl_operator(ws, SandboxPolicy.ReadOnly, .Some(vault.clone()), .None, [], .Some(scratch.clone()))?
+        assert ro.ends_with("(deny file-write*)\n(allow file-write* (literal \"/dev/null\") $allow_scratch)\n")
+    }
+}
+
+test "extra_write_dirs_are_allowed_only_when_isolated" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let root = std.sys.Fs.resolve(t.path())?
+        let ws = "$root/ws"
+        let vault = "$root/vault"
+        let extra = "$root/extra"
+        make_dirs(["$ws/inner", "$vault/inner", extra.clone()])?
+        let base = build_macos_sbpl_with_vault(ws, SandboxPolicy.ReadOnly, .Some(vault.clone()))?
+        assert build_macos_sbpl_with_extras(ws, SandboxPolicy.ReadOnly, .Some(vault.clone()), .None, [], .None, ["$ws/inner", "$vault/inner", root.clone(), "$root/absent"])? == base
+        let allowed = build_macos_sbpl_with_extras(ws, SandboxPolicy.ReadOnly, .Some(vault.clone()), .None, [], .None, [extra.clone()])?
+        assert allowed.contains("(literal \"/dev/null\") (subpath \"$extra\")")
+    }
+}
+
+test "workspace_write_and_full_access_profiles_ignore_scratch" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let ws = "${t.path()}/ws"
+        let vault = "${t.path()}/vault"
+        let scratch = "${t.path()}/scratch"
+        make_dirs([ws.clone(), vault.clone(), scratch.clone()])?
+        for policy in [SandboxPolicy.WorkspaceWrite, SandboxPolicy.FullAccess] {
+            let with_scratch = build_macos_sbpl_scoped(ws, policy, .Some(vault.clone()), .Some(scratch.clone()))?
+            assert with_scratch == build_macos_sbpl_with_vault(ws, policy, .Some(vault.clone()))?
+            assert !with_scratch.contains(scratch)
+        }
+    }
+}
+
+test "readonly_profile_allows_only_dev_null_and_isolated_scratch" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let ws = "${t.path()}/ws"
+        let vault = "${t.path()}/vault"
+        let scratch = "${t.path()}/scratch"
+        make_dirs([ws.clone(), vault.clone(), scratch.clone()])?
+        let canon = std.sys.Fs.resolve(scratch)?
+        let sbpl = build_macos_sbpl_scoped(ws, SandboxPolicy.ReadOnly, .Some(vault.clone()), .Some(canon.clone()))?
+        assert sbpl.ends_with("(deny file-write*)\n(allow file-write* (literal \"/dev/null\") (subpath \"$canon\"))\n(deny file-write* (literal \"$canon\"))\n")
+        assert count(sbpl, "(allow file-write*") == 1
+        assert count(sbpl, "(subpath \"$canon\")") == 1
+        assert sbpl.contains("(deny file-read* (subpath")
+        assert !sbpl.contains("no-sandbox")
+    }
+}
+
+test "readonly_scratch_overlapping_workspace_vault_or_unsafe_fails_closed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let root = std.sys.Fs.resolve(t.path())?
+        let ws = "$root/ws"
+        let vault = "$root/vault"
+        let ws_inner = "$ws/inner"
+        let vault_inner = "$vault/inner"
+        let outside = "$root/outside"
+        let quoted = "$root/bad\"dir"
+        make_dirs([ws_inner.clone(), vault_inner.clone(), outside.clone(), quoted.clone()])?
+        let strict = build_macos_sbpl_scoped(ws, SandboxPolicy.ReadOnly, .Some(vault.clone()), .None)?
+        let bad: Vec<str> = [ws.clone(), ws_inner.clone(), vault.clone(), vault_inner.clone(), root.clone(), quoted.clone(), "relative/scratch"]
+        for scratch in bad {
+            assert build_macos_sbpl_scoped(ws, SandboxPolicy.ReadOnly, .Some(vault.clone()), .Some(scratch.clone()))? == strict
+            assert !readonly_scratch_is_isolated(ws, .Some(vault.clone()), scratch)
+        }
+        if std.os.target() == std.os.Os.MacOs {
+            assert !readonly_scratch_is_isolated(ws, .Some(vault.clone()), "$root/WS")
+            assert !readonly_scratch_is_isolated(ws, .Some(vault.clone()), "$root/Vault/inner")
+        }
+    }
+}
+
+test "readonly_scratch_symlink_or_non_canonical_or_non_dir_yields_strict_profile" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let root = std.sys.Fs.resolve(t.path())?
+        let ws = "$root/ws"
+        let vault = "$root/vault"
+        let outside = "$root/outside"
+        make_dirs([ws.clone(), vault.clone(), outside.clone()])?
+        let strict = build_macos_sbpl_scoped(ws, SandboxPolicy.ReadOnly, .Some(vault.clone()), .None)?
+        let link = "$root/scratch-link"
+        std.sys.Fs.symlink(outside, link)?
+        let dotdot = "$outside/../outside"
+        let file = "$root/scratch-file"
+        std.sys.write_text(file, "x")?
+        let bad: Vec<str> = [link.clone(), dotdot.clone(), file.clone(), "$root/absent"]
+        for scratch in bad {
+            assert build_macos_sbpl_scoped(ws, SandboxPolicy.ReadOnly, .Some(vault.clone()), .Some(scratch.clone()))? == strict
+        }
+        assert !readonly_scratch_is_isolated(ws, .Some(vault.clone()), link)
+        assert !readonly_scratch_is_isolated(ws, .Some(vault.clone()), dotdot)
+        assert readonly_scratch_is_isolated(ws, .Some(vault.clone()), outside)
+        let pinned = build_macos_sbpl_scoped(ws, SandboxPolicy.ReadOnly, .Some(vault.clone()), .Some(outside.clone()))?
+        assert pinned != strict
+        assert pinned.contains("(subpath \"$outside\")")
+        assert pinned.contains("(deny file-write* (literal \"$outside\"))")
+        assert position(pinned, "(allow file-write*") < position(pinned, "(deny file-write* (literal")
+    }
+}
+
+test "only_full_access_profile_exempts_bin_ps_from_sandbox" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let ws = "${t.path()}/ws"
+        let vault = "${t.path()}/vault"
+        let scratch = "${t.path()}/scratch"
+        make_dirs([ws.clone(), vault.clone(), scratch.clone()])?
+        let rule = "(allow process-exec (with no-sandbox) (literal \"/bin/ps\"))\n"
+        let full = build_macos_sbpl_with_vault(ws, SandboxPolicy.FullAccess, .Some(vault.clone()))?
+        assert full.ends_with(rule)
+        assert count(full, "no-sandbox") == 1
+        assert position(full, "(deny file-read* (subpath") < position(full, rule)
+        assert full.contains("(deny file-write* (subpath")
+        for policy in [SandboxPolicy.ReadOnly, SandboxPolicy.WorkspaceWrite] {
+            let plain = build_macos_sbpl_with_vault(ws, policy, .Some(vault.clone()))?
+            assert !plain.contains("no-sandbox")
+            let scoped = build_macos_sbpl_scoped(ws, policy, .Some(vault.clone()), .Some(scratch.clone()))?
+            assert !scoped.contains("no-sandbox")
+        }
+    }
+}

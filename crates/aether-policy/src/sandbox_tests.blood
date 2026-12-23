@@ -1,0 +1,58 @@
+namespace aether_policy
+
+priv fn count(text: str, needle: str) -> u64 {
+    text.split(needle).len() - 1
+}
+
+priv fn position(text: str, needle: str) -> u64 {
+    text.find(needle) ?? std.u64.MAX
+}
+
+test "capability_line_is_honest_about_enforcement" {
+    let macos = std.os.target() == std.os.Os.MacOs
+    let seatbelt: str = if macos { "Seatbelt enforced" } else { "command filtering only · no OS isolation" }
+    let line = effective_capability_line(SandboxPolicy.ReadOnly, SandboxConfig.Auto, true, 0, .None)
+    assert line == "read-only · $seatbelt"
+    assert line.lines().len() == 1
+    assert effective_capability_line(SandboxPolicy.ReadOnly, SandboxConfig.None, true, 0, .None) == "read-only · command filtering only · no OS isolation"
+    assert effective_capability_line(SandboxPolicy.ReadOnly, SandboxConfig.Auto, false, 0, .None) == "read-only · command filtering only · no OS isolation"
+    assert effective_capability_line(SandboxPolicy.WorkspaceWrite, SandboxConfig.MacOsSeatbelt, false, 0, .None) == "workspace-write · Seatbelt unavailable · strict mode refuses exec"
+    assert effective_capability_line(SandboxPolicy.FullAccess, SandboxConfig.None, false, 0, .None) == "full-access · no OS isolation"
+    assert effective_capability_line(SandboxPolicy.WorkspaceWrite, SandboxConfig.None, false, 0, .None) == "workspace-write · path checks + destructive-command filter only · no OS isolation"
+    if macos {
+        assert effective_capability_line(SandboxPolicy.FullAccess, SandboxConfig.MacOsSeatbelt, true, 0, .None) == "full-access · Seatbelt vault guard only"
+    }
+    assert effective_capability_line(SandboxPolicy.ReadOnly, SandboxConfig.None, false, 2, .Some("/scratch")) == "read-only · command filtering only · no OS isolation · read-roots=2 · write-scratch=/scratch"
+}
+
+test "sandbox_config_and_error_wire_forms" {
+    let fallback: SandboxConfig = std.Default.default()
+    assert fallback == SandboxConfig.Auto
+    assert std.json.encode(SandboxConfig.Auto) == "\"auto\""
+    assert std.json.encode(SandboxConfig.MacOsSeatbelt) == "\"mac_os_seatbelt\""
+    assert std.json.encode(SandboxConfig.None) == "\"none\""
+    assert "${SandboxError.UnsafePath("p")}" == "unsafe workspace path for SBPL profile: p"
+}
+
+test "sbpl_paths_refuse_every_rule_breaking_character" {
+    let unsafe_paths: Vec<str> = ["/a\"b", "/a\\b", "/a\nb", "/a\rb", "/a\0b", "/a(b", "/a)b", "/a;b", "/a\tb", "/a\u{7F}b", "/a\u{85}b"]
+    for path in unsafe_paths {
+        let got = try { sanitize_sbpl_path(path)? } catch { SandboxError.UnsafePath(_) => "refused" }
+        assert got == "refused"
+    }
+    assert sanitize_sbpl_path("/Library/Application Support/é")? == "/Library/Application Support/é"
+}
+
+test "seatbelt_probe_reports_the_host" {
+    provide { std.sys.Host } {
+        assert macos_seatbelt_available() == (std.os.target() == std.os.Os.MacOs && std.sys.Fs.exists("/usr/bin/sandbox-exec")?)
+    }
+}
+
+test "sbpl_workspace_write_text_is_exact" {
+    provide { std.sys.Host } {
+        let ws = "/nonexistent-aether-ws/project"
+        let want = "(version 1)\n(allow default)\n(deny file-read* (subpath \"/nonexistent-v\"))\n(deny file-write* (subpath \"/nonexistent-v\"))\n(deny file-write*)\n(allow file-write* (subpath \"$ws\") (subpath \"/nonexistent-s\") (subpath \"/tmp\") (subpath \"/private/tmp\") (literal \"/dev/null\"))\n(deny file-write* (subpath \"$ws/.aether\"))\n(deny file-write* (subpath \"$ws/.git/hooks\"))\n(deny file-write* (literal \"$ws/.git/config\"))\n(deny file-write* (subpath \"/nonexistent-r\"))\n"
+        assert build_macos_sbpl_operator(ws, SandboxPolicy.WorkspaceWrite, .Some("/nonexistent-v"), .None, ["/nonexistent-r"], .Some("/nonexistent-s"))? == want
+    }
+}

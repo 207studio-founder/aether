@@ -1,0 +1,54 @@
+namespace aether_exec.workspace_watch
+
+test "alerts on external modification and ignores self mutation after refresh" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("watch")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let file = std.path.join(dir, "src/lib.rs")
+        std.sys.Fs.make_dir_all(std.path.join(dir, "src"))?
+        std.sys.write_text(file, "pub fn a() -> i32 { 1 }\n")?
+        let watch = WorkspaceFileWatch.new()
+        assert watch.record_file(dir, file)
+        assert watch.check_external_conflicts(dir).len() == 0
+
+        std.sys.write_text(file, "pub fn a() -> i32 { 2 }\n")?
+        let conflicts = watch.check_external_conflicts(dir)
+        assert conflicts.len() == 1
+        assert conflicts[0].rel_path == "src/lib.rs"
+        assert conflicts[0].kind == .Modified
+        let msg = format_conflict_advisory(conflicts) ?? ""
+        assert msg.contains("src/lib.rs (modified)")
+        assert watch.check_external_conflicts(dir).len() == 0
+
+        std.sys.write_text(file, "pub fn a() -> i32 { 3 }\n")?
+        watch.refresh_after_self_mutation(dir)
+        assert watch.check_external_conflicts(dir).len() == 0
+    }
+}
+
+test "alerts on external deletion and extracts paths from shell cmd" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("watch")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let a = std.path.join(dir, "a.rs")
+        std.sys.Fs.make_dir_all(std.path.join(dir, "sub"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir, ".git"))?
+        std.sys.write_text(a, "v1")?
+        std.sys.write_text(std.path.join(dir, "sub/b.rs"), "v1")?
+        std.sys.write_text(std.path.join(dir, ".git/HEAD"), "ref: refs/heads/main\n")?
+
+        let watch = WorkspaceFileWatch.new()
+        let keys = watch.record_files_from_cmd(dir, dir, "cat ./a.rs && sed -n '1,10p' \"sub/b.rs\" .git/HEAD missing.rs")
+        assert keys.len() == 2
+        assert watch.tracked_len() == 2
+
+        std.sys.Fs.remove(a)?
+        let conflicts = watch.check_external_conflicts(dir)
+        assert conflicts.len() == 1
+        assert conflicts[0].rel_path == "a.rs"
+        assert conflicts[0].kind == .Deleted
+        assert watch.tracked_len() == 1
+    }
+}

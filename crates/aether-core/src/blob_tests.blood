@@ -1,0 +1,78 @@
+namespace aether_core
+
+priv fn numbered_rows(count: u64) -> str {
+    let body: str = ""
+    for i in 1..=count {
+        let n: str = std.text.show(i)
+        let padded: str = ""
+        std.text.push_pad_start(mut padded, n, 3, std.text.Char('0'))
+        body.push("row-$padded\n")
+    }
+    body
+}
+
+test "read_slice_unbounded reads all 500 lines and exact subset" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("blob")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let store: BlobStore = BlobStore.new(dir.join("blobs")?)?
+        let body: str = numbered_rows(500)
+        let outcome: SpillOutcome = store.spill_if_large(std.bytes.of_str(body), 256)?
+        let handle: str = match outcome {
+            .Spilled { handle, .. } => handle.clone(),
+            .Inline { .. } => "",
+        }
+        assert !handle.is_empty()
+        let all: str = store.read_slice_unbounded(handle, 1, .None)?
+        assert all == store.read_slice_unbounded(handle, 1, .Some(0))?
+        assert all.contains("[blob")
+        assert all.contains("lines 1-500 of 500]")
+        assert all.contains("1: row-001")
+        assert all.contains("500: row-500")
+        let subset: str = store.read_slice_unbounded(handle, 10, .Some(50))?
+        assert subset.contains("lines 10-59 of 500]")
+        assert subset.contains("10: row-010")
+        assert subset.contains("59: row-059")
+        assert !subset.contains("60: row-060")
+    }
+}
+
+test "blob prune removes oldest unprotected blobs and resolves prefixes" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("prune")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let store: BlobStore = BlobStore.new(dir.join("blobs")?)?
+        let first: str = store.put(std.bytes.of_str("aaaaaaaaaa"))?
+        let second: str = store.put(std.bytes.of_str("bbbbbbbbbb"))?
+        let short: str = first[0..6].clone()
+        let by_short: str = store.resolve_path(short)?
+        assert by_short == store.resolve_path("blob://$first")?
+        let bad: str = try {
+            store.resolve_path("zz")?
+        } catch {
+            e => e.message()
+        }
+        assert bad == "invalid blob handle: zz"
+        let missing: bool = try {
+            let _ = store.resolve_path("000000000000")?
+            false
+        } catch {
+            BlobError.NotFound { .. } => true,
+            _ => ?
+        }
+        assert missing
+        let keep: Set<str> = Set.new()
+        let _ = keep.insert("blob://${first[0..12]}")
+        assert store.prune(100, keep)? == 0
+        assert store.prune(0, keep)? == 1
+        assert std.sys.Fs.exists(store.resolve_path(first)?)?
+        let gone: bool = try {
+            let _ = store.resolve_path(second)?
+            false
+        } catch {
+            BlobError.NotFound { .. } => true,
+            _ => ?
+        }
+        assert gone
+    }
+}

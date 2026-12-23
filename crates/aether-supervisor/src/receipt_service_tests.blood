@@ -1,0 +1,70 @@
+namespace aether_supervisor
+
+priv fn receipt(key: str, state: str, cmd: str, elapsed: u64, hash: str, folded: str) -> CachedReceipt needs { std.sys.Clock } {
+    CachedReceipt {
+        key: key.clone(),
+        state_hash: state.clone(),
+        cmd: cmd.clone(),
+        exit_code: 0i32,
+        elapsed_ms: elapsed,
+        output_hash: hash.clone(),
+        folded_output: folded.clone(),
+        created_unix_ms: aether_exec.status.unix_ms_now(),
+    }
+}
+
+test "file receipt cache stores and hits by state and cmd key" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup-rcpt")?
+        defer std.r#test.TempDir.close(move dir)?
+        let cache: FileReceiptCache = FileReceiptCache.new(dir.path(), DEFAULT_RECEIPT_TTL_MS)
+        let key: str = receipt_cache_key("state_abc", ".", "echo ok", "env0")
+        assert cache.lookup(key) is .None
+        let rec: CachedReceipt = receipt(key, "state_abc", "echo ok", 42, "h", "ok")
+        cache.store(rec)?
+        let .Some(found) = cache.lookup(key) else {
+            assert false
+            return
+        }
+        assert found.encode() == rec.encode()
+    }
+}
+
+test "auto idle receipt daemon deduplicates single flight and exits when idle" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "aesup-d")?
+        defer std.r#test.TempDir.close(move dir)?
+        let sock: str = dir.join("receipts.sock")?
+        let cache_dir: str = dir.join("cache")?
+        let key: str = receipt_cache_key("s1", ".", "verify", "e1")
+        let rec: CachedReceipt = receipt(key, "s1", "verify", 99, "hash99", "passed")
+        scope {
+            let daemon = fork { try { serve_auto_idle_receipt_daemon(sock, cache_dir, std.time.millis(250))?; true } catch { aether_exec.supervisor.SupervisorError { .. } => false } }
+            for i in 0..40u64 {
+                if (std.sys.Fs.exists(sock) ?? false) { break }
+                std.time.sleep(std.time.millis(15))
+            }
+            assert (std.sys.Fs.exists(sock) ?? false)
+
+            let client_a: ReceiptCacheClient = ReceiptCacheClient.new(cache_dir, .Some(sock.clone()))
+            assert client_a.claim_or_lookup(key) is .None
+
+            let waiter = fork {
+                let client_b: ReceiptCacheClient = ReceiptCacheClient.new(cache_dir, .Some(sock.clone()))
+                match client_b.claim_or_lookup(key) {
+                    .Some(found) => found.encode(),
+                    .None => "",
+                }
+            }
+            std.time.sleep(std.time.millis(40))
+            let stored: bool = try { client_a.store(rec)?; true } catch { aether_exec.supervisor.SupervisorError { .. } => false }
+            assert stored
+            assert std.tasks.Task.join_ok(move waiter) == rec.encode()
+
+            let started: u64 = std.sys.Clock.now()
+            assert std.tasks.Task.join_ok(move daemon)
+            assert std.sys.Clock.now() - started < 3000000000u64
+        }
+        assert !(std.sys.Fs.exists(sock) ?? false)
+    }
+}

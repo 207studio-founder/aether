@@ -1,0 +1,60 @@
+namespace aether_supervisor
+
+priv fn os_error_text(code: i32) -> str {
+    let name: str = if code == std.os.EPERM {
+        "Operation not permitted"
+    } else if code == std.os.ENOENT {
+        "No such file or directory"
+    } else if code == std.os.ESRCH {
+        "No such process"
+    } else if code == std.os.EACCES {
+        "Permission denied"
+    } else if code == std.os.EEXIST {
+        "File exists"
+    } else {
+        "system error"
+    }
+    "$name (os error $code)"
+}
+
+priv fn io_text(kind: std.sys.IoKind) -> str {
+    let text: str = match kind {
+        .NotFound => "No such file or directory (os error 2)",
+        .Denied => "Permission denied (os error 13)",
+        .Exists => "File exists (os error 17)",
+        .NotDir => "Not a directory (os error 20)",
+        .IsDir => "Is a directory (os error 21)",
+        .Invalid => "Invalid argument (os error 22)",
+        .Other { code } => "os error $code",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "Broken pipe (os error 32)",
+        .UnexpectedEof => "unexpected end of file",
+        .WouldBlock => "operation would block",
+    }
+    text
+}
+
+priv fn parent_of(path: str) -> str {
+    std.path.parent_in(std.path.host_flavor(), path) ?? "."
+}
+
+priv fn write_replace(path: str, text: str) needs { std.sys.Fs } fails { aether_exec.supervisor.SupervisorError } {
+    try {
+        let parent: str = parent_of(path)
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+        std.sys.Fs.write_durable(path, std.bytes.of_str(text), std.os.SyncMode.Stable)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail aether_exec.supervisor.SupervisorError { reason: io_text(kind) }
+    }
+}
+
+priv fn pretty(compact: str) -> str {
+    try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact.clone() }
+}
+
+priv fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+}

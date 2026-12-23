@@ -1,0 +1,199 @@
+namespace aether_exec.snapshot
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    aether_exec.patch.read_utf8(path)?
+}
+
+priv fn put(root: str, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, rel)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
+    std.sys.write_text(path, content)?
+}
+
+priv fn link(target: str, at: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.symlink(target, at)?
+}
+
+priv fn kind_of(path: str) -> str needs { std.sys.Fs } {
+    match lstat_kind(path) {
+        .Some(.Symlink) => "link",
+        .Some(.Dir) => "dir",
+        .Some(.File) => "file",
+        .Some(.Other) => "other",
+        .None => "none",
+    }
+}
+
+priv fn count_entries(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list(path)?.len()
+}
+
+test "preserve links never deletes overwrites or descends into existing links" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("snap")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let outside = std.path.join(root, "outside")
+        put(outside, "precious.txt", "precious")?
+        put(root, "target.txt", "target-original")?
+        let ws = std.path.join(root, "ws")
+        put(ws, "sub/in.txt", "v1")?
+        put(ws, "file.txt", "file-v1")?
+        put(ws, "dirname", "dir-shadow")?
+        let snap = std.path.join(root, "snap")
+        copy_tree(ws, snap, true)?
+        assert kind_of(std.path.join(snap, "sub/in.txt")) == "file"
+
+        std.sys.Fs.remove(std.path.join(ws, "file.txt"))?
+        std.sys.Fs.remove(std.path.join(ws, "dirname"))?
+        std.sys.Fs.remove_tree(std.path.join(ws, "sub"))?
+        link(std.path.join(root, "target.txt"), std.path.join(ws, "file.txt"))?
+        for name in ["dirname", "sub", "extra-link"] { link(outside, std.path.join(ws, name))? }
+
+        sync_restore(snap, ws, true)?
+
+        for name in ["file.txt", "dirname", "sub", "extra-link"] { assert kind_of(std.path.join(ws, name)) == "link" }
+        assert read(std.path.join(root, "target.txt"))? == "target-original"
+        assert read(std.path.join(outside, "precious.txt"))? == "precious"
+        assert count_entries(outside)? == 1
+    }
+}
+
+test "restore unlinks dir symlink instead of traversing into outside tree" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("snap")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let outside = std.path.join(root, "outside")
+        put(outside, "precious.txt", "precious")?
+        let ws = std.path.join(root, "ws")
+        put(ws, "sub/in.txt", "v1")?
+        put(ws, "sub/precious.txt", "snapshot-copy")?
+        let snap = std.path.join(root, "snap")
+        copy_tree(ws, snap, false)?
+        std.sys.Fs.remove_tree(std.path.join(ws, "sub"))?
+        link(outside, std.path.join(ws, "sub"))?
+
+        sync_restore(snap, ws, false)?
+
+        assert kind_of(std.path.join(ws, "sub")) == "dir"
+        assert read(std.path.join(ws, "sub/in.txt"))? == "v1"
+        assert read(std.path.join(ws, "sub/precious.txt"))? == "snapshot-copy"
+        assert read(std.path.join(outside, "precious.txt"))? == "precious"
+        assert count_entries(outside)? == 1
+    }
+}
+
+test "restore unlinks dir symlink without deleting outside when snapshot lacks it" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("snap")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let outside = std.path.join(root, "outside")
+        put(outside, "precious.txt", "precious")?
+        let ws = std.path.join(root, "ws")
+        std.sys.Fs.make_dir_all(std.path.join(ws, "sub"))?
+        let snap = std.path.join(root, "snap")
+        copy_tree(ws, snap, false)?
+        std.sys.Fs.remove_tree(std.path.join(ws, "sub"))?
+        link(outside, std.path.join(ws, "sub"))?
+
+        sync_restore(snap, ws, false)?
+
+        assert kind_of(std.path.join(ws, "sub")) == "dir"
+        assert count_entries(std.path.join(ws, "sub"))? == 0
+        assert read(std.path.join(outside, "precious.txt"))? == "precious"
+    }
+}
+
+test "restore unlinks file symlink instead of writing through it" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("snap")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let outside = std.path.join(root, "outside")
+        put(outside, "precious.txt", "precious")?
+        let ws = std.path.join(root, "ws")
+        put(ws, "file.txt", "file-v1")?
+        let snap = std.path.join(root, "snap")
+        copy_tree(ws, snap, false)?
+        std.sys.Fs.remove(std.path.join(ws, "file.txt"))?
+        link(std.path.join(outside, "precious.txt"), std.path.join(ws, "file.txt"))?
+
+        sync_restore(snap, ws, false)?
+
+        assert kind_of(std.path.join(ws, "file.txt")) == "file"
+        assert read(std.path.join(ws, "file.txt"))? == "file-v1"
+        assert read(std.path.join(outside, "precious.txt"))? == "precious"
+    }
+}
+
+test "restore replaces symlink shadowing a snapshot directory through the public api" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("snap")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let outside = std.path.join(root, "outside")
+        put(outside, "precious.txt", "precious")?
+        let ws = std.path.join(root, "ws")
+        put(ws, "sub/a.txt", "a")?
+        let snapper = WorkspaceSnapshotter.new("b2-regression")
+        defer snapper.close()
+        assert snapper.capture(ws, "before")?
+        std.sys.Fs.remove_tree(std.path.join(ws, "sub"))?
+        link(outside, std.path.join(ws, "sub"))?
+        snapper.restore(ws, "before")?
+        assert read(std.path.join(ws, "sub/a.txt"))? == "a"
+        assert kind_of(std.path.join(ws, "sub")) != "link"
+        assert read(std.path.join(outside, "precious.txt"))? == "precious"
+        assert count_entries(outside)? == 1
+    }
+}
+
+test "skip links leaves links out of the snapshot while default mode keeps them" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("snap")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let outside = std.path.join(root, "outside")
+        put(outside, "o.txt", "o")?
+        let ws = std.path.join(root, "ws")
+        put(ws, "real.txt", "real")?
+        link(outside, std.path.join(ws, "dirlink"))?
+        link(std.path.join(outside, "o.txt"), std.path.join(ws, "filelink"))?
+
+        let skipped = std.path.join(root, "skipped")
+        copy_tree(ws, skipped, true)?
+        assert kind_of(std.path.join(skipped, "real.txt")) == "file"
+        assert kind_of(std.path.join(skipped, "dirlink")) == "none"
+        assert kind_of(std.path.join(skipped, "filelink")) == "none"
+
+        let kept = std.path.join(root, "kept")
+        copy_tree(ws, kept, false)?
+        assert kind_of(std.path.join(kept, "dirlink")) == "link"
+        assert kind_of(std.path.join(kept, "filelink")) == "link"
+
+        let total: u64 = 0
+        assert measure_tree(ws, mut total, 1024)?
+        assert total == 4
+    }
+}
+
+test "default restore still recreates snapshot symlinks on unix" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("snap")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let ws = std.path.join(root, "ws")
+        std.sys.Fs.make_dir_all(ws)?
+        let target = std.path.join(root, "t1")
+        std.sys.write_text(target, "t")?
+        link(target, std.path.join(ws, "l"))?
+        let snap = std.path.join(root, "snap")
+        copy_tree(ws, snap, false)?
+        std.sys.Fs.remove(std.path.join(ws, "l"))?
+        put(ws, "l", "regular now")?
+        sync_restore(snap, ws, false)?
+        assert std.sys.Fs.read_link(std.path.join(ws, "l"))? == target
+    }
+}

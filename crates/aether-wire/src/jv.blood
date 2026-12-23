@@ -1,0 +1,101 @@
+namespace aether_wire.jv
+
+pub fn string(x: str) -> std.json.Value { .Str { value: x.clone() } }
+
+pub fn number(x: u64) -> std.json.Value { std.json.Value.from_u64(x) }
+
+pub fn boolean(x: bool) -> std.json.Value { .Bool { value: x } }
+
+pub fn list(items: [std.json.Value]) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in items {
+        std.buf.push(mut out, item.clone())
+    }
+    .List { items: move out }
+}
+
+pub fn object(members: [(str, std.json.Value)]) -> std.json.Value {
+    let builder = std.json.object()
+    for member in members {
+        builder.push(member.0, member.1)
+    }
+    builder.finish()
+}
+
+pub fn with_member(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let builder = std.json.object()
+            for i in 0..keys.len() {
+                builder.push(keys[i], values[i])
+            }
+            builder.push(key, value)
+            builder.finish()
+        },
+        _ => v.clone(),
+    }
+}
+
+pub fn ephemeral(v: std.json.Value) -> std.json.Value {
+    aether_wire.jv.with_member(v, "cache_control", aether_wire.jv.object([("type", aether_wire.jv.string("ephemeral"))]))
+}
+
+pub fn child(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? std.json.Value.Null
+}
+
+pub fn text_at(v: std.json.Value, key: str) -> Option<str> {
+    aether_wire.jv.child(v, key).as_str()
+}
+
+pub fn count_at(v: std.json.Value, key: str) -> u64 {
+    aether_wire.jv.child(v, key).as_u64() ?? 0
+}
+
+pub fn items_at(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match aether_wire.jv.child(v, key) {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(items[i].clone())
+            }
+            out
+        },
+        _ => [],
+    }
+}
+
+pub fn parse(text: str) -> std.json.Value fails { aether_wire.WireError } {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        e => fail aether_wire.WireError.Json { detail: "${e}" },
+    }
+}
+
+pub fn parse_or_string(raw: str) -> std.json.Value {
+    try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => aether_wire.jv.string(raw),
+    }
+}
+
+pub fn random_hex(digits: u64) -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes((digits + 1) / 2)?
+    } catch {
+        std.os.Errno { .. } => {
+            assert false
+            []
+        },
+    }
+    let alphabet: str = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for i in 0..digits {
+        let byte = raw[i / 2]
+        let nibble = if i % 2 == 0 { byte / 16 } else { byte % 16 }
+        out.push_byte(alphabet.byte(nibble.to_u64()))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

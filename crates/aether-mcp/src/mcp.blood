@@ -1,0 +1,2720 @@
+namespace aether_mcp.mcp;
+
+pub const CLAUDE_WRAP_SYSTEM_PROMPT: str = """
+You are Aether, an autonomous engineering and systems agent. Act directly with minimal preamble.
+
+Tool:
+- mcp__aether__exec(cmd, cwd?, timeout_s?, detach_after_s?): Run workspace shell commands. `apply_patch` (diffs), `note` (persistent ledger), and `bg` (async jobs) are on PATH. Large outputs fold into previews; read the full output from the overflow log path in the fold header using `mcp__aether__exec`.
+
+Rules:
+- Use only `mcp__aether__exec`. Batch independent read-only calls in parallel when helpful.
+- Detach long commands via `bg start` or `detach_after_s`; verify deliverables before finishing.
+- Do not delete build caches such as `.bench-target` after passing tests.
+- Keep final responses concise.
+"""
+
+pub const STALE_HINT: str = "[aether] identical command and output seen 3+ times in a row; the state is not changing, so try a different approach instead of re-running it."
+
+priv const SERVER_VERSION: str = "0.1.0"
+priv const MCP_PROTOCOL: str = "2024-11-05"
+priv const REPEAT_COLLAPSE_MIN_BYTES: u64 = 512
+
+pub enum ServerEvent {
+    Line { text: str },
+    Eof { error: Option<str> },
+    Done { key: str, output: str, is_error: bool },
+}
+
+pub struct McpWriteError {
+    pub detail: str,
+}
+
+pub struct McpServerError {
+    pub message: str,
+}
+
+pub service McpOutput {
+    fn write_line(line: str) fails { McpWriteError };
+}
+
+pub layer McpOutput.Stdio: McpOutput needs { std.sys.Stdio } {
+    fn write_line(line: str) fails { McpWriteError } {
+        let framed = line.clone()
+        framed.push("\n")
+        try {
+            std.sys.Stdio.write_out(std.bytes.of_str(framed))?
+        } catch {
+            std.sys.IoError { kind, .. } => fail McpWriteError { detail: "$kind" },
+        }
+    }
+}
+
+priv fn exec_tool_description() -> str {
+    let host = match std.os.target() {
+        .MacOs => "macOS (BSD)",
+        .Linux => "Linux (GNU)",
+        .Windows => "Windows (sh)",
+        _ => "Unix",
+    }
+    "Execute $host shell command in workspace (`apply_patch`, `note`, `bg` on PATH); detach long work via `bg`."
+}
+
+priv fn tools_list_result(read_only: bool) -> str {
+    let annotations = if read_only { "\"annotations\":{\"readOnlyHint\":true}," } else { "" }
+    let description = aether_core.encode_str(exec_tool_description())
+    let schema = r#"{"properties":{"cmd":{"type":"string"},"cwd":{"type":"string"},"timeout_s":{"minimum":0,"type":"integer"}},"required":["cmd"],"type":"object"}"#
+    "{\"tools\":[{\"_meta\":{\"anthropic/alwaysLoad\":true},$annotations\"description\":$description,\"inputSchema\":$schema,\"name\":\"exec\"}]}"
+}
+
+priv fn response_ok(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+priv fn response_err(id: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${aether_core.encode_str(message)}}}"
+}
+
+priv fn tool_payload(output: str, is_error: bool) -> str {
+    "{\"content\":[{\"text\":${aether_core.encode_str(output)},\"type\":\"text\"}],\"isError\":$is_error}"
+}
+
+priv struct ResultMemory {
+    stale: aether_agent.StaleRepeat,
+    repeat_last: Option<(str, str)> = .None,
+}
+
+priv fn result_memory() -> ResultMemory {
+    ResultMemory { stale: aether_agent.StaleRepeat.new() }
+}
+
+priv fn pair_is(last: Option<(str, str)>, sig: str, output: str) -> bool {
+    let .Some(pair) = last else { return false }
+    pair.0 == sig && pair.1 == output
+}
+
+priv fn observe_repeat(mut memory: ResultMemory, sig: str, eligible: bool, output: str) -> bool {
+    let same = eligible && pair_is(memory.repeat_last, sig, output)
+    if eligible {
+        memory.repeat_last = .Some((sig.clone(), output.clone()))
+    } else {
+        memory.repeat_last = .None
+    }
+    same && output.len() >= REPEAT_COLLAPSE_MIN_BYTES
+}
+
+priv fn unchanged_notice(output: str, log_path: str) -> str {
+    "[unchanged: same read-only command, exit=0, output identical to the previous call (${output.len()}B) -> full output at $log_path]"
+}
+
+priv fn is_shell_tool(name: str) -> bool {
+    name == "exec" || name == "sh"
+}
+
+priv fn command_of(arguments: std.json.Value) -> Option<str> {
+    aether_mcp.str_member(arguments, "cmd")
+}
+
+priv fn is_mutating_call(tool_name: str, arguments: std.json.Value) -> bool needs { aether_mcp.ToolHost } {
+    if !is_shell_tool(tool_name) {
+        return true
+    }
+    match command_of(arguments) {
+        .Some(cmd) => aether_mcp.ToolHost.is_mutating(cmd),
+        .None => true,
+    }
+}
+
+priv struct Job {
+    key: str,
+    id: str,
+    name: str,
+    cmd: str,
+    sig: str,
+    arguments: str,
+    mutating: bool,
+    cancelled: bool,
+}
+
+priv struct Server {
+    queue: Vec<Job> = [],
+    running: Vec<Job> = [],
+    memory: ResultMemory,
+    broken: Option<str> = .None,
+    read_error: Option<str> = .None,
+    eof: bool = false,
+}
+
+priv fn call_id(job: Job) -> str {
+    "mcp_${job.id}"
+}
+
+priv struct Dispatch {
+    key: str,
+    id: str,
+    name: str,
+    arguments: str,
+}
+
+priv fn run_job(events: std.sync.Channel<ServerEvent>, jobs: std.sync.Channel<Dispatch>) needs { aether_mcp.ToolHost } {
+    let received: Option<Dispatch> = try jobs.recv()
+    let .Some(job) = move received else { return }
+    let parsed = std.json.Value.parse(job.arguments) ?? std.json.Value.Null
+    let call = aether_core.ToolCall { id: job.id.clone(), name: job.name.clone(), arguments: move parsed }
+    let outcome = aether_mcp.ToolHost.execute(call)
+    let _ = events.send(ServerEvent.Done { key: job.key.clone(), output: outcome.output.clone(), is_error: outcome.is_error })
+}
+
+priv fn emit_line(mut server: Server, line: str) needs { McpOutput, aether_mcp.ToolHost } {
+    if server.broken.is_some() {
+        return
+    }
+    try {
+        McpOutput.write_line(line)?
+    } catch {
+        McpWriteError { detail } => {
+            server.broken = .Some(detail.clone())
+            server.queue.clear()
+            for job in server.running {
+                aether_mcp.ToolHost.cancel(call_id(job))
+            }
+        },
+    }
+}
+
+priv fn writers_running(running: Vec<Job>) -> bool {
+    for job in running {
+        if job.mutating {
+            return true
+        }
+    }
+    false
+}
+
+priv fn take_ready(mut server: Server) -> Option<Job> {
+    let .Some(head) = server.queue.get_view(0) else { return .None }
+    let blocked = if head.mutating { !server.running.is_empty() } else { writers_running(server.running) }
+    if blocked {
+        return .None
+    }
+    let taken = try server.queue.remove(0)
+    let .Ok(job) = move taken else { return .None }
+    .Some(move job)
+}
+
+priv fn index_of(jobs: Vec<Job>, key: str) -> Option<u64> {
+    for i in 0..jobs.len() {
+        if jobs[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn handle_cancel(mut server: Server, key: str) needs { McpOutput, aether_mcp.ToolHost } {
+    if index_of(server.queue, key) is .Some(at) {
+        let taken = try server.queue.remove(at)
+        if taken is .Ok(job) {
+            emit_line(mut server, response_ok(job.id, tool_payload("tool execution cancelled before start", true)))
+        }
+        return
+    }
+    if index_of(server.running, key) is .Some(at) {
+        server.running[at].cancelled = true
+        aether_mcp.ToolHost.cancel(call_id(server.running[at]))
+    }
+}
+
+priv fn handle_line(mut server: Server, line: str) needs { McpOutput, aether_mcp.ToolHost } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let parsed = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        err => {
+            emit_line(mut server, response_err("null", -32700, "parse error: $err"))
+            return
+        },
+    }
+    if !parsed.is_object() {
+        emit_line(mut server, response_err("null", -32700, "parse error: request must be a JSON object"))
+        return
+    }
+    let .Some(method) = aether_mcp.str_member(parsed, "method") else {
+        emit_line(mut server, response_err("null", -32700, "parse error: missing field `method`"))
+        return
+    }
+    let params = parsed.get_view("params") ?? std.json.Value.Null
+    let id_value = parsed.get_view("id") ?? std.json.Value.Null
+    if id_value.is_null() {
+        if method == "notifications/cancelled" && params.get_view("requestId") is .Some(target) {
+            handle_cancel(mut server, aether_agent.canonical_json(target))
+        }
+        return
+    }
+    let id = aether_agent.canonical_json(id_value)
+    if method != "tools/call" {
+        let reply = match method {
+            "initialize" => response_ok(id, "{\"capabilities\":{\"tools\":{}},\"protocolVersion\":\"$MCP_PROTOCOL\",\"serverInfo\":{\"name\":\"aether\",\"version\":\"$SERVER_VERSION\"}}"),
+            "ping" => response_ok(id, "{}"),
+            "tools/list" => response_ok(id, tools_list_result(aether_mcp.ToolHost.read_only())),
+            _ => response_err(id, -32601, "method not found: $method"),
+        }
+        emit_line(mut server, reply)
+        return
+    }
+    let raw_name = aether_mcp.str_member(params, "name") ?? ""
+    let tool_name = if raw_name.starts_with("mcp__aether__") { raw_name[13..].clone() } else { raw_name }
+    if tool_name.is_empty() {
+        emit_line(mut server, response_err(id, -32602, "missing params.name"))
+        return
+    }
+    let arguments = match params.get_view("arguments") {
+        .Some(a) => aether_agent.canonical_json(a),
+        .None => "{}",
+    }
+    let decoded = std.json.Value.parse(arguments) ?? std.json.Value.Null
+    let mutating = is_mutating_call(tool_name, decoded)
+    let cmd = command_of(decoded) ?? ""
+    let sig = aether_agent.call_signature(tool_name, decoded)
+    server.queue.push(Job {
+        key: id.clone(),
+        id,
+        name: move tool_name,
+        cmd,
+        sig,
+        arguments,
+        mutating,
+        cancelled: false,
+    })
+}
+
+priv fn handle_done(mut server: Server, key: str, output: str, is_error: bool) needs { McpOutput, aether_mcp.ToolHost } {
+    let .Some(at) = index_of(server.running, key) else { return }
+    let taken = try server.running.remove(at)
+    let .Ok(job) = move taken else { return }
+    let shown = output.clone()
+    if !job.cancelled {
+        let shapes_exec = is_shell_tool(job.name)
+        if shapes_exec {
+            shown = aether_mcp.ToolHost.diet(job.cmd, shown)
+        }
+        let collapsible = shapes_exec && !job.mutating && !is_error
+        let stale = server.memory.stale.observe(job.sig, shown)
+        let repeated = observe_repeat(mut server.memory, job.sig, collapsible, shown)
+        if repeated {
+            shown = unchanged_notice(shown, aether_mcp.ToolHost.output_log_path(shown))
+        }
+        if stale {
+            shown.push("\n")
+            shown.push(STALE_HINT)
+        }
+    }
+    emit_line(mut server, response_ok(job.id, tool_payload(shown, is_error)))
+}
+
+priv fn server_loop(events: std.sync.Channel<ServerEvent>) -> Server needs { McpOutput, aether_mcp.ToolHost, std.tasks.Tasks } {
+    let server = Server { memory: result_memory() }
+    let jobs: std.sync.Channel<Dispatch> = std.sync.Channel.new(0)
+    scope(max_concurrency = 64) {
+        let tasks = Vec.new()
+        loop {
+            loop {
+                let .Some(job) = take_ready(mut server) else { break }
+                let _ = jobs.send(Dispatch {
+                    key: job.key.clone(),
+                    id: call_id(job),
+                    name: job.name.clone(),
+                    arguments: job.arguments.clone(),
+                })
+                server.running.push(move job)
+                tasks.push(fork { run_job(events, jobs) })
+            }
+            if server.eof && server.queue.is_empty() && server.running.is_empty() {
+                break
+            }
+            if server.broken.is_some() && server.running.is_empty() {
+                break
+            }
+            let event = try {
+                events.recv()?
+            } catch {
+                std.sync.ChannelClosed => ServerEvent.Eof { error: .None },
+            }
+            match move event {
+                .Line { text } => {
+                    if server.broken.is_none() {
+                        handle_line(mut server, text)
+                    }
+                },
+                .Eof { error } => {
+                    server.eof = true
+                    server.read_error = move error
+                },
+                .Done { key, output, is_error } => handle_done(mut server, key, output, is_error),
+            }
+        }
+        std.Vec.drain_with(move tasks, { move t => std.tasks.Task.join_ok(move t) })
+    }
+    std.sync.Channel.close(jobs)
+    let _ = std.sync.Channel.into_vec(move jobs)
+    server
+}
+
+priv fn serve_mcp(events: std.sync.Channel<ServerEvent>) needs { McpOutput, aether_mcp.ToolHost, std.tasks.Tasks } fails { McpServerError } {
+    let server = server_loop(events)
+    if server.broken is .Some(detail) {
+        fail McpServerError { message: detail.clone() }
+    }
+    if server.read_error is .Some(detail) {
+        fail McpServerError { message: detail.clone() }
+    }
+}
+
+priv fn line_text(bytes: std.bytes.Bytes, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let stop = if to > from && bytes.byte(to - 1) == '\r' { to - 1 } else { to }
+    for i in from..stop {
+        out.push_byte(bytes.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn pump_stdin(events: std.sync.Channel<ServerEvent>) needs { std.sys.Stdio } {
+    let pending = std.bytes.Bytes.new()
+    let error: Option<str> = .None
+    loop {
+        let got = try {
+            std.sys.Stdio.read_in(mut pending)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                error = .Some("$kind")
+                0
+            },
+        }
+        let start: u64 = 0
+        for i in 0..pending.len() {
+            if pending.byte(i) == '\n' {
+                let _ = events.send(ServerEvent.Line { text: line_text(pending, start, i) })
+                start = i + 1
+            }
+        }
+        if start > 0 {
+            pending.consume(start)
+        }
+        if got == 0 {
+            break
+        }
+    }
+    if !pending.is_empty() {
+        let _ = events.send(ServerEvent.Line { text: line_text(pending, 0, pending.len()) })
+    }
+    let _ = events.send(ServerEvent.Eof { error })
+}
+
+pub fn run_mcp_tools_server() needs { McpOutput, aether_mcp.ToolHost, std.sys.Stdio, std.tasks.Tasks } fails { McpServerError } {
+    let events: std.sync.Channel<ServerEvent> = std.sync.Channel.new(0)
+    let failure: Option<str> = .None
+    scope {
+        let reader = fork { pump_stdin(events) }
+        try {
+            serve_mcp(events)?
+        } catch {
+            McpServerError { message } => failure = .Some(message.clone()),
+        }
+        std.tasks.Task.join_ok(move reader)
+    }
+    std.sync.Channel.close(events)
+    let _ = std.sync.Channel.into_vec(move events)
+    if failure is .Some(message) {
+        fail McpServerError { message: message.clone() }
+    }
+}
+
+priv const EXEC_HEARTBEAT_MS: u64 = 15000
+priv const CMD_DISPLAY_MAX: u64 = 80
+priv const FAILURE_REASON_MAX: u64 = 300
+priv const BATON_GIT_TIMEOUT_NS: u64 = 10000000000
+priv const CAPSULE_COMMANDS_MAX: u64 = 12
+priv const CAPSULE_FILES_MAX: u64 = 40
+priv const CAPSULE_FAILURES_MAX: u64 = 3
+priv const CAPSULE_ERROR_LINES_MAX: u64 = 12
+priv const CAPSULE_GIT_LINES_MAX: u64 = 40
+priv const CAPSULE_CMD_MAX: u64 = 160
+priv const CAPSULE_LINE_MAX: u64 = 300
+priv const CAPSULE_NOTE_MAX: u64 = 1500
+priv const FOLD_MAX_LINES_DEFAULT: str = "240"
+priv const FOLD_MAX_CHARS_DEFAULT: str = "16384"
+priv const REDACTED: str = "[REDACTED]"
+priv const MIN_PREFIXED_TAIL: u64 = 4
+priv const MIN_OPAQUE_RUN: u64 = 32
+priv const WINDOWS_CMDLINE_LIMIT: u64 = 32767
+priv const WINDOWS_CMD_SHIM_LIMIT: u64 = 8191
+
+priv fn owned_strs(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn effective_wrap_heartbeat_ms() -> u64 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("AETHER_HEARTBEAT_MS") else { return EXEC_HEARTBEAT_MS }
+    let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+    let .Some(ms) = parsed else { return EXEC_HEARTBEAT_MS }
+    if ms == 0 { EXEC_HEARTBEAT_MS } else { std.num.max(ms, 50) }
+}
+
+priv fn filter_claude_passthrough(args: Vec<str>) -> Vec<str> {
+    let kept: Vec<str> = []
+    let skip: bool = false
+    for arg in args {
+        if skip {
+            skip = false
+            continue
+        }
+        let lower = std.text.ascii_lower_str(arg)
+        if lower == "--permission-mode" {
+            skip = true
+            continue
+        }
+        if lower.starts_with("--permission-mode=") || lower == "bypasspermissions" {
+            continue
+        }
+        let bypass: bool = false
+        for flag in ["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"] {
+            if lower == flag || lower.starts_with("$flag=") {
+                bypass = true
+            }
+        }
+        if !bypass {
+            kept.push(arg.clone())
+        }
+    }
+    kept
+}
+
+@derive(std.Eq)
+pub enum WrapClaudeSessionMode {
+    Ephemeral,
+    PersistNew,
+    Resume { session_id: str },
+}
+
+priv fn fresh_session_mode(done_check_enabled: bool, user_disabled_persistence: bool) -> WrapClaudeSessionMode {
+    if done_check_enabled && !user_disabled_persistence {
+        WrapClaudeSessionMode.PersistNew
+    } else {
+        WrapClaudeSessionMode.Ephemeral
+    }
+}
+
+priv fn build_wrap_claude_args(
+    model: str,
+    effort: str,
+    mcp_cfg_str: str,
+    session_mode: WrapClaudeSessionMode,
+    passthrough: Vec<str>,
+) -> Vec<str> {
+    let filtered = filter_claude_passthrough(passthrough)
+    let args = owned_strs(["-p", "--model"])
+    args.push(model.clone())
+    args.push("--effort")
+    args.push(effort.clone())
+    for flag in ["--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome"] {
+        args.push(flag.clone())
+    }
+    match session_mode {
+        .Resume { session_id } => {
+            args.push("--resume")
+            args.push(session_id.clone())
+        },
+        .PersistNew => {},
+        .Ephemeral => {
+            let present: bool = false
+            for a in filtered {
+                if a == "--no-session-persistence" {
+                    present = true
+                }
+            }
+            if !present {
+                args.push("--no-session-persistence")
+            }
+        },
+    }
+    for item in ["--tools", "", "--mcp-config"] {
+        args.push(item.clone())
+    }
+    args.push(mcp_cfg_str.clone())
+    for item in ["--allowedTools", "mcp__aether__exec", "--system-prompt"] {
+        args.push(item.clone())
+    }
+    args.push(CLAUDE_WRAP_SYSTEM_PROMPT.trim_end())
+    for item in ["--output-format", "stream-json", "--verbose", "--include-partial-messages"] {
+        args.push(item.clone())
+    }
+    for item in filtered {
+        args.push(item.clone())
+    }
+    args
+}
+
+priv fn resolve_fold_env(parent: Option<str>, default: str) -> str {
+    if parent is .Some(v) && !v.trim().is_empty() {
+        return v.clone()
+    }
+    default.clone()
+}
+
+pub struct McpConfigSpec {
+    pub exe: str,
+    pub workspace: str,
+    pub sandbox_name: str,
+    pub sandbox_policy_name: str,
+    pub sh_timeout: u64,
+    pub exec_detach_after: u64,
+    pub operator_args: Vec<str>,
+    pub status_dir: Option<str>,
+    pub ledger_path: Option<str>,
+    pub job_dir: Option<str>,
+}
+
+priv fn json_string_list(items: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for item in items {
+        parts.push(aether_core.encode_str(item))
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn env_entry(mut parts: Vec<str>, key: str, value: str) {
+    parts.push("${aether_core.encode_str(key)}:${aether_core.encode_str(value)}")
+}
+
+priv fn build_mcp_config(spec: McpConfigSpec) -> str needs { std.sys.Env } {
+    let server_args = owned_strs(["mcp-tools", "--workspace"])
+    server_args.push(spec.workspace.clone())
+    server_args.push("--sandbox")
+    server_args.push(spec.sandbox_name.clone())
+    server_args.push("--sandbox-policy")
+    server_args.push(spec.sandbox_policy_name.clone())
+    server_args.push("--sh-timeout")
+    server_args.push("${spec.sh_timeout}")
+    if spec.exec_detach_after > 0 {
+        server_args.push("--exec-detach-after")
+        server_args.push("${spec.exec_detach_after}")
+    }
+    for arg in spec.operator_args {
+        server_args.push(arg.clone())
+    }
+    let env: Vec<str> = []
+    if spec.status_dir is .Some(dir) {
+        env_entry(mut env, aether_supervisor.EXEC_STATUS_DIR_ENV, dir)
+    }
+    env_entry(mut env, "AETHER_FOLD_MAX_CHARS", resolve_fold_env(std.sys.Env.var("AETHER_FOLD_MAX_CHARS"), FOLD_MAX_CHARS_DEFAULT))
+    env_entry(mut env, "AETHER_FOLD_MAX_LINES", resolve_fold_env(std.sys.Env.var("AETHER_FOLD_MAX_LINES"), FOLD_MAX_LINES_DEFAULT))
+    if spec.job_dir is .Some(dir) {
+        env_entry(mut env, aether_exec.shell.AETHER_JOB_DIR_ENV, dir)
+    }
+    if spec.ledger_path is .Some(path) {
+        env_entry(mut env, aether_exec.shell.AETHER_LEDGER_PATH_ENV, path)
+    }
+    let command = aether_core.encode_str(spec.exe)
+    "{\"mcpServers\":{\"aether\":{\"alwaysLoad\":true,\"args\":${json_string_list(server_args)},\"command\":$command,\"env\":{${std.text.join(env, ",")}}}}}"
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv struct UsageTally {
+    input: u64 = 0,
+    cache_create: u64 = 0,
+    cache_read: u64 = 0,
+    output: u64 = 0,
+}
+
+priv fn field(value: std.json.Value, key: str) -> std.json.Value {
+    let .Some(found) = value.get_view(key) else { return .Null }
+    found.to_owned()
+}
+
+priv fn text_field(value: std.json.Value, key: str) -> Option<str> {
+    aether_mcp.str_member(value, key)
+}
+
+priv fn kind_of(value: std.json.Value, key: str) -> str {
+    aether_mcp.str_member(value, key) ?? ""
+}
+
+priv fn usage_from(usage: std.json.Value) -> UsageTally {
+    UsageTally {
+        input: aether_mcp.u64_member(usage, "input_tokens") ?? 0,
+        cache_create: aether_mcp.u64_member(usage, "cache_creation_input_tokens") ?? 0,
+        cache_read: aether_mcp.u64_member(usage, "cache_read_input_tokens") ?? 0,
+        output: aether_mcp.u64_member(usage, "output_tokens") ?? 0,
+    }
+}
+
+priv fn tally_add(a: UsageTally, b: UsageTally) -> UsageTally {
+    UsageTally {
+        input: a.input + b.input,
+        cache_create: a.cache_create + b.cache_create,
+        cache_read: a.cache_read + b.cache_read,
+        output: a.output + b.output,
+    }
+}
+
+priv fn tally_max(a: UsageTally, b: UsageTally) -> UsageTally {
+    UsageTally {
+        input: std.num.max(a.input, b.input),
+        cache_create: std.num.max(a.cache_create, b.cache_create),
+        cache_read: std.num.max(a.cache_read, b.cache_read),
+        output: std.num.max(a.output, b.output),
+    }
+}
+
+priv fn total_in(t: UsageTally) -> u64 {
+    t.input + t.cache_create + t.cache_read
+}
+
+priv struct RunningCall {
+    id: str,
+    shown: str,
+    started_ns: u64,
+}
+
+priv struct BatonNotes {
+    pending: Map<str, str>,
+    commands: Vec<str> = [],
+    edited: Vec<str> = [],
+    failures: Vec<str> = [],
+    last_text: str = "",
+}
+
+priv fn notes_new() -> BatonNotes {
+    BatonNotes { pending: Map.new() }
+}
+
+priv struct StreamProgress {
+    user_events: u64 = 0,
+    per_message: Map<str, UsageTally>,
+    anonymous: UsageTally,
+    active_message: Option<str> = .None,
+    saw_stream_event: bool = false,
+    running: Vec<RunningCall> = [],
+    running_keys: Map<str, str>,
+    latest_ctx: Option<u64> = .None,
+    final_result: Option<std.json.Value> = .None,
+    baton_threshold: Option<u64> = .None,
+    stop_reason: Option<str> = .None,
+    announced_tools: Set<str>,
+    at_tool_boundary: bool = false,
+    consecutive_tool_errors: u64 = 0,
+    notes: BatonNotes,
+}
+
+priv fn progress_new(baton_threshold: Option<u64>) -> StreamProgress {
+    StreamProgress {
+        per_message: Map.new(),
+        anonymous: UsageTally {},
+        running_keys: Map.new(),
+        announced_tools: Set.new(),
+        notes: notes_new(),
+        baton_threshold,
+    }
+}
+
+priv fn push_bounded(mut queue: Vec<str>, move item: str, max: u64) {
+    queue.push(move item)
+    while queue.len() > max {
+        let _: Option<str> = try queue.remove(0)
+    }
+}
+
+priv fn exit_label(text: str, failed: bool) -> str {
+    if text.starts_with("[exit=") {
+        let end: u64 = 6
+        while end < text.len() && text.byte(end) != ',' && text.byte(end) != ']' {
+            end += 1
+        }
+        if end > 6 {
+            return "exit=${text[6..end]}"
+        }
+    }
+    if failed { "error" } else { "exit=0" }
+}
+
+priv fn char_count(text: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..text.len() {
+        if (text.byte(i) & 192) != 128 {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn byte_of_char(text: str, index: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0..text.len() {
+        if (text.byte(i) & 192) != 128 {
+            if count == index {
+                return i
+            }
+            count += 1
+        }
+    }
+    text.len()
+}
+
+priv fn truncate_chars(text: str, max: u64) -> str {
+    if char_count(text) <= max {
+        return text.clone()
+    }
+    let kept = text[0..byte_of_char(text, max - 3)].clone()
+    "$kept..."
+}
+
+priv fn tail_chars(text: str, max: u64) -> str {
+    let count = char_count(text)
+    if count <= max {
+        return text.clone()
+    }
+    let kept = text[byte_of_char(text, count - max)..].clone()
+    "...$kept"
+}
+
+priv fn collapse_whitespace(text: str) -> str {
+    std.text.join(std.text.split_whitespace(text), " ")
+}
+
+priv fn capsule_command(raw: str) -> str {
+    truncate_chars(collapse_whitespace(redact_secrets(raw)), CAPSULE_CMD_MAX)
+}
+
+priv fn one_line_command(cmd: str) -> str {
+    truncate_chars(collapse_whitespace(redact_secrets(cmd)), CMD_DISPLAY_MAX)
+}
+
+priv fn edited_paths(cmd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in cmd.lines() {
+        let trimmed = line.trim()
+        for prefix in ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: ", "+++ b/"] {
+            if trimmed.starts_with(prefix) {
+                let path = trimmed[prefix.len()..].trim()
+                if !path.is_empty() {
+                    out.push(move path)
+                }
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn is_shaping_header(line: str) -> bool {
+    line.starts_with("[exit=") || line.starts_with("[unchanged: ") || aether_exec.compact.overflow_path_in_header(line).is_some()
+}
+
+priv fn failure_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    for line in text.lines() {
+        if !line.trim().is_empty() && !is_shaping_header(line) {
+            lines.push(line.clone())
+        }
+    }
+    let picked: Vec<str> = []
+    for line in lines {
+        if aether_exec.compact.is_diagnostic_anchor(line) {
+            picked.push(line.clone())
+        }
+    }
+    if picked.is_empty() {
+        let from = if lines.len() > 3 { lines.len() - 3 } else { 0 }
+        for i in from..lines.len() {
+            picked.push(lines[i].clone())
+        }
+    }
+    let out: Vec<str> = []
+    let total = picked.len()
+    for i in 0..total {
+        if total > CAPSULE_ERROR_LINES_MAX && i >= CAPSULE_ERROR_LINES_MAX - 1 && i + 1 != total {
+            continue
+        }
+        out.push(truncate_chars(redact_secrets(picked[i].trim_end()), CAPSULE_LINE_MAX))
+    }
+    out
+}
+
+priv fn note_tool_use(mut notes: BatonNotes, id: str, raw_cmd: str) {
+    for path in edited_paths(raw_cmd) {
+        if !notes.edited.contains(path) && notes.edited.len() < CAPSULE_FILES_MAX {
+            notes.edited.push(path.clone())
+        }
+    }
+    if !notes.pending.contains(id) {
+        notes.pending.insert(id.clone(), raw_cmd.clone())
+    }
+}
+
+priv fn note_result(mut notes: BatonNotes, id: Option<str>, text: str, failed: bool) {
+    let .Some(key) = id else { return }
+    let .Some(raw) = notes.pending.shift_remove(key) else { return }
+    let label = exit_label(text, failed)
+    let shown = capsule_command(raw)
+    push_bounded(mut notes.commands, "[$label] $shown", CAPSULE_COMMANDS_MAX)
+    if label == "exit=0" {
+        return
+    }
+    let block = "$$ $shown  [$label]"
+    for line in failure_lines(text) {
+        block.push("\n")
+        block.push(line)
+    }
+    push_bounded(mut notes.failures, move block, CAPSULE_FAILURES_MAX)
+}
+
+priv fn note_text(mut notes: BatonNotes, text: str) {
+    let trimmed = text.trim()
+    if !trimmed.is_empty() {
+        notes.last_text = move trimmed
+    }
+}
+
+priv fn is_top_level(event: std.json.Value) -> bool {
+    match event.get_view("parent_tool_use_id") {
+        .Some(v) => v.is_null(),
+        .None => true,
+    }
+}
+
+priv fn content_blocks(event: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let content = field(field(event, "message"), "content")
+    if content.is_array() {
+        for i in 0..content.len() {
+            if content.at_view(i) is .Some(block) {
+                out.push(block.to_owned())
+            }
+        }
+    }
+    out
+}
+
+priv fn tool_result_text(block: std.json.Value) -> str {
+    let content = field(block, "content")
+    if content.as_str() is .Some(text) {
+        return text.clone()
+    }
+    let parts: Vec<str> = []
+    if content.is_array() {
+        for i in 0..content.len() {
+            if content.at_view(i) is .Some(part) && aether_mcp.str_member(part, "text") is .Some(text) {
+                parts.push(text.clone())
+            }
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn turns(progress: StreamProgress) -> u64 {
+    1 + progress.user_events
+}
+
+priv fn totals(progress: StreamProgress) -> UsageTally {
+    let sum = progress.anonymous
+    for key in progress.per_message.keys_view() {
+        if progress.per_message.lookup(key) is .Some(tally) {
+            sum = tally_add(sum, tally)
+        }
+    }
+    sum
+}
+
+priv fn merge_message(mut progress: StreamProgress, id: str, tally: UsageTally) -> bool {
+    if progress.per_message.lookup(id) is .Some(existing) {
+        progress.per_message.insert(id.clone(), tally_max(existing, tally))
+        return false
+    }
+    progress.per_message.insert(id.clone(), tally)
+    true
+}
+
+priv fn note_context(mut progress: StreamProgress, tally: UsageTally) {
+    let ctx = total_in(tally)
+    if ctx != 0 {
+        progress.latest_ctx = .Some(ctx)
+    }
+}
+
+priv fn message_tally(progress: StreamProgress, id: Option<str>, fallback: UsageTally) -> UsageTally {
+    let .Some(key) = id else { return fallback }
+    progress.per_message.lookup(key) ?? fallback
+}
+
+priv fn wrap_progress_line(turn: u64, tally: UsageTally, latest_ctx: Option<u64>, wall_s: f64, exact: bool) -> str {
+    let out_op = if exact { "=" } else { ">=" }
+    let ctx = match latest_ctx {
+        .Some(c) => " ctx=$c",
+        .None => "",
+    }
+    let wall = std.text.fmt_f64_fixed(wall_s, 1)
+    "[aether wrap-claude] turn=$turn$ctx in=${total_in(tally)} (cache_read=${tally.cache_read}) out$out_op${tally.output} wall=${wall}s"
+}
+
+priv fn wrap_incomplete_line(signal: str, turn_count: u64, tally: UsageTally, wall_s: f64) -> str {
+    let wall = std.text.fmt_f64_fixed(wall_s, 1)
+    "[aether wrap-claude] INCOMPLETE signal=$signal turns=$turn_count in=${total_in(tally)} (cache_read=${tally.cache_read}) out=${tally.output} wall=${wall}s"
+}
+
+priv fn format_wrap_summary(model: str, result: std.json.Value, wall_s: f64) -> Option<str> {
+    let .Some(usage) = result.get_view("usage") else { return .None }
+    let tally = usage_from(usage.to_owned())
+    let cost: f64 = match result.get_view("total_cost_usd") {
+        .Some(v) => v.as_f64() ?? 0.0,
+        .None => 0.0,
+    }
+    let turn_count = aether_mcp.u64_member(result, "num_turns") ?? 1
+    let cost_text = std.text.fmt_f64_fixed(cost, 4)
+    let wall = std.text.fmt_f64_fixed(wall_s, 2)
+    .Some("[aether wrap-claude] model=$model turns=$turn_count in=${total_in(tally)} (uncached=${tally.input + tally.cache_create}, cache_read=${tally.cache_read}) out=${tally.output} cost=$$$cost_text wall=${wall}s")
+}
+
+priv fn stale_warning_line(cmd: Option<str>) -> str {
+    let shown = cmd ?? "an exec call"
+    "[aether wrap-claude] warning: identical output 3+ times in a row for `$shown`; it may be stuck or looping"
+}
+
+priv struct McpInitError {
+    message: str,
+}
+
+priv fn check_mcp_init(event: std.json.Value) fails { McpInitError } {
+    let servers = field(event, "mcp_servers")
+    if !servers.is_array() {
+        return
+    }
+    for i in 0..servers.len() {
+        let .Some(server) = servers.at_view(i) else { continue }
+        if (aether_mcp.str_member(server, "name") ?? "") != "aether" {
+            continue
+        }
+        let status = aether_mcp.str_member(server, "status") ?? "unknown"
+        if status != "connected" {
+            fail McpInitError { message: "aether MCP server failed to connect (status=$status)" }
+        }
+    }
+}
+
+priv fn drift_warning(progress: StreamProgress, result: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if !progress.saw_stream_event {
+        return out
+    }
+    let .Some(usage) = result.get_view("usage") else { return out }
+    let reported = usage_from(usage.to_owned())
+    let live = totals(progress)
+    if total_in(live) == total_in(reported) && live.cache_read == reported.cache_read && live.output == reported.output {
+        return out
+    }
+    out.push("[aether wrap-claude] warning: live counters drifted from result.usage (live in=${total_in(live)} cache_read=${live.cache_read} out=${live.output}; result in=${total_in(reported)} cache_read=${reported.cache_read} out=${reported.output})")
+    out
+}
+
+priv fn running_index(progress: StreamProgress, id: str) -> Option<u64> {
+    for i in 0..progress.running.len() {
+        if progress.running[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn observe_stream_event(mut progress: StreamProgress, event: std.json.Value, wall_s: f64) -> Vec<str> {
+    progress.saw_stream_event = true
+    let out: Vec<str> = []
+    if !is_top_level(event) {
+        return out
+    }
+    let inner = field(event, "event")
+    let kind = kind_of(inner, "type")
+    if kind == "message_start" {
+        progress.stop_reason = .None
+        let message = field(inner, "message")
+        let tally = usage_from(field(message, "usage"))
+        let id = text_field(message, "id") ?? "stream-anon-${progress.per_message.len()}"
+        let _ = merge_message(mut progress, id, tally)
+        let merged = message_tally(progress, .Some(id.clone()), tally)
+        progress.active_message = .Some(move id)
+        note_context(mut progress, merged)
+    } else if kind == "message_delta" {
+        if text_field(field(inner, "delta"), "stop_reason") is .Some(reason) {
+            progress.stop_reason = .Some(reason.clone())
+        }
+        let .Some(active) = progress.active_message else { return out }
+        let id = active.clone()
+        let tally = usage_from(field(inner, "usage"))
+        let _ = merge_message(mut progress, id, tally)
+        let merged = message_tally(progress, .Some(id.clone()), tally)
+        note_context(mut progress, merged)
+        out.push(wrap_progress_line(turns(progress), totals(progress), progress.latest_ctx, wall_s, true))
+    } else if kind == "content_block_start" {
+        let block = field(inner, "content_block")
+        if kind_of(block, "type") == "tool_use" && text_field(block, "id") is .Some(id) {
+            let _ = progress.announced_tools.insert(id.clone())
+        }
+    }
+    out
+}
+
+priv fn track_tool_use(mut progress: StreamProgress, block: std.json.Value) needs { std.sys.Clock } {
+    if kind_of(block, "type") != "tool_use" {
+        return
+    }
+    let .Some(id) = text_field(block, "id") else { return }
+    let cmd = text_field(field(block, "input"), "cmd")
+    let seen = running_index(progress, id).is_some()
+    if cmd is .Some(raw) {
+        if !seen {
+            note_tool_use(mut progress.notes, id, raw)
+        }
+        if !progress.running_keys.contains(id) {
+            progress.running_keys.insert(id.clone(), aether_exec.status.exec_cmd_key(raw))
+        }
+    }
+    if !seen {
+        let label = cmd ?? (text_field(block, "name") ?? "exec")
+        progress.running.push(RunningCall { id: id.clone(), shown: one_line_command(label), started_ns: std.sys.Clock.now() })
+    }
+}
+
+priv fn observe_assistant(mut progress: StreamProgress, event: std.json.Value, wall_s: f64) -> Vec<str> needs { std.sys.Clock } {
+    let out: Vec<str> = []
+    if !is_top_level(event) {
+        return out
+    }
+    let message = field(event, "message")
+    let tally = usage_from(field(message, "usage"))
+    let message_id = text_field(message, "id")
+    for block in content_blocks(event) {
+        track_tool_use(mut progress, block)
+        if kind_of(block, "type") == "text" && text_field(block, "text") is .Some(text) {
+            note_text(mut progress.notes, text)
+        }
+    }
+    let is_new: bool = true
+    if message_id is .Some(mid) {
+        is_new = merge_message(mut progress, mid, tally)
+    } else {
+        progress.anonymous = tally_add(progress.anonymous, tally)
+    }
+    let merged = message_tally(progress, message_id, tally)
+    note_context(mut progress, merged)
+    if !is_new || progress.saw_stream_event {
+        return out
+    }
+    out.push(wrap_progress_line(turns(progress), totals(progress), progress.latest_ctx, wall_s, false))
+    out
+}
+
+priv fn observe_user(mut progress: StreamProgress, event: std.json.Value) -> Vec<str> {
+    let warnings: Vec<str> = []
+    if !is_top_level(event) {
+        return warnings
+    }
+    progress.user_events += 1
+    let saw_result: bool = false
+    let any_error: bool = false
+    for block in content_blocks(event) {
+        if kind_of(block, "type") != "tool_result" {
+            continue
+        }
+        saw_result = true
+        let tool_use_id = text_field(block, "tool_use_id")
+        let cmd: Option<str> = .None
+        if tool_use_id is .Some(id) {
+            let _ = progress.running_keys.shift_remove(id)
+            let _ = progress.announced_tools.remove(id)
+            if running_index(progress, id) is .Some(at) {
+                let removed = try progress.running.remove(at)
+                if removed is .Ok(call) {
+                    cmd = .Some(call.shown.clone())
+                }
+            }
+        }
+        let text = tool_result_text(block)
+        let failed = aether_mcp.bool_member(block, "is_error") ?? false
+        if failed {
+            any_error = true
+        }
+        note_result(mut progress.notes, tool_use_id, text, failed)
+        if text.trim_end().ends_with(STALE_HINT) {
+            warnings.push(stale_warning_line(cmd))
+        }
+    }
+    if saw_result {
+        if any_error {
+            progress.consecutive_tool_errors += 1
+        } else {
+            progress.consecutive_tool_errors = 0
+        }
+    }
+    progress.at_tool_boundary = saw_result
+        && progress.running.is_empty()
+        && progress.announced_tools.len() == 0
+        && progress.saw_stream_event
+        && (progress.stop_reason ?? "") == "tool_use"
+    warnings
+}
+
+priv fn observe(mut progress: StreamProgress, line: str, wall_s: f64) -> Vec<str> needs { std.sys.Clock } fails { McpInitError } {
+    progress.at_tool_boundary = false
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
+    let .Some(event) = parsed else { return [] }
+    let kind = kind_of(event, "type")
+    if kind == "system" {
+        if kind_of(event, "subtype") == "init" {
+            check_mcp_init(event)?
+        }
+        return []
+    }
+    if kind == "stream_event" {
+        return observe_stream_event(mut progress, event, wall_s)
+    }
+    if kind == "assistant" {
+        return observe_assistant(mut progress, event, wall_s)
+    }
+    if kind == "user" {
+        return observe_user(mut progress, event)
+    }
+    if kind == "result" {
+        let warnings = drift_warning(progress, event)
+        progress.final_result = .Some(move event)
+        return warnings
+    }
+    []
+}
+
+priv fn baton_due(progress: StreamProgress) -> Option<u64> {
+    let .Some(threshold) = progress.baton_threshold else { return .None }
+    if threshold == 0 || !progress.at_tool_boundary || progress.final_result.is_some() {
+        return .None
+    }
+    let .Some(ctx) = progress.latest_ctx else { return .None }
+    if ctx < threshold || progress.consecutive_tool_errors >= 2 {
+        return .None
+    }
+    .Some(ctx)
+}
+
+priv fn running_lines(progress: StreamProgress, older_than_ns: u64, statuses: Vec<aether_exec.status.ExecStatusRecord>) -> Vec<str> needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let active: Vec<(u64, u64)> = []
+    for i in 0..progress.running.len() {
+        let started = progress.running[i].started_ns
+        if now_ns - started >= older_than_ns {
+            active.push((started, i))
+        }
+    }
+    active.sort_by { a, b => a.0.cmp(b.0) }
+    let order: Vec<(u64, u64)> = []
+    for i in 0..statuses.len() {
+        order.push((statuses[i].started_unix_ms, i))
+    }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    let used: Set<u64> = Set.new()
+    let now_ms = aether_exec.status.unix_ms_now()
+    let out: Vec<str> = []
+    for pair in active {
+        let index = pair.1
+        let elapsed = (now_ns - progress.running[index].started_ns) / 1000000000
+        let cmd = progress.running[index].shown.clone()
+        let matched: Option<u64> = .None
+        if progress.running_keys.lookup(progress.running[index].id) is .Some(key) {
+            for entry in order {
+                if !used.contains(entry.1) && statuses[entry.1].cmd_key == key {
+                    matched = .Some(entry.1)
+                    break
+                }
+            }
+        }
+        if matched is .Some(found) {
+            let _ = used.insert(found)
+            let output = match statuses[found].last_output_unix_ms {
+                .Some(at) => "last output ${(if now_ms > at { now_ms - at } else { 0 }) / 1000}s ago",
+                .None => "no output yet",
+            }
+            let phase = statuses[found].phase.as_str()
+            out.push("[aether wrap-claude] exec $phase ${elapsed}s ($output): $cmd")
+        } else {
+            out.push("[aether wrap-claude] exec running ${elapsed}s: $cmd")
+        }
+    }
+    out
+}
+
+priv fn is_secret_byte(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.'
+}
+
+priv fn is_credential_byte(c: u8) -> bool {
+    is_secret_byte(c) || c == '~' || c == '+' || c == '/' || c == '='
+}
+
+priv fn is_pathish_byte(c: u8) -> bool {
+    is_secret_byte(c) || c == '/' || c == '~'
+}
+
+priv fn starts_at(s: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > s.len() {
+        return false
+    }
+    for j in 0..needle.len() {
+        if s.byte(at + j) != needle.byte(j) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn starts_at_ignore_case(s: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > s.len() {
+        return false
+    }
+    for j in 0..needle.len() {
+        if std.text.ascii_lower(s.byte(at + j)) != std.text.ascii_lower(needle.byte(j)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn keep_range(mut out: std.bytes.Bytes, s: str, from: u64, to: u64) {
+    out.push_str_range(s, from, to - from)
+}
+
+priv fn is_sensitive_key(word: str) -> bool {
+    let normalized = std.text.ascii_lower_str(word).replace("-", "_")
+    if normalized.ends_with("tokens") {
+        return false
+    }
+    for part in ["token", "secret", "password", "api_key", "authorization", "cookie"] {
+        if normalized.contains(part) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn whitespace_at(s: str, at: u64) -> bool {
+    let b = s.byte(at)
+    if b < 128 {
+        return std.text.is_ascii_space(b) || b == 11
+    }
+    if (b & 192) == 128 {
+        return false
+    }
+    std.text.is_whitespace(std.text.decode_char(s, at).c)
+}
+
+priv fn key_value_span(s: str, word_start: u64, word_end: u64, word: str) -> Option<(u64, u64)> {
+    let len = s.len()
+    let opener: u8 = 0
+    if word_start > 0 && (s.byte(word_start - 1) == '"' || s.byte(word_start - 1) == '\'') {
+        opener = s.byte(word_start - 1)
+    }
+    let p = word_end
+    if p < len && (s.byte(p) == '"' || s.byte(p) == '\'') {
+        p += 1
+    }
+    while p < len && (s.byte(p) == ' ' || s.byte(p) == '\t') {
+        p += 1
+    }
+    if p < len && (s.byte(p) == '=' || s.byte(p) == ':') {
+        p += 1
+    } else if !word.starts_with("--") {
+        return .None
+    }
+    while p < len && (s.byte(p) == ' ' || s.byte(p) == '\t') {
+        p += 1
+    }
+    if p >= len || starts_at(s, p, REDACTED) {
+        return .None
+    }
+    let quote = s.byte(p)
+    if quote == '"' || quote == '\'' {
+        let start = p + 1
+        let end = start
+        while end < len && s.byte(end) != quote {
+            end += 1
+        }
+        return if end > start { .Some((start, end)) } else { .None }
+    }
+    let lower = std.text.ascii_lower_str(word)
+    let to_line_end = lower.contains("authorization") || lower.contains("cookie")
+    let end = p
+    while end < len {
+        let c = s.byte(end)
+        if to_line_end {
+            if c == '\n' || c == '\r' || (opener != 0 && c == opener) {
+                break
+            }
+        } else if c == '&' || c == ',' || c == ';' || c == '"' || c == '\'' || c == '}' || c == ']' || c == ')' || whitespace_at(s, end) {
+            break
+        }
+        end += 1
+    }
+    if end > p { .Some((p, end)) } else { .None }
+}
+
+priv fn redact_key_values(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if is_secret_byte(s.byte(i)) && (i == 0 || !is_secret_byte(s.byte(i - 1))) {
+            let word_end = i
+            while word_end < s.len() && is_secret_byte(s.byte(word_end)) {
+                word_end += 1
+            }
+            let word = s[i..word_end].clone()
+            if is_sensitive_key(word) && key_value_span(s, i, word_end, word) is .Some(span) {
+                keep_range(mut out, s, i, span.0)
+                out.push_str(REDACTED)
+                i = span.1
+                continue
+            }
+            out.push_str(word)
+            i = word_end
+            continue
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn auth_scheme_span(s: str, at: u64) -> Option<(u64, u64)> {
+    let length: u64 = 0
+    if starts_at_ignore_case(s, at, "bearer") {
+        length = 6
+    } else if starts_at_ignore_case(s, at, "basic") {
+        length = 5
+    } else {
+        return .None
+    }
+    let p = at + length
+    let spaces_from = p
+    while p < s.len() && (s.byte(p) == ' ' || s.byte(p) == '\t') {
+        p += 1
+    }
+    if p == spaces_from {
+        return .None
+    }
+    let tail = p
+    while tail < s.len() && is_credential_byte(s.byte(tail)) {
+        tail += 1
+    }
+    if tail > p { .Some((p, tail)) } else { .None }
+}
+
+priv fn redact_auth_schemes(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let at_boundary = i == 0 || !std.text.is_ascii_alnum(s.byte(i - 1))
+        if at_boundary && auth_scheme_span(s, i) is .Some(span) {
+            keep_range(mut out, s, i, span.0)
+            out.push_str(REDACTED)
+            i = span.1
+            continue
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn known_prefix_token_end(s: str, at: u64) -> Option<u64> {
+    for prefix in ["sk-", "ghp_", "github_pat_", "xox", "AKIA", "AIza", "eyJ", "ya29."] {
+        if starts_at(s, at, prefix) {
+            let from = at + prefix.len()
+            let end = from
+            while end < s.len() && is_secret_byte(s.byte(end)) {
+                end += 1
+            }
+            return if end - from >= MIN_PREFIXED_TAIL { .Some(end) } else { .None }
+        }
+    }
+    .None
+}
+
+priv fn redact_known_prefixes(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let at_boundary = i == 0 || !std.text.is_ascii_alnum(s.byte(i - 1))
+        if at_boundary && known_prefix_token_end(s, i) is .Some(end) {
+            out.push_str(REDACTED)
+            i = end
+            continue
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn redact_opaque_runs(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let span_end: u64 = 0
+    let span_pathlike: bool = false
+    let i: u64 = 0
+    while i < s.len() {
+        if !std.text.is_ascii_alnum(s.byte(i)) {
+            out.push_byte(s.byte(i))
+            i += 1
+            continue
+        }
+        let end = i
+        let alpha: bool = false
+        let digit: bool = false
+        while end < s.len() && std.text.is_ascii_alnum(s.byte(end)) {
+            if std.text.is_ascii_digit(s.byte(end)) {
+                digit = true
+            } else {
+                alpha = true
+            }
+            end += 1
+        }
+        let opaque = end - i >= MIN_OPAQUE_RUN && alpha && digit
+        if opaque && i >= span_end {
+            let left = i
+            while left > 0 && is_pathish_byte(s.byte(left - 1)) {
+                left -= 1
+            }
+            let right = end
+            while right < s.len() && is_pathish_byte(s.byte(right)) {
+                right += 1
+            }
+            span_pathlike = false
+            for j in left..right {
+                if s.byte(j) == '/' {
+                    span_pathlike = true
+                    break
+                }
+            }
+            span_end = right
+        }
+        if opaque && !span_pathlike {
+            out.push_str(REDACTED)
+        } else {
+            keep_range(mut out, s, i, end)
+        }
+        i = end
+    }
+    out.into_str_lossy()
+}
+
+priv fn redact_secrets(input: str) -> str {
+    redact_opaque_runs(redact_known_prefixes(redact_auth_schemes(redact_key_values(input))))
+}
+
+priv fn error_item_text(item: std.json.Value) -> Option<str> {
+    let text: Option<str> = if item.as_str() is .Some(s) {
+        .Some(s.clone())
+    } else if item.is_object() {
+        let picked = if item.get_view("message").is_some() { "message" } else { "error" }
+        aether_mcp.str_member(item, picked)
+    } else {
+        .None
+    }
+    let .Some(raw) = text else { return .None }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv fn last_non_empty_line(text: str) -> Option<str> {
+    let found: Option<str> = .None
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            found = .Some(move trimmed)
+        }
+    }
+    found
+}
+
+priv fn failure_text(result: Option<std.json.Value>, stderr: str) -> str {
+    if result is .Some(r) {
+        if aether_mcp.str_member(r, "result") is .Some(text) && !text.trim().is_empty() {
+            return text.trim()
+        }
+        let errors: Vec<str> = []
+        let items = field(r, "errors")
+        if items.is_array() {
+            for i in 0..items.len() {
+                if items.at_view(i) is .Some(item) && error_item_text(item.to_owned()) is .Some(text) {
+                    errors.push(text.clone())
+                }
+            }
+        }
+        if !errors.is_empty() {
+            return std.text.join(errors, "; ")
+        }
+    }
+    if last_non_empty_line(stderr) is .Some(line) {
+        return line.clone()
+    }
+    if result.is_some() {
+        "result event carried no error text and stderr was empty"
+    } else {
+        "no result event and empty stderr"
+    }
+}
+
+priv fn failure_reason(result: Option<std.json.Value>, stderr: str) -> str {
+    let meta: Vec<str> = []
+    if result is .Some(r) {
+        if aether_mcp.str_member(r, "subtype") is .Some(subtype) && !subtype.is_empty() {
+            meta.push("subtype=$subtype")
+        }
+        if r.get_view("api_error_status") is .Some(status) && !status.is_null() {
+            let shown = match status.as_str() {
+                .Some(text) => text.clone(),
+                .None => aether_agent.canonical_json(status),
+            }
+            meta.push("api_status=$shown")
+        }
+    }
+    let text = failure_text(result, stderr)
+    let joined = if meta.is_empty() { text } else { "${std.text.join(meta, " ")}: $text" }
+    truncate_chars(collapse_whitespace(redact_secrets(joined)), FAILURE_REASON_MAX)
+}
+
+priv struct ClaudeRun {
+    progress: StreamProgress,
+    status: std.sys.Exit,
+    stderr: str,
+    wall_s: f64,
+    baton_ctx: Option<u64>,
+}
+
+priv struct WrapReport {
+    stdout: Vec<str>,
+    stderr: Vec<str>,
+    error: Option<str>,
+}
+
+priv fn status_success(status: std.sys.Exit) -> bool {
+    status is .Code { code: 0 }
+}
+
+priv fn status_label(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "$code",
+        .Signal { number } => "signal: $number",
+        .Unknown => "unknown",
+    }
+}
+
+priv fn reported_error(result: Option<std.json.Value>) -> bool {
+    let .Some(r) = result else { return false }
+    aether_mcp.bool_member(r, "is_error") ?? false
+}
+
+priv fn render_wrap_result(run: ClaudeRun, model: str, json_output: bool) -> WrapReport {
+    let report = WrapReport { stdout: [], stderr: [], error: .None }
+    if json_output && run.progress.final_result is .Some(r) {
+        report.stdout.push(aether_agent.canonical_json(r))
+    }
+    if !status_success(run.status) || reported_error(run.progress.final_result) {
+        let forwarded = redact_secrets(run.stderr.trim_end())
+        if !forwarded.is_empty() {
+            report.stderr.push(move forwarded)
+        }
+        report.error = .Some("claude exited with status ${status_label(run.status)}: ${failure_reason(run.progress.final_result, run.stderr)}")
+        return report
+    }
+    let .Some(result) = run.progress.final_result else {
+        report.error = .Some("claude exited without emitting a result event")
+        return report
+    }
+    if !json_output {
+        report.stdout.push(aether_mcp.str_member(result, "result") ?? "")
+        if format_wrap_summary(model, result, run.wall_s) is .Some(summary) {
+            report.stderr.push(summary.clone())
+        }
+    }
+    report
+}
+
+pub service WrapOutput {
+    fn out(line: str);
+    fn err(line: str);
+}
+
+pub layer WrapOutput.Stdio: WrapOutput needs { std.sys.Stdio } {
+    fn out(line: str) {
+        let framed = line.clone()
+        framed.push("\n")
+        let _: Option<()> = try std.sys.Stdio.write_out(std.bytes.of_str(framed))
+    }
+    fn err(line: str) {
+        std.sys.Stdio.eprintln(line)
+    }
+}
+
+priv fn report_wrap_result(run: ClaudeRun, model: str, json_output: bool) -> Option<str> needs { WrapOutput } {
+    let report = render_wrap_result(run, model, json_output)
+    for line in report.stdout {
+        WrapOutput.out(line)
+    }
+    for line in report.stderr {
+        WrapOutput.err(line)
+    }
+    report.error.clone()
+}
+
+priv fn windows_cmdline_len(bin: str, args: Vec<str>) -> u64 {
+    let total = quoted_len(bin)
+    for arg in args {
+        total += quoted_len(arg)
+    }
+    total
+}
+
+priv fn quoted_len(text: str) -> u64 {
+    let n: u64 = 3
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b & 192) != 128 {
+            n += if b >= 240 { 2 } else { 1 }
+        }
+        if b == '"' || b == '\\' {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn check_argv_limit(bin: str, args: Vec<str>) -> Option<str> {
+    let lower = std.text.ascii_lower_str(bin)
+    let via_cmd_shim = lower.ends_with(".cmd") || lower.ends_with(".bat")
+    let limit = if via_cmd_shim { WINDOWS_CMD_SHIM_LIMIT } else { WINDOWS_CMDLINE_LIMIT }
+    let len = windows_cmdline_len(bin, args)
+    if len <= limit {
+        return .None
+    }
+    let hint = if via_cmd_shim { " (cmd.exe shims such as claude.cmd allow far fewer; install the native claude.exe)" } else { "" }
+    .Some("claude command line is ~$len chars, over the Windows limit of $limit$hint; the prompt is already piped via stdin, so shorten the workspace path or trim --claude-arg passthrough flags")
+}
+
+priv fn resolve_claude_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Windows && aether_mcp.resolve_in_path("claude") is .Some(path) {
+        return aether_mcp.native_program(path)
+    }
+    "claude"
+}
+
+pub struct WrapError {
+    pub message: str,
+}
+
+priv fn should_tee_event(line: str) -> bool {
+    if !line.contains("content_block_delta") {
+        return true
+    }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
+    let .Some(event) = parsed else { return true }
+    !(kind_of(event, "type") == "stream_event" && kind_of(field(event, "event"), "type") == "content_block_delta")
+}
+
+priv fn append_event(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let framed = line.clone()
+    framed.push("\n")
+    std.sys.Fs.write_all(fd, framed)?
+}
+
+priv fn open_events_file(path: str) needs { std.sys.Fs } fails { WrapError } {
+    try {
+        let fd = std.sys.Fs.open(path, .Append)?
+        std.sys.Fs.close(move fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail WrapError { message: "open events file $path: $kind" },
+    }
+}
+
+priv struct ClaudeCall {
+    bin: str,
+    args: Vec<str>,
+    prompt: str,
+    cwd: str,
+    events_path: Option<str> = .None,
+    heartbeat_ms: u64,
+    status_dir: Option<str> = .None,
+    baton_threshold: Option<u64> = .None,
+    claude_config_dir: Option<str> = .None,
+}
+
+priv enum PumpEnd {
+    Eof,
+    Baton { ctx: u64 },
+    Fatal { message: str },
+    Interrupted { signal: str },
+}
+
+priv fn pending_signal(watcher: std.sys.SignalWatcher) -> Option<str> needs { std.sys.Signals } {
+    let polled: Option<Option<std.sys.Signal>> = try std.sys.Signals.try_recv(watcher)
+    let .Some(found) = polled else { return .None }
+    let .Some(signal) = found else { return .None }
+    if signal is .Int {
+        .Some("SIGINT")
+    } else {
+        .Some("SIGTERM")
+    }
+}
+
+priv fn seconds_since(start_ns: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start_ns).to_f64() / 1000000000.0
+}
+
+priv struct Pump {
+    progress: StreamProgress,
+    events_path: Option<str>,
+    buffer: std.bytes.Bytes,
+    started_ns: u64,
+    last_emit_ns: u64,
+}
+
+priv fn consume_line(mut pump: Pump, line: str) -> Option<PumpEnd> needs { std.sys.Clock, std.sys.Fs, WrapOutput } {
+    if line.trim().is_empty() {
+        return .None
+    }
+    if should_tee_event(line) && pump.events_path is .Some(path) {
+        let written: Option<()> = try append_event(path, line)
+        if written.is_none() {
+            WrapOutput.err("[aether wrap-claude] warning: events tee write failed; disabling --events")
+            pump.events_path = .None
+        }
+    }
+    try {
+        let messages = observe(mut pump.progress, line, seconds_since(pump.started_ns))?
+        for message in messages {
+            WrapOutput.err(message)
+            pump.last_emit_ns = std.sys.Clock.now()
+        }
+    } catch {
+        McpInitError { message } => return .Some(PumpEnd.Fatal { message: message.clone() }),
+    }
+    if baton_due(pump.progress) is .Some(ctx) {
+        return .Some(PumpEnd.Baton { ctx })
+    }
+    .None
+}
+
+priv fn consume_buffer(mut pump: Pump, at_eof: bool) -> Option<PumpEnd> needs { std.sys.Clock, std.sys.Fs, WrapOutput } {
+    let start: u64 = 0
+    let ended: Option<PumpEnd> = .None
+    let total = pump.buffer.len()
+    for i in 0..total {
+        if pump.buffer.byte(i) == '\n' {
+            let line = line_text(pump.buffer, start, i)
+            start = i + 1
+            ended = consume_line(mut pump, line)
+            if ended.is_some() {
+                break
+            }
+        }
+    }
+    if start > 0 {
+        pump.buffer.consume(start)
+    }
+    if at_eof && ended.is_none() && !pump.buffer.is_empty() {
+        let line = line_text(pump.buffer, 0, pump.buffer.len())
+        pump.buffer.clear()
+        ended = consume_line(mut pump, line)
+    }
+    ended
+}
+
+priv fn heartbeat_tick(mut pump: Pump, status_dir: Option<str>, period_ns: u64) needs { std.sys.Clock, std.sys.Fs, WrapOutput } {
+    let statuses: Vec<aether_exec.status.ExecStatusRecord> = []
+    if status_dir is .Some(dir) {
+        statuses = aether_supervisor.read_exec_statuses(dir)
+    }
+    let running = running_lines(pump.progress, period_ns, statuses)
+    if !running.is_empty() {
+        for message in running {
+            WrapOutput.err(message)
+            pump.last_emit_ns = std.sys.Clock.now()
+        }
+    } else if pump.progress.final_result.is_none() && std.sys.Clock.now() - pump.last_emit_ns >= period_ns {
+        let ctx_k = (pump.progress.latest_ctx ?? 0) / 1000
+        let elapsed = (std.sys.Clock.now() - pump.started_ns) / 1000000000
+        WrapOutput.err("[aether wrap-claude] heartbeat phase=thinking elapsed=${elapsed}s turns=${turns(pump.progress)} ctx=${ctx_k}k")
+        pump.last_emit_ns = std.sys.Clock.now()
+    }
+}
+
+priv fn pump_child(
+    mut child: std.sys.IoChild,
+    mut pump: Pump,
+    watcher: std.sys.SignalWatcher,
+    call: ClaudeCall,
+) -> PumpEnd needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Fs, WrapOutput } {
+    let input = std.bytes.of_str(call.prompt)
+    let written: u64 = 0
+    let stdin_open: bool = true
+    let period_ns = std.num.max(call.heartbeat_ms, 1) * 1000000
+    let next_tick = std.sys.Clock.now() + period_ns
+    loop {
+        if pending_signal(watcher) is .Some(signal) {
+            return PumpEnd.Interrupted { signal: signal.clone() }
+        }
+        if stdin_open {
+            if written < input.len() {
+                try {
+                    written += child.write_some(input.view_of()[written..input.len()])?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        if !(kind is .WouldBlock) {
+                            written = input.len()
+                        }
+                    },
+                }
+            } else {
+                child.close_stdin()
+                stdin_open = false
+            }
+        }
+        let now = std.sys.Clock.now()
+        if now >= next_tick {
+            heartbeat_tick(mut pump, call.status_dir, period_ns)
+            next_tick = std.sys.Clock.now() + period_ns
+            continue
+        }
+        let slice_ns: u64 = if stdin_open { 1000000 } else { 50000000 }
+        let wait_ns = std.num.min(next_tick - now, slice_ns)
+        let got: Option<u64> = try {
+            Option.Some(child.read_stdout_within(mut pump.buffer, wait_ns)?)
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { Option.None } else { Option.Some(0) },
+        }
+        let .Some(count) = got else { continue }
+        if consume_buffer(mut pump, count == 0) is .Some(end) {
+            return match end {
+                .Eof => PumpEnd.Eof,
+                .Baton { ctx } => PumpEnd.Baton { ctx },
+                .Fatal { message } => PumpEnd.Fatal { message: message.clone() },
+                .Interrupted { signal } => PumpEnd.Interrupted { signal: signal.clone() },
+            }
+        }
+        if count == 0 {
+            return PumpEnd.Eof
+        }
+    }
+}
+
+priv fn read_stderr_ready(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, timeout_ns: u64) -> bool {
+    try {
+        child.read_stderr_within(mut into, timeout_ns)? > 0
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn await_exit(mut child: std.sys.IoChild, watcher: std.sys.SignalWatcher, mut errors: std.bytes.Bytes) -> Option<str> needs { std.sys.Signals } fails { std.sys.IoError } {
+    loop {
+        if pending_signal(watcher) is .Some(signal) {
+            return .Some(signal.clone())
+        }
+        while read_stderr_ready(mut child, mut errors, 0) {}
+        if child.wait_within(20000000)?.is_some() {
+            return .None
+        }
+    }
+}
+
+priv fn interrupted_message(pump: Pump, signal: str) -> str needs { std.sys.Clock, WrapOutput } {
+    WrapOutput.err(wrap_incomplete_line(signal, turns(pump.progress), totals(pump.progress), seconds_since(pump.started_ns)))
+    "interrupted by $signal before claude finished"
+}
+
+priv fn child_command(call: ClaudeCall) -> std.sys.Command needs { std.sys.Env } {
+    let command = std.sys.command(call.bin)
+    command.args = call.args.clone()
+    command.cwd = call.cwd.clone()
+    let windows = std.os.windows()
+    if call.claude_config_dir.is_none() && !windows {
+        return command
+    }
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if pair.0 == "CLAUDE_CONFIG_DIR" && call.claude_config_dir.is_some() {
+            continue
+        }
+        if windows && std.text.ascii_lower_str(pair.0) == "path" {
+            let path_var = aether_exec.shell.demote_windows_apps_path_entries(pair.1, ";")
+            env.push("${pair.0}=$path_var")
+        } else {
+            env.push("${pair.0}=${pair.1}")
+        }
+    }
+    if call.claude_config_dir is .Some(dir) {
+        env.push("CLAUDE_CONFIG_DIR=$dir")
+    }
+    command.env = .Some(move env)
+    command
+}
+
+priv fn supervise(watcher: std.sys.SignalWatcher, call: ClaudeCall) -> ClaudeRun needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Fs, std.sys.Env, WrapOutput } fails { WrapError } {
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = true
+    options.reset_sigpipe = true
+    let started = std.sys.Clock.now()
+    let child = try {
+        std.sys.spawn_io(child_command(call), options)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail WrapError { message: "failed to spawn `${call.bin}`: $kind" },
+    }
+    let pump = Pump {
+        progress: progress_new(call.baton_threshold),
+        events_path: call.events_path.clone(),
+        buffer: std.bytes.Bytes.new(),
+        started_ns: started,
+        last_emit_ns: started,
+    }
+    let ended = pump_child(mut child, mut pump, watcher, call)
+    let errors = std.bytes.Bytes.new()
+    let status: std.sys.Exit = .Signal { number: 9 }
+    let baton_ctx: Option<u64> = .None
+    let failure: Option<str> = .None
+    match ended {
+        .Eof => {},
+        .Baton { ctx } => baton_ctx = .Some(ctx),
+        .Fatal { message } => failure = .Some(message.clone()),
+        .Interrupted { signal } => failure = .Some(interrupted_message(pump, signal)),
+    }
+    if failure.is_none() && baton_ctx.is_none() {
+        try {
+            if await_exit(mut child, watcher, mut errors)? is .Some(signal) {
+                failure = .Some(interrupted_message(pump, signal))
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => failure = .Some("wait for claude: $kind"),
+        }
+    }
+    let drain_until = std.sys.Clock.now() + 5000000000
+    let patience: u64 = if failure.is_none() && baton_ctx.is_none() { 50000000 } else { 0 }
+    while std.sys.Clock.now() < drain_until && read_stderr_ready(mut child, mut errors, patience) {}
+    if failure.is_none() && baton_ctx.is_none() {
+        try {
+            status = child.wait()?
+        } catch {
+            std.sys.IoError { kind, .. } => failure = .Some("wait for claude: $kind"),
+        }
+    } else {
+        child.abort()
+    }
+    if failure is .Some(message) {
+        fail WrapError { message: message.clone() }
+    }
+    let Pump { progress, .. } = move pump
+    ClaudeRun {
+        progress,
+        status,
+        stderr: errors.into_str_lossy(),
+        wall_s: seconds_since(started),
+        baton_ctx,
+    }
+}
+
+priv fn stream_claude(call: ClaudeCall) -> ClaudeRun needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Fs, std.sys.Env, WrapOutput } fails { WrapError } {
+    if call.events_path is .Some(path) {
+        open_events_file(path)?
+    }
+    if std.os.target() is .Windows && check_argv_limit(call.bin, call.args) is .Some(problem) {
+        fail WrapError { message: problem.clone() }
+    }
+    let wanted: Vec<std.sys.Signal> = []
+    wanted.push(.Int)
+    wanted.push(.Term)
+    let watcher = try {
+        std.sys.Signals.open(wanted)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail WrapError { message: "install signal handlers: $kind" },
+    }
+    let failure: Option<str> = .None
+    let finished: Option<ClaudeRun> = .None
+    try {
+        finished = .Some(supervise(watcher, call)?)
+    } catch {
+        WrapError { message } => failure = .Some(message.clone()),
+    }
+    let _: Option<()> = try watcher.close()
+    let .Some(run) = move finished else {
+        fail WrapError { message: failure ?? "claude supervision failed" }
+    }
+    run
+}
+
+priv enum BatonReason {
+    ExplicitThreshold { ctx: u64 },
+    RuntimeLimit { signal: str, ctx: u64 },
+}
+
+priv fn baton_ctx_of(reason: BatonReason) -> u64 {
+    match reason {
+        .ExplicitThreshold { ctx } => ctx,
+        .RuntimeLimit { ctx, .. } => ctx,
+    }
+}
+
+priv fn is_claude_context_overflow(result: Option<std.json.Value>, stderr: str) -> bool {
+    let parts: Vec<str> = []
+    if result is .Some(res) {
+        if aether_mcp.str_member(res, "subtype") is .Some(sub) {
+            parts.push(std.text.ascii_lower_str(sub))
+        }
+        if aether_mcp.str_member(res, "result") is .Some(text) {
+            parts.push(std.text.ascii_lower_str(text))
+        }
+        let errors = field(res, "errors")
+        if errors.is_array() {
+            for i in 0..errors.len() {
+                if errors.at_view(i) is .Some(item) && item.as_str() is .Some(s) {
+                    parts.push(std.text.ascii_lower_str(s))
+                }
+            }
+        }
+    }
+    if !stderr.is_empty() {
+        parts.push(std.text.ascii_lower_str(stderr))
+    }
+    for part in parts {
+        for marker in ["context_window_exceeded", "context_length_exceeded", "prompt is too long", "maximum context length", "too many tokens", "token limit"] {
+            if part.contains(marker) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn baton_allowed(max: Option<u64>, used: u64) -> bool {
+    let .Some(limit) = max else { return true }
+    used < limit
+}
+
+priv fn baton_armed(threshold: u64, max: Option<u64>, used: u64) -> Option<u64> {
+    if threshold == 0 || !baton_allowed(max, used) {
+        return .None
+    }
+    .Some(threshold)
+}
+
+priv fn baton_trigger(run: ClaudeRun, max: Option<u64>, used: u64) -> Option<BatonReason> {
+    if !baton_allowed(max, used) {
+        return .None
+    }
+    if run.baton_ctx is .Some(ctx) {
+        return .Some(BatonReason.ExplicitThreshold { ctx })
+    }
+    let ctx = run.progress.latest_ctx ?? 0
+    if run.progress.final_result is .Some(result) && (aether_mcp.str_member(result, "subtype") ?? "") == "error_max_turns" {
+        return .Some(BatonReason.RuntimeLimit { signal: "error_max_turns", ctx })
+    }
+    let failed = !status_success(run.status) || reported_error(run.progress.final_result)
+    if failed && is_claude_context_overflow(run.progress.final_result, run.stderr) {
+        return .Some(BatonReason.RuntimeLimit { signal: "context_window_exceeded", ctx })
+    }
+    .None
+}
+
+priv struct StallGuard {
+    last_fingerprint: Option<str> = .None,
+    consecutive_unchanged: u64 = 0,
+}
+
+priv fn stall_seed(mut guard: StallGuard, fingerprint: str) {
+    guard.last_fingerprint = .Some(fingerprint.clone())
+    guard.consecutive_unchanged = 0
+}
+
+priv fn stall_observe(mut guard: StallGuard, fingerprint: str) -> Option<str> {
+    if (guard.last_fingerprint ?? "") == fingerprint {
+        guard.consecutive_unchanged += 1
+        if guard.consecutive_unchanged >= 2 {
+            return .Some("wrap_claude_stalled: ${guard.consecutive_unchanged} consecutive handoffs produced zero workspace or ledger changes")
+        }
+    } else {
+        stall_seed(mut guard, fingerprint)
+    }
+    .None
+}
+
+priv fn git_output(workspace: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let command = std.sys.command("git")
+    let full = owned_strs(["-C"])
+    full.push(workspace.clone())
+    full.push("--no-optional-locks")
+    for arg in args {
+        full.push(arg.clone())
+    }
+    command.args = move full
+    command.stderr = .Null
+    command.timeout_ns = BATON_GIT_TIMEOUT_NS
+    let ran: Option<std.sys.Output> = try std.sys.Process.run_status(command)
+    let .Some(output) = ran else { return .None }
+    if !status_success(output.status) || output.timed_out {
+        return .None
+    }
+    .Some(output.stdout.clone())
+}
+
+priv fn hash_tagged(mut hasher: std.hash.Blake3, tag: str, value: str) {
+    hasher.update(tag)
+    hasher.update(value)
+}
+
+priv fn hash_ledger(mut hasher: std.hash.Blake3, state: std.json.Value) {
+    if state.get_view("changed_files") is .Some(changed) {
+        let text = aether_agent.canonical_json(changed)
+        hash_tagged(mut hasher, "CF", text)
+    }
+    for spec in ["verified_facts:VF", "dead_ends:DE", "active_hypotheses:AH", "working_targets:WT", "decisions:DC", "verified_results:VR"] {
+        let split = spec.split(":")
+        let items = field(state, split[0])
+        if !items.is_array() {
+            continue
+        }
+        for i in 0..items.len() {
+            let .Some(item) = items.at_view(i) else { continue }
+            if item.as_str() is .Some(plain) {
+                hash_tagged(mut hasher, split[1], plain)
+            } else if split[1] == "WT" {
+                hash_tagged(mut hasher, "WT", aether_mcp.str_member(item, "path") ?? "")
+                hasher.update(aether_mcp.str_member(item, "blake3") ?? "")
+            } else {
+                hash_tagged(mut hasher, split[1], aether_mcp.str_member(item, "text") ?? "")
+                if split[1] == "AH" {
+                    hasher.update(if aether_mcp.bool_member(item, "active") ?? false { "1" } else { "0" })
+                }
+            }
+        }
+    }
+}
+
+priv fn progress_fingerprint(workspace: str, ledger_path: Option<str>, edited: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } {
+    let hasher = std.hash.Blake3.new()
+    if git_output(workspace, owned_strs(["status", "--porcelain"])) is .Some(status) {
+        hash_tagged(mut hasher, "S", status)
+    }
+    if git_output(workspace, owned_strs(["diff", "--stat"])) is .Some(diff) {
+        hash_tagged(mut hasher, "D", diff)
+    }
+    if ledger_path is .Some(path) {
+        let raw: Option<str> = try std.sys.Fs.read_text(path)
+        if raw is .Some(text) {
+            let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
+            if parsed is .Some(state) {
+                hash_ledger(mut hasher, state)
+            }
+        }
+    }
+    for path in edited {
+        hash_tagged(mut hasher, "E", path)
+    }
+    aether_exec.hex_encode(hasher.finish())
+}
+
+priv fn baton_tag(ordinal: u64, max: Option<u64>) -> str {
+    match max {
+        .Some(limit) => "$ordinal/$limit",
+        .None => "#$ordinal",
+    }
+}
+
+priv fn baton_line(ordinal: u64, max: Option<u64>, reason: BatonReason) -> str {
+    let tag = baton_tag(ordinal, max)
+    match reason {
+        .ExplicitThreshold { ctx } => "[aether wrap-claude] baton $tag ctx=${ctx / 1000}k -> fresh session",
+        .RuntimeLimit { signal, ctx } => "[aether wrap-claude] baton $tag signal=$signal ctx=${ctx / 1000}k -> fresh session",
+    }
+}
+
+priv fn session_usage(run: ClaudeRun) -> UsageTally {
+    if run.progress.final_result is .Some(result) && result.get_view("usage") is .Some(usage) {
+        return usage_from(usage.to_owned())
+    }
+    totals(run.progress)
+}
+
+priv fn bounded_lines(text: str, max: u64) -> str {
+    let lines: Vec<str> = []
+    for line in text.lines() {
+        if !line.trim().is_empty() {
+            lines.push(line.clone())
+        }
+    }
+    if lines.is_empty() {
+        return "(none)"
+    }
+    let kept: Vec<str> = []
+    for i in 0..std.num.min(lines.len(), max) {
+        kept.push(lines[i].clone())
+    }
+    let out = std.text.join(kept, "\n")
+    if lines.len() > max {
+        out.push("\n[... ${lines.len() - max} more lines]")
+    }
+    out
+}
+
+priv fn git_snapshot(workspace: str) -> Option<str> needs { std.sys.Process } {
+    let .Some(status) = git_output(workspace, owned_strs(["status", "--short"])) else { return .None }
+    let stat = git_output(workspace, owned_strs(["diff", "--stat"])) ?? ""
+    let log = git_output(workspace, owned_strs(["log", "-n", "3", "--oneline"])) ?? ""
+    let first = bounded_lines(status, CAPSULE_GIT_LINES_MAX)
+    let second = bounded_lines(stat, CAPSULE_GIT_LINES_MAX)
+    let third = bounded_lines(log, CAPSULE_GIT_LINES_MAX)
+    .Some("$$ git status --short\n$first\n$$ git diff --stat\n$second\n$$ git log -n 3 --oneline\n$third\n")
+}
+
+priv struct BatonCapsule {
+    original: str,
+    ordinal: u64,
+    max: Option<u64>,
+    ctx: u64,
+    ledger: Option<str>,
+    git: Option<str>,
+}
+
+priv fn render_baton_capsule(capsule: BatonCapsule, notes: BatonNotes) -> str {
+    let tag = baton_tag(capsule.ordinal, capsule.max)
+    let original = capsule.original.trim_end()
+    let out = "[aether wrap-claude baton $tag] The previous Claude session reached ctx=${capsule.ctx} tokens and was handed off at a clean tool boundary with no command running. This is a fresh session: continue the ORIGINAL TASK from the current workspace state, do not redo finished work, and verify before finishing.\n\n## ORIGINAL TASK\n$original\n"
+    if capsule.ledger is .Some(ledger) && !ledger.trim().is_empty() {
+        out.push("\n## WORKING LEDGER (persistent)\n${ledger.trim()}\n")
+    }
+    if capsule.git is .Some(git) {
+        out.push("\n## WORKSPACE (git)\n$git")
+    }
+    if !notes.edited.is_empty() {
+        out.push("\n## FILES EDITED VIA EXEC PATCHES\n")
+        for path in notes.edited {
+            out.push("- $path\n")
+        }
+    }
+    if !notes.commands.is_empty() {
+        out.push("\n## RECENT EXEC COMMANDS (oldest first)\n")
+        for cmd in notes.commands {
+            out.push("- $cmd\n")
+        }
+    }
+    if !notes.failures.is_empty() {
+        out.push("\n## LAST FAILURES (error lines)\n")
+        for failure in notes.failures {
+            out.push("$failure\n")
+        }
+    }
+    if !notes.last_text.is_empty() {
+        out.push("\n## LAST ASSISTANT NOTE\n${tail_chars(notes.last_text, CAPSULE_NOTE_MAX)}\n")
+    }
+    out
+}
+
+priv fn build_done_check_fresh_prompt(
+    feedback: str,
+    original_prompt: str,
+    ledger_path: Option<str>,
+    ws_abs: str,
+) -> str needs { aether_mcp.TaskLedger, std.sys.Process } {
+    let cont = "$feedback\n\n## ORIGINAL TASK\n${original_prompt.trim_end()}\n"
+    if ledger_path is .Some(path) && aether_mcp.TaskLedger.handoff_capsule(path, original_prompt) is .Some(capsule) {
+        if !capsule.trim().is_empty() {
+            cont.push("\n## WORKING LEDGER (persistent)\n${capsule.trim()}\n")
+        }
+    }
+    if git_snapshot(ws_abs) is .Some(git) {
+        cont.push("\n## WORKSPACE (git)\n$git")
+    }
+    cont
+}
+
+pub struct WrapClaudeOptions {
+    pub prompt: str,
+    pub model: str,
+    pub effort: str,
+    pub workspace: str,
+    pub sandbox_name: str,
+    pub sandbox_policy_name: str,
+    pub json_output: bool = false,
+    pub sh_timeout: u64 = 0,
+    pub exec_detach_after: u64 = 0,
+    pub events_path: Option<str> = .None,
+    pub resume: Option<str> = .None,
+    pub claude_args: Vec<str> = [],
+    pub capability: str = "",
+    pub operator_args: Vec<str> = [],
+    pub baton_threshold: u64 = 0,
+    pub baton_max: Option<u64> = .None,
+    pub ledger_path: Option<str> = .None,
+    pub job_dir: Option<str> = .None,
+}
+
+priv fn record_handoff(run: ClaudeRun, ledger_path: str, goal: str, ws_abs: str) -> Option<str> needs { aether_mcp.TaskLedger, std.sys.Fs } {
+    let targets: Vec<aether_mcp.WorkingTarget> = []
+    for path in run.progress.notes.edited {
+        let read: Option<Vec<u8>> = try std.sys.Fs.read(std.path.join_in(std.path.host_flavor(), ws_abs, path))
+        let digest: Option<str> = match read {
+            .Some(bytes) => Option.Some(aether_exec.blake3_hex(bytes)),
+            .None => Option.None,
+        }
+        targets.push(aether_mcp.WorkingTarget { path: path.clone(), blake3: move digest })
+    }
+    let dead_ends: Vec<aether_mcp.DeadEnd> = []
+    for failure in run.progress.notes.failures {
+        let lines = failure.lines()
+        let first = if lines.is_empty() { failure.trim() } else { lines[0].trim() }
+        dead_ends.push(aether_mcp.DeadEnd { text: move first, evidence_hash: aether_exec.blake3_hex(std.bytes.of_str(failure)) })
+    }
+    aether_mcp.TaskLedger.record_handoff(ledger_path, aether_mcp.Handoff { goal: goal.clone(), targets, dead_ends })
+}
+
+priv struct Launch {
+    ws_abs: str,
+    mcp_cfg: str,
+    passthrough: Vec<str>,
+    status_dir: Option<str>,
+}
+
+priv struct Session {
+    args: Vec<str>,
+    prompt: str,
+    persisted: bool,
+}
+
+priv fn session_args(opts: WrapClaudeOptions, launch: Launch, mode: WrapClaudeSessionMode) -> Vec<str> {
+    build_wrap_claude_args(opts.model, opts.effort, launch.mcp_cfg, mode, launch.passthrough)
+}
+
+priv fn emit_session_end(ok: bool, turn_count: u64, started_ns: u64, error: Option<str>) needs { aether_mcp.Substrate, std.sys.Clock } {
+    aether_mcp.Substrate.emit(aether_agent.substrate.SubstrateEvent.SessionEnd {
+        engine: "wrap-claude",
+        ok,
+        turns: turn_count,
+        wall_s: seconds_since(started_ns),
+        error: error.clone(),
+        ts_ms: aether_exec.status.unix_ms_now(),
+    })
+}
+
+priv fn emit_done_check(passed: bool, attempt: u64, summary: str) needs { aether_mcp.Substrate, std.sys.Clock } {
+    aether_mcp.Substrate.emit(aether_agent.substrate.SubstrateEvent.DoneCheck {
+        engine: "wrap-claude",
+        passed,
+        attempt,
+        summary: summary.clone(),
+        ts_ms: aether_exec.status.unix_ms_now(),
+    })
+}
+
+priv fn emit_status(state: aether_agent.substrate.ProgramState, reason: Option<aether_agent.substrate.WaitingReason>, detail: Option<str>) needs { aether_mcp.Substrate, std.sys.Clock } {
+    aether_mcp.Substrate.emit(aether_agent.substrate.SubstrateEvent.ProgramStatus {
+        engine: "wrap-claude",
+        state,
+        reason,
+        detail: detail.clone(),
+        ts_ms: aether_exec.status.unix_ms_now(),
+    })
+}
+
+priv fn supervise_sessions(
+    claude_bin: str,
+    opts: WrapClaudeOptions,
+    launch: Launch,
+    user_disabled: bool,
+) -> Option<str> needs {
+    WrapOutput,
+    aether_mcp.Substrate,
+    aether_mcp.DoneCheck,
+    aether_mcp.ClaudeAccounts,
+    aether_mcp.TaskLedger,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+} fails { WrapError } {
+    let fresh = fresh_session_mode(aether_mcp.DoneCheck.enabled(), user_disabled)
+    let initial: WrapClaudeSessionMode = match opts.resume {
+        .Some(sid) => WrapClaudeSessionMode.Resume { session_id: sid.clone() },
+        .None => fresh_session_mode(aether_mcp.DoneCheck.enabled(), user_disabled),
+    }
+    let fresh_persists = !user_disabled && !(fresh is .Ephemeral)
+    let session = Session {
+        args: session_args(opts, launch, initial),
+        prompt: opts.prompt.clone(),
+        persisted: !user_disabled && !(initial is .Ephemeral),
+    }
+    let feedback_pending: Option<str> = .None
+    let batons: u64 = 0
+    let spent = UsageTally {}
+    let active_account = aether_mcp.ClaudeAccounts.pick_next()
+    let failovers: u64 = 0
+    let pool_len = aether_mcp.ClaudeAccounts.len()
+    let max_failovers: u64 = if pool_len > 0 { pool_len - 1 } else { 0 }
+    let run_started = std.sys.Clock.now()
+    aether_mcp.Substrate.emit(aether_agent.substrate.SubstrateEvent.SessionStart {
+        engine: "wrap-claude",
+        provider: "anthropic-claude-cli",
+        model: opts.model.clone(),
+        workspace: launch.ws_abs.clone(),
+        ledger_path: opts.ledger_path.clone() ?? "",
+        job_dir: opts.job_dir.clone() ?? "",
+        ts_ms: aether_exec.status.unix_ms_now(),
+    })
+    emit_status(.Working, .None, .None)
+    let heartbeat = effective_wrap_heartbeat_ms()
+    let stall = StallGuard {}
+    let no_edits: Vec<str> = []
+    stall_seed(mut stall, progress_fingerprint(launch.ws_abs, opts.ledger_path, no_edits))
+    loop {
+        let run = stream_claude(ClaudeCall {
+            bin: claude_bin.clone(),
+            args: session.args.clone(),
+            prompt: session.prompt.clone(),
+            cwd: launch.ws_abs.clone(),
+            events_path: opts.events_path.clone(),
+            heartbeat_ms: heartbeat,
+            status_dir: launch.status_dir.clone(),
+            baton_threshold: baton_armed(opts.baton_threshold, opts.baton_max, batons),
+            claude_config_dir: active_account.clone(),
+        })?
+        let usage = session_usage(run)
+        spent = tally_add(spent, usage)
+        aether_mcp.Substrate.emit(aether_agent.substrate.SubstrateEvent.TurnUsage {
+            engine: "wrap-claude",
+            step: batons + 1,
+            provider: "anthropic-claude-cli",
+            model: opts.model.clone(),
+            effort: .Some(opts.effort.clone()),
+            route_reason: .None,
+            input_tokens: usage.input,
+            output_tokens: usage.output,
+            cache_read_tokens: usage.cache_read,
+            cache_write_tokens: usage.cache_create,
+            context_tokens: run.progress.latest_ctx ?? 0,
+            wall_s: run.wall_s,
+            ts_ms: aether_exec.status.unix_ms_now(),
+        })
+        let trigger = baton_trigger(run, opts.baton_max, batons)
+        if trigger is .Some(reason) {
+            let fingerprint = progress_fingerprint(launch.ws_abs, opts.ledger_path, run.progress.notes.edited)
+            if stall_observe(mut stall, fingerprint) is .Some(stall_error) {
+                WrapOutput.err("[aether wrap-claude] $stall_error")
+                emit_session_end(false, turns(run.progress), run_started, .Some(stall_error.clone()))
+                fail WrapError { message: stall_error.clone() }
+            }
+            batons += 1
+            let ctx = baton_ctx_of(reason)
+            WrapOutput.err(baton_line(batons, opts.baton_max, reason))
+            aether_mcp.Substrate.emit(aether_agent.substrate.SubstrateEvent.Baton {
+                engine: "wrap-claude",
+                ordinal: batons.to_u32(),
+                ctx_tokens: ctx,
+                ts_ms: aether_exec.status.unix_ms_now(),
+            })
+            let ledger: Option<str> = .None
+            if opts.ledger_path is .Some(path) {
+                ledger = record_handoff(run, path, opts.prompt, launch.ws_abs)
+            }
+            session.prompt = render_baton_capsule(
+                BatonCapsule {
+                    original: opts.prompt.clone(),
+                    ordinal: batons,
+                    max: opts.baton_max,
+                    ctx,
+                    ledger,
+                    git: git_snapshot(launch.ws_abs),
+                },
+                run.progress.notes,
+            )
+            feedback_pending = .None
+            session.args = session_args(opts, launch, fresh_session_mode(aether_mcp.DoneCheck.enabled(), user_disabled))
+            session.persisted = fresh_persists
+            continue
+        }
+        let failed_report = reported_error(run.progress.final_result)
+        let succeeded = status_success(run.status) && !failed_report
+        if !succeeded && failovers < max_failovers {
+            if aether_agent.substrate.classify_claude_account_failure(run.progress.final_result, run.stderr) is .Some(failure) && active_account is .Some(previous) {
+                let previous_dir = previous.clone()
+                aether_mcp.ClaudeAccounts.report_failure(previous_dir, failure)
+                if aether_mcp.ClaudeAccounts.pick_next_healthy() is .Some(next_dir) {
+                    failovers += 1
+                    emit_status(.Waiting, .Some(.Auth), .Some(failure.reason()))
+                    let label = if failure is .RateLimit { "account rate-limited" } else { "account auth/billing failed" }
+                    WrapOutput.err("[aether wrap-claude] $label ($previous_dir, cooldown=${failure.cooldown_s()}s) -> failover to $next_dir")
+                    aether_mcp.Substrate.emit(aether_agent.substrate.SubstrateEvent.AccountFailover {
+                        engine: "wrap-claude",
+                        provider: "anthropic-claude-cli",
+                        from_account: previous_dir.clone(),
+                        to_account: next_dir.clone(),
+                        reason: failure.reason(),
+                        ts_ms: aether_exec.status.unix_ms_now(),
+                    })
+                    active_account = .Some(next_dir.clone())
+                    emit_status(.Working, .None, .None)
+                    if feedback_pending is .Some(feedback) {
+                        session.prompt = build_done_check_fresh_prompt(feedback, opts.prompt, opts.ledger_path, launch.ws_abs)
+                    }
+                    session.args = session_args(opts, launch, fresh_session_mode(aether_mcp.DoneCheck.enabled(), user_disabled))
+                    session.persisted = fresh_persists
+                    continue
+                }
+            }
+        }
+        if succeeded && run.progress.final_result.is_some() && aether_mcp.DoneCheck.enabled() {
+            match aether_mcp.DoneCheck.evaluate() {
+                .Pass { receipts, state_hash } => {
+                    let checks = receipts.len()
+                    let short = state_hash[0..std.num.min(state_hash.len(), 12)].clone()
+                    WrapOutput.err("[aether wrap-claude] done-check pass ($checks checks, state=$short)")
+                    emit_done_check(true, aether_mcp.DoneCheck.intercepts(), "passed ($checks checks, state=$short)")
+                },
+                .Retry { feedback, attempt, max_retries, .. } => {
+                    WrapOutput.err("[aether wrap-claude] done-check retry $attempt/$max_retries")
+                    emit_done_check(false, attempt, "retry $attempt/$max_retries")
+                    feedback_pending = .Some(feedback.clone())
+                    let resume_sid: Option<str> = .None
+                    if session.persisted && run.progress.final_result is .Some(result) && aether_mcp.str_member(result, "session_id") is .Some(sid) && !sid.trim().is_empty() {
+                        resume_sid = .Some(sid.trim())
+                    }
+                    if resume_sid is .Some(sid) {
+                        session.prompt = feedback.clone()
+                        session.args = session_args(opts, launch, WrapClaudeSessionMode.Resume { session_id: sid.clone() })
+                        session.persisted = !user_disabled
+                    } else {
+                        session.prompt = build_done_check_fresh_prompt(feedback, opts.prompt, opts.ledger_path, launch.ws_abs)
+                        session.args = session_args(opts, launch, fresh_session_mode(aether_mcp.DoneCheck.enabled(), user_disabled))
+                        session.persisted = fresh_persists
+                    }
+                    continue
+                },
+                .Exhausted { reason, .. } => {
+                    WrapOutput.err("[aether wrap-claude] done-check failed: $reason")
+                    emit_done_check(false, aether_mcp.DoneCheck.intercepts(), reason)
+                    emit_session_end(false, turns(run.progress), run_started, .Some(reason.clone()))
+                    fail WrapError { message: "done_check_failed: $reason" }
+                },
+            }
+        }
+        let outcome = report_wrap_result(run, opts.model, opts.json_output)
+        if outcome.is_some() && aether_agent.substrate.is_claude_auth_failure(run.progress.final_result, run.stderr) {
+            emit_status(.Waiting, .Some(.Auth), .Some("auth_failure"))
+        }
+        emit_session_end(outcome.is_none(), turns(run.progress), run_started, outcome)
+        if batons > 0 {
+            WrapOutput.err("[aether wrap-claude] batons=$batons sessions=${batons + 1} total in=${total_in(spent)} (cache_read=${spent.cache_read}) out=${spent.output}")
+        }
+        return outcome
+    }
+}
+
+pub fn run_wrap_claude_with(claude_bin: str, opts: WrapClaudeOptions) needs {
+    WrapOutput,
+    aether_mcp.Substrate,
+    aether_mcp.DoneCheck,
+    aether_mcp.ClaudeAccounts,
+    aether_mcp.TaskLedger,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+} fails { WrapError } {
+    WrapOutput.err("[aether wrap-claude] sandbox: ${opts.capability}")
+    let exe = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { kind, .. } => fail WrapError { message: "resolve current_exe: $kind" },
+    }
+    let ws_abs = if std.path.is_abs_in(std.path.host_flavor(), opts.workspace) {
+        opts.workspace.clone()
+    } else {
+        let cwd = try {
+            std.sys.Fs.resolve(".")?
+        } catch {
+            std.sys.IoError { kind, .. } => fail WrapError { message: "resolve cwd: $kind" },
+        }
+        std.path.join_in(std.path.host_flavor(), cwd, opts.workspace)
+    }
+    let tmp = if std.os.windows() { aether_exec.windows_temp_dir() } else { std.sys.Env.var("TMPDIR") ?? "/tmp" }
+    let candidate = std.path.join_in(std.path.host_flavor(), tmp, "aether-exec-status-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+    let made: Option<()> = try std.sys.Fs.make_dir_all(candidate)
+    let status_dir: Option<str> = .None
+    if made.is_some() {
+        status_dir = .Some(candidate.clone())
+    }
+    let mcp_cfg = build_mcp_config(McpConfigSpec {
+        exe,
+        workspace: ws_abs.clone(),
+        sandbox_name: opts.sandbox_name.clone(),
+        sandbox_policy_name: opts.sandbox_policy_name.clone(),
+        sh_timeout: opts.sh_timeout,
+        exec_detach_after: opts.exec_detach_after,
+        operator_args: opts.operator_args.clone(),
+        status_dir: status_dir.clone(),
+        ledger_path: opts.ledger_path.clone(),
+        job_dir: opts.job_dir.clone(),
+    })
+    let passthrough = filter_claude_passthrough(opts.claude_args)
+    if passthrough.len() != opts.claude_args.len() {
+        WrapOutput.err("[aether wrap-claude] warning: ignored permission-bypass flags in passthrough claude args")
+    }
+    let user_disabled: bool = false
+    for arg in passthrough {
+        if arg == "--no-session-persistence" {
+            user_disabled = true
+        }
+    }
+    let launch = Launch { ws_abs, mcp_cfg, passthrough, status_dir }
+    let outcome: Option<str> = .None
+    let aborted: Option<str> = .None
+    try {
+        outcome = supervise_sessions(claude_bin, opts, launch, user_disabled)?
+    } catch {
+        WrapError { message } => aborted = .Some(message.clone()),
+    }
+    if launch.status_dir is .Some(dir) {
+        let _: Option<()> = try std.sys.Fs.remove_tree(dir)
+    }
+    if aborted is .Some(message) {
+        emit_status(.Failed, .None, .None)
+        fail WrapError { message: message.clone() }
+    }
+    emit_status(if outcome.is_none() { .Finished } else { .Failed }, .None, outcome)
+    if outcome is .Some(message) {
+        fail WrapError { message: message.clone() }
+    }
+}
+
+pub fn run_wrap_claude(opts: WrapClaudeOptions) needs {
+    WrapOutput,
+    aether_mcp.Substrate,
+    aether_mcp.DoneCheck,
+    aether_mcp.ClaudeAccounts,
+    aether_mcp.TaskLedger,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+} fails { WrapError } {
+    run_wrap_claude_with(resolve_claude_bin(), opts)?
+}

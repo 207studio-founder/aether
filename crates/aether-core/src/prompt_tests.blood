@@ -1,0 +1,21 @@
+namespace aether_core
+
+test "system prompt and builtin tools stay within 225 token diet" {
+    let (pt, tt, total) = turn_zero_overhead_tokens()
+    assert pt <= 145
+    assert tt <= 81
+    assert total <= 225
+    let tools: Vec<ToolSpec> = builtin_tools()
+    let desc: str = tools[0].description.clone()
+    assert !desc.contains("foreground-only")
+    assert desc.contains("note")
+    assert desc.contains("bg")
+}
+
+test "external hint is zero when off and bounded when on" {
+    assert system_prompt_with_external_hint(SYSTEM_PROMPT, false) == SYSTEM_PROMPT
+    let hinted: str = system_prompt_with_external_hint(SYSTEM_PROMPT, true)
+    assert hinted.ends_with(EXTERNAL_MCP_HINT)
+    assert estimate_tokens(EXTERNAL_MCP_HINT) <= 16
+    assert estimate_tokens(hinted) - estimate_tokens(SYSTEM_PROMPT) <= 16
+}
