@@ -26,6 +26,8 @@ jobs:
           with open("Cargo.toml", "rb") as cargo:
               version = tomllib.load(cargo)["workspace"]["package"]["version"]
           tag = os.environ["GITHUB_REF_NAME"]
+          if "-" in version.split("+", 1)[0]:
+              raise SystemExit(f"Stable releases require a non-prerelease version, got {version}")
           if tag != f"v{version}":
               raise SystemExit(f"Expected v{version}, got {tag}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:

@@ -514,6 +514,11 @@ async fn run_update_impl(
         let is_downgrade = order.is_lt()
             || (order.is_eq() && remote_epoch > 0 && current_commit_epoch > remote_epoch);
         if is_downgrade {
+            let hint = if !args.stable && !args.nightly && args.tag.is_none() {
+                ". For rolling main builds, run `aether update --nightly`"
+            } else {
+                ""
+            };
             if args.check {
                 return Ok(json!({
                     "status": "local_ahead",
@@ -528,13 +533,13 @@ async fn run_update_impl(
                     "target": resolved_target,
                     "path": target_exe.display().to_string(),
                     "message": format!(
-                        "local build {current_version} ({current_hash}) is newer than remote {} ({}); pass --force to downgrade",
+                        "local build {current_version} ({current_hash}) is newer than remote {} ({}); pass --force to downgrade{hint}",
                         manifest.version, manifest.git_hash
                     ),
                 }));
             }
             return Err(format!(
-                "refusing to downgrade local build {current_version} ({current_hash}) to older remote {} ({}); pass --force to override",
+                "refusing to downgrade local build {current_version} ({current_hash}) to older remote {} ({}); pass --force to override{hint}",
                 manifest.version, manifest.git_hash
             ));
         }
@@ -1460,9 +1465,15 @@ mod tests {
                 let result = run(true, force).await.unwrap();
                 assert_eq!(result["status"], expected);
                 assert_eq!(result["tag"], tag);
+                if expected == "local_ahead" {
+                    let message = result["message"].as_str().unwrap();
+                    assert_eq!(message.contains("--nightly"), channel == "default");
+                }
             }
             if expected == "local_ahead" {
-                assert!(run(false, false).await.unwrap_err().contains("--force"));
+                let error = run(false, false).await.unwrap_err();
+                assert!(error.contains("--force"));
+                assert_eq!(error.contains("--nightly"), channel == "default");
             }
             assert_eq!(hits.load(Ordering::SeqCst), 0);
             assert_eq!(fs::read(&exe).unwrap(), b"old");

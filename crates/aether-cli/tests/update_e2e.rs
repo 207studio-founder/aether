@@ -51,7 +51,10 @@ async fn pinned_downgrade_check_exits_zero_but_install_fails_before_download() {
             assert_eq!(result["downgrade"], true);
         }
     }
-    mock.await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), mock)
+        .await
+        .expect("mock server did not receive all three manifest requests")
+        .unwrap();
 }
 
 #[test]

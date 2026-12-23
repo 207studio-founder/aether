@@ -134,7 +134,7 @@ jobs:
         run: |
           GIT_HASH=$(git rev-parse --short=7 HEAD)
           SUBJECT=$(git log -1 --pretty=%s)
-          NOTES=$(printf 'Rolling CI build from `main` commit `%s` — %s\n\nUpdate any host in place:\n```sh\naether update\n```\n' "$GIT_HASH" "$SUBJECT")
+          NOTES=$(printf 'Rolling CI build from `main` commit `%s` — %s\n\nUpdate to the latest nightly build:\n```sh\naether update --nightly\n```\n' "$GIT_HASH" "$SUBJECT")
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -f nightly "${{ github.sha }}"
