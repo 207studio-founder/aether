@@ -1432,8 +1432,12 @@ fn build_agent_loop(
     )
     .map_err(|e| e.to_string())?;
     let task_state_path = paths.state_dir.join(format!("{session_id}.task.json"));
+    let task_state_is_new = !task_state_path.exists();
     let state = TaskState::load_or_create(&task_state_path, session_id, &goal)
         .map_err(|e| e.to_string())?;
+    if task_state_is_new {
+        state.save_atomic(&task_state_path).map_err(|e| e.to_string())?;
+    }
     let hooks = HookRunner::load_from_workspace(&workspace, trust_hooks).map_err(|e| e.to_string())?;
     let identity = AttemptIdentity::new(session_id, "run_1", "turn_1");
     let mut ctx = ExecContext::new(

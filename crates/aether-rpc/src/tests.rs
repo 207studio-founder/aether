@@ -1596,3 +1596,63 @@ async fn rpc_cleanup_on_eof_archives_sessions_and_emits_turn_outcome_and_metrics
     assert!(!paths.sessions_dir.join("eof-s1.jsonl").exists());
     assert!(paths.sessions_dir.join("archived").join("eof-s1.jsonl").exists());
 }
+
+#[tokio::test]
+async fn rpc_cleanup_on_eof_archives_zero_turn_session_task_state() {
+    let (dir, paths, pool, wire) =
+        setup_rpc_test_env("http://127.0.0.1:1/v1".into(), WireKind::OpenAiChat);
+
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (srv_r, srv_w) = tokio::io::split(server);
+    let (cli_r, mut cli_w) = tokio::io::split(client);
+    let srv_paths = paths.clone();
+    let srv_ws = dir.path().to_path_buf();
+    let srv_handle = tokio::spawn(async move {
+        rpc::serve_streams_with_limits(
+            srv_r,
+            srv_w,
+            srv_paths,
+            pool,
+            wire,
+            srv_ws,
+            SandboxConfig::None,
+            false,
+            rpc::RpcLimits {
+                cleanup_on_eof: true,
+                ..rpc::RpcLimits::default()
+            },
+        )
+        .await
+    });
+    let mut lines = tokio::io::BufReader::new(cli_r).lines();
+
+    cli_w
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    let _ = lines.next_line().await.unwrap().unwrap();
+
+    cli_w
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/create\",\"params\":{\"session_id\":\"zero-turn-1\"}}\n")
+        .await
+        .unwrap();
+    let created: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(created["result"]["session_id"], json!("zero-turn-1"));
+
+    assert!(
+        paths.state_dir.join("zero-turn-1.task.json").exists(),
+        "session/create must persist the initial TaskState to disk even with zero turns"
+    );
+
+    cli_w.shutdown().await.unwrap();
+    drop(cli_w);
+    drop(lines);
+    srv_handle.await.unwrap().unwrap();
+
+    assert!(!paths.state_dir.join("zero-turn-1.task.json").exists());
+    assert!(paths
+        .state_dir
+        .join("archived")
+        .join("zero-turn-1.task.json")
+        .exists());
+}
