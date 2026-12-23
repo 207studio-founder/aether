@@ -56,13 +56,13 @@ jobs:
           Compress-Archive -Path "dist/aether.exe" -DestinationPath "aether-${{ matrix.target }}.zip" -Force
       - name: Upload GitHub Release tarball
         if: runner.os != 'Windows'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           fail_on_unmatched_files: true
           files: aether-${{ matrix.target }}.tar.gz
       - name: Upload GitHub Release zip
         if: runner.os == 'Windows'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           fail_on_unmatched_files: true
           files: aether-${{ matrix.target }}.zip
