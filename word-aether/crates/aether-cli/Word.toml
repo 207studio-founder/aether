@@ -1,0 +1,6 @@
+[package]
+name = "aether-cli"
+kind = "bin"
+deps = ["aether-core", "aether-policy", "aether-wire", "aether-exec", "aether-auth", "aether-supervisor", "aether-mcp", "aether-rpc", "aether-agent"]
+allowed_effects = ["mem", "io", "clock", "os", "fs", "net"]
+targets = ["linux-x64", "linux-arm64", "android-arm64"]

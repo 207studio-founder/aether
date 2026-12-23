@@ -1,0 +1,6 @@
+[package]
+name = "aether-agent"
+kind = "lib"
+deps = ["aether-core", "aether-policy", "aether-wire", "aether-exec", "aether-auth", "aether-supervisor", "aether-mcp"]
+allowed_effects = ["mem"]
+targets = ["linux-x64", "wasm32", "baremetal-x64", "windows-x64", "linux-arm64", "android-arm64", "macos-arm64", "ios-arm64"]

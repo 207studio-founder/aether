@@ -1,0 +1,134 @@
+// WORD v2.1 Aether Auth, Credential Pool, Vault Cipher & Linear PKCE Flow (`aether-auth`)
+// Capability budget: `allowed_effects = ["mem"]` ONLY — ZERO `os`, ZERO `io`, ZERO `raw_mem`.
+
+pub const MAX_POOL_SLOTS: i64 = 8;
+
+const STREAM_MULT: i64 = 6364136223846793005;
+const STREAM_INC: i64 = 1442695040888963407;
+const MAC_OFFSET_BASIS: i64 = -3750763034362895579;
+const MAC_PRIME: i64 = 1099511628211;
+
+pub struct PoolDecision {
+    slot: i64,
+    retry_after_s: i64,
+    ok: bool
+}
+
+pub resource AuthFlow [Init, ChallengeIssued, TokenReady, Revoked]
+
+// Scans `0..cooldowns.len` starting at `start_idx` (wrapping circularly) to pick the first
+// healthy slot (`cooldown <= now_s`), or returns the earliest `retry_after_s` (`ok: false`).
+// 100% pure & SMT bounds-check eliminated.
+pub fn pool_select_slot(view cooldowns: Slice<i64>, now_s: i64, start_idx: i64) -> PoolDecision
+    req cooldowns.len >= 1 && cooldowns.len <= MAX_POOL_SLOTS
+    req now_s >= 0 && now_s <= 2000000000
+    req start_idx >= 0 && start_idx < cooldowns.len
+    ens ret.slot >= 0 && ret.slot < cooldowns.len
+    ens ret.retry_after_s >= 0
+{
+    let n = cooldowns.len
+    let best_slot: i64 = start_idx
+    let best_wait: i64 = 0
+    let has_wait: bool = false
+
+    for offset in 0..n
+        inv best_slot >= 0 && best_slot < n
+        inv best_wait >= 0
+    {
+        let idx = start_idx + offset
+        if idx >= n {
+            idx = idx - n
+        }
+        let cd = slice.load_i64(cooldowns, idx)
+        if cd <= now_s {
+            ret PoolDecision {
+                slot: idx,
+                retry_after_s: 0,
+                ok: true
+            }
+        }
+        let wait = cd - now_s
+        if !has_wait || wait < best_wait {
+            best_wait = wait
+            best_slot = idx
+            has_wait = true
+        }
+    }
+
+    ret PoolDecision {
+        slot: best_slot,
+        retry_after_s: best_wait,
+        ok: false
+    }
+}
+
+// Marks `cooldowns[slot] = now_s + backoff_s` on HTTP 429 rate-limit response.
+// 100% SMT bounds-check eliminated.
+pub fn pool_mark_429(cooldowns: Slice<i64>, slot: i64, now_s: i64, backoff_s: i64) -> i64
+    req slot >= 0 && slot < cooldowns.len
+    req now_s >= 0 && now_s <= 2000000000
+    req backoff_s >= 0 && backoff_s <= 86400
+    ens ret == now_s + backoff_s && ret >= now_s
+    eff { mem }
+{
+    let until = now_s + backoff_s
+    slice.store_i64(cooldowns, slot, until)
+    ret until
+}
+
+// Deterministic stream XOR cipher + 64-bit keyed MAC over `buf`.
+// Keystream depends solely on `(key, nonce, i)`, so calling twice with the same `(key, nonce)`
+// decrypts back to the exact original plaintext. 100% bounds-check eliminated, ZERO `raw_mem`.
+pub fn vault_xor_mac(buf: Slice<u8>, key: i64, nonce: i64) -> i64
+    eff { mem }
+{
+    let state: i64 = wrapping_add(key ^ wrapping_mul(nonce, STREAM_MULT), STREAM_INC)
+    let mac: i64 = wrapping_mul(MAC_OFFSET_BASIS ^ key ^ nonce, MAC_PRIME)
+
+    for i in 0..buf.len {
+        state = wrapping_add(wrapping_mul(state, STREAM_MULT), wrapping_add(STREAM_INC, i))
+        let ks_byte: i64 = (state >> 24) & 255
+        let b_in: i64 = slice.load_u8(buf, i)
+        let b_out: i64 = (b_in ^ ks_byte) & 255
+        slice.store_u8(buf, i, b_out)
+        mac = wrapping_mul(mac ^ b_out, MAC_PRIME)
+    }
+
+    ret mac
+}
+
+// Constant-time byte slice equality over equal-length slices (0 early-exit timing leak).
+// 100% pure & SMT bounds-check eliminated.
+pub fn constant_time_eq_slice(view a: Slice<u8>, view b: Slice<u8>) -> bool
+{
+    if a.len != b.len {
+        ret false
+    }
+    let diff: i64 = 0
+    for i in 0..a.len {
+        let ba: i64 = slice.load_u8(a, i)
+        let bb: i64 = slice.load_u8(b, i)
+        diff = diff | (ba ^ bb)
+    }
+    ret diff == 0
+}
+
+// Demonstrates linear typestate protocol `Init -> ChallengeIssued -> TokenReady | Revoked`
+// with statically enforced `consume` on every path (0 resource leaks).
+pub fn run_pkce_flow(approve: bool) -> i64
+    ens ret == 0 || ret == 1
+{
+    let flow: AuthFlow@Init = new AuthFlow@Init
+    transition flow -> ChallengeIssued
+    let status: i64 = 0
+    if approve {
+        transition flow -> TokenReady
+        consume flow
+        status = 1
+    } else {
+        transition flow -> Revoked
+        consume flow
+        status = 0
+    }
+    ret status
+}

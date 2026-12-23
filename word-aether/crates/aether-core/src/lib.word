@@ -1,0 +1,445 @@
+// WORD v2.0 Aether Core Harness (`aether-core`)
+// Capability budget: `allowed_effects = ["mem"]` ONLY — ZERO `os`, ZERO `io`, ZERO `raw_mem`.
+// Implements Aether's deterministic token meter, zero-allocation flat-arena SessionTree DAG,
+// FNV-1a deterministic routine pre-gate, bounded ToolReceiptLedger (<= 256), and
+// 20-turn branch+spill context simulator with 100% SMT-eliminated bounds checks.
+
+// -----------------------------------------------------------------------------
+// 1. Constants
+// -----------------------------------------------------------------------------
+
+pub const DAG_CAP: i64 = 4096;
+pub const LEDGER_CAP: i64 = 256;
+pub const SPILL_THRESHOLD: i64 = 3072;
+pub const TURN0_PROMPT_TOKENS: i64 = 121;
+pub const TURN0_TOOLS_TOKENS: i64 = 76;
+
+// FNV-1a 64-bit parameters (0xcbf29ce484222325 as signed i64, and 0x100000001b3)
+const FNV1A_OFFSET_BASIS: i64 = -3750763034362895579;
+const FNV1A_PRIME: i64 = 1099511628211;
+
+// -----------------------------------------------------------------------------
+// 2. Token Meter & Turn-0 Overhead (Workload [3])
+// -----------------------------------------------------------------------------
+
+// Estimates token count via ceiling division by 4 bytes/token: `(bytes + 3) / 4`.
+pub fn estimate_tokens(bytes: i64) -> i64
+    req bytes >= 0 && bytes <= 100000000
+    ens ret >= 0 && ret <= bytes + 3
+    ens bytes == 0 || ret >= 1
+{
+    if bytes == 0 {
+        ret 0
+    }
+    let q = (bytes + 3) / 4
+    if q < 1 {
+        ret 1
+    }
+    ret q
+}
+
+// Fixed Turn-0 overhead (system prompt + builtin tool schema) = 197 tokens.
+pub fn turn_zero_overhead_tokens() -> i64
+    ens ret == 197
+{
+    ret TURN0_PROMPT_TOKENS + TURN0_TOOLS_TOKENS
+}
+
+// Returns 64B blob-handle size when `bytes > SPILL_THRESHOLD` (3072), else inline `bytes`.
+pub fn spill_or_inline_bytes(bytes: i64) -> i64
+    req bytes >= 0 && bytes <= 100000000
+    ens ret >= 0 && ret <= SPILL_THRESHOLD
+    ens bytes == 0 || ret >= 1
+{
+    if bytes > SPILL_THRESHOLD {
+        ret 64
+    }
+    ret bytes
+}
+
+// -----------------------------------------------------------------------------
+// 3. SessionTree DAG — Zero-Allocation Flat Arena over caller-owned Slice<i64>
+//    (Workload [8])
+// -----------------------------------------------------------------------------
+
+pub struct DagState {
+    head: i64,
+    node_count: i64,
+    checkpoints: i64,
+    rewinds: i64,
+    active_tokens: i64
+}
+
+// Initializes an empty SessionTree DAG with root node 0.
+pub fn dag_init() -> DagState
+    ens ret.head == 0 && ret.node_count == 1 && ret.checkpoints == 0 && ret.rewinds == 0 && ret.active_tokens == 0
+{
+    let st = DagState {
+        head: 0,
+        node_count: 1,
+        checkpoints: 0,
+        rewinds: 0,
+        active_tokens: 0
+    }
+    ret st
+}
+
+// Records a named checkpoint counter increment on the DAG state (pure).
+pub fn dag_checkpoint(view st: DagState) -> DagState
+    req st.checkpoints >= 0 && st.checkpoints <= 1000000000
+    ens ret.head == st.head && ret.node_count == st.node_count
+    ens ret.checkpoints == st.checkpoints + 1 && ret.rewinds == st.rewinds
+    ens ret.active_tokens == st.active_tokens
+{
+    let next = DagState {
+        head: st.head,
+        node_count: st.node_count,
+        checkpoints: st.checkpoints + 1,
+        rewinds: st.rewinds,
+        active_tokens: st.active_tokens
+    }
+    ret next
+}
+
+// Appends a node at `idx = st.node_count` into caller-owned flat arena slices.
+// SMT statically eliminates all 3 bounds checks (`0 <= idx < parents.len`).
+pub fn dag_append(parents: Slice<i64>, tok_arr: Slice<i64>, hash_arr: Slice<i64>, view st: DagState, msg_tokens: i64, msg_hash: i64) -> DagState
+    req st.node_count >= 1 && st.node_count < parents.len
+    req parents.len == tok_arr.len && parents.len == hash_arr.len
+    req st.active_tokens >= 0 && st.active_tokens <= 1000000000
+    req msg_tokens >= 0 && msg_tokens <= 100000000
+    ens ret.head == st.node_count
+    ens ret.node_count == st.node_count + 1
+    ens ret.checkpoints == st.checkpoints
+    ens ret.rewinds == st.rewinds
+    ens ret.active_tokens == st.active_tokens + msg_tokens
+    eff { mem }
+{
+    let idx = st.node_count
+    slice.store_i64(parents, idx, st.head)
+    slice.store_i64(tok_arr, idx, msg_tokens)
+    slice.store_i64(hash_arr, idx, wrapping_add(st.head, msg_hash))
+    let next = DagState {
+        head: idx,
+        node_count: idx + 1,
+        checkpoints: st.checkpoints,
+        rewinds: st.rewinds,
+        active_tokens: st.active_tokens + msg_tokens
+    }
+    ret next
+}
+
+// Rewinds DAG head to a verified in-bounds `target_node` and restores `target_tokens`.
+// Pure: only inspects `view` slices with SMT-proven bounds checks.
+pub fn dag_rewind(view parents: Slice<i64>, view tok_arr: Slice<i64>, view st: DagState, target_node: i64, target_tokens: i64) -> DagState
+    req target_node >= 0 && target_node < st.node_count
+    req st.node_count <= parents.len && parents.len == tok_arr.len
+    req st.rewinds >= 0 && st.rewinds <= 1000000000
+    req target_tokens >= 0 && target_tokens <= 1000000000
+    ens ret.head == target_node
+    ens ret.node_count == st.node_count
+    ens ret.checkpoints == st.checkpoints
+    ens ret.rewinds == st.rewinds + 1
+    ens ret.active_tokens == target_tokens
+{
+    let _p = slice.load_i64(parents, target_node)
+    let _t = slice.load_i64(tok_arr, target_node)
+    let next = DagState {
+        head: target_node,
+        node_count: st.node_count,
+        checkpoints: st.checkpoints,
+        rewinds: st.rewinds + 1,
+        active_tokens: target_tokens
+    }
+    ret next
+}
+
+// Pure branch-free post-append step for `run_dag_throughput_bench`:
+// optionally rewinds to root (node 0) and cleanly recycles node slots at arena capacity.
+fn dag_maybe_rewind_and_wrap(view parents: Slice<i64>, view tok_arr: Slice<i64>, view st: DagState, do_rewind: bool) -> DagState
+    req parents.len >= 16 && parents.len == tok_arr.len
+    req st.node_count >= 1 && st.node_count <= parents.len
+    req st.rewinds >= 0 && st.rewinds <= 1000000000
+    req st.active_tokens >= 0 && st.active_tokens <= 1000000000
+    ens ret.node_count >= 1 && ret.node_count < parents.len
+    ens ret.rewinds >= st.rewinds && ret.rewinds <= st.rewinds + 1
+    ens ret.active_tokens >= 0 && ret.active_tokens <= st.active_tokens
+{
+    if do_rewind {
+        let rew: DagState = dag_rewind(parents, tok_arr, st, 0, 0)
+        if rew.node_count >= parents.len {
+            let wrapped = DagState {
+                head: 0,
+                node_count: 1,
+                checkpoints: rew.checkpoints,
+                rewinds: rew.rewinds,
+                active_tokens: 0
+            }
+            ret wrapped
+        }
+        ret rew
+    }
+    if st.node_count >= parents.len {
+        let wrapped2 = DagState {
+            head: 0,
+            node_count: 1,
+            checkpoints: st.checkpoints,
+            rewinds: st.rewinds,
+            active_tokens: 0
+        }
+        ret wrapped2
+    }
+    ret st
+}
+
+// Runs Aether [8] DAG throughput benchmark:
+// `n_ops` appends with a rewind to root every 10th op (`i % 10 == 0`).
+// Supports arbitrarily large `n_ops` (e.g. 1,000 -> 1,100 ops or 100,000 -> 110,000 ops)
+// on any caller-owned arena of length >= 16 by cleanly recycling node slots at arena capacity.
+// Exact linear postcondition proves `ret == n_ops + (n_ops + 9) / 10`.
+pub fn run_dag_throughput_bench(parents: Slice<i64>, tok_arr: Slice<i64>, hash_arr: Slice<i64>, n_ops: i64) -> i64
+    req parents.len >= 16 && parents.len == tok_arr.len && parents.len == hash_arr.len
+    req n_ops >= 0 && n_ops <= 10000000
+    ens (ret - n_ops) * 10 >= n_ops && (ret - n_ops) * 10 <= n_ops + 9
+    eff { mem }
+{
+    let st: DagState = dag_init()
+    let total_ops: i64 = 0
+    let rews: i64 = 0
+    let next_rew: i64 = 0
+    for i in 0..n_ops
+        inv st.node_count >= 1 && st.node_count < parents.len
+        inv st.rewinds >= 0 && st.rewinds <= i
+        inv st.active_tokens >= 0 && st.active_tokens <= i * 4
+        inv total_ops == i + rews
+        inv rews >= 0 && rews <= i
+        inv next_rew == rews * 10
+        inv next_rew >= i && next_rew <= i + 9
+    {
+        st = dag_append(parents, tok_arr, hash_arr, st, 4, i)
+        total_ops = total_ops + 1
+        st = dag_maybe_rewind_and_wrap(parents, tok_arr, st, i == next_rew)
+        if i == next_rew {
+            total_ops = total_ops + 1
+            rews = rews + 1
+            next_rew = next_rew + 10
+        }
+    }
+    ret total_ops
+}
+
+// -----------------------------------------------------------------------------
+// 4. Deterministic Routine Pre-Gate (FNV-1a 64-bit over view Slice<u8>)
+//    (Workload [7])
+// -----------------------------------------------------------------------------
+
+// Pure zero-copy 64-bit FNV-1a hash over `view Slice<u8>`.
+// 100% SMT bounds-check eliminated, ZERO `mem`, ZERO `raw_mem`.
+pub fn fnv1a_slice(view data: Slice<u8>) -> i64
+{
+    let h: i64 = FNV1A_OFFSET_BASIS
+    for i in 0..data.len {
+        let b: i64 = slice.load_u8(data, i)
+        h = h ^ b
+        h = wrapping_mul(h, FNV1A_PRIME)
+    }
+    ret h
+}
+
+// Pure deterministic routine pre-gate: returns true iff `state_bytes` hash differs from `prev_hash`.
+pub fn dgate_has_material_change(prev_hash: i64, view state_bytes: Slice<u8>) -> bool
+{
+    ret fnv1a_slice(state_bytes) != prev_hash
+}
+
+// -----------------------------------------------------------------------------
+// 5. ToolReceiptLedger — Bounded Ring/Table <= LEDGER_CAP (256)
+//    (Workloads [6], [11])
+// -----------------------------------------------------------------------------
+
+// Records a receipt key into `keys[count % LEDGER_CAP]` and returns the bounded ledger size.
+// Statically proves Aether [11] hygiene invariant `ret <= LEDGER_CAP` (256).
+pub fn receipt_record(keys: Slice<i64>, count: i64, key: i64) -> i64
+    req keys.len >= LEDGER_CAP
+    req count >= 0 && count <= 1000000000
+    ens ret >= 1 && ret <= LEDGER_CAP
+    eff { mem }
+{
+    let slot = count % LEDGER_CAP
+    slice.store_i64(keys, slot, key)
+    ret min(count + 1, LEDGER_CAP)
+}
+
+// Scans the active `0..count` receipt keys for `key` (pure, bounds-check eliminated).
+pub fn receipt_lookup(view keys: Slice<i64>, count: i64, key: i64) -> bool
+    req count >= 0 && count <= keys.len
+{
+    for i in 0..count {
+        if slice.load_i64(keys, i) == key {
+            ret true
+        }
+    }
+    ret false
+}
+
+// -----------------------------------------------------------------------------
+// 6. 20-Turn Branch+Spill Context Simulator (Workload [5])
+// -----------------------------------------------------------------------------
+
+pub struct SessionBenchResult {
+    raw_tokens: i64,
+    aether_tokens: i64,
+    avg_stability_x10: i64
+}
+
+// Pure linear-verified product `tok * rem_turns` for raw reprocessed token accumulation.
+fn mul_remaining_turns(tok: i64, rem_turns: i64) -> i64
+    req tok >= 1 && tok <= 40000
+    req rem_turns >= 1 && rem_turns <= 20
+    ens ret >= 1 && ret <= 800000
+{
+    let acc: i64 = 0
+    for k in 0..rem_turns inv acc >= k && acc <= k * 40000 {
+        acc = acc + tok
+    }
+    ret acc
+}
+
+// Pure helper: applies turn 6/13 rewind to `base-clean` or turn 10 checkpoint `mid-clean`.
+fn dag_turn_hook(view parents: Slice<i64>, view tok_arr: Slice<i64>, view st: DagState, turn: i64, base_node: i64, base_tokens: i64) -> DagState
+    req base_node >= 0 && base_node < st.node_count
+    req st.node_count <= parents.len && parents.len == tok_arr.len
+    req st.checkpoints >= 1 && st.checkpoints <= 1000000000
+    req st.rewinds >= 0 && st.rewinds <= 1000000000
+    req base_tokens >= 1 && base_tokens <= 30
+    req st.active_tokens >= base_tokens && st.active_tokens <= 1000000000
+    ens ret.node_count == st.node_count
+    ens ret.checkpoints >= st.checkpoints && ret.checkpoints <= st.checkpoints + 1
+    ens ret.rewinds >= st.rewinds && ret.rewinds <= st.rewinds + 1
+    ens ret.active_tokens >= base_tokens && ret.active_tokens <= st.active_tokens
+{
+    if turn == 6 || turn == 13 {
+        ret dag_rewind(parents, tok_arr, st, base_node, base_tokens)
+    }
+    if turn == 10 {
+        ret dag_checkpoint(st)
+    }
+    ret st
+}
+
+// Pure helper: returns raw payload bytes for turn `turn` (39,600B big log every 4th turn, else 10B).
+fn turn_raw_payload_bytes(turn: i64) -> i64
+    req turn >= 1 && turn <= 20
+    ens ret >= 10 && ret <= 39600
+{
+    if turn % 4 == 0 {
+        ret 39600
+    }
+    ret 10
+}
+
+// Pure helper: clamps shared prefix count to [0, active_msgs].
+fn clamp_shared(prev_msgs: i64, active_msgs: i64) -> i64
+    req prev_msgs >= 0 && active_msgs >= 1
+    ens ret >= 0 && ret <= active_msgs
+{
+    if prev_msgs > active_msgs {
+        ret active_msgs
+    }
+    ret prev_msgs
+}
+
+// Pure helper: computes prefix stability scaled to [0, 1000] (tenths of a percent).
+fn compute_stability_x1000(shared: i64, active_msgs: i64) -> i64
+    req shared >= 0 && shared <= active_msgs
+    req active_msgs >= 1 && active_msgs <= 100
+    ens ret >= 0 && ret <= 1000
+{
+    ret min((shared * 1000) / active_msgs, 1000)
+}
+
+// Faithfully executes Aether [5] 20-turn branch+rewind+spill workload:
+// - Initial user prompt (27B -> 7 tok) + `base-clean` checkpoint
+// - 20 turns: assistant msg (14B -> 4 tok) + tool output
+// - Every 4th turn emits a 39,600B log (> SPILL_THRESHOLD = 3072) spilled to a 64B blob handle
+// - Rewinds to `base-clean` at turns 6 & 13; checkpoints `mid-clean` at turn 10
+// Returns cumulative raw reprocessed tokens, cumulative Aether tokens, and average prefix
+// stability scaled by 10x (0..1000 representing 0.0%..100.0%).
+pub fn run_20turn_branch_spill_bench(parents: Slice<i64>, tok_arr: Slice<i64>, hash_arr: Slice<i64>) -> SessionBenchResult
+    req parents.len >= 64 && parents.len == tok_arr.len && parents.len == hash_arr.len
+    ens ret.raw_tokens > 0 && ret.aether_tokens > 0
+    ens ret.avg_stability_x10 >= 0 && ret.avg_stability_x10 <= 1000
+    eff { mem }
+{
+    let st: DagState = dag_init()
+    let init_tok = estimate_tokens(27)
+    st = dag_append(parents, tok_arr, hash_arr, st, init_tok, 1)
+    st = dag_checkpoint(st)
+
+    let base_node = st.head
+    let base_tokens = st.active_tokens
+    let base_msgs: i64 = 1
+
+    let active_msgs: i64 = 1
+    let prev_msgs: i64 = 0
+    let raw_cumulative: i64 = 0
+    let aether_cumulative: i64 = 0
+    let stability_sum_x1000: i64 = 0
+
+    let asst_tok = estimate_tokens(14)
+
+    for step in 0..20
+        inv st.node_count == 2 + step * 2
+        inv st.checkpoints >= 1 && st.checkpoints <= 1 + step
+        inv st.rewinds >= 0 && st.rewinds <= step
+        inv st.active_tokens >= base_tokens && st.active_tokens <= 30 + step * 4000
+        inv active_msgs >= 1 && active_msgs <= 1 + step * 2
+        inv prev_msgs >= 0 && prev_msgs <= active_msgs
+        inv raw_cumulative >= step && raw_cumulative <= step * 800000
+        inv aether_cumulative >= step * 121 && aether_cumulative <= step * 100000
+        inv stability_sum_x1000 >= 0 && stability_sum_x1000 <= step * 1000
+    {
+        let turn = step + 1
+        st = dag_turn_hook(parents, tok_arr, st, turn, base_node, base_tokens)
+
+        if turn == 6 || turn == 13 {
+            active_msgs = base_msgs
+        }
+        let shared = clamp_shared(prev_msgs, active_msgs)
+
+        // Append assistant turn message
+        st = dag_append(parents, tok_arr, hash_arr, st, asst_tok, turn * 2)
+        active_msgs = active_msgs + 1
+
+        // Determine raw vs spilled tool output tokens
+        let raw_bytes = turn_raw_payload_bytes(turn)
+        let aether_bytes = spill_or_inline_bytes(raw_bytes)
+        let raw_payload_tok = estimate_tokens(raw_bytes)
+        let aether_payload_tok = estimate_tokens(aether_bytes)
+
+        // Accumulate raw reprocessed tokens over remaining `(21 - turn)` turns
+        let rem_turns = 21 - turn
+        raw_cumulative = raw_cumulative + mul_remaining_turns(raw_payload_tok, rem_turns)
+
+        // Append tool result message
+        st = dag_append(parents, tok_arr, hash_arr, st, aether_payload_tok, turn * 2 + 1)
+        active_msgs = active_msgs + 1
+
+        // ContextAssembler step: Turn-0 system prompt + active DAG tokens
+        let turn_ctx_tokens = TURN0_PROMPT_TOKENS + st.active_tokens
+        aether_cumulative = aether_cumulative + turn_ctx_tokens
+
+        // Prefix stability ratio scaled to [0, 1000]
+        let turn_stab = compute_stability_x1000(shared, active_msgs)
+        stability_sum_x1000 = stability_sum_x1000 + turn_stab
+        prev_msgs = active_msgs
+    }
+
+    let avg_stab = min(stability_sum_x1000 / 20, 1000)
+    let res = SessionBenchResult {
+        raw_tokens: raw_cumulative,
+        aether_tokens: aether_cumulative,
+        avg_stability_x10: avg_stab
+    }
+    ret res
+}

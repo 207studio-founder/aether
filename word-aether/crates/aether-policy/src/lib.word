@@ -1,0 +1,283 @@
+// WORD v2.0 Aether Security Policy Kernel (`aether-policy`)
+// 100% Pure (allowed_effects = []): ZERO `os`, ZERO `io`, ZERO `mem`, ZERO `raw_mem`.
+// Zero-copy, single-pass SMT-verified path & shell policy checks across all 8 targets.
+
+pub enum SandboxPolicy {
+    ReadOnly = 0,
+    WorkspaceWrite = 1,
+    FullAccess = 2
+}
+
+pub enum PolicyDecision {
+    Allow = 1,
+    DenyPathEscape = 2,
+    DenyReadOnly = 3,
+    DenySecretPath = 4,
+    DenyEmptyPath = 5
+}
+
+// ASCII uppercase -> lowercase helper (pure, branch-minimal, overflow-free).
+fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        ret b + 32
+    }
+    ret b
+}
+
+// Per-segment FSM transition for exact `".."` parent-traversal detection.
+// States: 0=segment start, 1=".", 2="..", 3=other
+fn step_dot(st: i64, c: u8) -> i64
+    req st >= 0 && st <= 3
+    ens ret >= 0 && ret <= 3
+{
+    if st == 0 && c == '.' {
+        ret 1
+    }
+    if st == 1 && c == '.' {
+        ret 2
+    }
+    ret 3
+}
+
+// Per-segment FSM transition for `".env"` and `".env.*"` secret path detection.
+// States: 0=start, 1=".", 2=".e", 3=".en", 4=".env", 5=".env.*", -1=mismatch
+fn step_env(st: i64, c: u8) -> i64
+    req st >= -1 && st <= 5
+    ens ret >= -1 && ret <= 5
+{
+    if st == 0 && c == '.' { ret 1 }
+    if st == 1 && c == 'e' { ret 2 }
+    if st == 2 && c == 'n' { ret 3 }
+    if st == 3 && c == 'v' { ret 4 }
+    if st == 4 && c == '.' { ret 5 }
+    if st == 5 { ret 5 }
+    ret -1
+}
+
+// Per-segment FSM transition for `".ssh"` secret path detection.
+// States: 0=start, 1=".", 2=".s", 3=".ss", 4=".ssh", -1=mismatch
+fn step_ssh(st: i64, c: u8) -> i64
+    req st >= -1 && st <= 4
+    ens ret >= -1 && ret <= 4
+{
+    if st == 0 && c == '.' { ret 1 }
+    if st == 1 && c == 's' { ret 2 }
+    if st == 2 && c == 's' { ret 3 }
+    if st == 3 && c == 'h' { ret 4 }
+    ret -1
+}
+
+// Per-segment FSM transition for `"id_rsa*"` secret key detection.
+// States: 0=start, 1="i", 2="id", 3="id_", 4="id_r", 5="id_rs", 6="id_rsa*", -1=mismatch
+fn step_rsa(st: i64, c: u8) -> i64
+    req st >= -1 && st <= 6
+    ens ret >= -1 && ret <= 6
+{
+    if st == 0 && c == 'i' { ret 1 }
+    if st == 1 && c == 'd' { ret 2 }
+    if st == 2 && c == '_' { ret 3 }
+    if st == 3 && c == 'r' { ret 4 }
+    if st == 4 && c == 's' { ret 5 }
+    if st == 5 && c == 'a' { ret 6 }
+    if st == 6 { ret 6 }
+    ret -1
+}
+
+// Zero-copy case-insensitive substring matcher over `Slice<u8>`.
+// All slice accesses `hay[i + j]` and `needle[j]` are SMT-proven in-bounds.
+fn slice_contains_ci(view hay: Slice<u8>, view needle: Slice<u8>) -> bool
+    req hay.len >= 0 && hay.len <= 1048576
+    req needle.len >= 1 && needle.len <= 64
+{
+    if hay.len < needle.len {
+        ret false
+    }
+    let limit = hay.len - needle.len + 1
+    for i in 0..limit {
+        let matched = true
+        for j in 0..needle.len {
+            let hb = to_lower_ascii(hay[i + j])
+            let nb = to_lower_ascii(needle[j])
+            if hb != nb {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            ret true
+        }
+    }
+    ret false
+}
+
+// Zero-copy single-pass path policy scanner over `view path: Slice<u8>`.
+// - Rejects empty path (`DenyEmptyPath`)
+// - Rejects writes under `ReadOnly` (`DenyReadOnly`)
+// - Rejects absolute `/` or `\` or `~` escape (and Windows drive `X:`) unless `FullAccess` (`DenyPathEscape`)
+// - Rejects NUL bytes and `..` parent traversal segments (`DenyPathEscape`)
+// - Rejects `.env` / `.env.*` / `.ssh` / `id_rsa*` secret path segments (`DenySecretPath`)
+// - Otherwise returns `Allow`.
+pub fn check_path_policy(policy: SandboxPolicy, is_write: bool, view path: Slice<u8>) -> PolicyDecision
+    req path.len >= 0 && path.len <= 1048576
+    ens ret >= PolicyDecision::Allow && ret <= PolicyDecision::DenyEmptyPath
+{
+    if path.len == 0 {
+        ret PolicyDecision::DenyEmptyPath
+    }
+    if policy == SandboxPolicy::ReadOnly && is_write {
+        ret PolicyDecision::DenyReadOnly
+    }
+
+    let first = path[0]
+    if policy != SandboxPolicy::FullAccess {
+        if first == '/' || first == '~' || first == '\\' {
+            ret PolicyDecision::DenyPathEscape
+        }
+    }
+
+    let dot_st: i64 = 0
+    let env_st: i64 = 0
+    let ssh_st: i64 = 0
+    let rsa_st: i64 = 0
+
+    for i in 0..path.len
+        inv dot_st >= 0 && dot_st <= 3
+        inv env_st >= -1 && env_st <= 5
+        inv ssh_st >= -1 && ssh_st <= 4
+        inv rsa_st >= -1 && rsa_st <= 6
+    {
+        let raw = path[i]
+        if raw == 0 {
+            ret PolicyDecision::DenyPathEscape
+        }
+        if i == 1 && raw == ':' && policy != SandboxPolicy::FullAccess {
+            ret PolicyDecision::DenyPathEscape
+        }
+        if raw == '/' || raw == '\\' {
+            if dot_st == 2 {
+                ret PolicyDecision::DenyPathEscape
+            }
+            if env_st == 4 || env_st == 5 || ssh_st == 4 || rsa_st == 6 {
+                ret PolicyDecision::DenySecretPath
+            }
+            dot_st = 0
+            env_st = 0
+            ssh_st = 0
+            rsa_st = 0
+        } else {
+            let c = to_lower_ascii(raw)
+            dot_st = step_dot(dot_st, c)
+            env_st = step_env(env_st, c)
+            ssh_st = step_ssh(ssh_st, c)
+            rsa_st = step_rsa(rsa_st, c)
+        }
+    }
+
+    if dot_st == 2 {
+        ret PolicyDecision::DenyPathEscape
+    }
+    if env_st == 4 || env_st == 5 || ssh_st == 4 || rsa_st == 6 {
+        ret PolicyDecision::DenySecretPath
+    }
+    ret PolicyDecision::Allow
+}
+
+// Zero-copy shell command policy scanner over `view cmd: Slice<u8>`.
+// Blocks destructive/exfiltration/privilege-escalation patterns in `ReadOnly` and `WorkspaceWrite`.
+pub fn check_shell_policy(policy: SandboxPolicy, view cmd: Slice<u8>) -> PolicyDecision
+    req cmd.len >= 0 && cmd.len <= 1048576
+    ens ret >= PolicyDecision::Allow && ret <= PolicyDecision::DenyEmptyPath
+{
+    if cmd.len == 0 {
+        ret PolicyDecision::DenyEmptyPath
+    }
+
+    // Reject embedded NUL bytes under every policy
+    for i in 0..cmd.len {
+        if cmd[i] == 0 {
+            ret PolicyDecision::DenyPathEscape
+        }
+    }
+
+    if policy == SandboxPolicy::FullAccess {
+        ret PolicyDecision::Allow
+    }
+
+    let deny = PolicyDecision::DenyPathEscape
+    if policy == SandboxPolicy::ReadOnly {
+        deny = PolicyDecision::DenyReadOnly
+    }
+
+    // Destructive, network exfiltration, and privilege-escalation patterns
+    if slice_contains_ci(cmd, slice.from_str("rm -rf /")) {
+        ret deny
+    }
+    if slice_contains_ci(cmd, slice.from_str("rm -fr /")) {
+        ret deny
+    }
+    if slice_contains_ci(cmd, slice.from_str("rm -r -f /")) {
+        ret deny
+    }
+    if slice_contains_ci(cmd, slice.from_str("curl ")) {
+        ret deny
+    }
+    if slice_contains_ci(cmd, slice.from_str("curl\t")) {
+        ret deny
+    }
+    if slice_contains_ci(cmd, slice.from_str("wget ")) {
+        ret deny
+    }
+    if slice_contains_ci(cmd, slice.from_str("sudo ")) {
+        ret deny
+    }
+    if slice_contains_ci(cmd, slice.from_str("sudo\t")) {
+        ret deny
+    }
+    if slice_contains_ci(cmd, slice.from_str("mkfs.")) {
+        ret deny
+    }
+    if slice_contains_ci(cmd, slice.from_str("dd if=")) {
+        ret deny
+    }
+    if slice_contains_ci(cmd, slice.from_str(":(){")) {
+        ret deny
+    }
+    if slice_contains_ci(cmd, slice.from_str("shutdown ")) {
+        ret deny
+    }
+
+    // Secret exfiltration targets inside shell commands
+    if slice_contains_ci(cmd, slice.from_str(".ssh")) {
+        ret PolicyDecision::DenySecretPath
+    }
+    if slice_contains_ci(cmd, slice.from_str("id_rsa")) {
+        ret PolicyDecision::DenySecretPath
+    }
+
+    // Additional mutating shell operations denied under ReadOnly
+    if policy == SandboxPolicy::ReadOnly {
+        if slice_contains_ci(cmd, slice.from_str("rm ")) {
+            ret PolicyDecision::DenyReadOnly
+        }
+        if slice_contains_ci(cmd, slice.from_str("mv ")) {
+            ret PolicyDecision::DenyReadOnly
+        }
+        if slice_contains_ci(cmd, slice.from_str("cp ")) {
+            ret PolicyDecision::DenyReadOnly
+        }
+        if slice_contains_ci(cmd, slice.from_str("chmod ")) {
+            ret PolicyDecision::DenyReadOnly
+        }
+        if slice_contains_ci(cmd, slice.from_str("chown ")) {
+            ret PolicyDecision::DenyReadOnly
+        }
+        if slice_contains_ci(cmd, slice.from_str("tee ")) {
+            ret PolicyDecision::DenyReadOnly
+        }
+        if slice_contains_ci(cmd, slice.from_str(">")) {
+            ret PolicyDecision::DenyReadOnly
+        }
+    }
+
+    ret PolicyDecision::Allow
+}

@@ -1,0 +1,6 @@
+[package]
+name = "aether-rpc"
+kind = "lib"
+deps = ["aether-core"]
+allowed_effects = ["mem", "net"]
+targets = ["linux-x64", "linux-arm64", "android-arm64"]

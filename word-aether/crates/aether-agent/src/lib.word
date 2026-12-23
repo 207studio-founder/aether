@@ -1,0 +1,99 @@
+// WORD v2.1 Aether Portable Agent Orchestrator (`aether-agent`)
+// Capability budget: `allowed_effects = ["mem"]` ONLY — ZERO `os`, ZERO `io`, ZERO `fs`, ZERO `net`, ZERO `raw_mem`.
+// Orchestrates all 7 portable Aether crates with Payload Tagged Unions (`AgentOutcome`).
+
+use aether_auth::{MAX_POOL_SLOTS, PoolDecision, pool_select_slot}
+use aether_mcp::{McpFrame, McpResult, parse_mcp_request}
+use aether_policy::{SandboxPolicy, PolicyDecision, check_path_policy}
+use aether_wire::{WireStatus, SseStats, decode_sse_stream}
+use aether_exec::{guarded_read_compact}
+use aether_supervisor::{SupDecision, sup_decide_restart}
+
+pub enum AgentOutcome {
+    Complete(i64) = 1,
+    RateLimited(i64) = 2,
+    PolicyBlocked(i64) = 3,
+    ProtocolError(i64) = 4
+}
+
+// Helper to match `McpResult` into either a positive/zero frame id (`>= 0`) or a negative error code (`< 0`).
+fn extract_mcp_id_or_err(view res: McpResult) -> i64
+    ens ret >= -1048576 && ret <= 1000000
+{
+    let code: i64 = match res {
+        McpResult::Ok(frame) => min(max(frame.id, 0), 1000000),
+        McpResult::InvalidJson(c) => 0 - max(min(c, 1048576), 1),
+        McpResult::TooLarge(c) => 0 - max(min(c, 1048576), 1)
+    }
+    ret code
+}
+
+// Orchestrates a complete portable agent turn across auth, MCP, policy, wire SSE, and guarded exec compaction.
+pub fn run_agent_turn(
+    view cooldowns: Slice<i64>,
+    now_s: i64,
+    view mcp_req: Slice<u8>,
+    view path: Slice<u8>,
+    view sse_chunk: Slice<u8>,
+    view file_src: Slice<u8>,
+    compact_out: Slice<u8>
+) -> AgentOutcome
+    req cooldowns.len >= 1 && cooldowns.len <= MAX_POOL_SLOTS
+    req now_s >= 0 && now_s <= 2000000000
+    req mcp_req.len >= 0 && mcp_req.len <= 1048576
+    req path.len >= 0 && path.len <= 1048576
+    req sse_chunk.len >= 0 && sse_chunk.len <= 1048576
+    req file_src.len >= 0 && file_src.len <= 1048576
+    req compact_out.len >= 4096 && compact_out.len <= 65536
+    eff { mem }
+{
+    // 1. Auth credential pool selection
+    let pool_dec: PoolDecision = pool_select_slot(cooldowns, now_s, 0)
+    if !pool_dec.ok {
+        ret AgentOutcome::RateLimited(pool_dec.retry_after_s)
+    }
+
+    // 2. Zero-copy MCP request framing & method/id extraction
+    let mcp_res: McpResult = parse_mcp_request(mcp_req)
+    let mcp_id_or_err: i64 = extract_mcp_id_or_err(mcp_res)
+    if mcp_id_or_err < 0 {
+        ret AgentOutcome::ProtocolError(0 - mcp_id_or_err)
+    }
+
+    // 3. Path sandbox policy enforcement
+    let pol: PolicyDecision = check_path_policy(SandboxPolicy::WorkspaceWrite, false, path)
+    if pol != PolicyDecision::Allow {
+        ret AgentOutcome::PolicyBlocked(1)
+    }
+
+    // 4. Zero-copy SSE stream decode & UTF-8 validation
+    let sse: SseStats = decode_sse_stream(sse_chunk)
+    if sse.status != WireStatus::Ok {
+        ret AgentOutcome::ProtocolError(2)
+    }
+
+    // 5. Policy-guarded T2 read compaction
+    let compacted_bytes: i64 = guarded_read_compact(SandboxPolicy::WorkspaceWrite, path, file_src, compact_out)
+    if compacted_bytes < 0 {
+        ret AgentOutcome::PolicyBlocked(2)
+    }
+
+    let safe_sse: i64 = min(sse.data_bytes, 1048576)
+    ret AgentOutcome::Complete(compacted_bytes + safe_sse + mcp_id_or_err)
+}
+
+// Evaluates a supervisor restart step:
+// - `Restart(ms)` -> `ms` (> 0)
+// - `Done`        -> `0`
+// - `Escalate(c)` -> negative error code (`<= -1`)
+pub fn eval_supervisor_step(restarts: i64, exit_code: i64) -> i64
+    req restarts >= 0 && restarts <= 100
+{
+    let sup_dec: SupDecision = sup_decide_restart(restarts, exit_code)
+    let out: i64 = match sup_dec {
+        SupDecision::Restart(ms) => ms,
+        SupDecision::Escalate(c) => 0 - max(min(c, 1000), 1),
+        SupDecision::Done => 0
+    }
+    ret out
+}

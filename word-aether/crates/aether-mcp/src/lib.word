@@ -1,0 +1,255 @@
+// WORD v2.1 Aether Pure Zero-Copy MCP Request Parser (`aether-mcp`)
+// 100% Pure (`allowed_effects = []`): ZERO `mem`, ZERO `os`, ZERO `io`, ZERO `raw_mem`.
+
+pub enum McpMethod {
+    Unknown = 0,
+    Initialize = 1,
+    ToolsList = 2,
+    ToolsCall = 3,
+    Ping = 4
+}
+
+pub struct McpFrame {
+    method: McpMethod,
+    id: i64,
+    payload_len: i64
+}
+
+pub enum McpResult {
+    Ok(McpFrame) = 1,
+    InvalidJson(i64) = 2,
+    TooLarge(i64) = 3
+}
+
+const MAX_MCP_PAYLOAD: i64 = 65536;
+
+fn is_ws(b: i64) -> bool {
+    ret b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+// Checks if `msg[pos..]` matches `"initialize"` (12 bytes).
+fn match_initialize(view msg: Slice<u8>, pos: i64) -> bool
+    req pos >= 0 && pos + 12 <= msg.len && msg.len <= MAX_MCP_PAYLOAD
+{
+    ret msg[pos] == '"'
+        && msg[pos + 1] == 'i'
+        && msg[pos + 2] == 'n'
+        && msg[pos + 3] == 'i'
+        && msg[pos + 4] == 't'
+        && msg[pos + 5] == 'i'
+        && msg[pos + 6] == 'a'
+        && msg[pos + 7] == 'l'
+        && msg[pos + 8] == 'i'
+        && msg[pos + 9] == 'z'
+        && msg[pos + 10] == 'e'
+        && msg[pos + 11] == '"'
+}
+
+// Checks if `msg[pos..]` matches `"tools/list"` (12 bytes).
+fn match_tools_list(view msg: Slice<u8>, pos: i64) -> bool
+    req pos >= 0 && pos + 12 <= msg.len && msg.len <= MAX_MCP_PAYLOAD
+{
+    ret msg[pos] == '"'
+        && msg[pos + 1] == 't'
+        && msg[pos + 2] == 'o'
+        && msg[pos + 3] == 'o'
+        && msg[pos + 4] == 'l'
+        && msg[pos + 5] == 's'
+        && msg[pos + 6] == '/'
+        && msg[pos + 7] == 'l'
+        && msg[pos + 8] == 'i'
+        && msg[pos + 9] == 's'
+        && msg[pos + 10] == 't'
+        && msg[pos + 11] == '"'
+}
+
+// Checks if `msg[pos..]` matches `"tools/call"` (12 bytes).
+fn match_tools_call(view msg: Slice<u8>, pos: i64) -> bool
+    req pos >= 0 && pos + 12 <= msg.len && msg.len <= MAX_MCP_PAYLOAD
+{
+    ret msg[pos] == '"'
+        && msg[pos + 1] == 't'
+        && msg[pos + 2] == 'o'
+        && msg[pos + 3] == 'o'
+        && msg[pos + 4] == 'l'
+        && msg[pos + 5] == 's'
+        && msg[pos + 6] == '/'
+        && msg[pos + 7] == 'c'
+        && msg[pos + 8] == 'a'
+        && msg[pos + 9] == 'l'
+        && msg[pos + 10] == 'l'
+        && msg[pos + 11] == '"'
+}
+
+// Checks if `msg[pos..]` matches `"ping"` (6 bytes).
+fn match_ping(view msg: Slice<u8>, pos: i64) -> bool
+    req pos >= 0 && pos + 6 <= msg.len && msg.len <= MAX_MCP_PAYLOAD
+{
+    ret msg[pos] == '"'
+        && msg[pos + 1] == 'p'
+        && msg[pos + 2] == 'i'
+        && msg[pos + 3] == 'n'
+        && msg[pos + 4] == 'g'
+        && msg[pos + 5] == '"'
+}
+
+// Detects the MCP JSON-RPC method string within `msg`.
+fn detect_method(view msg: Slice<u8>) -> McpMethod
+    req msg.len >= 0 && msg.len <= MAX_MCP_PAYLOAD
+{
+    let n = msg.len
+    for i in 0..n {
+        if msg[i] == '"' {
+            if i + 12 <= n {
+                if match_initialize(msg, i) {
+                    ret McpMethod::Initialize
+                }
+                if match_tools_list(msg, i) {
+                    ret McpMethod::ToolsList
+                }
+                if match_tools_call(msg, i) {
+                    ret McpMethod::ToolsCall
+                }
+            }
+            if i + 6 <= n {
+                if match_ping(msg, i) {
+                    ret McpMethod::Ping
+                }
+            }
+        }
+    }
+    ret McpMethod::Unknown
+}
+
+// Skips ASCII whitespace starting at `start`, returning the first non-ws index or `msg.len`.
+fn skip_ws(view msg: Slice<u8>, start: i64) -> i64
+    req start >= 0 && start <= msg.len && msg.len <= MAX_MCP_PAYLOAD
+    ens ret >= start && ret <= msg.len
+{
+    let n = msg.len
+    let k: i64 = start
+    while k < n
+        inv k >= start && k <= n
+        dec n - k
+    {
+        if !is_ws(msg[k]) {
+            ret k
+        }
+        k = k + 1
+    }
+    ret k
+}
+
+// Scans backwards from `n - 1` down to `left`, returning the last non-ws index.
+fn rskip_ws(view msg: Slice<u8>, left: i64) -> i64
+    req left >= 0 && left < msg.len && msg.len <= MAX_MCP_PAYLOAD
+    ens ret >= left && ret < msg.len
+{
+    let right: i64 = msg.len - 1
+    while right > left
+        inv right >= left && right < msg.len
+        dec right - left
+    {
+        if !is_ws(msg[right]) {
+            ret right
+        }
+        right = right - 1
+    }
+    ret right
+}
+
+// Parses a positive decimal integer starting at `start` (skipping leading whitespace).
+// Returns 0 if no digits are present; guards against overflow via 15-digit cap.
+fn parse_pos_int(view msg: Slice<u8>, start: i64) -> i64
+    req start >= 0 && start <= msg.len && msg.len <= MAX_MCP_PAYLOAD
+    ens ret >= 0
+{
+    let n = msg.len
+    let k: i64 = skip_ws(msg, start)
+    let acc: i64 = 0
+    while k < n
+        inv k >= start && k <= n
+        inv acc >= 0 && acc <= 1000000000000000
+        dec n - k
+    {
+        let ch: i64 = msg[k]
+        if ch < '0' || ch > '9' {
+            ret acc
+        }
+        let d: i64 = ch - '0'
+        if acc < 100000000000000 {
+            acc = acc * 10 + d
+        }
+        k = k + 1
+    }
+    ret acc
+}
+
+// Extracts positive integer `"id":<N>` from `msg` if present, else 0.
+fn extract_id(view msg: Slice<u8>) -> i64
+    req msg.len >= 0 && msg.len <= MAX_MCP_PAYLOAD
+    ens ret >= 0
+{
+    let n = msg.len
+    for i in 0..n {
+        if i + 4 <= n {
+            if msg[i] == '"'
+                && msg[i + 1] == 'i'
+                && msg[i + 2] == 'd'
+                && msg[i + 3] == '"'
+            {
+                let j: i64 = skip_ws(msg, i + 4)
+                if j < n && msg[j] == ':' {
+                    let parsed = parse_pos_int(msg, j + 1)
+                    if parsed > 0 {
+                        ret parsed
+                    }
+                }
+            }
+        }
+    }
+    ret 0
+}
+
+// Zero-copy pure MCP JSON-RPC request scanner over `view msg: Slice<u8>`:
+// - Rejects `msg.len > 65536` with `McpResult::TooLarge(msg.len)`
+// - Rejects empty or missing `{`..`}` framing with `McpResult::InvalidJson(1)`
+// - Detects `"initialize"`, `"tools/list"`, `"tools/call"`, `"ping"`
+// - Extracts positive integer `"id":<N>` if present
+// - Returns `McpResult::Ok(McpFrame { method, id, payload_len })`
+pub fn parse_mcp_request(view msg: Slice<u8>) -> McpResult
+    req msg.len >= 0 && msg.len <= 1048576
+{
+    let n = msg.len
+    if n > MAX_MCP_PAYLOAD {
+        ret McpResult::TooLarge(n)
+    }
+    if n < 2 {
+        ret McpResult::InvalidJson(1)
+    }
+
+    let left: i64 = skip_ws(msg, 0)
+    if left >= n {
+        ret McpResult::InvalidJson(1)
+    }
+    if msg[left] != '{' {
+        ret McpResult::InvalidJson(1)
+    }
+
+    let right: i64 = rskip_ws(msg, left)
+    if right <= left {
+        ret McpResult::InvalidJson(1)
+    }
+    if msg[right] != '}' {
+        ret McpResult::InvalidJson(1)
+    }
+
+    let m = detect_method(msg)
+    let req_id = extract_id(msg)
+    let frame = McpFrame {
+        method: m,
+        id: req_id,
+        payload_len: n
+    }
+    ret McpResult::Ok(frame)
+}

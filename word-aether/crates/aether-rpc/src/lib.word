@@ -1,0 +1,177 @@
+// WORD v2.1 Aether RPC Crate (`aether-rpc`)
+// Capability budget: `allowed_effects = ["mem", "net"]` ONLY — ZERO `os`, ZERO `io`, ZERO `fs`, ZERO `raw_mem`.
+// Implements:
+//   1. 10-Session Concurrent Daemon Registry (matching Aether `bench [12]`)
+//   2. Live POSIX Loopback TCP RPC Roundtrip via real `net.tcp_*` syscalls
+
+// -----------------------------------------------------------------------------
+// 1. 10-Session Concurrent Daemon Registry (Aether `bench [12]`)
+// -----------------------------------------------------------------------------
+
+pub const MAX_RPC_SESSIONS: i64 = 10;
+
+pub struct RpcPoolStats {
+    active: i64,
+    total_opened: i64,
+    rejected: i64
+}
+
+// Initializes an empty RPC session pool statistics record.
+pub fn rpc_pool_init() -> RpcPoolStats
+    ens ret.active == 0 && ret.total_opened == 0 && ret.rejected == 0
+{
+    let st = RpcPoolStats {
+        active: 0,
+        total_opened: 0,
+        rejected: 0
+    }
+    ret st
+}
+
+// Pure count of non-zero session slots in `0..MAX_RPC_SESSIONS`.
+pub fn rpc_count_active(view slots: Slice<i64>) -> i64
+    req slots.len >= MAX_RPC_SESSIONS
+    ens ret >= 0 && ret <= MAX_RPC_SESSIONS
+{
+    let count: i64 = 0
+    for i in 0..MAX_RPC_SESSIONS
+        inv count >= 0 && count <= i
+    {
+        if slice.load_i64(slots, i) != 0 {
+            count = count + 1
+        }
+    }
+    ret count
+}
+
+// Opens a new RPC session in the first free slot (`slots[i] == 0`) in `0..MAX_RPC_SESSIONS`.
+// Stores `session_id` and increments `active` & `total_opened`; if full, increments `rejected`.
+pub fn rpc_open_session(slots: Slice<i64>, view st: RpcPoolStats, session_id: i64) -> RpcPoolStats
+    req slots.len >= MAX_RPC_SESSIONS
+    req st.active >= 0 && st.active <= MAX_RPC_SESSIONS
+    req st.total_opened >= 0 && st.total_opened <= 1000000000
+    req st.rejected >= 0 && st.rejected <= 1000000000
+    req session_id >= 1
+    ens ret.active >= 0 && ret.active <= MAX_RPC_SESSIONS
+    ens ret.active >= st.active && ret.active <= st.active + 1
+    ens ret.total_opened >= st.total_opened && ret.total_opened <= st.total_opened + 1
+    ens ret.rejected >= st.rejected && ret.rejected <= st.rejected + 1
+    ens (ret.total_opened - st.total_opened) + (ret.rejected - st.rejected) == 1
+    eff { mem }
+{
+    if st.active >= MAX_RPC_SESSIONS {
+        let rej = RpcPoolStats {
+            active: st.active,
+            total_opened: st.total_opened,
+            rejected: st.rejected + 1
+        }
+        ret rej
+    }
+    let free_idx: i64 = -1
+    for i in 0..MAX_RPC_SESSIONS
+        inv free_idx >= -1 && free_idx < MAX_RPC_SESSIONS
+    {
+        if free_idx < 0 && slice.load_i64(slots, i) == 0 {
+            free_idx = i
+        }
+    }
+    if free_idx >= 0 {
+        slice.store_i64(slots, free_idx, session_id)
+        let opened = RpcPoolStats {
+            active: st.active + 1,
+            total_opened: st.total_opened + 1,
+            rejected: st.rejected
+        }
+        ret opened
+    }
+    let full_rej = RpcPoolStats {
+        active: st.active,
+        total_opened: st.total_opened,
+        rejected: st.rejected + 1
+    }
+    ret full_rej
+}
+
+// Closes the first slot matching `session_id` in `0..MAX_RPC_SESSIONS` and decrements `active`.
+pub fn rpc_close_session(slots: Slice<i64>, view st: RpcPoolStats, session_id: i64) -> RpcPoolStats
+    req slots.len >= MAX_RPC_SESSIONS
+    req st.active >= 0 && st.active <= MAX_RPC_SESSIONS
+    req session_id >= 1
+    ens ret.active >= 0 && ret.active <= MAX_RPC_SESSIONS
+    ens ret.active <= st.active
+    ens ret.total_opened == st.total_opened && ret.rejected == st.rejected
+    eff { mem }
+{
+    let found_idx: i64 = -1
+    for i in 0..MAX_RPC_SESSIONS
+        inv found_idx >= -1 && found_idx < MAX_RPC_SESSIONS
+    {
+        if found_idx < 0 && slice.load_i64(slots, i) == session_id {
+            found_idx = i
+        }
+    }
+    if found_idx >= 0 {
+        slice.store_i64(slots, found_idx, 0)
+        let next_active: i64 = 0
+        if st.active > 0 {
+            next_active = st.active - 1
+        }
+        let closed = RpcPoolStats {
+            active: next_active,
+            total_opened: st.total_opened,
+            rejected: st.rejected
+        }
+        ret closed
+    }
+    let unchanged = RpcPoolStats {
+        active: st.active,
+        total_opened: st.total_opened,
+        rejected: st.rejected
+    }
+    ret unchanged
+}
+
+// -----------------------------------------------------------------------------
+// 2. Live POSIX Loopback TCP RPC Roundtrip (real `net.tcp_*`, 0 `raw_mem`)
+// -----------------------------------------------------------------------------
+
+// Performs a live POSIX loopback TCP roundtrip on 127.0.0.1 (`2130706433`) at `port`:
+// `tcp_listen` -> `tcp_connect` -> `tcp_accept` -> `send(req_payload)` -> `recv(resp_buf)`.
+// Closes all 3 socket descriptors cleanly on both success and error paths.
+// Returns bytes received on success, or `-1` on any socket error.
+pub fn rpc_tcp_loopback_echo(port: i64, view req_payload: Slice<u8>, resp_buf: Slice<u8>) -> i64
+    req port >= 1024 && port <= 65535 && req_payload.len >= 1 && req_payload.len <= 4096 && resp_buf.len >= req_payload.len
+    ens ret >= -1 && ret <= resp_buf.len
+    eff { mem, net }
+{
+    let lfd: i64 = net.tcp_listen(port)
+    if lfd < 0 {
+        ret -1
+    }
+    let cfd: i64 = net.tcp_connect(2130706433, port)
+    if cfd < 0 {
+        let _ = net.close(lfd)
+        ret -1
+    }
+    let sfd: i64 = net.tcp_accept(lfd)
+    if sfd < 0 {
+        let _ = net.close(cfd)
+        let _ = net.close(lfd)
+        ret -1
+    }
+    let sent: i64 = net.send(cfd, req_payload)
+    if sent < 0 {
+        let _ = net.close(sfd)
+        let _ = net.close(cfd)
+        let _ = net.close(lfd)
+        ret -1
+    }
+    let recvd: i64 = net.recv(sfd, resp_buf)
+    let _ = net.close(sfd)
+    let _ = net.close(cfd)
+    let _ = net.close(lfd)
+    if recvd < 0 {
+        ret -1
+    }
+    ret recvd
+}

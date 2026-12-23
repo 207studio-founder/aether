@@ -1,0 +1,5 @@
+[package]
+name = "aether-mcp"
+kind = "lib"
+allowed_effects = []
+targets = ["linux-x64", "wasm32", "baremetal-x64", "windows-x64", "linux-arm64", "android-arm64", "macos-arm64", "ios-arm64"]

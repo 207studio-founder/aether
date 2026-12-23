@@ -1,0 +1,86 @@
+// WORD v2.1 Aether Pure Worker Supervisor (`aether-supervisor`)
+// 100% Pure (`allowed_effects = []`): ZERO `mem`, ZERO `os`, ZERO `io`, ZERO `raw_mem`.
+
+pub const MAX_RESTARTS: i64 = 5;
+pub const MAX_WORKERS: i64 = 16;
+
+pub enum SupDecision {
+    Restart(i64) = 1,
+    Escalate(i64) = 2,
+    Done = 3
+}
+
+pub struct SupState {
+    active_workers: i64,
+    restarts: i64,
+    max_workers: i64
+}
+
+// Initializes supervisor state with proven capacity bounds `1 <= max_w <= MAX_WORKERS`.
+pub fn sup_init(max_w: i64) -> SupState
+    req max_w >= 1 && max_w <= MAX_WORKERS
+    ens ret.active_workers == 0 && ret.restarts == 0 && ret.max_workers == max_w
+{
+    ret SupState {
+        active_workers: 0,
+        restarts: 0,
+        max_workers: max_w
+    }
+}
+
+// Acquires a worker slot if capacity allows (saturating at `st.max_workers`).
+pub fn sup_acquire(view st: SupState) -> SupState
+    req st.active_workers >= 0 && st.active_workers <= st.max_workers && st.max_workers <= MAX_WORKERS
+    ens ret.active_workers >= 0 && ret.active_workers <= ret.max_workers
+    ens ret.max_workers == st.max_workers && ret.restarts == st.restarts
+{
+    if st.active_workers < st.max_workers {
+        ret SupState {
+            active_workers: st.active_workers + 1,
+            restarts: st.restarts,
+            max_workers: st.max_workers
+        }
+    }
+    ret SupState {
+        active_workers: st.active_workers,
+        restarts: st.restarts,
+        max_workers: st.max_workers
+    }
+}
+
+// Releases an active worker slot if any is held (saturating at 0).
+pub fn sup_release(view st: SupState) -> SupState
+    req st.active_workers >= 0 && st.active_workers <= st.max_workers
+    ens ret.active_workers >= 0 && ret.active_workers <= ret.max_workers
+    ens ret.max_workers == st.max_workers && ret.restarts == st.restarts
+{
+    if st.active_workers > 0 {
+        ret SupState {
+            active_workers: st.active_workers - 1,
+            restarts: st.restarts,
+            max_workers: st.max_workers
+        }
+    }
+    ret SupState {
+        active_workers: 0,
+        restarts: st.restarts,
+        max_workers: st.max_workers
+    }
+}
+
+// Decides supervisor action for a terminated worker:
+// - `exit_code == 0` -> `SupDecision::Done`
+// - `restarts < MAX_RESTARTS` -> `SupDecision::Restart(100 << restarts)` (exponential backoff)
+// - otherwise -> `SupDecision::Escalate(exit_code)`
+pub fn sup_decide_restart(restarts: i64, exit_code: i64) -> SupDecision
+    req restarts >= 0 && restarts <= 100
+{
+    if exit_code == 0 {
+        ret SupDecision::Done
+    }
+    if restarts < MAX_RESTARTS {
+        let backoff_ms: i64 = 100 << restarts
+        ret SupDecision::Restart(backoff_ms)
+    }
+    ret SupDecision::Escalate(exit_code)
+}

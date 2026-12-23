@@ -1,0 +1,409 @@
+// WORD v2.0 Aether Wire & SSE Streaming Decoder (`aether-wire`)
+// 100% Pure (allowed_effects = []): ZERO `os`, ZERO `io`, ZERO `mem`, ZERO `raw_mem`.
+// Faithful zero-copy single-pass RFC 3629 UTF-8 validator and Server-Sent Events (SSE)
+// stream decoder mirroring `aether/crates/aether-wire/src/sse.rs`.
+
+pub const MAX_SSE_LINE_BYTES: i64 = 2097152;
+pub const MAX_SSE_FRAME_BYTES: i64 = 4194304;
+
+pub enum WireStatus {
+    Ok = 0,
+    FrameTooLarge = 1,
+    InvalidUtf8 = 2
+}
+
+pub struct SseStats {
+    status: WireStatus,
+    frames: i64,
+    data_bytes: i64,
+    events: i64,
+    lines: i64
+}
+
+// Private single-pass accumulator state for `decode_sse_stream`.
+struct SseAcc {
+    status: WireStatus,
+    frames: i64,
+    data_bytes: i64,
+    events: i64,
+    lines: i64,
+    has_event: i64,
+    p_lines: i64,
+    p_bytes: i64
+}
+
+// Validates a single RFC 3629 UTF-8 sequence starting at `buf[i]`.
+// Returns the byte width (1..=4) if valid, or 0 if invalid/truncated.
+fn utf8_seq_len(view buf: Slice<u8>, i: i64) -> i64
+    req i >= 0 && i < buf.len && buf.len <= 1048576
+    ens ret >= 0 && ret <= 4 && i + ret <= buf.len
+{
+    let n = buf.len
+    let b0 = buf[i]
+    if b0 < 0x80 {
+        ret 1
+    }
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        if n - i < 2 {
+            ret 0
+        }
+        let b1 = buf[i + 1]
+        if b1 < 0x80 || b1 > 0xBF {
+            ret 0
+        }
+        ret 2
+    }
+    if b0 >= 0xE0 && b0 <= 0xEF {
+        if n - i < 3 {
+            ret 0
+        }
+        let b1 = buf[i + 1]
+        let b2 = buf[i + 2]
+        if b2 < 0x80 || b2 > 0xBF {
+            ret 0
+        }
+        if b0 == 0xE0 {
+            if b1 < 0xA0 || b1 > 0xBF { ret 0 }
+            ret 3
+        }
+        if b0 == 0xED {
+            if b1 < 0x80 || b1 > 0x9F { ret 0 }
+            ret 3
+        }
+        if b1 < 0x80 || b1 > 0xBF {
+            ret 0
+        }
+        ret 3
+    }
+    if b0 >= 0xF0 && b0 <= 0xF4 {
+        if n - i < 4 {
+            ret 0
+        }
+        let b1 = buf[i + 1]
+        let b2 = buf[i + 2]
+        let b3 = buf[i + 3]
+        if b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
+            ret 0
+        }
+        if b0 == 0xF0 {
+            if b1 < 0x90 || b1 > 0xBF { ret 0 }
+            ret 4
+        }
+        if b0 == 0xF4 {
+            if b1 < 0x80 || b1 > 0x8F { ret 0 }
+            ret 4
+        }
+        if b1 < 0x80 || b1 > 0xBF {
+            ret 0
+        }
+        ret 4
+    }
+    ret 0
+}
+
+// Bounded O(n) RFC 3629 UTF-8 byte validator over `view buf: Slice<u8>`.
+// Validates ASCII (< 0x80), 2-byte (0xC2..=0xDF), 3-byte (0xE0..=0xEF),
+// and 4-byte (0xF0..=0xF4) sequences with strict continuation (0x80..=0xBF),
+// overlong, UTF-16 surrogate (U+D800..=U+DFFF), and >U+10FFFF rejection.
+// ZERO heap allocations, ZERO OOB, 100% SMT-eliminated bounds checks.
+pub fn validate_utf8_slice(view buf: Slice<u8>) -> bool
+    req buf.len >= 0 && buf.len <= 1048576
+{
+    let n = buf.len
+    let i: i64 = 0
+    while i < n
+        inv i >= 0 && i <= n
+        dec n - i
+    {
+        let step = utf8_seq_len(buf, i)
+        if step == 0 {
+            ret false
+        }
+        i = i + step
+    }
+    ret true
+}
+
+// Helper: scans forward from `start` to the next `'\n'` or `chunk.len`.
+fn find_line_end(view chunk: Slice<u8>, start: i64) -> i64
+    req start >= 0 && start < chunk.len && chunk.len <= 1048576
+    ens ret >= start && ret <= chunk.len
+{
+    let j = start
+    while j < chunk.len
+        inv j >= start && j <= chunk.len
+        dec chunk.len - j
+    {
+        if chunk[j] == '\n' {
+            ret j
+        }
+        j = j + 1
+    }
+    ret chunk.len
+}
+
+// Helper: strips optional single trailing `'\r'` from `chunk[start..end]`.
+fn strip_trailing_cr(view chunk: Slice<u8>, start: i64, end: i64) -> i64
+    req start >= 0 && start <= end && end <= chunk.len && chunk.len <= 1048576
+    ens ret >= start && ret <= end
+{
+    if end > start && chunk[end - 1] == '\r' {
+        ret end - 1
+    }
+    ret end
+}
+
+// Helper: classifies a UTF-8-validated SSE line in a single zero-copy pass:
+//   -3  => blank line (flush pending frame)
+//   -2  => comment (`:...`) or unrecognized field (ignore)
+//   -1  => `event:` field
+//   >=0 => `data:` field; return value is payload length (after optional single leading space)
+fn classify_sse_line(view line: Slice<u8>) -> i64
+    req line.len >= 0 && line.len <= 1048576
+    ens ret >= -3 && ret <= line.len
+    ens ret < 0 || ret + 5 <= line.len
+{
+    if line.len == 0 {
+        ret -3
+    }
+    if line[0] == ':' {
+        ret -2
+    }
+    if line.len >= 6 {
+        if line[0] == 'e'
+            && line[1] == 'v'
+            && line[2] == 'e'
+            && line[3] == 'n'
+            && line[4] == 't'
+            && line[5] == ':'
+        {
+            ret -1
+        }
+    }
+    if line.len >= 5 {
+        if line[0] == 'd'
+            && line[1] == 'a'
+            && line[2] == 't'
+            && line[3] == 'a'
+            && line[4] == ':'
+        {
+            if line.len > 5 && line[5] == ' ' {
+                ret line.len - 6
+            }
+            ret line.len - 5
+        }
+    }
+    ret -2
+}
+
+// Helper: flushes pending SSE frame counters (mirrors `sse.rs::flush_frame`).
+// Emits a frame iff either an `event:` was seen or joined `data` is non-empty.
+fn flush_pending(view acc: SseAcc) -> SseStats
+    req acc.frames >= 0 && acc.frames <= 1048576
+    req acc.data_bytes >= 0 && acc.data_bytes <= 1048576
+    req acc.events >= 0 && acc.events <= 1048576
+    req acc.lines >= 0 && acc.lines <= 1048576
+    req acc.has_event >= 0 && acc.has_event <= 1
+    req acc.p_lines >= 0 && acc.p_bytes >= 0
+    req acc.data_bytes + acc.p_bytes + acc.p_lines <= 1048576
+    ens ret.frames >= acc.frames && ret.frames <= acc.frames + 1
+    ens ret.data_bytes >= acc.data_bytes && ret.data_bytes <= acc.data_bytes + acc.p_bytes + acc.p_lines
+    ens ret.events >= acc.events && ret.events <= acc.events + 1
+    ens ret.lines == acc.lines
+{
+    let joined: i64 = 0
+    if acc.p_lines > 0 {
+        joined = acc.p_bytes + (acc.p_lines - 1)
+    }
+    if acc.has_event == 0 && joined == 0 {
+        let same = SseStats {
+            status: WireStatus::Ok,
+            frames: acc.frames,
+            data_bytes: acc.data_bytes,
+            events: acc.events,
+            lines: acc.lines
+        }
+        ret same
+    }
+    let flushed = SseStats {
+        status: WireStatus::Ok,
+        frames: acc.frames + 1,
+        data_bytes: acc.data_bytes + joined,
+        events: acc.events + acc.has_event,
+        lines: acc.lines
+    }
+    ret flushed
+}
+
+// Helper: pure early-return SSE state transition for one classified line.
+// Preserves the exact linear budget invariant `data_bytes + p_bytes + p_lines <= pos + step`
+// with zero disjunctive blowup in the outer streaming loop.
+fn step_sse_acc(view acc: SseAcc, kind: i64, step: i64) -> SseAcc
+    req acc.frames >= 0 && acc.frames <= 1048576
+    req acc.data_bytes >= 0 && acc.data_bytes <= 1048576
+    req acc.events >= 0 && acc.events <= 1048576
+    req acc.lines >= 0 && acc.lines <= 1048576
+    req acc.has_event >= 0 && acc.has_event <= 1
+    req acc.p_lines >= 0 && acc.p_bytes >= 0
+    req step >= 1 && step <= 1048576
+    req acc.data_bytes + acc.p_bytes + acc.p_lines + step <= 1048576
+    req kind >= -3 && kind <= step
+    req kind < 0 || kind + 5 <= step
+    ens ret.frames >= acc.frames && ret.frames <= acc.frames + 1
+    ens ret.events >= acc.events && ret.events <= acc.events + 1
+    ens ret.lines == acc.lines + 1
+    ens ret.has_event >= 0 && ret.has_event <= 1
+    ens ret.data_bytes >= 0 && ret.p_bytes >= 0 && ret.p_lines >= 0
+    ens ret.data_bytes + ret.p_bytes + ret.p_lines <= acc.data_bytes + acc.p_bytes + acc.p_lines + step
+{
+    let next_lines = acc.lines + 1
+    if kind == -3 {
+        let fl: SseStats = flush_pending(acc)
+        let cleared: SseAcc = SseAcc {
+            status: WireStatus::Ok,
+            frames: fl.frames,
+            data_bytes: fl.data_bytes,
+            events: fl.events,
+            lines: next_lines,
+            has_event: 0,
+            p_lines: 0,
+            p_bytes: 0
+        }
+        ret cleared
+    }
+    if kind == -1 {
+        let with_ev: SseAcc = SseAcc {
+            status: WireStatus::Ok,
+            frames: acc.frames,
+            data_bytes: acc.data_bytes,
+            events: acc.events,
+            lines: next_lines,
+            has_event: 1,
+            p_lines: acc.p_lines,
+            p_bytes: acc.p_bytes
+        }
+        ret with_ev
+    }
+    if kind >= 0 {
+        let next_p_bytes = acc.p_bytes + kind
+        if next_p_bytes > MAX_SSE_FRAME_BYTES {
+            let too_big: SseAcc = SseAcc {
+                status: WireStatus::FrameTooLarge,
+                frames: acc.frames,
+                data_bytes: acc.data_bytes,
+                events: acc.events,
+                lines: next_lines,
+                has_event: acc.has_event,
+                p_lines: acc.p_lines,
+                p_bytes: acc.p_bytes
+            }
+            ret too_big
+        }
+        let with_data: SseAcc = SseAcc {
+            status: WireStatus::Ok,
+            frames: acc.frames,
+            data_bytes: acc.data_bytes,
+            events: acc.events,
+            lines: next_lines,
+            has_event: acc.has_event,
+            p_lines: acc.p_lines + 1,
+            p_bytes: next_p_bytes
+        }
+        ret with_data
+    }
+    let ignored: SseAcc = SseAcc {
+        status: WireStatus::Ok,
+        frames: acc.frames,
+        data_bytes: acc.data_bytes,
+        events: acc.events,
+        lines: next_lines,
+        has_event: acc.has_event,
+        p_lines: acc.p_lines,
+        p_bytes: acc.p_bytes
+    }
+    ret ignored
+}
+
+// Single-pass O(n) streaming SSE parser over `view chunk: Slice<u8>`.
+// Scans line-by-line (`\n`, stripping optional trailing `\r`), validates UTF-8 per line,
+// ignores `:comment` lines, parses `event:` and `data:` (stripping optional single leading space),
+// enforces `MAX_SSE_LINE_BYTES` and `MAX_SSE_FRAME_BYTES`, flushes frames on blank line or EOF,
+// and reports exact `frames`, `data_bytes`, `events`, and `lines`.
+pub fn decode_sse_stream(view chunk: Slice<u8>) -> SseStats
+    req chunk.len >= 0 && chunk.len <= 1048576
+    ens ret.frames >= 0 && ret.data_bytes >= 0
+    ens ret.events >= 0 && ret.lines >= 0
+{
+    let n = chunk.len
+    let pos: i64 = 0
+    let acc: SseAcc = SseAcc {
+        status: WireStatus::Ok,
+        frames: 0,
+        data_bytes: 0,
+        events: 0,
+        lines: 0,
+        has_event: 0,
+        p_lines: 0,
+        p_bytes: 0
+    }
+
+    while pos < n
+        inv pos >= 0 && pos <= n
+        inv acc.frames >= 0 && acc.frames <= pos
+        inv acc.events >= 0 && acc.events <= pos
+        inv acc.lines >= 0 && acc.lines <= pos
+        inv acc.has_event >= 0 && acc.has_event <= 1
+        inv acc.data_bytes >= 0 && acc.p_bytes >= 0 && acc.p_lines >= 0
+        inv acc.data_bytes + acc.p_bytes + acc.p_lines <= pos
+        dec n - pos
+    {
+        let line_start = pos
+        let j = find_line_end(chunk, line_start)
+        let raw_line_len = j - line_start
+        if raw_line_len > MAX_SSE_LINE_BYTES {
+            let err_line: SseStats = SseStats {
+                status: WireStatus::FrameTooLarge,
+                frames: acc.frames,
+                data_bytes: acc.data_bytes,
+                events: acc.events,
+                lines: acc.lines
+            }
+            ret err_line
+        }
+
+        let next_pos = min(j + 1, n)
+        let step = next_pos - pos
+
+        let line_end = strip_trailing_cr(chunk, line_start, j)
+        let line: Slice<u8> = slice.sub(chunk, line_start, line_end)
+        if !validate_utf8_slice(line) {
+            let err_utf8: SseStats = SseStats {
+                status: WireStatus::InvalidUtf8,
+                frames: acc.frames,
+                data_bytes: acc.data_bytes,
+                events: acc.events,
+                lines: acc.lines
+            }
+            ret err_utf8
+        }
+
+        let kind = classify_sse_line(line)
+        acc = step_sse_acc(acc, kind, step)
+        if acc.status != WireStatus::Ok {
+            let err_acc: SseStats = SseStats {
+                status: acc.status,
+                frames: acc.frames,
+                data_bytes: acc.data_bytes,
+                events: acc.events,
+                lines: acc.lines
+            }
+            ret err_acc
+        }
+
+        pos = next_pos
+    }
+
+    // Flush any remaining pending frame at EOF (mirrors `sse.rs::finish`)
+    let final_stats: SseStats = flush_pending(acc)
+    ret final_stats
+}
