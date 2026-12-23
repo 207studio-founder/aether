@@ -13,6 +13,30 @@ fn git_short_hash() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+fn git_full_commit() -> String {
+    Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn git_commit_epoch() -> String {
+    Command::new("git")
+        .args(["show", "-s", "--format=%ct", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "0".to_string())
+}
+
 fn git_path(rel: &str) -> Option<PathBuf> {
     let out = Command::new("git")
         .args(["rev-parse", "--git-path", rel])
@@ -51,6 +75,8 @@ fn emit_git_rerun_hints() {
 fn main() {
     emit_git_rerun_hints();
     println!("cargo:rustc-env=AETHER_GIT_HASH={}", git_short_hash());
+    println!("cargo:rustc-env=AETHER_GIT_COMMIT={}", git_full_commit());
+    println!("cargo:rustc-env=AETHER_GIT_COMMIT_EPOCH={}", git_commit_epoch());
     let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
     println!("cargo:rustc-env=AETHER_TARGET={target}");
 }

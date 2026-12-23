@@ -14,6 +14,7 @@ pub const DEFAULT_UPDATE_REPO: &str = "207studio-founder/aether";
 pub const DEFAULT_UPDATE_TAG: &str = "nightly";
 const UPDATE_BASE_URL_ENV: &str = "AETHER_UPDATE_BASE_URL";
 const MANIFEST_FILENAME: &str = "manifest.json";
+const GITHUB_API_BASE: &str = "https://api.github.com";
 
 #[derive(Args, Clone, Debug)]
 pub struct UpdateArgs {
@@ -68,6 +69,8 @@ struct ReleaseManifest {
     commit: String,
     #[serde(default)]
     published_at: String,
+    #[serde(default)]
+    commit_epoch: Option<u64>,
     assets: HashMap<String, ManifestAsset>,
 }
 
@@ -151,6 +154,91 @@ fn validate_sha256_hex(digest: &str) -> Result<String, String> {
         return Err(format!("invalid sha256 digest in manifest: `{digest}`"));
     }
     Ok(lower)
+}
+
+fn parse_semver(raw: &str) -> Option<(u64, u64, u64, Option<String>)> {
+    let s = raw.trim();
+    let s = s.strip_prefix('v').unwrap_or(s);
+    let (core, pre) = match s.split_once('-') {
+        Some((c, p)) => (c, Some(p.to_string())),
+        None => (s, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, pre))
+}
+
+fn semver_cmp(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    let (am, an, ap, apre) = parse_semver(a)?;
+    let (bm, bn, bp, bpre) = parse_semver(b)?;
+    match (am, an, ap).cmp(&(bm, bn, bp)) {
+        Ordering::Equal => {}
+        other => return Some(other),
+    }
+    Some(match (apre, bpre) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(x), Some(y)) => x.cmp(&y),
+    })
+}
+
+fn parse_rfc3339_epoch(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: u32 = s.get(11..13)?.parse().ok()?;
+    let minute: u32 = s.get(14..16)?.parse().ok()?;
+    let second: u32 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || day == 0 || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let is_leap = |y: i64| (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days_in_month = [31, if is_leap(year) { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if day as usize > days_in_month[(month - 1) as usize] {
+        return None;
+    }
+    let mut days: i64 = 0;
+    if year >= 1970 {
+        for y in 1970..year {
+            days += if is_leap(y) { 366 } else { 365 };
+        }
+    } else {
+        for y in year..1970 {
+            days -= if is_leap(y) { 366 } else { 365 };
+        }
+    }
+    for d in days_in_month.iter().take((month - 1) as usize) {
+        days += *d as i64;
+    }
+    days += (day - 1) as i64;
+    let total = days * 86_400 + hour as i64 * 3600 + minute as i64 * 60 + second as i64;
+    (total >= 0).then_some(total as u64)
+}
+
+fn remote_commit_epoch(manifest: &ReleaseManifest) -> u64 {
+    manifest
+        .commit_epoch
+        .unwrap_or_else(|| parse_rfc3339_epoch(&manifest.published_at).unwrap_or(0))
+}
+
+enum TagResolution {
+    Tag(String),
+    NoStableRelease,
 }
 
 fn asset_base_url(repo: &str, tag: &str, base_override: Option<&str>) -> Result<String, String> {
@@ -315,24 +403,32 @@ fn replace_executable_atomically(
 async fn resolve_effective_tag(
     client: &reqwest::Client,
     args: &UpdateArgs,
-    base_override: Option<&str>,
-) -> Result<String, String> {
+    github_api_base: &str,
+) -> Result<TagResolution, String> {
     if args.nightly {
-        return Ok(DEFAULT_UPDATE_TAG.to_string());
+        return Ok(TagResolution::Tag(DEFAULT_UPDATE_TAG.to_string()));
     }
-    if args.stable && base_override.is_none() {
+    if args.stable {
         validate_repo(&args.repo)?;
-        let api_url = format!("https://api.github.com/repos/{}/releases/latest", args.repo);
+        let api_url = format!("{github_api_base}/repos/{}/releases/latest", args.repo);
         let resp = client
             .get(&api_url)
             .header("Accept", "application/vnd.github+json")
             .send()
             .await
             .map_err(|e| format!("query latest stable release {api_url}: {e}"))?;
-        if !resp.status().is_success() {
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            return Ok(TagResolution::NoStableRelease);
+        }
+        if status.as_u16() == 403 || status.as_u16() == 429 {
             return Err(format!(
-                "latest stable release lookup failed ({}) for {api_url} (use --nightly for rolling main builds)",
-                resp.status()
+                "latest stable release lookup was rate-limited ({status}) for {api_url}; retry later or use --nightly for rolling main builds"
+            ));
+        }
+        if !status.is_success() {
+            return Err(format!(
+                "latest stable release lookup failed ({status}) for {api_url} (use --nightly for rolling main builds)"
             ));
         }
         let body: serde_json::Value = resp
@@ -346,18 +442,21 @@ async fn resolve_effective_tag(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "latest release response missing tag_name".to_string())?;
         validate_tag(tag)?;
-        return Ok(tag.to_string());
+        return Ok(TagResolution::Tag(tag.to_string()));
     }
-    Ok(args.tag.clone())
+    Ok(TagResolution::Tag(args.tag.clone()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_update_impl(
     args: &UpdateArgs,
     current_version: &str,
     current_hash: &str,
+    current_commit_epoch: u64,
     target: &str,
     target_exe: &Path,
     base_override: Option<&str>,
+    github_api_base: &str,
     smoke_verify: bool,
 ) -> Result<serde_json::Value, String> {
     let client = reqwest::Client::builder()
@@ -366,7 +465,24 @@ async fn run_update_impl(
         .user_agent(format!("aether/{current_version} ({current_hash}; {target})"))
         .build()
         .map_err(|e| format!("build update HTTP client: {e}"))?;
-    let effective_tag = resolve_effective_tag(&client, args, base_override).await?;
+    let effective_tag = match resolve_effective_tag(&client, args, github_api_base).await? {
+        TagResolution::Tag(tag) => tag,
+        TagResolution::NoStableRelease => {
+            if args.check {
+                return Ok(json!({
+                    "status": "no_stable_release",
+                    "channel": "stable",
+                    "repo": args.repo,
+                    "recommended_channel": "nightly",
+                    "message": "no stable (v*) release has been published yet; use --nightly for rolling main builds",
+                }));
+            }
+            return Err(format!(
+                "no stable (v*) release has been published yet for {}; run `aether update --nightly` for rolling main builds",
+                args.repo
+            ));
+        }
+    };
     let base = asset_base_url(&args.repo, &effective_tag, base_override)?;
 
     let manifest_url = format!("{base}/{MANIFEST_FILENAME}");
@@ -403,6 +519,42 @@ async fn run_update_impl(
             "target": resolved_target,
             "path": target_exe.display().to_string(),
         }));
+    }
+
+    if !args.force {
+        let remote_epoch = remote_commit_epoch(&manifest);
+        let is_downgrade = match semver_cmp(&manifest.version, current_version) {
+            Some(std::cmp::Ordering::Less) => true,
+            Some(std::cmp::Ordering::Equal) => {
+                current_commit_epoch > 0 && remote_epoch > 0 && current_commit_epoch > remote_epoch
+            }
+            _ => false,
+        };
+        if is_downgrade {
+            if args.check {
+                return Ok(json!({
+                    "status": "local_ahead",
+                    "downgrade": true,
+                    "tag": manifest.tag,
+                    "current_version": current_version,
+                    "current_hash": current_hash,
+                    "current_commit_epoch": current_commit_epoch,
+                    "remote_version": manifest.version,
+                    "remote_hash": manifest.git_hash,
+                    "remote_commit_epoch": remote_epoch,
+                    "target": resolved_target,
+                    "path": target_exe.display().to_string(),
+                    "message": format!(
+                        "local build {current_version} ({current_hash}) is newer than remote {} ({}); pass --force to downgrade",
+                        manifest.version, manifest.git_hash
+                    ),
+                }));
+            }
+            return Err(format!(
+                "refusing to downgrade local build {current_version} ({current_hash}) to older remote {} ({}); pass --force to override",
+                manifest.version, manifest.git_hash
+            ));
+        }
     }
 
     if args.check {
@@ -474,13 +626,16 @@ pub async fn run_update(args: UpdateArgs) -> Result<(), String> {
     let current_exe = std::env::current_exe()
         .map_err(|e| format!("locate current aether binary: {e}"))?;
     let base_override = std::env::var(UPDATE_BASE_URL_ENV).ok();
+    let current_commit_epoch: u64 = env!("AETHER_GIT_COMMIT_EPOCH").parse().unwrap_or(0);
     let result = run_update_impl(
         &args,
         env!("CARGO_PKG_VERSION"),
         env!("AETHER_GIT_HASH"),
+        current_commit_epoch,
         env!("AETHER_TARGET"),
         &current_exe,
         base_override.as_deref(),
+        GITHUB_API_BASE,
         true,
     )
     .await?;
@@ -524,6 +679,22 @@ pub async fn run_update(args: UpdateArgs) -> Result<(), String> {
                 &result["sha256"].as_str().unwrap_or("")[..12]
             );
         }
+        "local_ahead" => {
+            println!(
+                "{}",
+                result["message"].as_str().unwrap_or(
+                    "local build is newer than the remote release; pass --force to downgrade"
+                )
+            );
+        }
+        "no_stable_release" => {
+            println!(
+                "{}",
+                result["message"]
+                    .as_str()
+                    .unwrap_or("no stable (v*) release has been published yet")
+            );
+        }
         other => {
             println!("update status: {other}");
         }
@@ -544,13 +715,14 @@ mod tests {
         manifest_body: String,
         asset_name: String,
         asset_bytes: Vec<u8>,
+        latest_release_json: Option<String>,
     ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let asset_hits = Arc::new(AtomicUsize::new(0));
         let asset_hits_bg = Arc::clone(&asset_hits);
         let handle = tokio::spawn(async move {
-            for _ in 0..4 {
+            for _ in 0..8 {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
@@ -561,7 +733,8 @@ mod tests {
                     .lines()
                     .next()
                     .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
+                    .unwrap_or("/")
+                    .to_string();
                 if path == "/manifest.json" {
                     let body = manifest_body.as_bytes();
                     let header = format!(
@@ -578,6 +751,22 @@ mod tests {
                     );
                     let _ = stream.write_all(header.as_bytes()).await;
                     let _ = stream.write_all(&asset_bytes).await;
+                } else if path.contains("/releases/latest") {
+                    match &latest_release_json {
+                        Some(body) => {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(body.as_bytes()).await;
+                        }
+                        None => {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                    }
                 } else {
                     let _ = stream
                         .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -639,17 +828,23 @@ mod tests {
         })
         .to_string();
 
-        let (base, hits, server) =
-            spawn_mock_release_server(manifest, "aether-aarch64-apple-darwin".into(), payload)
-                .await;
+        let (base, hits, server) = spawn_mock_release_server(
+            manifest,
+            "aether-aarch64-apple-darwin".into(),
+            payload,
+            None,
+        )
+        .await;
 
         let same = run_update_impl(
             &base_args(),
             "0.1.0",
             "abc1234",
+            0,
             "aarch64-apple-darwin",
             &target_exe,
             Some(&base),
+            GITHUB_API_BASE,
             false,
         )
         .await
@@ -663,9 +858,11 @@ mod tests {
             &check_args,
             "0.1.0",
             "old0000",
+            0,
             "aarch64-apple-darwin",
             &target_exe,
             Some(&base),
+            GITHUB_API_BASE,
             false,
         )
         .await
@@ -701,6 +898,7 @@ mod tests {
             manifest,
             "aether-x86_64-pc-windows-msvc.exe".into(),
             payload.clone(),
+            None,
         )
         .await;
 
@@ -708,9 +906,11 @@ mod tests {
             &base_args(),
             "0.1.0",
             "old1111",
+            0,
             "x86_64-pc-windows-gnu",
             &target_exe,
             Some(&base),
+            GITHUB_API_BASE,
             false,
         )
         .await
@@ -746,6 +946,7 @@ mod tests {
             manifest,
             "aether-x86_64-unknown-linux-gnu".into(),
             bad_payload,
+            None,
         )
         .await;
 
@@ -753,9 +954,11 @@ mod tests {
             &base_args(),
             "0.1.0",
             "old1111",
+            0,
             "x86_64-unknown-linux-gnu",
             &target_exe,
             Some(&base),
+            GITHUB_API_BASE,
             false,
         )
         .await
@@ -764,5 +967,438 @@ mod tests {
         assert_eq!(fs::read(&target_exe).unwrap(), b"trusted-original");
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn normal_forward_upgrade_with_lower_local_semver_and_epoch_still_succeeds() {
+        let dir = tempdir().unwrap();
+        let target_exe = dir.path().join("aether");
+        fs::write(&target_exe, b"old-binary").unwrap();
+        let payload = b"upgraded-binary".to_vec();
+        let digest = sha256_hex(&payload);
+        let manifest = json!({
+            "tag": "nightly",
+            "version": "0.2.0",
+            "git_hash": "newhash1",
+            "commit_epoch": 2_000_000,
+            "assets": {
+                "x86_64-unknown-linux-gnu": {
+                    "name": "aether-x86_64-unknown-linux-gnu",
+                    "sha256": digest
+                }
+            }
+        })
+        .to_string();
+
+        let (base, hits, server) = spawn_mock_release_server(
+            manifest,
+            "aether-x86_64-unknown-linux-gnu".into(),
+            payload.clone(),
+            None,
+        )
+        .await;
+
+        let res = run_update_impl(
+            &base_args(),
+            "0.1.0",
+            "oldhash0",
+            1_000_000,
+            "x86_64-unknown-linux-gnu",
+            &target_exe,
+            Some(&base),
+            GITHUB_API_BASE,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["status"], "updated");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read(&target_exe).unwrap(), payload);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn downgrade_blocked_by_higher_local_semver_in_check_and_install_modes() {
+        let dir = tempdir().unwrap();
+        let target_exe = dir.path().join("aether");
+        fs::write(&target_exe, b"local-ahead-binary").unwrap();
+        let manifest = json!({
+            "tag": "nightly",
+            "version": "0.1.0",
+            "git_hash": "remoteold",
+            "assets": {
+                "x86_64-unknown-linux-gnu": {
+                    "name": "aether-x86_64-unknown-linux-gnu",
+                    "sha256": "0".repeat(64)
+                }
+            }
+        })
+        .to_string();
+
+        let (base, hits, server) = spawn_mock_release_server(
+            manifest,
+            "aether-x86_64-unknown-linux-gnu".into(),
+            b"irrelevant".to_vec(),
+            None,
+        )
+        .await;
+
+        let mut check_args = base_args();
+        check_args.check = true;
+        let checked = run_update_impl(
+            &check_args,
+            "0.2.0",
+            "localnew",
+            0,
+            "x86_64-unknown-linux-gnu",
+            &target_exe,
+            Some(&base),
+            GITHUB_API_BASE,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(checked["status"], "local_ahead");
+        assert_eq!(checked["downgrade"], true);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let err = run_update_impl(
+            &base_args(),
+            "0.2.0",
+            "localnew",
+            0,
+            "x86_64-unknown-linux-gnu",
+            &target_exe,
+            Some(&base),
+            GITHUB_API_BASE,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("refusing to downgrade"), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(fs::read(&target_exe).unwrap(), b"local-ahead-binary");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn downgrade_blocked_by_newer_local_commit_epoch_with_same_semver() {
+        let dir = tempdir().unwrap();
+        let target_exe = dir.path().join("aether");
+        fs::write(&target_exe, b"local-ahead-binary").unwrap();
+        let manifest = json!({
+            "tag": "nightly",
+            "version": "0.1.0",
+            "git_hash": "remoteold",
+            "commit_epoch": 1_000_000,
+            "assets": {
+                "x86_64-unknown-linux-gnu": {
+                    "name": "aether-x86_64-unknown-linux-gnu",
+                    "sha256": "0".repeat(64)
+                }
+            }
+        })
+        .to_string();
+
+        let (base, hits, server) = spawn_mock_release_server(
+            manifest,
+            "aether-x86_64-unknown-linux-gnu".into(),
+            b"irrelevant".to_vec(),
+            None,
+        )
+        .await;
+
+        let mut check_args = base_args();
+        check_args.check = true;
+        let checked = run_update_impl(
+            &check_args,
+            "0.1.0",
+            "localnew",
+            2_000_000,
+            "x86_64-unknown-linux-gnu",
+            &target_exe,
+            Some(&base),
+            GITHUB_API_BASE,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(checked["status"], "local_ahead");
+        assert_eq!(checked["current_commit_epoch"], 2_000_000);
+        assert_eq!(checked["remote_commit_epoch"], 1_000_000);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let err = run_update_impl(
+            &base_args(),
+            "0.1.0",
+            "localnew",
+            2_000_000,
+            "x86_64-unknown-linux-gnu",
+            &target_exe,
+            Some(&base),
+            GITHUB_API_BASE,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("refusing to downgrade"), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn downgrade_blocked_via_published_at_fallback_when_commit_epoch_absent() {
+        let dir = tempdir().unwrap();
+        let target_exe = dir.path().join("aether");
+        fs::write(&target_exe, b"local-ahead-binary").unwrap();
+        let manifest = json!({
+            "tag": "nightly",
+            "version": "0.1.0",
+            "git_hash": "remoteold",
+            "published_at": "2020-01-01T00:00:00Z",
+            "assets": {
+                "x86_64-unknown-linux-gnu": {
+                    "name": "aether-x86_64-unknown-linux-gnu",
+                    "sha256": "0".repeat(64)
+                }
+            }
+        })
+        .to_string();
+
+        let (base, hits, server) = spawn_mock_release_server(
+            manifest,
+            "aether-x86_64-unknown-linux-gnu".into(),
+            b"irrelevant".to_vec(),
+            None,
+        )
+        .await;
+
+        let mut check_args = base_args();
+        check_args.check = true;
+        let checked = run_update_impl(
+            &check_args,
+            "0.1.0",
+            "localnew",
+            2_000_000_000,
+            "x86_64-unknown-linux-gnu",
+            &target_exe,
+            Some(&base),
+            GITHUB_API_BASE,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(checked["status"], "local_ahead");
+        assert_eq!(checked["remote_commit_epoch"], 1_577_836_800);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let err = run_update_impl(
+            &base_args(),
+            "0.1.0",
+            "localnew",
+            2_000_000_000,
+            "x86_64-unknown-linux-gnu",
+            &target_exe,
+            Some(&base),
+            GITHUB_API_BASE,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("refusing to downgrade"), "{err}");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn force_overrides_downgrade_guard_and_completes_update() {
+        let dir = tempdir().unwrap();
+        let target_exe = dir.path().join("aether");
+        fs::write(&target_exe, b"local-ahead-binary").unwrap();
+        let payload = b"forced-downgrade-binary".to_vec();
+        let digest = sha256_hex(&payload);
+        let manifest = json!({
+            "tag": "nightly",
+            "version": "0.1.0",
+            "git_hash": "remoteold",
+            "assets": {
+                "x86_64-unknown-linux-gnu": {
+                    "name": "aether-x86_64-unknown-linux-gnu",
+                    "sha256": digest
+                }
+            }
+        })
+        .to_string();
+
+        let (base, hits, server) = spawn_mock_release_server(
+            manifest,
+            "aether-x86_64-unknown-linux-gnu".into(),
+            payload.clone(),
+            None,
+        )
+        .await;
+
+        let mut force_args = base_args();
+        force_args.force = true;
+        let res = run_update_impl(
+            &force_args,
+            "0.2.0",
+            "localnew",
+            0,
+            "x86_64-unknown-linux-gnu",
+            &target_exe,
+            Some(&base),
+            GITHUB_API_BASE,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["status"], "updated");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read(&target_exe).unwrap(), payload);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stable_check_on_404_reports_no_stable_release_without_download() {
+        let dir = tempdir().unwrap();
+        let target_exe = dir.path().join("aether");
+        fs::write(&target_exe, b"old-binary").unwrap();
+        let (base, hits, server) = spawn_mock_release_server(
+            String::new(),
+            "aether-x86_64-unknown-linux-gnu".into(),
+            Vec::new(),
+            None,
+        )
+        .await;
+
+        let mut args = base_args();
+        args.stable = true;
+        args.check = true;
+        let res = run_update_impl(
+            &args,
+            "0.1.0",
+            "abc1234",
+            0,
+            "x86_64-unknown-linux-gnu",
+            &target_exe,
+            None,
+            &base,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["status"], "no_stable_release");
+        assert_eq!(res["channel"], "stable");
+        assert_eq!(res["recommended_channel"], "nightly");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stable_install_on_404_fails_closed_without_download() {
+        let dir = tempdir().unwrap();
+        let target_exe = dir.path().join("aether");
+        fs::write(&target_exe, b"old-binary").unwrap();
+        let (base, hits, server) = spawn_mock_release_server(
+            String::new(),
+            "aether-x86_64-unknown-linux-gnu".into(),
+            Vec::new(),
+            None,
+        )
+        .await;
+
+        let mut args = base_args();
+        args.stable = true;
+        let err = run_update_impl(
+            &args,
+            "0.1.0",
+            "abc1234",
+            0,
+            "x86_64-unknown-linux-gnu",
+            &target_exe,
+            None,
+            &base,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("no stable (v*) release has been published yet"), "{err}");
+        assert!(err.contains("--nightly"), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(fs::read(&target_exe).unwrap(), b"old-binary");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stable_on_200_resolves_tag_name_and_installs_from_manifest() {
+        let dir = tempdir().unwrap();
+        let target_exe = dir.path().join("aether");
+        fs::write(&target_exe, b"old-binary").unwrap();
+        let payload = b"stable-release-binary".to_vec();
+        let digest = sha256_hex(&payload);
+        let manifest = json!({
+            "tag": "v0.2.0",
+            "version": "0.2.0",
+            "git_hash": "stablehash",
+            "assets": {
+                "x86_64-unknown-linux-gnu": {
+                    "name": "aether-x86_64-unknown-linux-gnu",
+                    "sha256": digest
+                }
+            }
+        })
+        .to_string();
+        let latest_release_json = json!({ "tag_name": "v0.2.0" }).to_string();
+
+        let (base, hits, server) = spawn_mock_release_server(
+            manifest,
+            "aether-x86_64-unknown-linux-gnu".into(),
+            payload.clone(),
+            Some(latest_release_json),
+        )
+        .await;
+
+        let mut args = base_args();
+        args.stable = true;
+        let res = run_update_impl(
+            &args,
+            "0.1.0",
+            "abc1234",
+            0,
+            "x86_64-unknown-linux-gnu",
+            &target_exe,
+            Some(&base),
+            &base,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["status"], "updated");
+        assert_eq!(res["tag"], "v0.2.0");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read(&target_exe).unwrap(), payload);
+
+        server.abort();
+    }
+
+    #[test]
+    fn semver_and_rfc3339_parsing_behave_as_expected() {
+        assert_eq!(semver_cmp("0.1.0", "0.2.0"), Some(std::cmp::Ordering::Less));
+        assert_eq!(semver_cmp("0.2.0", "0.1.0"), Some(std::cmp::Ordering::Greater));
+        assert_eq!(semver_cmp("v0.1.0", "0.1.0"), Some(std::cmp::Ordering::Equal));
+        assert_eq!(semver_cmp("0.1.0", "0.1.0-beta"), Some(std::cmp::Ordering::Greater));
+        assert_eq!(semver_cmp("0.1.0-alpha", "0.1.0-beta"), Some(std::cmp::Ordering::Less));
+        assert_eq!(semver_cmp("not-a-version", "0.1.0"), None);
+
+        assert_eq!(parse_rfc3339_epoch("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339_epoch("2020-01-01T00:00:00Z"), Some(1_577_836_800));
+        assert_eq!(parse_rfc3339_epoch("not-a-timestamp"), None);
     }
 }

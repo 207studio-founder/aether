@@ -10,6 +10,7 @@ use aether_exec::{
 use serde_json::json;
 use std::collections::HashSet;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tempfile::tempdir;
@@ -447,12 +448,120 @@ pub async fn run_bench_suite() -> Result<(), String> {
     Ok(())
 }
 
+fn mock_tool_call_sse(idx: usize) -> String {
+    let cmd = format!("printf 'swarm-tool-{idx}' >> bench_tool_calls.log");
+    let args = json!({ "cmd": cmd }).to_string();
+    let call = json!({
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": format!("call_{idx}"),
+                    "type": "function",
+                    "function": { "name": "sh", "arguments": args }
+                }]
+            }
+        }]
+    })
+    .to_string();
+    format!(
+        "data: {call}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+    )
+}
+
+fn mock_text_completion_sse() -> String {
+    let delta = json!({"choices":[{"index": 0, "delta": {"content": "bench-turn-done"}}]}).to_string();
+    format!(
+        "data: {delta}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":12,\"completion_tokens\":3}}}}\n\ndata: [DONE]\n\n"
+    )
+}
+
+async fn spawn_mock_tool_turn_llm_server() -> Result<(String, tokio::task::JoinHandle<()>), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("bind mock tool-turn LLM server: {e}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("mock tool-turn LLM server local_addr: {e}"))?;
+    let counter = Arc::new(AtomicUsize::new(0));
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let counter = Arc::clone(&counter);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let _ = stream.read(&mut buf).await;
+                let idx = counter.fetch_add(1, Ordering::SeqCst);
+                let sse = if idx.is_multiple_of(2) {
+                    mock_tool_call_sse(idx)
+                } else {
+                    mock_text_completion_sse()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    Ok((format!("http://{addr}/v1"), handle))
+}
+
+fn count_files_with_suffix(dir: &std::path::Path, suffix: &str) -> usize {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(suffix))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
 async fn run_swarm_serve_memory_bench(exe: &std::path::Path) -> Result<(), String> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let home = tempdir().map_err(|e| e.to_string())?;
     let ws = home.path().join("ws");
     std::fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
+
+    let (mock_base_url, mock_handle) = spawn_mock_tool_turn_llm_server().await?;
+    let config_dir = home.path().join("config");
+    std::fs::create_dir_all(&config_dir).map_err(|e| e.to_string())?;
+    std::fs::write(
+        config_dir.join("providers.toml"),
+        format!(
+            "[providers.benchmock]\nid = \"benchmock\"\nwire = \"open_ai_chat\"\nbase_url = \"{mock_base_url}\"\ndefault_model = \"bench-mock-model\"\nheader_name = \"authorization\"\nheader_prefix = \"Bearer \"\n"
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut add_key = tokio::process::Command::new(exe)
+        .args(["auth", "add-key", "--provider", "benchmock", "--key-stdin"])
+        .env("AETHER_HOME", home.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn aether auth add-key for swarm memory bench: {e}"))?;
+    add_key
+        .stdin
+        .take()
+        .ok_or_else(|| "aether auth add-key stdin unavailable".to_string())?
+        .write_all(b"bench-mock-key\n")
+        .await
+        .map_err(|e| e.to_string())?;
+    let add_key_status = add_key.wait().await.map_err(|e| e.to_string())?;
+    if !add_key_status.success() {
+        return Err(format!("aether auth add-key exited with {add_key_status}"));
+    }
 
     let mut child = tokio::process::Command::new(exe)
         .args(["serve", "--cleanup-on-eof", "--sandbox", "none", "--workspace"])
@@ -486,12 +595,20 @@ async fn run_swarm_serve_memory_bench(exe: &std::path::Path) -> Result<(), Strin
             .await
             .map_err(|e| e.to_string())?;
         stdin.flush().await.map_err(|e| e.to_string())?;
-        let resp_line = tokio::time::timeout(std::time::Duration::from_secs(10), reader.next_line())
-            .await
-            .map_err(|_| "timed out waiting for aether serve RPC response".to_string())?
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "aether serve closed stdout unexpectedly".to_string())?;
-        serde_json::from_str(&resp_line).map_err(|e| format!("invalid RPC response JSON: {e}"))
+        let want_id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+        loop {
+            let resp_line =
+                tokio::time::timeout(std::time::Duration::from_secs(10), reader.next_line())
+                    .await
+                    .map_err(|_| "timed out waiting for aether serve RPC response".to_string())?
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "aether serve closed stdout unexpectedly".to_string())?;
+            let v: serde_json::Value = serde_json::from_str(&resp_line)
+                .map_err(|e| format!("invalid RPC response JSON: {e}"))?;
+            if v.get("id") == Some(&want_id) {
+                return Ok(v);
+            }
+        }
     }
 
     let _ = rpc_call(
@@ -540,6 +657,52 @@ async fn run_swarm_serve_memory_bench(exe: &std::path::Path) -> Result<(), Strin
     let rss_10 = m10["result"]["live_rss_bytes"].as_u64().unwrap_or(0);
     let sess_count = m10["result"]["sessions"].as_u64().unwrap_or(0);
 
+    let mut turns_completed = 0u64;
+    let mut live_after_1_active = 0u64;
+    for sess_idx in 1..=10u64 {
+        for turn in 1..=5u64 {
+            let req_id = 1000 + sess_idx * 10 + turn;
+            let resp = rpc_call(
+                &mut stdin,
+                &mut reader,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "turn/run",
+                    "params": {
+                        "session_id": format!("swarm-{sess_idx}"),
+                        "provider": "benchmock",
+                        "prompt": format!("turn {turn} for session {sess_idx}: run the tool then report done"),
+                    }
+                }),
+            )
+            .await?;
+            if resp["result"]["success"] != json!(true) {
+                return Err(format!(
+                    "swarm-{sess_idx} turn {turn} did not complete successfully: {resp}"
+                ));
+            }
+            turns_completed += 1;
+        }
+        if sess_idx == 1 {
+            let m_after_1 = rpc_call(
+                &mut stdin,
+                &mut reader,
+                &json!({"jsonrpc": "2.0", "id": 2000, "method": "server/metrics", "params": {}}),
+            )
+            .await?;
+            live_after_1_active = m_after_1["result"]["live_rss_bytes"].as_u64().unwrap_or(0);
+        }
+    }
+    let m_after_10 = rpc_call(
+        &mut stdin,
+        &mut reader,
+        &json!({"jsonrpc": "2.0", "id": 2001, "method": "server/metrics", "params": {}}),
+    )
+    .await?;
+    let live_after_10_active = m_after_10["result"]["live_rss_bytes"].as_u64().unwrap_or(0);
+    let peak_after_10_active = m_after_10["result"]["peak_rss_bytes"].as_u64().unwrap_or(0);
+
     drop(stdin);
     let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
         .await
@@ -548,27 +711,24 @@ async fn run_swarm_serve_memory_bench(exe: &std::path::Path) -> Result<(), Strin
     if !status.success() {
         return Err(format!("aether serve exited with {status}"));
     }
+    mock_handle.abort();
 
     let archived_state_dir = home.path().join("data").join("state").join("archived");
-    let archived_count = std::fs::read_dir(&archived_state_dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| {
-                    e.file_name()
-                        .to_string_lossy()
-                        .ends_with(".task.json")
-                })
-                .count()
-        })
-        .unwrap_or(0);
+    let state_archived = count_files_with_suffix(&archived_state_dir, ".task.json");
+    let archived_sessions_dir = home.path().join("data").join("sessions").join("archived");
+    let session_jsonl_archived = count_files_with_suffix(&archived_sessions_dir, ".jsonl");
 
     let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
-    let per_extra_kib = rss_10.saturating_sub(rss_1) as f64 / (9.0 * 1024.0);
+    let per_extra_kib_idle = rss_10.saturating_sub(rss_1) as f64 / (9.0 * 1024.0);
+    let per_extra_kib_active =
+        live_after_10_active.saturating_sub(live_after_1_active) as f64 / (9.0 * 1024.0);
     println!(
-        "[12] 10-Session Concurrent Serve Memory (live PID): idle={:.2} MB | 1-sess={:.2} MB | {sess_count}-sess={:.2} MB | +{per_extra_kib:.1} KiB/session | eof_archived={archived_count}",
+        "[12] 10-Session Concurrent Serve Memory (live PID):\n  0-turn empty: idle={:.2} MB | 1-sess={:.2} MB | {sess_count}-sess={:.2} MB (+{per_extra_kib_idle:.1} KiB/session)\n  5-turn real-tool (50 turns total): 10-sess live={:.2} MB | 10-sess peak={:.2} MB | +{per_extra_kib_active:.1} KiB/session | turns_completed={turns_completed}\n  eof_archived: state_archived={state_archived} session_jsonl_archived={session_jsonl_archived}",
         mb(rss_0),
         mb(rss_1),
         mb(rss_10),
+        mb(live_after_10_active),
+        mb(peak_after_10_active),
     );
     Ok(())
 }
