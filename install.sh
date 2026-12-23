@@ -75,7 +75,7 @@ if ! command -v curl >/dev/null 2>&1; then
 fi
 
 if [ "$USE_STABLE" -eq 1 ]; then
-  LATEST_STATUS="$(curl -sS -o "$TMP_DIR/latest.json" -w '%{http_code}' -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null || true)"
+  LATEST_STATUS="$(curl -sSL -o "$TMP_DIR/latest.json" -w '%{http_code}' -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null || true)"
   if [ "$LATEST_STATUS" = "404" ]; then
     err "no stable (v*) release has been published yet for $REPO; omit --stable or pass --nightly for rolling main builds"
   fi
