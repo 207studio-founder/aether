@@ -18,7 +18,7 @@ jobs:
       - name: Install Blood
         run: |
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
+          sh install.sh --version 0.0.19
           rm -f install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Verify zero-comment Blood discipline

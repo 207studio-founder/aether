@@ -697,6 +697,17 @@ pub fn update_target_triple() -> str needs { std.sys.Env } {
             .Aarch64 => "aarch64",
         }
     }
+    if arch == "unknown" && std.os.target() is .Windows {
+        if std.sys.Env.var("PROCESSOR_ARCHITECTURE") is .Some(raw) {
+            if raw == "ARM64" || raw == "arm64" || raw == "aarch64" || raw == "AARCH64" {
+                arch = "aarch64"
+            } else {
+                arch = "x86_64"
+            }
+        } else {
+            arch = "x86_64"
+        }
+    }
     let suffix: str = match std.os.target() {
         .MacOs => "apple-darwin",
         .Linux => "unknown-linux-gnu",
