@@ -32,6 +32,7 @@ jobs:
       - name: Check and test workspace
         run: |
           blood --version
+          blood pkg fetch
           blood check
           blood test
       - name: Build macOS binary and verify
