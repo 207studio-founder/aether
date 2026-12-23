@@ -5,6 +5,10 @@ on:
     tags:
       - "v*"
 
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -128,11 +132,21 @@ jobs:
                   digest, name = parts
                   target = name.removeprefix("aether-").removesuffix(".exe")
                   assets[target] = {"name": name, "sha256": digest}
-          archives = {asset["name"].removesuffix(".exe") +
-                      (".zip" if asset["name"].endswith(".exe") else ".tar.gz")
-                      for asset in assets.values()}
-          if len(assets) != 5 or archives != {p.name for p in Path("archives").iterdir()}:
-              raise SystemExit("Incomplete release assets")
+          targets = {
+              "aarch64-apple-darwin", "x86_64-apple-darwin",
+              "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+              "x86_64-pc-windows-msvc",
+          }
+          raw = set()
+          archives = set()
+          for target in targets:
+              windows = target.endswith("-windows-msvc")
+              raw.add(f"aether-{target}" + (".exe" if windows else ""))
+              archives.add(f"aether-{target}" + (".zip" if windows else ".tar.gz"))
+          if set(assets) != targets or raw != {p.name for p in Path("raw").iterdir()}:
+              raise SystemExit("Unexpected release binaries")
+          if archives != {p.name for p in Path("archives").iterdir()}:
+              raise SystemExit("Unexpected release archives")
           manifest = {
               "tag": tag,
               "version": version,
@@ -147,13 +161,53 @@ jobs:
               f.write("\n")
           PY
           cat manifest.json
-      - name: Create draft and upload all assets
+      - name: Replace stale drafts and publish verified release
         env:
           GH_TOKEN: ${{ github.token }}
+        shell: python
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes \
-            dist/archives/* dist/raw/* dist/SHA256SUMS.txt dist/manifest.json
-      - name: Publish complete release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release edit "$GITHUB_REF_NAME" --draft=false
+          import json, os, subprocess
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          releases = f'repos/{os.environ["GITHUB_REPOSITORY"]}/releases'
+
+          def api(*args):
+              return subprocess.check_output(["gh", "api", *args])
+
+          def list_all(endpoint):
+              pages = json.loads(api("--paginate", "--slurp", endpoint + "?per_page=100"))
+              return [item for page in pages for item in page]
+
+          def drafts():
+              matches = [r for r in list_all(releases) if r["tag_name"] == tag]
+              if any(r["draft"] is not True for r in matches):
+                  raise SystemExit(f"Release {tag} already published")
+              return [r["id"] for r in matches]
+
+          dist = Path("dist")
+          files = [*dist.glob("archives/*"), *dist.glob("raw/*"),
+                   dist / "SHA256SUMS.txt", dist / "manifest.json"]
+          expected = {p.name for p in files}
+          if len(files) != 12 or len(expected) != 12 or not all(p.is_file() for p in files):
+              raise SystemExit("Expected 12 distinct release files")
+
+          stale_ids = drafts()
+          for old_id in stale_ids:
+              endpoint = f"{releases}/{old_id}"
+              current = json.loads(api(endpoint))
+              if current["draft"] is not True or current["tag_name"] != tag:
+                  raise SystemExit("Stale draft changed during cleanup")
+              api("-X", "DELETE", endpoint)
+
+          subprocess.run(["gh", "release", "create", tag, "--verify-tag", "--draft",
+                          "--generate-notes", *files], check=True)
+          ids = drafts()
+          if len(ids) != 1 or ids[0] in stale_ids:
+              raise SystemExit(f"Expected one new draft for {tag}, found IDs {ids}")
+          endpoint = f"{releases}/{ids[0]}"
+          assets = list_all(endpoint + "/assets")
+          if (len(assets) != len(expected) or {a["name"] for a in assets} != expected
+                  or any(a["state"] != "uploaded" for a in assets)):
+              raise SystemExit("Draft assets incomplete or unexpected")
+          api("-X", "PATCH", endpoint, "-F", "draft=false")
