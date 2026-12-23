@@ -7,14 +7,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/207studio-founder/aether/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/207studio-founder/aether/ci.yml?branch=main&style=flat-square&label=CI&labelColor=191918&color=4A7C59" alt="CI"/></a>
+  <a href="https://github.com/207studio-oss/aether/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/207studio-oss/aether/ci.yml?branch=main&style=flat-square&label=CI&labelColor=191918&color=4A7C59" alt="CI"/></a>
   <img src="https://img.shields.io/badge/Rust-2021-D97757?style=flat-square&labelColor=191918" alt="Rust 2021"/>
   <img src="https://img.shields.io/badge/Tests-402%20macOS%20Pass-4A7C59?style=flat-square&labelColor=191918" alt="402 macOS Tests Pass"/>
   <img src="https://img.shields.io/badge/Turn--0-202%20tok-D97757?style=flat-square&labelColor=191918" alt="202 Turn-0 Tokens"/>
   <img src="https://img.shields.io/badge/Cold%20Start-2.33%20ms-7A756B?style=flat-square&labelColor=191918" alt="2.33 ms Cold Start"/>
   <img src="https://img.shields.io/badge/Idle%20RSS-3.94%20MB-7A756B?style=flat-square&labelColor=191918" alt="3.94 MB Idle RSS"/>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-7A756B?style=flat-square&labelColor=191918" alt="MIT License"/></a>
-  <a href="https://207studio-founder.github.io/aether/"><img src="https://img.shields.io/badge/Live%20Explorer-GitHub%20Pages-D97757?style=flat-square&labelColor=191918" alt="Interactive Dashboard"/></a>
+  <a href="https://207studio-oss.github.io/aether/"><img src="https://img.shields.io/badge/Live%20Explorer-GitHub%20Pages-D97757?style=flat-square&labelColor=191918" alt="Interactive Dashboard"/></a>
 </p>
 
 <p align="center">
@@ -30,14 +30,14 @@
 > **Aether (`aether`) is not a CLI for humans — it is a pure Rust execution harness built from the ground up for autonomous agent swarms.**  
 > In direct `"Reply with exactly OK."` probes with personal MCPs and user settings stripped, **Codex CLI (`17,952`–`19,509` tok)** and **Claude Code (`18,986`–`20,427` tok)** burn ~18,000–20,400 input tokens on Turn-0 (`21,743`–`33,406` tok with default config). Aether compiles to a **6.09 MiB Rust binary** (macOS arm64), boots in **2.33 ms**, idles at **3.94 MB RSS**, uses a **197-token estimated Turn-0 footprint** (**`202` API-billed tokens** on OpenAI `gpt-6.3-astra`, **`649` API-billed tokens** on Anthropic `claude-sonnet-5-5`, and **`1,407` tokens** via `aether wrap-claude` on the 1-tool `exec` build), and across **108 controlled runs on a 12-task Aider Polyglot subset** matches **36/36** Codex parity (`34/36` initial + `2` untouched Sol Rust re-grades) using **11.41x fewer input tokens** (**12.35x** on fresh `gpt-6.3-astra`), **6.08x lower RAM**, and **1.57x faster** wall time—while `aether wrap-claude` cuts Claude Code (`2.1.353`) input tokens by **7.10x**, runs **1.17x faster**, and reduces normalized API-equivalent cost estimate by **2.25x (-55.6%)**.
 
-**[Interactive Benchmark Explorer + Launch Film ->](https://207studio-founder.github.io/aether/)** · **[CLI & Operator Guide ->](./docs/CLI.md)** · **[Raw Benchmark Records ->](./bench/results/README.md)** · **[Full Methodology ->](./docs/BENCHMARKS.md)** · **[Architecture ->](./ARCHITECTURE.md)** · **[Security Model ->](./SECURITY.md)**
+**[Interactive Benchmark Explorer + Launch Film ->](https://207studio-oss.github.io/aether/)** · **[CLI & Operator Guide ->](./docs/CLI.md)** · **[Raw Benchmark Records ->](./bench/results/README.md)** · **[Full Methodology ->](./docs/BENCHMARKS.md)** · **[Architecture ->](./ARCHITECTURE.md)** · **[Security Model ->](./SECURITY.md)**
 
 ---
 
 ## Launch Film (Directed & Visually Audited by Claude Mythos 5.2 on Aether)
 
 <p align="center">
-  <a href="https://207studio-founder.github.io/aether/"><img src="./docs/assets/hero-poster.png" alt="Aether Launch Film Poster — Built for agent swarms, not humans." width="100%"/></a>
+  <a href="https://207studio-oss.github.io/aether/"><img src="./docs/assets/hero-poster.png" alt="Aether Launch Film Poster — Built for agent swarms, not humans." width="100%"/></a>
 </p>
 
 > Editorial motion graphic (`67.5s`, 1920×1080 30fps H.264 BT.709 + 48 kHz AAC) directed, rendered, and visually self-audited by **Claude Mythos 5.2** running inside `aether wrap-claude` (`311bfa9`, Kernel OS Seatbelt + `--done-check`), with studio narration & sound design via ElevenLabs ([`docs/assets/aether-launch.mp4`](./docs/assets/aether-launch.mp4)).
@@ -134,22 +134,22 @@ Pre-v1, `nightly` (rolling CI build from `main`) is the active channel. `--stabl
 
 macOS & Linux (SHA-256 verified rolling `nightly`, pass `--stable` for tagged releases):
 ```sh
-curl -fsSL https://raw.githubusercontent.com/207studio-founder/aether/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/207studio-oss/aether/main/install.sh | sh
 ```
 Windows (PowerShell — SHA-256 verified + automatic `PATH` setup):
 ```powershell
-irm https://raw.githubusercontent.com/207studio-founder/aether/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/207studio-oss/aether/main/install.ps1 | iex
 ```
 Update any installed host atomically in place:
 ```sh
 aether update           # pull latest verified nightly binary
 aether update --check   # dry-run manifest check
-aether update --stable  # switch to latest tagged stable release (once v* releases exist)
+aether update --stable  # switch to latest tagged stable release (may need --force if coming from a newer nightly; once v* releases exist)
 ```
-`aether update` refuses to downgrade: if the installed binary's version or commit is newer than the remote release, it reports `local_ahead` (or fails closed) unless you pass `--force`.
+`aether update` refuses to downgrade: if the installed binary's semver is higher than the remote release, or the same semver with a newer commit timestamp, `--check` reports `local_ahead` and a real update exits non-zero without downloading, unless you pass `--force`.
 Or build from source:
 ```sh
-cargo install --git https://github.com/207studio-founder/aether --bin aether --locked
+cargo install --git https://github.com/207studio-oss/aether --bin aether --locked
 ```
 On Windows, install [Git for Windows](https://git-scm.com/download/win) so the shell tool gets a POSIX `sh.exe` (found on `PATH` outside `System32`, in the default `Program Files\Git\bin` / `usr\bin` install, or via an absolute `AETHER_SHELL` path; `aether doctor` reports which one it resolved). Without `sh.exe` the shell tool falls back to `cmd.exe` and `ReadOnly` commands are refused.
 
@@ -261,7 +261,7 @@ Prior to release, two independent read-only security & edge-case audits covered 
 | [**Security Model (`SECURITY.md`)**](./SECURITY.md) | Threat model, AES-256-GCM vault, Seatbelt enforcement, AuthBoundary rules, and pre-release audit summary |
 | [**Contributing (`CONTRIBUTING.md`)**](./CONTRIBUTING.md) | Local verification commands, zero-comment policy, and PR workflow |
 | [**Changelog (`CHANGELOG.md`)**](./CHANGELOG.md) | Release history and unreleased swarm reliability enhancements |
-| [**Live Benchmark Explorer**](https://207studio-founder.github.io/aether/) | Interactive filterable dashboard + official Mythos-directed launch film |
+| [**Live Benchmark Explorer**](https://207studio-oss.github.io/aether/) | Interactive filterable dashboard + official Mythos-directed launch film |
 
 ## License
 

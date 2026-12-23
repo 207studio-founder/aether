@@ -1,6 +1,6 @@
 param(
     [string]$Tag = $(if ($env:AETHER_TAG) { $env:AETHER_TAG } else { "nightly" }),
-    [string]$Repo = $(if ($env:AETHER_REPO) { $env:AETHER_REPO } else { "207studio-founder/aether" }),
+    [string]$Repo = $(if ($env:AETHER_REPO) { $env:AETHER_REPO } else { "207studio-oss/aether" }),
     [string]$InstallDir = $(if ($env:AETHER_INSTALL_DIR) { $env:AETHER_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "aether\bin" }),
     [switch]$Stable
 )

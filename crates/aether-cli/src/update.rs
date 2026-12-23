@@ -10,7 +10,7 @@ use std::process::Command;
 use std::time::Duration;
 use uuid::Uuid;
 
-pub const DEFAULT_UPDATE_REPO: &str = "207studio-founder/aether";
+pub const DEFAULT_UPDATE_REPO: &str = "207studio-oss/aether";
 pub const DEFAULT_UPDATE_TAG: &str = "nightly";
 const UPDATE_BASE_URL_ENV: &str = "AETHER_UPDATE_BASE_URL";
 const MANIFEST_FILENAME: &str = "manifest.json";
@@ -27,7 +27,7 @@ pub struct UpdateArgs {
     #[arg(
         long,
         default_value_t = false,
-        help = "Reinstall even when the remote git hash matches this binary"
+        help = "Reinstall even when the installed binary matches or is ahead of the remote release"
     )]
     pub force: bool,
     #[arg(
@@ -272,7 +272,7 @@ fn select_manifest_asset<'a>(
     let mut available: Vec<&str> = manifest.assets.keys().map(String::as_str).collect();
     available.sort_unstable();
     Err(format!(
-        "no release binary for target `{target}` in tag `{}` (available: {}; install from source with `cargo install --git https://github.com/207studio-founder/aether aether-cli`)",
+        "no release binary for target `{target}` in tag `{}` (available: {}; install from source with `cargo install --git https://github.com/207studio-oss/aether aether-cli`)",
         manifest.tag,
         available.join(", ")
     ))
@@ -792,7 +792,7 @@ mod tests {
 
     #[test]
     fn validators_reject_traversal_and_insecure_urls() {
-        assert!(validate_repo("207studio-founder/aether").is_ok());
+        assert!(validate_repo("207studio-oss/aether").is_ok());
         assert!(validate_repo("bad").is_err());
         assert!(validate_repo("../evil/repo").is_err());
         assert!(validate_tag("nightly").is_ok());

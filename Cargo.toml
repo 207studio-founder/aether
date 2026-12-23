@@ -18,8 +18,8 @@ edition = "2021"
 version = "0.1.0"
 license = "MIT"
 description = "A tiny, hardened, Rust-native OAuth & BYOK universal agent harness"
-repository = "https://github.com/207studio-founder/aether"
-homepage = "https://207studio-founder.github.io/aether/"
+repository = "https://github.com/207studio-oss/aether"
+homepage = "https://207studio-oss.github.io/aether/"
 keywords = ["ai", "agent", "oauth", "cli", "llm"]
 categories = ["command-line-utilities", "development-tools"]
 

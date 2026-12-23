@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-REPO="${AETHER_REPO:-207studio-founder/aether}"
+REPO="${AETHER_REPO:-207studio-oss/aether}"
 BIN_NAME="aether"
 INSTALL_DIR="${AETHER_INSTALL_DIR:-$HOME/.local/bin}"
 TAG="${AETHER_TAG:-nightly}"

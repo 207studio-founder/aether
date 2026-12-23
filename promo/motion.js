@@ -555,7 +555,7 @@ function act5() {
     A(p, () => T(l, cx, 668, { w: 500, s: 13, ls: 2.5, c: C.meta, a: 'center' }));
   });
   A(P(63.80, .6), () => {
-    const a = 'github.com/207studio-founder/aether', b = 'MIT · macOS / Linux / Windows', ao = { f: MONO, s: 21, w: 600 }, bo = { w: 500, s: 16, c: C.body };
+    const a = 'github.com/207studio-oss/aether', b = 'MIT · macOS / Linux / Windows', ao = { f: MONO, s: 21, w: 600 }, bo = { w: 500, s: 16, c: C.body };
     const wa = TW(a, ao), wb = TW(b, bo), w = wa + wb + 36 * 2 + 49, x = 960 - w / 2, y = 762;
     rr(x, y, w, 62, 31, C.card, C.hair2, 1.25);
     T(a, x + 36, y + 32, { ...ao, b: 'middle' });

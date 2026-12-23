@@ -1,6 +1,6 @@
 # X (Twitter) Launch Drafts (`@207_studio`) — Verified `311bfa9+`
 
-All benchmark numbers below match committed raw JSON logs in `bench/results/` and the live interactive explorer (`https://207studio-founder.github.io/aether/`).
+All benchmark numbers below match committed raw JSON logs in `bench/results/` and the live interactive explorer (`https://207studio-oss.github.io/aether/`).
 
 ## Media Assets
 - **Launch Film (`67.5s`, `1920×1080`, `30 fps` H.264 BT.709 + 48 kHz AAC, `11.8 MB`)**: `docs/assets/aether-launch.mp4` (`promo/aether-launch.mp4`)
@@ -33,13 +33,13 @@ Fresh 12-task Polyglot benchmarks (100% pass):
 
 This launch film was directed, rendered & visually audited by Claude Mythos 5.2 running inside Aether itself.
 
-MIT · Repo & raw logs: https://github.com/207studio-founder/aether
+MIT · Repo & raw logs: https://github.com/207studio-oss/aether
 ```
 
 ### Self-Reply (English)
 ```text
 Interactive benchmark explorer + all 108 raw JSON task logs (personal MCPs & settings stripped on every baseline, interleaved AB/BA):
-https://207studio-founder.github.io/aether/
+https://207studio-oss.github.io/aether/
 
 Zero domain logic. Zero git/cargo heuristics. Just the missing OS-level substrate for autonomous coding swarms.
 ```
@@ -69,13 +69,13 @@ Aether (v0.1.0, MIT):
 
 이 영상 역시 Claude Mythos 5.2가 Aether 위에서 직접 연출·렌더링·시각 검수까지 끝낸 결과물입니다.
 
-MIT · 원본 로그 전체 공개: https://github.com/207studio-founder/aether
+MIT · 원본 로그 전체 공개: https://github.com/207studio-oss/aether
 ```
 
 ### Self-Reply (Korean)
 ```text
 108회 전체 실측 원본 JSON 로그와 인터랙티브 벤치마크 대시보드:
-https://207studio-founder.github.io/aether/
+https://207studio-oss.github.io/aether/
 
 도메인·Git·Cargo 휴리스틱 0줄.
 에이전트 스웜에 꼭 필요한 OS 레벨 실행 프리미티브만 남겼습니다.
