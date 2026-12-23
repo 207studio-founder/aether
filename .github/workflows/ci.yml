@@ -100,10 +100,11 @@ jobs:
           VERSION=$(awk -F'"' '/^version =/{print $2; exit}' ../Cargo.toml)
           GIT_HASH=$(git rev-parse --short=7 HEAD)
           COMMIT=$(git rev-parse HEAD)
+          COMMIT_EPOCH=$(git show -s --format=%ct HEAD)
           PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-          python3 - "$VERSION" "$GIT_HASH" "$COMMIT" "$PUBLISHED_AT" <<'PY'
+          python3 - "$VERSION" "$GIT_HASH" "$COMMIT" "$COMMIT_EPOCH" "$PUBLISHED_AT" <<'PY'
           import json, sys
-          version, git_hash, commit, published_at = sys.argv[1:5]
+          version, git_hash, commit, commit_epoch, published_at = sys.argv[1:6]
           assets = {}
           with open("SHA256SUMS.txt", "r", encoding="utf-8") as f:
               for line in f:
@@ -117,6 +118,7 @@ jobs:
               "tag": "nightly",
               "version": version,
               "git_hash": git_hash,
+              "commit_epoch": int(commit_epoch),
               "commit": commit,
               "published_at": published_at,
               "assets": assets,

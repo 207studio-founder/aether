@@ -66,3 +66,70 @@ jobs:
         with:
           fail_on_unmatched_files: true
           files: aether-${{ matrix.target }}.zip
+      - name: Stage raw binary for release manifest
+        shell: bash
+        run: |
+          mkdir -p dist-manifest
+          EXT=""
+          if [ "$RUNNER_OS" = "Windows" ]; then EXT=".exe"; fi
+          cp "target/${{ matrix.target }}/release/aether$EXT" "dist-manifest/aether-${{ matrix.target }}$EXT"
+      - name: Upload raw binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-raw-${{ matrix.target }}
+          path: dist-manifest/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish-release-manifest:
+    needs: [build-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-raw-*
+          merge-multiple: true
+          path: dist
+      - name: Generate SHA256SUMS.txt and manifest.json
+        run: |
+          cd dist
+          sha256sum aether-* > SHA256SUMS.txt
+          VERSION=$(awk -F'"' '/^version =/{print $2; exit}' ../Cargo.toml)
+          GIT_HASH=$(git rev-parse --short=7 HEAD)
+          COMMIT=$(git rev-parse HEAD)
+          COMMIT_EPOCH=$(git show -s --format=%ct HEAD)
+          PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          python3 - "$VERSION" "$GIT_HASH" "$COMMIT" "$COMMIT_EPOCH" "$PUBLISHED_AT" "${{ github.ref_name }}" <<'PY'
+          import json, sys
+          version, git_hash, commit, commit_epoch, published_at, tag = sys.argv[1:7]
+          assets = {}
+          with open("SHA256SUMS.txt", "r", encoding="utf-8") as f:
+              for line in f:
+                  parts = line.strip().split()
+                  if len(parts) != 2:
+                      continue
+                  digest, name = parts
+                  target = name.removeprefix("aether-").removesuffix(".exe")
+                  assets[target] = {"name": name, "sha256": digest}
+          manifest = {
+              "tag": tag,
+              "version": version,
+              "git_hash": git_hash,
+              "commit": commit,
+              "commit_epoch": int(commit_epoch),
+              "published_at": published_at,
+              "assets": assets,
+          }
+          with open("manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2, sort_keys=True)
+              f.write("\n")
+          PY
+          cat manifest.json
+      - name: Publish manifest and checksums to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.ref_name }}" dist/manifest.json dist/SHA256SUMS.txt dist/aether-* --clobber --repo "${{ github.repository }}"
