@@ -146,7 +146,9 @@ aether update           # pull latest verified nightly binary
 aether update --check   # dry-run manifest check
 aether update --stable  # switch to latest tagged stable release (may need --force if coming from a newer nightly; once v* releases exist)
 ```
-`aether update` refuses to downgrade: if the installed binary's semver is higher than the remote release, or the same semver with a newer commit timestamp, `--check` reports `local_ahead` and a real update exits non-zero without downloading, unless you pass `--force`.
+Choose one of `--nightly` (default), `--stable`, or `--tag TAG`. All channels compare SemVer first. For equal versions, a newer local commit blocks installation. If the remote commit timestamp is missing or zero, Aether uses `published_at` when available. Equal or unknown timestamps allow a different build to install.
+
+`--check --json` exits zero for `local_ahead`, `up_to_date`, `update_available`, or `no_stable_release` and never downloads the binary, even with `--force`. A downgrade attempt exits nonzero before downloading unless you pass `--force` to install.
 Or build from source:
 ```sh
 cargo install --git https://github.com/207studio-oss/aether --bin aether --locked

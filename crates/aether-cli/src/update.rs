@@ -33,6 +33,7 @@ pub struct UpdateArgs {
     #[arg(
         long,
         default_value = DEFAULT_UPDATE_TAG,
+        conflicts_with_all = ["stable", "nightly"],
         help = "GitHub release tag to pull (default: nightly)"
     )]
     pub tag: String,
@@ -156,37 +157,12 @@ fn validate_sha256_hex(digest: &str) -> Result<String, String> {
     Ok(lower)
 }
 
-fn parse_semver(raw: &str) -> Option<(u64, u64, u64, Option<String>)> {
-    let s = raw.trim();
-    let s = s.strip_prefix('v').unwrap_or(s);
-    let (core, pre) = match s.split_once('-') {
-        Some((c, p)) => (c, Some(p.to_string())),
-        None => (s, None),
-    };
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((major, minor, patch, pre))
-}
-
 fn semver_cmp(a: &str, b: &str) -> Option<std::cmp::Ordering> {
-    use std::cmp::Ordering;
-    let (am, an, ap, apre) = parse_semver(a)?;
-    let (bm, bn, bp, bpre) = parse_semver(b)?;
-    match (am, an, ap).cmp(&(bm, bn, bp)) {
-        Ordering::Equal => {}
-        other => return Some(other),
-    }
-    Some(match (apre, bpre) {
-        (None, None) => Ordering::Equal,
-        (None, Some(_)) => Ordering::Greater,
-        (Some(_), None) => Ordering::Less,
-        (Some(x), Some(y)) => x.cmp(&y),
-    })
+    let parse = |raw: &str| {
+        let value = raw.trim();
+        semver::Version::parse(value.strip_prefix('v').unwrap_or(value)).ok()
+    };
+    Some(parse(a)?.cmp_precedence(&parse(b)?))
 }
 
 fn parse_rfc3339_epoch(raw: &str) -> Option<u64> {
@@ -233,6 +209,7 @@ fn parse_rfc3339_epoch(raw: &str) -> Option<u64> {
 fn remote_commit_epoch(manifest: &ReleaseManifest) -> u64 {
     manifest
         .commit_epoch
+        .filter(|epoch| *epoch > 0)
         .unwrap_or_else(|| parse_rfc3339_epoch(&manifest.published_at).unwrap_or(0))
 }
 
@@ -506,9 +483,19 @@ async fn run_update_impl(
     validate_asset_name(&asset.name)?;
     let expected_sha = validate_sha256_hex(&asset.sha256)?;
 
-    let up_to_date =
-        !current_hash.is_empty() && current_hash != "unknown" && manifest.git_hash == current_hash;
-    if up_to_date && !args.force {
+    if manifest.tag != effective_tag {
+        return Err(format!(
+            "expected tag {effective_tag}, got {}",
+            manifest.tag
+        ));
+    }
+    let order = semver_cmp(&manifest.version, current_version)
+        .ok_or_else(|| format!("invalid release version: {}", manifest.version))?;
+    let up_to_date = order.is_eq()
+        && !current_hash.is_empty()
+        && current_hash != "unknown"
+        && manifest.git_hash == current_hash;
+    if up_to_date && (args.check || !args.force) {
         return Ok(json!({
             "status": "up_to_date",
             "tag": manifest.tag,
@@ -521,15 +508,10 @@ async fn run_update_impl(
         }));
     }
 
-    if !args.force {
+    if args.check || !args.force {
         let remote_epoch = remote_commit_epoch(&manifest);
-        let is_downgrade = match semver_cmp(&manifest.version, current_version) {
-            Some(std::cmp::Ordering::Less) => true,
-            Some(std::cmp::Ordering::Equal) => {
-                current_commit_epoch > 0 && remote_epoch > 0 && current_commit_epoch > remote_epoch
-            }
-            _ => false,
-        };
+        let is_downgrade = order.is_lt()
+            || (order.is_eq() && remote_epoch > 0 && current_commit_epoch > remote_epoch);
         if is_downgrade {
             if args.check {
                 return Ok(json!({
@@ -668,7 +650,7 @@ pub async fn run_update(args: UpdateArgs) -> Result<(), String> {
                 result["tag"].as_str().unwrap_or(""),
                 result["target"].as_str().unwrap_or("")
             );
-            println!("run `aether update` to install atomically");
+            println!("rerun without --check to install this release");
         }
         "updated" => {
             println!(
@@ -722,7 +704,7 @@ mod tests {
         let asset_hits = Arc::new(AtomicUsize::new(0));
         let asset_hits_bg = Arc::clone(&asset_hits);
         let handle = tokio::spawn(async move {
-            for _ in 0..8 {
+            loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
@@ -1388,6 +1370,89 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn channel_switches_preserve_check_status_and_require_force_to_install_older_builds() {
+        let target = "aarch64-apple-darwin";
+        let name = format!("aether-{target}");
+        for (tag, stable, version, epoch, published, expected) in [
+            ("v1.0.0", true, "1.0.0", Some(99), "", "local_ahead"),
+            (
+                "nightly",
+                false,
+                "1.0.0-rc.10",
+                Some(200),
+                "",
+                "local_ahead",
+            ),
+            ("pinned", false, "1.0.0", Some(100), "", "update_available"),
+            ("pinned", false, "1.0.0", None, "", "update_available"),
+            (
+                "nightly",
+                false,
+                "1.0.0",
+                Some(0),
+                "1970-01-01T00:00:50Z",
+                "local_ahead",
+            ),
+            ("v1.1.0", true, "1.1.0", Some(1), "", "update_available"),
+            ("pinned", false, "0.9.0", None, "", "local_ahead"),
+        ] {
+            let dir = tempdir().unwrap();
+            let exe = dir.path().join("aether");
+            fs::write(&exe, b"old").unwrap();
+            let manifest = json!({
+                "tag": tag, "version": version, "git_hash": "remote",
+                "commit_epoch": epoch, "published_at": published,
+                "assets": {(target): {"name": name, "sha256": sha256_hex(b"new")}}
+            });
+            let (base, hits, server) = spawn_mock_release_server(
+                manifest.to_string(),
+                name.clone(),
+                b"new".to_vec(),
+                stable.then(|| json!({"tag_name": tag}).to_string()),
+            )
+            .await;
+            let run = async |check, force| {
+                let args = UpdateArgs {
+                    check,
+                    force,
+                    stable,
+                    nightly: tag == "nightly",
+                    tag: if stable { "nightly" } else { tag }.into(),
+                    ..base_args()
+                };
+                run_update_impl(
+                    &args,
+                    "1.0.0",
+                    "local",
+                    100,
+                    target,
+                    &exe,
+                    Some(&base),
+                    &base,
+                    false,
+                )
+                .await
+            };
+            for force in [false, true] {
+                let result = run(true, force).await.unwrap();
+                assert_eq!(result["status"], expected);
+                assert_eq!(result["tag"], tag);
+            }
+            if expected == "local_ahead" {
+                assert!(run(false, false).await.unwrap_err().contains("--force"));
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+            assert_eq!(fs::read(&exe).unwrap(), b"old");
+            assert_eq!(
+                run(false, expected == "local_ahead").await.unwrap()["status"],
+                "updated"
+            );
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            server.abort();
+        }
+    }
+
     #[test]
     fn semver_and_rfc3339_parsing_behave_as_expected() {
         assert_eq!(semver_cmp("0.1.0", "0.2.0"), Some(std::cmp::Ordering::Less));
@@ -1395,6 +1460,8 @@ mod tests {
         assert_eq!(semver_cmp("v0.1.0", "0.1.0"), Some(std::cmp::Ordering::Equal));
         assert_eq!(semver_cmp("0.1.0", "0.1.0-beta"), Some(std::cmp::Ordering::Greater));
         assert_eq!(semver_cmp("0.1.0-alpha", "0.1.0-beta"), Some(std::cmp::Ordering::Less));
+        assert_eq!(semver_cmp("1.0.0-rc.10", "1.0.0-rc.2"), Some(std::cmp::Ordering::Greater));
+        assert_eq!(semver_cmp("1.0.0+nightly", "1.0.0"), Some(std::cmp::Ordering::Equal));
         assert_eq!(semver_cmp("not-a-version", "0.1.0"), None);
 
         assert_eq!(parse_rfc3339_epoch("1970-01-01T00:00:00Z"), Some(0));

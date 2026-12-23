@@ -44,6 +44,7 @@ hex = "0.4.3"
 libc = "0.2.191"
 rand = "0.8.8"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "json", "stream"] }
+semver = "1.0.28"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.10.9"
