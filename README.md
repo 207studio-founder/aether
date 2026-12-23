@@ -130,6 +130,8 @@ Evaluated across the same **12 Polyglot tasks** on **`claude-sonnet-5-5`** compa
 ## Quickstart (30 Seconds)
 
 ### 1. Install
+Pre-v1, `nightly` (rolling CI build from `main`) is the active channel. `--stable` resolves the latest tagged `v*` GitHub release once one is published; until then it fails clearly and tells you to omit `--stable` or pass `--nightly`.
+
 macOS & Linux (SHA-256 verified rolling `nightly`, pass `--stable` for tagged releases):
 ```sh
 curl -fsSL https://raw.githubusercontent.com/207studio-founder/aether/main/install.sh | sh
@@ -142,8 +144,9 @@ Update any installed host atomically in place:
 ```sh
 aether update           # pull latest verified nightly binary
 aether update --check   # dry-run manifest check
-aether update --stable  # switch to latest tagged stable release
+aether update --stable  # switch to latest tagged stable release (once v* releases exist)
 ```
+`aether update` refuses to downgrade: if the installed binary's version or commit is newer than the remote release, it reports `local_ahead` (or fails closed) unless you pass `--force`.
 Or build from source:
 ```sh
 cargo install --git https://github.com/207studio-founder/aether --bin aether --locked

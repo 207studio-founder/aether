@@ -75,10 +75,16 @@ if ! command -v curl >/dev/null 2>&1; then
 fi
 
 if [ "$USE_STABLE" -eq 1 ]; then
-  LATEST_JSON="$(curl -fsSL -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null || true)"
-  TAG="$(printf '%s' "$LATEST_JSON" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  LATEST_STATUS="$(curl -sS -o "$TMP_DIR/latest.json" -w '%{http_code}' -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null || true)"
+  if [ "$LATEST_STATUS" = "404" ]; then
+    err "no stable (v*) release has been published yet for $REPO; omit --stable or pass --nightly for rolling main builds"
+  fi
+  if [ "$LATEST_STATUS" != "200" ]; then
+    err "failed to resolve latest stable release tag for $REPO (HTTP ${LATEST_STATUS:-unknown}); pass --nightly for rolling main builds"
+  fi
+  TAG="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$TMP_DIR/latest.json" | head -n 1)"
   if [ -z "$TAG" ]; then
-    err "could not resolve latest stable release tag (pass --nightly for rolling main builds)"
+    err "latest stable release response for $REPO is missing tag_name"
   fi
 fi
 

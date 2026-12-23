@@ -8,9 +8,20 @@ param(
 $ErrorActionPreference = "Stop"
 
 if ($Stable) {
-    $latest = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ Accept = "application/vnd.github+json" }
+    try {
+        $latest = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ Accept = "application/vnd.github+json" }
+    } catch {
+        $statusCode = $null
+        if ($_.Exception.Response) {
+            $statusCode = [int]$_.Exception.Response.StatusCode
+        }
+        if ($statusCode -eq 404) {
+            throw "No stable (v*) release has been published yet for $Repo; omit -Stable or use the default nightly channel for rolling main builds."
+        }
+        throw "Failed to resolve latest stable release tag for $Repo (HTTP $statusCode): $($_.Exception.Message)"
+    }
     if (-not $latest.tag_name) {
-        throw "Failed to resolve latest stable release tag for $Repo"
+        throw "Latest stable release response for $Repo is missing tag_name"
     }
     $Tag = [string]$latest.tag_name
 }
