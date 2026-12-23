@@ -18,7 +18,7 @@ Aether (`aether`) is a Rust execution harness engineered specifically for autono
 | `aether receipt-service` | Run on-demand auto-idle local receipt deduplication service (0 processes when idle) |
 | `aether auth <SUBCMD>` | Manage AES-256-GCM (`0600`) vault accounts (`login`, `device`, `add-key`, `add-cmd`, `status`, `logout`) |
 | `aether setup` / `doctor` | Guided onboarding and environment/sandbox/shell diagnostics |
-| `aether update` | Check (`--check`) or atomically self-update from SHA-256 verified GitHub releases (`--nightly` / `--stable` / `--tag`) |
+| `aether update` | Check (`--check`) or atomically self-update from SHA-256 verified GitHub releases (`--stable` by default / `--nightly` / `--tag TAG`) |
 | `aether bench` | Run reproducible host microbenchmarks (startup, idle RSS, Turn-0 estimate, DAG throughput, compaction) |
 | `aether inspect-prompt` | Inspect exact system prompt and tool schema token budget |
 | `aether session` / `driver` / `apply-patch` | Session DAG inspection, external driver probing, and deterministic patch application |

@@ -130,7 +130,7 @@ Evaluated across the same **12 Polyglot tasks** on **`claude-sonnet-5-5`** compa
 ## Quickstart (30 Seconds)
 
 ### 1. Install
-Pre-v1, `nightly` (rolling CI build from `main`) is the active channel. `--stable` resolves the latest tagged `v*` GitHub release once one is published; until then it fails clearly and tells you to omit `--stable` or pass `--nightly`.
+The installers default to rolling `nightly` builds from `main`. Once installed, `aether update` defaults to the latest stable `v*` GitHub release. Before the first stable release, `aether update --check` reports `no_stable_release` and installation via `aether update` stops. Use `aether update --nightly` to keep tracking `main`.
 
 macOS & Linux (SHA-256 verified rolling `nightly`, pass `--stable` for tagged releases):
 ```sh
@@ -142,11 +142,12 @@ irm https://raw.githubusercontent.com/207studio-oss/aether/main/install.ps1 | ie
 ```
 Update any installed host atomically in place:
 ```sh
-aether update           # pull latest verified nightly binary
+aether update           # pull the latest verified stable release
 aether update --check   # dry-run manifest check
-aether update --stable  # switch to latest tagged stable release (may need --force if coming from a newer nightly; once v* releases exist)
+aether update --stable  # same as aether update
+aether update --nightly # pull the rolling CI prerelease
 ```
-Choose one of `--nightly` (default), `--stable`, or `--tag TAG`. All channels compare SemVer first. For equal versions, a newer local commit blocks installation. If the remote commit timestamp is missing or zero, Aether uses `published_at` when available. Equal or unknown timestamps allow a different build to install.
+Choose one of `--stable` (default), `--nightly`, or `--tag TAG`. Switching from a newer nightly to stable may require `--force`. All channels compare SemVer first. For equal versions, a newer local commit blocks installation. If the remote commit timestamp is missing or zero, Aether uses `published_at` when available. Equal or unknown timestamps allow a different build to install.
 
 `--check --json` exits zero for `local_ahead`, `up_to_date`, `update_available`, or `no_stable_release` and never downloads the binary, even with `--force`. A downgrade attempt exits nonzero before downloading unless you pass `--force` to install.
 Or build from source:

@@ -64,3 +64,26 @@ fn explicit_tag_conflicts_with_channel_flags() {
         assert_eq!(output.status.code(), Some(2));
     }
 }
+
+#[test]
+fn default_and_stable_resolve_repo_before_using_asset_override() {
+    for (flags, expected) in [
+        (&[][..], "invalid --repo"),
+        (&["--stable"], "invalid --repo"),
+        (&["--nightly"], "refusing insecure AETHER_UPDATE_BASE_URL"),
+        (
+            &["--tag", "nightly"],
+            "refusing insecure AETHER_UPDATE_BASE_URL",
+        ),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_aether"))
+            .args(["update", "--repo", "invalid", "--check"])
+            .args(flags)
+            .env("AETHER_UPDATE_BASE_URL", "invalid")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{flags:?} {stderr}");
+    }
+}

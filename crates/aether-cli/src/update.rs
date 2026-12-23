@@ -11,7 +11,6 @@ use std::time::Duration;
 use uuid::Uuid;
 
 pub const DEFAULT_UPDATE_REPO: &str = "207studio-oss/aether";
-pub const DEFAULT_UPDATE_TAG: &str = "nightly";
 const UPDATE_BASE_URL_ENV: &str = "AETHER_UPDATE_BASE_URL";
 const MANIFEST_FILENAME: &str = "manifest.json";
 const GITHUB_API_BASE: &str = "https://api.github.com";
@@ -32,16 +31,15 @@ pub struct UpdateArgs {
     pub force: bool,
     #[arg(
         long,
-        default_value = DEFAULT_UPDATE_TAG,
         conflicts_with_all = ["stable", "nightly"],
-        help = "GitHub release tag to pull (default: nightly)"
+        help = "Pull a specific GitHub release tag"
     )]
-    pub tag: String,
+    pub tag: Option<String>,
     #[arg(
         long,
         default_value_t = false,
         conflicts_with = "nightly",
-        help = "Pull the latest stable (non-prerelease) GitHub release tag"
+        help = "Pull the latest stable v* GitHub release (default)"
     )]
     pub stable: bool,
     #[arg(
@@ -383,45 +381,48 @@ async fn resolve_effective_tag(
     github_api_base: &str,
 ) -> Result<TagResolution, String> {
     if args.nightly {
-        return Ok(TagResolution::Tag(DEFAULT_UPDATE_TAG.to_string()));
+        return Ok(TagResolution::Tag("nightly".into()));
     }
-    if args.stable {
-        validate_repo(&args.repo)?;
-        let api_url = format!("{github_api_base}/repos/{}/releases/latest", args.repo);
-        let resp = client
-            .get(&api_url)
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await
-            .map_err(|e| format!("query latest stable release {api_url}: {e}"))?;
-        let status = resp.status();
-        if status.as_u16() == 404 {
-            return Ok(TagResolution::NoStableRelease);
-        }
-        if status.as_u16() == 403 || status.as_u16() == 429 {
-            return Err(format!(
-                "latest stable release lookup was rate-limited ({status}) for {api_url}; retry later or use --nightly for rolling main builds"
-            ));
-        }
-        if !status.is_success() {
-            return Err(format!(
-                "latest stable release lookup failed ({status}) for {api_url} (use --nightly for rolling main builds)"
-            ));
-        }
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("parse latest release response: {e}"))?;
-        let tag = body
-            .get("tag_name")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "latest release response missing tag_name".to_string())?;
-        validate_tag(tag)?;
-        return Ok(TagResolution::Tag(tag.to_string()));
+    if let Some(tag) = &args.tag {
+        return Ok(TagResolution::Tag(tag.clone()));
     }
-    Ok(TagResolution::Tag(args.tag.clone()))
+    validate_repo(&args.repo)?;
+    let api_url = format!("{github_api_base}/repos/{}/releases/latest", args.repo);
+    let resp = client
+        .get(&api_url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("query latest stable release {api_url}: {e}"))?;
+    let status = resp.status();
+    if status.as_u16() == 404 {
+        return Ok(TagResolution::NoStableRelease);
+    }
+    if status.as_u16() == 403 || status.as_u16() == 429 {
+        return Err(format!(
+            "latest stable release lookup was rate-limited ({status}) for {api_url}; retry later or use --nightly for rolling main builds"
+        ));
+    }
+    if !status.is_success() {
+        return Err(format!(
+            "latest stable release lookup failed ({status}) for {api_url} (use --nightly for rolling main builds)"
+        ));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("parse latest release response: {e}"))?;
+    let tag = body
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "latest release response missing tag_name".to_string())?;
+    validate_tag(tag)?;
+    if !tag.starts_with('v') || tag.len() == 1 {
+        return Err(format!("expected a stable v* release, got `{tag}`"));
+    }
+    Ok(TagResolution::Tag(tag.to_string()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -760,15 +761,22 @@ mod tests {
         (format!("http://127.0.0.1:{}", addr.port()), asset_hits, handle)
     }
 
-    fn base_args() -> UpdateArgs {
+    fn default_args() -> UpdateArgs {
         UpdateArgs {
             check: false,
             force: false,
-            tag: "nightly".into(),
+            tag: None,
             stable: false,
             nightly: false,
             repo: DEFAULT_UPDATE_REPO.into(),
             json: false,
+        }
+    }
+
+    fn nightly_args() -> UpdateArgs {
+        UpdateArgs {
+            nightly: true,
+            ..default_args()
         }
     }
 
@@ -819,7 +827,7 @@ mod tests {
         .await;
 
         let same = run_update_impl(
-            &base_args(),
+            &nightly_args(),
             "0.1.0",
             "abc1234",
             0,
@@ -834,7 +842,7 @@ mod tests {
         assert_eq!(same["status"], "up_to_date");
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-        let mut check_args = base_args();
+        let mut check_args = nightly_args();
         check_args.check = true;
         let avail = run_update_impl(
             &check_args,
@@ -885,7 +893,7 @@ mod tests {
         .await;
 
         let res = run_update_impl(
-            &base_args(),
+            &nightly_args(),
             "0.1.0",
             "old1111",
             0,
@@ -933,7 +941,7 @@ mod tests {
         .await;
 
         let err = run_update_impl(
-            &base_args(),
+            &nightly_args(),
             "0.1.0",
             "old1111",
             0,
@@ -981,7 +989,7 @@ mod tests {
         .await;
 
         let res = run_update_impl(
-            &base_args(),
+            &nightly_args(),
             "0.1.0",
             "oldhash0",
             1_000_000,
@@ -1026,7 +1034,7 @@ mod tests {
         )
         .await;
 
-        let mut check_args = base_args();
+        let mut check_args = nightly_args();
         check_args.check = true;
         let checked = run_update_impl(
             &check_args,
@@ -1046,7 +1054,7 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
         let err = run_update_impl(
-            &base_args(),
+            &nightly_args(),
             "0.2.0",
             "localnew",
             0,
@@ -1092,7 +1100,7 @@ mod tests {
         )
         .await;
 
-        let mut check_args = base_args();
+        let mut check_args = nightly_args();
         check_args.check = true;
         let checked = run_update_impl(
             &check_args,
@@ -1113,7 +1121,7 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
         let err = run_update_impl(
-            &base_args(),
+            &nightly_args(),
             "0.1.0",
             "localnew",
             2_000_000,
@@ -1158,7 +1166,7 @@ mod tests {
         )
         .await;
 
-        let mut check_args = base_args();
+        let mut check_args = nightly_args();
         check_args.check = true;
         let checked = run_update_impl(
             &check_args,
@@ -1178,7 +1186,7 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
         let err = run_update_impl(
-            &base_args(),
+            &nightly_args(),
             "0.1.0",
             "localnew",
             2_000_000_000,
@@ -1223,7 +1231,7 @@ mod tests {
         )
         .await;
 
-        let mut force_args = base_args();
+        let mut force_args = nightly_args();
         force_args.force = true;
         let res = run_update_impl(
             &force_args,
@@ -1258,7 +1266,7 @@ mod tests {
         )
         .await;
 
-        let mut args = base_args();
+        let mut args = default_args();
         args.stable = true;
         args.check = true;
         let res = run_update_impl(
@@ -1295,7 +1303,7 @@ mod tests {
         )
         .await;
 
-        let mut args = base_args();
+        let mut args = default_args();
         args.stable = true;
         let err = run_update_impl(
             &args,
@@ -1319,7 +1327,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stable_on_200_resolves_tag_name_and_installs_from_manifest() {
+    async fn default_channel_rejects_non_version_tags() {
+        let (base, _, server) = spawn_mock_release_server(
+            String::new(),
+            String::new(),
+            Vec::new(),
+            Some(json!({"tag_name": "nightly"}).to_string()),
+        )
+        .await;
+        let result = resolve_effective_tag(&reqwest::Client::new(), &default_args(), &base).await;
+        assert!(matches!(result, Err(e) if e.contains("stable v*")));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn default_channel_on_200_resolves_tag_name_and_installs_from_manifest() {
         let dir = tempdir().unwrap();
         let target_exe = dir.path().join("aether");
         fs::write(&target_exe, b"old-binary").unwrap();
@@ -1347,8 +1369,7 @@ mod tests {
         )
         .await;
 
-        let mut args = base_args();
-        args.stable = true;
+        let args = default_args();
         let res = run_update_impl(
             &args,
             "0.1.0",
@@ -1374,28 +1395,29 @@ mod tests {
     async fn channel_switches_preserve_check_status_and_require_force_to_install_older_builds() {
         let target = "aarch64-apple-darwin";
         let name = format!("aether-{target}");
-        for (tag, stable, version, epoch, published, expected) in [
-            ("v1.0.0", true, "1.0.0", Some(99), "", "local_ahead"),
+        for (tag, channel, version, epoch, published, expected) in [
+            ("v0.9.0", "default", "0.9.0", None, "", "local_ahead"),
+            ("v1.0.0", "stable", "1.0.0", Some(99), "", "local_ahead"),
             (
                 "nightly",
-                false,
+                "nightly",
                 "1.0.0-rc.10",
                 Some(200),
                 "",
                 "local_ahead",
             ),
-            ("pinned", false, "1.0.0", Some(100), "", "update_available"),
-            ("pinned", false, "1.0.0", None, "", "update_available"),
+            ("pinned", "tag", "1.0.0", Some(100), "", "update_available"),
+            ("pinned", "tag", "1.0.0", None, "", "update_available"),
             (
                 "nightly",
-                false,
+                "nightly",
                 "1.0.0",
                 Some(0),
                 "1970-01-01T00:00:50Z",
                 "local_ahead",
             ),
-            ("v1.1.0", true, "1.1.0", Some(1), "", "update_available"),
-            ("pinned", false, "0.9.0", None, "", "local_ahead"),
+            ("v1.1.0", "stable", "1.1.0", Some(1), "", "update_available"),
+            ("pinned", "tag", "0.9.0", None, "", "local_ahead"),
         ] {
             let dir = tempdir().unwrap();
             let exe = dir.path().join("aether");
@@ -1409,17 +1431,17 @@ mod tests {
                 manifest.to_string(),
                 name.clone(),
                 b"new".to_vec(),
-                stable.then(|| json!({"tag_name": tag}).to_string()),
+                matches!(channel, "stable" | "default").then(|| json!({"tag_name": tag}).to_string()),
             )
             .await;
             let run = async |check, force| {
                 let args = UpdateArgs {
                     check,
                     force,
-                    stable,
-                    nightly: tag == "nightly",
-                    tag: if stable { "nightly" } else { tag }.into(),
-                    ..base_args()
+                    stable: channel == "stable",
+                    nightly: channel == "nightly",
+                    tag: (channel == "tag").then(|| tag.into()),
+                    ..default_args()
                 };
                 run_update_impl(
                     &args,
