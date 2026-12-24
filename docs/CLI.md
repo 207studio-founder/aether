@@ -119,6 +119,21 @@ aether note show
 ```
 Each invocation isolates its ledger by default so concurrent workers never race on shared workspace notes. Pass `--ledger <PATH>` explicitly when handoff across sequential sessions is desired.
 
+`aether note block "schema is missing" --needs "owner decision"` records a blocker. The parent `run` or `wrap-claude` process reports it as a `program_status` event (`state=waiting`, `reason=blocked`) on its next heartbeat.
+
+### Swarm Roll-Up (`aether note merge`)
+```sh
+aether note merge --out report.json --capsule-tokens 4000 \
+  --events parser=parser.substrate.jsonl \
+  parser=parser.ledger.json lexer=lexer.ledger.json
+```
+- Input ledgers and event files are only read. `--out` may not point at an input.
+- `--events` takes the substrate stream (`run --events`, `wrap-claude --substrate-events`), not the raw Claude trace. It supplies `final_text` and `usage`.
+- Without `name=`, the worker name is the file name minus `.json` and `.ledger`. Duplicate names are rejected.
+- The report has `workers[]`, `file_conflicts[]` (same path, different BLAKE3) and `capsule`, which is also printed to stdout.
+- Exit `0` means every input was readable. If any input is missing or corrupt, the report is still written, the worker's `unreadable_error` is set and the command exits `1`.
+- File lists cover `patch` and `apply_patch` only; writes made by other `exec` commands are not tracked.
+
 ### Detached Background Jobs (`aether bg`)
 ```sh
 aether bg start -- cargo test --workspace

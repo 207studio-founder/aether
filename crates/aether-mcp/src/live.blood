@@ -170,15 +170,16 @@ priv fn open_handoff_state(path: str, goal: str) -> Option<aether_core.TaskState
     }
 }
 
-priv fn merge_handoff(mut state: aether_core.TaskState, path: str, handoff: Handoff) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+priv fn apply_handoff(mut state: aether_core.TaskState, handoff: Handoff) -> str needs { std.sys.Clock } {
     for target in handoff.targets {
         state.record_working_target(target.path, .None, target.blake3)
     }
-    for end in handoff.dead_ends {
-        let _ = state.record_dead_end(end.text, .None, .Some(end.evidence_hash.clone()), .Harness)
-    }
+    state.render_handoff_capsule(LEDGER_CAPSULE_TOKENS)
+}
+
+priv fn merge_handoff(path: str, handoff: Handoff) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     try {
-        .Some(state.save_locked_merge(path)?.render_handoff_capsule(LEDGER_CAPSULE_TOKENS))
+        .Some(aether_core.TaskState.update_locked(path, LEDGER_TASK_ID, handoff.goal, { mut state => apply_handoff(mut state, handoff) })?)
     } catch {
         aether_core.TaskStateError.Io { .. } => .None,
         aether_core.TaskStateError.Json { .. } => .None,
@@ -191,8 +192,7 @@ pub layer TaskLedger.Live: TaskLedger needs { std.sys.Fs, std.sys.Clock } {
         .Some(state.render_handoff_capsule(LEDGER_CAPSULE_TOKENS))
     }
     fn record_handoff(path: str, handoff: Handoff) -> Option<str> {
-        let .Some(state) = open_handoff_state(path, handoff.goal) else { return .None }
-        merge_handoff(mut state, path, handoff)
+        merge_handoff(path, handoff)
     }
 }
 

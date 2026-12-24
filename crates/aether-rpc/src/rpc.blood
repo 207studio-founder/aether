@@ -564,10 +564,8 @@ priv fn open_session(
 {
     require_session_id(sid)?
     let state_path: str = task_state_path(config.paths, sid)
-    let is_new: bool = !path_present(state_path)
     try {
-        let state: aether_core.TaskState = aether_core.TaskState.load_or_create(state_path, sid, goal)?
-        if is_new { state.save_atomic(state_path)? }
+        aether_core.TaskState.update_locked(state_path, sid, goal, { mut _state => () })?
     } catch {
         e => fail Fault { code: -32000i32, message: e.message() },
     }

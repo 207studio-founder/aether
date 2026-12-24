@@ -14,7 +14,7 @@ priv fn job_spec(id: str, cmd: str, ws: str, ledger: str, policy: aether_policy.
 }
 
 priv fn run_job(jobs: str, spec: aether_exec.job_client.AsyncJobSpec) -> u8
-    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, aether_exec.win32.Kernel32 }
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, aether_exec.win32.Kernel32 }
     fails { aether_exec.job_client.JobError }
 {
     aether_exec.job_client.save_job_spec(jobs, spec)?
@@ -43,8 +43,8 @@ test "bg runner executes folds and merges a verified fact into the core ledger" 
 
         let saved = aether_core.TaskState.load(ledger)?
         assert saved.verified_facts.len() == 1
-        assert saved.verified_facts[0].text.starts_with("bg job j-0badc0de (`printf 'ASYNC_RUNNER_OK\\n'; ")
-        assert saved.verified_facts[0].text.contains("-> exit=0 (")
+        assert saved.verified_facts[0].text.starts_with("observed: exit=0 `printf 'ASYNC_RUNNER_OK\\n'; ")
+        assert saved.verified_facts[0].elapsed_ms.is_some()
         assert saved.verified_facts[0].evidence_hash == rec.output_hash
     }
 }
@@ -70,8 +70,8 @@ test "bg runner records a dead end for a failing and a timed out command" {
 
         let saved = aether_core.TaskState.load(ledger)?
         assert saved.dead_ends.len() == 2
-        assert saved.dead_ends[0].reason == .Some("bg job j-fail exit=3")
-        assert saved.dead_ends[1].reason == .Some("bg job j-slow exit=124")
+        assert saved.dead_ends[0].reason == .Some("observed: exit=3: bg job j-fail")
+        assert saved.dead_ends[1].reason == .Some("observed: exit=124: bg job j-slow")
     }
 }
 

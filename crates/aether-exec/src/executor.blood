@@ -536,7 +536,7 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
         if mutating {
             std.sync.Shared.with_mutex(state, { mut s => absorb_mutation(mut s, workspace, cmd_cwd, args.cmd) })
         }
-        capture_shell_ledger(settings, state, args.cmd, outcome.output, outcome.exit_code, outcome.elapsed_ms)
+        capture_shell_ledger(settings, args, outcome)
         let text: str = match advisory {
             .Some(note) => "$note\n${outcome.output}",
             .None => outcome.output.clone(),
@@ -575,44 +575,49 @@ priv fn changed_path(line: str) -> Option<str> {
     .None
 }
 
-priv fn capture_shell_ledger(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, cmd: str, output: str, exit_code: i32, elapsed_ms: u64) needs { Services } {
-    let trimmed = cmd.trim().clone()
-    let head = first_word(trimmed)
-    let is_note = head == "note" || head == "note.exe"
-    let first_line: str = ""
-    for line in trimmed.lines() {
-        first_line = line.clone()
-        break
-    }
-    let short_cmd = first_line[0..aether_exec.char_end(first_line, 120)].clone()
-    let out_hash = aether_exec.blake3_hex(output)
+priv fn workspace_relative(workspace: str, path: str) -> str {
+    let flavor = std.path.host_flavor()
+    let clean = std.path.normalize_in(flavor, path)
+    if !std.path.is_abs_in(flavor, clean) { return clean }
+    let relative = std.path.relative_in(flavor, std.path.normalize_in(flavor, workspace), clean)
+    if relative.starts_with("..") || std.path.is_abs_in(flavor, relative) { clean } else { relative }
+}
 
-    if !is_note {
-        if exit_code == 0 {
-            if trimmed.contains("apply_patch") {
-                for line in output.lines() {
-                    let .Some(path) = changed_path(line) else { continue }
-                    let full = std.path.join_in(std.path.host_flavor(), settings.gate.workspace(), path)
-                    let hash = read_bytes_hash(full)
-                    if hash is .Some(h) { aether_exec.services.TaskJournal.changed_file(path, h) }
-                    aether_exec.services.TaskJournal.working_target(path, hash)
-                }
-            } else if !aether_policy.is_mutating_shell_cmd(trimmed) && !is_read_only_inspection_cmd(trimmed) && elapsed_ms >= 50 {
-                aether_exec.services.TaskJournal.verified_fact("$short_cmd -> exit=0 (${elapsed_ms}ms)", short_cmd, out_hash)
-            }
-        } else {
-            let reason = "exit=$exit_code"
-            for line in output.lines() {
-                let t = line.trim()
-                if !t.is_empty() && !t.starts_with("[exit=") {
-                    reason = "exit=$exit_code: ${t[0..aether_exec.char_end(t, 160)]}"
-                    break
-                }
-            }
-            aether_exec.services.TaskJournal.dead_end(short_cmd, reason, out_hash)
+priv fn first_output_line(output: str) -> str {
+    for line in output.lines() {
+        let t = line.trim()
+        if !t.is_empty() && !t.starts_with("[exit=") { return t.clone() }
+    }
+    ""
+}
+
+priv fn capture_shell_ledger(settings: ExecSettings, args: ShellArgs, outcome: aether_exec.shell.ShellOutcome) needs { Services } {
+    let trimmed = args.cmd.trim().clone()
+    let head = first_word(trimmed)
+    if head == "note" || head == "note.exe" {
+        if settings.ledger_path is .Some(path) { aether_exec.services.TaskJournal.persist(path) }
+        return
+    }
+    let patching = trimmed.contains("apply_patch")
+    if outcome.exit_code == 0 && patching {
+        for line in outcome.output.lines() {
+            let .Some(path) = changed_path(line) else { continue }
+            let full = std.path.join_in(std.path.host_flavor(), settings.gate.workspace(), path)
+            let hash = read_bytes_hash(full)
+            if hash is .Some(h) { aether_exec.services.TaskJournal.changed_file(path, h) }
+            aether_exec.services.TaskJournal.working_target(path, hash)
         }
     }
-    if settings.ledger_path is .Some(path) { aether_exec.services.TaskJournal.persist(path) }
+    let notable = !patching && !aether_policy.is_mutating_shell_cmd(trimmed) && !is_read_only_inspection_cmd(trimmed) && outcome.elapsed_ms >= 50
+    aether_exec.services.TaskJournal.observed(aether_core.ExecObservation {
+        cmd: trimmed,
+        cwd: aether_core.run_directory(settings.gate.workspace(), args.cwd),
+        exit_code: outcome.exit_code,
+        detail: first_output_line(outcome.output),
+        output_hash: aether_exec.blake3_hex(outcome.output),
+        elapsed_ms: .Some(outcome.elapsed_ms),
+        keep_pass: notable,
+    }, settings.ledger_path)
 }
 
 priv fn patch_target(op: aether_exec.patch.PatchOp) -> str {
@@ -663,8 +668,9 @@ priv fn exec_patch(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex
             std.sync.Shared.with_mutex(state, { mut s => remember_file(mut s, settings.gate.workspace(), resolved) })
         }
         if outcome.changed_file is .Some(changed) {
-            aether_exec.services.TaskJournal.changed_file(changed.path, changed.hash)
-            aether_exec.services.TaskJournal.working_target(changed.path, .Some(changed.hash.clone()))
+            let recorded = workspace_relative(settings.gate.workspace(), changed.path)
+            aether_exec.services.TaskJournal.changed_file(recorded, changed.hash)
+            aether_exec.services.TaskJournal.working_target(recorded, .Some(changed.hash.clone()))
             if settings.ledger_path is .Some(path) { aether_exec.services.TaskJournal.persist(path) }
         }
         let text: str = match advisory {

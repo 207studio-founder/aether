@@ -6,7 +6,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn dispatch(args: Vec<str>) -> u8 needs { aether_exec.supervisor.ProcInfo, std.os.Libc, std.sys.ProcSys, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, aether_exec.win32.Kernel32 } {
+priv fn dispatch(args: Vec<str>) -> u8 needs { aether_exec.supervisor.ProcInfo, std.os.Libc, std.sys.ProcSys, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, aether_exec.win32.Kernel32 } {
     if args.len() > 0 && args[0] == aether_exec.job_client.BG_RUNNER_SUBCOMMAND {
         let job_dir: str = args.get_cloned(1) ?? "."
         let job_id: str = args.get_cloned(2) ?? ""

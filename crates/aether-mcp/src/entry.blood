@@ -101,7 +101,7 @@ priv fn open_receipts(path: str) -> aether_core.ToolReceiptLedger needs { std.sy
 
 priv fn open_task_state(path: str, sid: str) -> aether_core.TaskState needs { std.sys.Fs } fails { aether_mcp.mcp.McpServerError } {
     try {
-        aether_core.TaskState.load_or_create(path, sid, "mcp-tools")?
+        aether_core.TaskState.load_or_create(path, sid, "")?
     } catch {
         err => fail tools_failure(err.message()),
     }
@@ -239,6 +239,9 @@ pub fn run_wrap_claude_command(config: WrapClaudeConfig) needs {
     let run_id = new_run_id()?
     let ledger_path = config.ledger.clone() ?? aether_core.run_ledger_path(config.state_dir, run_id)
     let job_dir = std.path.join_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), config.state_dir, "jobs"), run_id)
+    try { aether_core.TaskState.update_locked(ledger_path, run_id, config.prompt, { mut _state => () })? } catch {
+        e => fail wrap_failure("open ledger $ledger_path: ${e.message()}"),
+    }
     let hook = open_exit_hook(config)?
     let sink = open_event_sink(config.substrate_events)?
     let pool = aether_agent.substrate.ClaudeAccountPool.from_cli_or_env(config.claude_account_dirs, std.path.join_in(std.path.host_flavor(), config.state_dir, COOLDOWN_FILE))

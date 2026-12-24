@@ -445,8 +445,11 @@ test "done check blocks the answer until the real shell check passes" {
         assert seen.requests[1].contains("[done-check failed attempt=1/3")
         assert has_event(seen.events) { e => e is .DoneCheck { passed: false, .. } }
         assert has_event(seen.events) { e => e is .DoneCheck { passed: true, .. } }
-        assert seen.ledger.verified_facts.len() == 1
-        assert seen.ledger.verified_facts[0].command == .Some("test -f proof.txt")
+        assert seen.ledger.verified_facts.is_empty()
+        assert seen.ledger.checks.len() == 2
+        assert seen.ledger.checks[0].exit_code == 1
+        assert seen.ledger.checks[1].exit_code == 0
+        assert seen.ledger.checks[1].cmd == "test -f proof.txt"
         assert seen.cached_receipts >= 1
     }
 }

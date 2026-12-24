@@ -757,10 +757,13 @@ priv struct Outcome {
 
 priv fn attempt(call: ClaudeCall) -> Outcome needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Fs, std.sys.Env, WrapOutput } {
     let outcome = Outcome { run: .None, error: "" }
-    try {
-        outcome.run = .Some(stream_claude(call)?)
-    } catch {
-        WrapError { message } => outcome.error = message.clone(),
+    let blockers = aether_agent.substrate.BlockerWatch.open("")
+    provide { aether_mcp.Substrate.Null } {
+        try {
+            outcome.run = .Some(stream_claude(call, mut blockers)?)
+        } catch {
+            WrapError { message } => outcome.error = message.clone(),
+        }
     }
     outcome
 }
@@ -1066,94 +1069,12 @@ test "successful_run_renders_result_text_and_summary" {
     }
 }
 
-test "redact_secrets_masks_known_prefixes" {
-    for secret in [
-        "sk-ant-api03-abcdef123456",
-        "ghp_abcdefghijklmnop1234",
-        "github_pat_11ABCDEFG0abcdef",
-        "xoxb-1234-5678-abcdef",
-        "AKIAIOSFODNN7EXAMPLE",
-        "AIzaSyA-abcdefghijklmnop",
-        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig-nature",
-        "ya29.a0AfH6SMBxyz",
-    ] {
-        assert redact_secrets("failed with $secret at step") == "failed with [REDACTED] at step"
-        assert redact_secrets("{\"k\":\"$secret\"}") == "{\"k\":\"[REDACTED]\"}"
-    }
-}
-
-test "redact_secrets_masks_auth_schemes_and_keyed_values" {
-    assert redact_secrets("Authorization: Bearer abc.def-123") == "Authorization: [REDACTED]"
-    assert redact_secrets("curl -H \"Authorization: Basic dXNlcjpwYXNz\" url") == "curl -H \"Authorization: [REDACTED]\" url"
-    assert redact_secrets("got bearer zzz999 here") == "got bearer [REDACTED] here"
-    assert redact_secrets("password=hunter2 next") == "password=[REDACTED] next"
-    assert redact_secrets("API_KEY: abc123") == "API_KEY: [REDACTED]"
-    assert redact_secrets("--api-key abc123 run") == "--api-key [REDACTED] run"
-    assert redact_secrets("--password hunter2") == "--password [REDACTED]"
-    assert redact_secrets("{\"access_token\": \"abc\", \"n\": 1}") == "{\"access_token\": \"[REDACTED]\", \"n\": 1}"
-    assert redact_secrets("url?client_secret=s3cr3t&x=1") == "url?client_secret=[REDACTED]&x=1"
-    assert redact_secrets("Cookie: a=1; session=xyz\nnext line") == "Cookie: [REDACTED]\nnext line"
-    assert redact_secrets("'refresh_token':'r-1'") == "'refresh_token':'[REDACTED]'"
-    assert redact_secrets("password=") == "password="
-    assert redact_secrets("token: [REDACTED]") == "token: [REDACTED]"
-}
-
-test "redact_secrets_masks_long_opaque_runs_but_keeps_paths_and_prose" {
-    let run = "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5"
-    assert redact_secrets("id $run end") == "id [REDACTED] end"
-    let path = "/tmp/aether-out/$run.log"
-    assert redact_secrets(path) == path
-    let letters = filled(40, "a")
-    assert redact_secrets(letters) == letters
-    let digits = filled(40, "7")
-    assert redact_secrets(digits) == digits
-    assert redact_secrets("abc123def456ghi789") == "abc123def456ghi789"
-    for plain in [
-        "cargo test --workspace failed: 3 tests",
-        "risk-free disk-usage task-force ask-me",
-        "max_tokens=4096 input_tokens: 12",
-        "the token is missing",
-        "xoxo and AKIA alone",
-        "line one\nline two\ttabbed",
-        "",
-    ] {
-        assert redact_secrets(plain) == plain
-    }
-}
-
 priv fn repeated(unit: str, n: u64) -> str {
     let out = std.bytes.Bytes.new()
     for _ in 0..n {
         out.push_str(unit)
     }
     out.into_str_lossy()
-}
-
-test "opaque_run_path_context_is_scoped_per_span_and_scales_linearly" {
-    provide { std.sys.Clock.Live } {
-        let run = "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE"
-        assert redact_secrets("$run/file.log") == "$run/file.log"
-        assert redact_secrets("dir/$run") == "dir/$run"
-        assert redact_secrets("$run-$run then x/$run") == "$REDACTED-$REDACTED then x/$run"
-        assert redact_secrets("$run-$run/tail $run") == "$run-$run/tail $REDACTED"
-        let started = std.sys.Clock.now()
-        let short_runs = repeated("a1-", 70000)
-        assert redact_secrets(short_runs) == short_runs
-        let chained = repeated("$run-", 6000)
-        assert redact_secrets(chained) == repeated("$REDACTED-", 6000)
-        let anchored = "${chained}x/"
-        assert redact_secrets(anchored) == anchored
-        assert std.sys.Clock.now() - started < 5000000000
-    }
-}
-
-test "redact_secrets_is_idempotent_and_keeps_newlines" {
-    let once = redact_secrets("a Bearer tok123\nb password=pw1\nc sk-ant-xxxxxxxx")
-    assert once.lines().len() == 3
-    assert redact_secrets(once) == once
-    assert !once.contains("tok123")
-    assert !once.contains("pw1")
-    assert !once.contains("xxxxxxxx")
 }
 
 priv fn parsed_value(text: str) -> std.json.Value {

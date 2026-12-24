@@ -1,13 +1,13 @@
 namespace aether_rpc;
 
 priv fn note(args: Vec<str>, ledger: str) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { CliError }
 {
     run_note_cli(args, .Some(ledger.clone()))?
 }
 
-priv fn note_error(args: Vec<str>, ledger: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn note_error(args: Vec<str>, ledger: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     try { note(args, ledger)? } catch {
         CliError { message } => message.clone(),
     }
@@ -62,8 +62,9 @@ test "note_cli_usage_errors_and_ledger_format" {
         assert note_error(["resolve", "nothing"], ledger) == "no active hypothesis matching `nothing`"
         assert note_error(["zap"], ledger).starts_with("unknown subcommand `zap`\n")
 
-        assert note(["fact", "first"], ledger)? == "recorded fact_2_1"
-        assert note(["fact", "first"], ledger)? == "recorded fact_2_1"
+        let recorded: str = note(["fact", "first"], ledger)?
+        assert recorded.starts_with("recorded fact_")
+        assert note(["fact", "first"], ledger)? == recorded
         let raw: str = std.sys.Fs.read_text(ledger)?
         assert raw.starts_with("{\n  \"task_id\": \"ledger\",")
         assert raw.contains("\"source\": \"agent\"")

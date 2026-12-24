@@ -82,9 +82,7 @@ layer LibJournal: aether_exec.services.TaskJournal {
     }
     fn working_target(path: str, hash: Option<str>) {
     }
-    fn verified_fact(statement: str, command: str, output_hash: str) {
-    }
-    fn dead_end(command: str, reason: str, output_hash: str) {
+    fn observed(run: aether_core.ExecObservation, ledger_path: Option<str>) {
     }
     fn persist(ledger_path: str) {
     }

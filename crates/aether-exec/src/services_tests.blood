@@ -33,15 +33,17 @@ test "task journal layer records and persists ledger entries" {
         provide { TaskJournal.Ledger(std.sync.Shared.share(state)) } {
             TaskJournal.changed_file("src/a.txt", "abc")
             TaskJournal.working_target("src/a.txt", .Some("abc"))
-            TaskJournal.verified_fact("make -> exit=0 (90ms)", "make", "h1")
-            TaskJournal.dead_end("make lint", "exit=2", "h2")
+            TaskJournal.observed(aether_core.ExecObservation { cmd: "make", cwd: "/ws", exit_code: 0, output_hash: "h1", elapsed_ms: .Some(90) }, .Some(path.clone()))
+            TaskJournal.observed(aether_core.ExecObservation { cmd: "make lint", cwd: "/ws", exit_code: 2, output_hash: "h2" }, .None)
             TaskJournal.persist(path)
         }
         let saved = aether_core.TaskState.load(path)?
         assert saved.changed_files.len() == 1
         assert saved.working_targets[0].path == "src/a.txt"
         assert saved.verified_facts[0].command == .Some("make")
-        assert saved.dead_ends[0].reason == .Some("exit=2")
+        assert saved.verified_facts[0].text == "observed: exit=0 `make`"
+        assert saved.verified_facts[0].elapsed_ms == .Some(90)
+        assert saved.dead_ends[0].reason == .Some("observed: exit=2")
     }
 }
 

@@ -556,9 +556,6 @@ priv const CAPSULE_LINE_MAX: u64 = 300
 priv const CAPSULE_NOTE_MAX: u64 = 1500
 priv const FOLD_MAX_LINES_DEFAULT: str = "240"
 priv const FOLD_MAX_CHARS_DEFAULT: str = "16384"
-priv const REDACTED: str = "[REDACTED]"
-priv const MIN_PREFIXED_TAIL: u64 = 4
-priv const MIN_OPAQUE_RUN: u64 = 32
 priv const WINDOWS_CMDLINE_LIMIT: u64 = 32767
 priv const WINDOWS_CMD_SHIM_LIMIT: u64 = 8191
 
@@ -900,11 +897,11 @@ priv fn collapse_whitespace(text: str) -> str {
 }
 
 priv fn capsule_command(raw: str) -> str {
-    truncate_chars(collapse_whitespace(redact_secrets(raw)), CAPSULE_CMD_MAX)
+    truncate_chars(collapse_whitespace(aether_core.redact_secrets(raw)), CAPSULE_CMD_MAX)
 }
 
 priv fn one_line_command(cmd: str) -> str {
-    truncate_chars(collapse_whitespace(redact_secrets(cmd)), CMD_DISPLAY_MAX)
+    truncate_chars(collapse_whitespace(aether_core.redact_secrets(cmd)), CMD_DISPLAY_MAX)
 }
 
 priv fn edited_paths(cmd: str) -> Vec<str> {
@@ -953,7 +950,7 @@ priv fn failure_lines(text: str) -> Vec<str> {
         if total > CAPSULE_ERROR_LINES_MAX && i >= CAPSULE_ERROR_LINES_MAX - 1 && i + 1 != total {
             continue
         }
-        out.push(truncate_chars(redact_secrets(picked[i].trim_end()), CAPSULE_LINE_MAX))
+        out.push(truncate_chars(aether_core.redact_secrets(picked[i].trim_end()), CAPSULE_LINE_MAX))
     }
     out
 }
@@ -1400,272 +1397,6 @@ priv fn running_lines(progress: StreamProgress, older_than_ns: u64, statuses: Ve
     out
 }
 
-priv fn is_secret_byte(c: u8) -> bool {
-    std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.'
-}
-
-priv fn is_credential_byte(c: u8) -> bool {
-    is_secret_byte(c) || c == '~' || c == '+' || c == '/' || c == '='
-}
-
-priv fn is_pathish_byte(c: u8) -> bool {
-    is_secret_byte(c) || c == '/' || c == '~'
-}
-
-priv fn starts_at(s: str, at: u64, needle: str) -> bool {
-    if at + needle.len() > s.len() {
-        return false
-    }
-    for j in 0..needle.len() {
-        if s.byte(at + j) != needle.byte(j) {
-            return false
-        }
-    }
-    true
-}
-
-priv fn starts_at_ignore_case(s: str, at: u64, needle: str) -> bool {
-    if at + needle.len() > s.len() {
-        return false
-    }
-    for j in 0..needle.len() {
-        if std.text.ascii_lower(s.byte(at + j)) != std.text.ascii_lower(needle.byte(j)) {
-            return false
-        }
-    }
-    true
-}
-
-priv fn keep_range(mut out: std.bytes.Bytes, s: str, from: u64, to: u64) {
-    out.push_str_range(s, from, to - from)
-}
-
-priv fn is_sensitive_key(word: str) -> bool {
-    let normalized = std.text.ascii_lower_str(word).replace("-", "_")
-    if normalized.ends_with("tokens") {
-        return false
-    }
-    for part in ["token", "secret", "password", "api_key", "authorization", "cookie"] {
-        if normalized.contains(part) {
-            return true
-        }
-    }
-    false
-}
-
-priv fn whitespace_at(s: str, at: u64) -> bool {
-    let b = s.byte(at)
-    if b < 128 {
-        return std.text.is_ascii_space(b) || b == 11
-    }
-    if (b & 192) == 128 {
-        return false
-    }
-    std.text.is_whitespace(std.text.decode_char(s, at).c)
-}
-
-priv fn key_value_span(s: str, word_start: u64, word_end: u64, word: str) -> Option<(u64, u64)> {
-    let len = s.len()
-    let opener: u8 = 0
-    if word_start > 0 && (s.byte(word_start - 1) == '"' || s.byte(word_start - 1) == '\'') {
-        opener = s.byte(word_start - 1)
-    }
-    let p = word_end
-    if p < len && (s.byte(p) == '"' || s.byte(p) == '\'') {
-        p += 1
-    }
-    while p < len && (s.byte(p) == ' ' || s.byte(p) == '\t') {
-        p += 1
-    }
-    if p < len && (s.byte(p) == '=' || s.byte(p) == ':') {
-        p += 1
-    } else if !word.starts_with("--") {
-        return .None
-    }
-    while p < len && (s.byte(p) == ' ' || s.byte(p) == '\t') {
-        p += 1
-    }
-    if p >= len || starts_at(s, p, REDACTED) {
-        return .None
-    }
-    let quote = s.byte(p)
-    if quote == '"' || quote == '\'' {
-        let start = p + 1
-        let end = start
-        while end < len && s.byte(end) != quote {
-            end += 1
-        }
-        return if end > start { .Some((start, end)) } else { .None }
-    }
-    let lower = std.text.ascii_lower_str(word)
-    let to_line_end = lower.contains("authorization") || lower.contains("cookie")
-    let end = p
-    while end < len {
-        let c = s.byte(end)
-        if to_line_end {
-            if c == '\n' || c == '\r' || (opener != 0 && c == opener) {
-                break
-            }
-        } else if c == '&' || c == ',' || c == ';' || c == '"' || c == '\'' || c == '}' || c == ']' || c == ')' || whitespace_at(s, end) {
-            break
-        }
-        end += 1
-    }
-    if end > p { .Some((p, end)) } else { .None }
-}
-
-priv fn redact_key_values(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    let i: u64 = 0
-    while i < s.len() {
-        if is_secret_byte(s.byte(i)) && (i == 0 || !is_secret_byte(s.byte(i - 1))) {
-            let word_end = i
-            while word_end < s.len() && is_secret_byte(s.byte(word_end)) {
-                word_end += 1
-            }
-            let word = s[i..word_end].clone()
-            if is_sensitive_key(word) && key_value_span(s, i, word_end, word) is .Some(span) {
-                keep_range(mut out, s, i, span.0)
-                out.push_str(REDACTED)
-                i = span.1
-                continue
-            }
-            out.push_str(word)
-            i = word_end
-            continue
-        }
-        out.push_byte(s.byte(i))
-        i += 1
-    }
-    out.into_str_lossy()
-}
-
-priv fn auth_scheme_span(s: str, at: u64) -> Option<(u64, u64)> {
-    let length: u64 = 0
-    if starts_at_ignore_case(s, at, "bearer") {
-        length = 6
-    } else if starts_at_ignore_case(s, at, "basic") {
-        length = 5
-    } else {
-        return .None
-    }
-    let p = at + length
-    let spaces_from = p
-    while p < s.len() && (s.byte(p) == ' ' || s.byte(p) == '\t') {
-        p += 1
-    }
-    if p == spaces_from {
-        return .None
-    }
-    let tail = p
-    while tail < s.len() && is_credential_byte(s.byte(tail)) {
-        tail += 1
-    }
-    if tail > p { .Some((p, tail)) } else { .None }
-}
-
-priv fn redact_auth_schemes(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    let i: u64 = 0
-    while i < s.len() {
-        let at_boundary = i == 0 || !std.text.is_ascii_alnum(s.byte(i - 1))
-        if at_boundary && auth_scheme_span(s, i) is .Some(span) {
-            keep_range(mut out, s, i, span.0)
-            out.push_str(REDACTED)
-            i = span.1
-            continue
-        }
-        out.push_byte(s.byte(i))
-        i += 1
-    }
-    out.into_str_lossy()
-}
-
-priv fn known_prefix_token_end(s: str, at: u64) -> Option<u64> {
-    for prefix in ["sk-", "ghp_", "github_pat_", "xox", "AKIA", "AIza", "eyJ", "ya29."] {
-        if starts_at(s, at, prefix) {
-            let from = at + prefix.len()
-            let end = from
-            while end < s.len() && is_secret_byte(s.byte(end)) {
-                end += 1
-            }
-            return if end - from >= MIN_PREFIXED_TAIL { .Some(end) } else { .None }
-        }
-    }
-    .None
-}
-
-priv fn redact_known_prefixes(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    let i: u64 = 0
-    while i < s.len() {
-        let at_boundary = i == 0 || !std.text.is_ascii_alnum(s.byte(i - 1))
-        if at_boundary && known_prefix_token_end(s, i) is .Some(end) {
-            out.push_str(REDACTED)
-            i = end
-            continue
-        }
-        out.push_byte(s.byte(i))
-        i += 1
-    }
-    out.into_str_lossy()
-}
-
-priv fn redact_opaque_runs(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    let span_end: u64 = 0
-    let span_pathlike: bool = false
-    let i: u64 = 0
-    while i < s.len() {
-        if !std.text.is_ascii_alnum(s.byte(i)) {
-            out.push_byte(s.byte(i))
-            i += 1
-            continue
-        }
-        let end = i
-        let alpha: bool = false
-        let digit: bool = false
-        while end < s.len() && std.text.is_ascii_alnum(s.byte(end)) {
-            if std.text.is_ascii_digit(s.byte(end)) {
-                digit = true
-            } else {
-                alpha = true
-            }
-            end += 1
-        }
-        let opaque = end - i >= MIN_OPAQUE_RUN && alpha && digit
-        if opaque && i >= span_end {
-            let left = i
-            while left > 0 && is_pathish_byte(s.byte(left - 1)) {
-                left -= 1
-            }
-            let right = end
-            while right < s.len() && is_pathish_byte(s.byte(right)) {
-                right += 1
-            }
-            span_pathlike = false
-            for j in left..right {
-                if s.byte(j) == '/' {
-                    span_pathlike = true
-                    break
-                }
-            }
-            span_end = right
-        }
-        if opaque && !span_pathlike {
-            out.push_str(REDACTED)
-        } else {
-            keep_range(mut out, s, i, end)
-        }
-        i = end
-    }
-    out.into_str_lossy()
-}
-
-priv fn redact_secrets(input: str) -> str {
-    redact_opaque_runs(redact_known_prefixes(redact_auth_schemes(redact_key_values(input))))
-}
-
 priv fn error_item_text(item: std.json.Value) -> Option<str> {
     let text: Option<str> = if item.as_str() is .Some(s) {
         .Some(s.clone())
@@ -1735,7 +1466,7 @@ priv fn failure_reason(result: Option<std.json.Value>, stderr: str) -> str {
     }
     let text = failure_text(result, stderr)
     let joined = if meta.is_empty() { text } else { "${std.text.join(meta, " ")}: $text" }
-    truncate_chars(collapse_whitespace(redact_secrets(joined)), FAILURE_REASON_MAX)
+    truncate_chars(collapse_whitespace(aether_core.redact_secrets(joined)), FAILURE_REASON_MAX)
 }
 
 priv struct ClaudeRun {
@@ -1775,7 +1506,7 @@ priv fn render_wrap_result(run: ClaudeRun, model: str, json_output: bool) -> Wra
         report.stdout.push(aether_agent.canonical_json(r))
     }
     if !status_success(run.status) || reported_error(run.progress.final_result) {
-        let forwarded = redact_secrets(run.stderr.trim_end())
+        let forwarded = aether_core.redact_secrets(run.stderr.trim_end())
         if !forwarded.is_empty() {
             report.stderr.push(move forwarded)
         }
@@ -2005,12 +1736,20 @@ priv fn heartbeat_tick(mut pump: Pump, status_dir: Option<str>, period_ns: u64) 
     }
 }
 
+priv fn report_blockers(mut blockers: aether_agent.substrate.BlockerWatch) needs { std.sys.Clock, std.sys.Fs, WrapOutput, aether_mcp.Substrate } {
+    for detail in blockers.poll() {
+        emit_status(.Waiting, .Some(.Blocked), .Some(detail.clone()))
+        WrapOutput.err("[aether wrap-claude] $detail")
+    }
+}
+
 priv fn pump_child(
     mut child: std.sys.IoChild,
     mut pump: Pump,
     watcher: std.sys.SignalWatcher,
     call: ClaudeCall,
-) -> PumpEnd needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Fs, WrapOutput } {
+    mut blockers: aether_agent.substrate.BlockerWatch,
+) -> PumpEnd needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Fs, WrapOutput, aether_mcp.Substrate } {
     let input = std.bytes.of_str(call.prompt)
     let written: u64 = 0
     let stdin_open: bool = true
@@ -2038,6 +1777,7 @@ priv fn pump_child(
         }
         let now = std.sys.Clock.now()
         if now >= next_tick {
+            report_blockers(mut blockers)
             heartbeat_tick(mut pump, call.status_dir, period_ns)
             next_tick = std.sys.Clock.now() + period_ns
             continue
@@ -2116,7 +1856,7 @@ priv fn child_command(call: ClaudeCall) -> std.sys.Command needs { std.sys.Env }
     command
 }
 
-priv fn supervise(watcher: std.sys.SignalWatcher, call: ClaudeCall) -> ClaudeRun needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Fs, std.sys.Env, WrapOutput } fails { WrapError } {
+priv fn supervise(watcher: std.sys.SignalWatcher, call: ClaudeCall, mut blockers: aether_agent.substrate.BlockerWatch) -> ClaudeRun needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Fs, std.sys.Env, WrapOutput, aether_mcp.Substrate } fails { WrapError } {
     let options = std.sys.SpawnOptions.piped()
     options.own_group = true
     options.reset_sigpipe = true
@@ -2133,7 +1873,8 @@ priv fn supervise(watcher: std.sys.SignalWatcher, call: ClaudeCall) -> ClaudeRun
         started_ns: started,
         last_emit_ns: started,
     }
-    let ended = pump_child(mut child, mut pump, watcher, call)
+    let ended = pump_child(mut child, mut pump, watcher, call, mut blockers)
+    report_blockers(mut blockers)
     let errors = std.bytes.Bytes.new()
     let status: std.sys.Exit = .Signal { number: 9 }
     let baton_ctx: Option<u64> = .None
@@ -2178,7 +1919,7 @@ priv fn supervise(watcher: std.sys.SignalWatcher, call: ClaudeCall) -> ClaudeRun
     }
 }
 
-priv fn stream_claude(call: ClaudeCall) -> ClaudeRun needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Fs, std.sys.Env, WrapOutput } fails { WrapError } {
+priv fn stream_claude(call: ClaudeCall, mut blockers: aether_agent.substrate.BlockerWatch) -> ClaudeRun needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Fs, std.sys.Env, WrapOutput, aether_mcp.Substrate } fails { WrapError } {
     if call.events_path is .Some(path) {
         open_events_file(path)?
     }
@@ -2196,7 +1937,7 @@ priv fn stream_claude(call: ClaudeCall) -> ClaudeRun needs { std.sys.Process, st
     let failure: Option<str> = .None
     let finished: Option<ClaudeRun> = .None
     try {
-        finished = .Some(supervise(watcher, call)?)
+        finished = .Some(supervise(watcher, call, mut blockers)?)
     } catch {
         WrapError { message } => failure = .Some(message.clone()),
     }
@@ -2331,7 +2072,7 @@ priv fn hash_ledger(mut hasher: std.hash.Blake3, state: std.json.Value) {
         let text = aether_agent.canonical_json(changed)
         hash_tagged(mut hasher, "CF", text)
     }
-    for spec in ["verified_facts:VF", "dead_ends:DE", "active_hypotheses:AH", "working_targets:WT", "decisions:DC", "verified_results:VR"] {
+    for spec in ["verified_facts:VF", "dead_ends:DE", "active_hypotheses:AH", "working_targets:WT", "decisions:DC", "verified_results:VR", "checks:CK", "blockers:BL"] {
         let split = spec.split(":")
         let items = field(state, split[0])
         if !items.is_array() {
@@ -2344,6 +2085,10 @@ priv fn hash_ledger(mut hasher: std.hash.Blake3, state: std.json.Value) {
             } else if split[1] == "WT" {
                 hash_tagged(mut hasher, "WT", aether_mcp.str_member(item, "path") ?? "")
                 hasher.update(aether_mcp.str_member(item, "blake3") ?? "")
+            } else if split[1] == "CK" {
+                hash_tagged(mut hasher, "CK", aether_mcp.str_member(item, "id") ?? "")
+                hasher.update(aether_mcp.str_member(item, "cmd") ?? "")
+                hasher.update(aether_agent.canonical_json(field(item, "exit_code")))
             } else {
                 hash_tagged(mut hasher, split[1], aether_mcp.str_member(item, "text") ?? "")
                 if split[1] == "AH" {
@@ -2522,13 +2267,7 @@ priv fn record_handoff(run: ClaudeRun, ledger_path: str, goal: str, ws_abs: str)
         }
         targets.push(aether_mcp.WorkingTarget { path: path.clone(), blake3: move digest })
     }
-    let dead_ends: Vec<aether_mcp.DeadEnd> = []
-    for failure in run.progress.notes.failures {
-        let lines = failure.lines()
-        let first = if lines.is_empty() { failure.trim() } else { lines[0].trim() }
-        dead_ends.push(aether_mcp.DeadEnd { text: move first, evidence_hash: aether_exec.blake3_hex(std.bytes.of_str(failure)) })
-    }
-    aether_mcp.TaskLedger.record_handoff(ledger_path, aether_mcp.Handoff { goal: goal.clone(), targets, dead_ends })
+    aether_mcp.TaskLedger.record_handoff(ledger_path, aether_mcp.Handoff { goal: goal.clone(), targets })
 }
 
 priv struct Launch {
@@ -2548,7 +2287,25 @@ priv fn session_args(opts: WrapClaudeOptions, launch: Launch, mode: WrapClaudeSe
     build_wrap_claude_args(opts.model, opts.effort, launch.mcp_cfg, mode, launch.passthrough)
 }
 
-priv fn emit_session_end(ok: bool, turn_count: u64, started_ns: u64, error: Option<str>) needs { aether_mcp.Substrate, std.sys.Clock } {
+priv struct SessionTotals {
+    usage: UsageTally = UsageTally {},
+    cost_usd: Option<f64> = .None,
+}
+
+priv fn add_session(mut totals: SessionTotals, run: ClaudeRun, usage: UsageTally) {
+    totals.usage = tally_add(totals.usage, usage)
+    if run.progress.final_result is .Some(result) && result.get_view("total_cost_usd") is .Some(value) && value.as_f64() is .Some(cost) {
+        totals.cost_usd = .Some((totals.cost_usd ?? 0.0) + cost)
+    }
+}
+
+priv fn result_text(run: ClaudeRun) -> Option<str> {
+    let .Some(result) = run.progress.final_result else { return .None }
+    let .Some(text) = aether_mcp.str_member(result, "result") else { return .None }
+    aether_agent.substrate.bounded_final_text(text)
+}
+
+priv fn emit_session_end(ok: bool, turn_count: u64, started_ns: u64, error: Option<str>, final_text: Option<str>, totals: SessionTotals) needs { aether_mcp.Substrate, std.sys.Clock } {
     aether_mcp.Substrate.emit(aether_agent.substrate.SubstrateEvent.SessionEnd {
         engine: "wrap-claude",
         ok,
@@ -2556,6 +2313,12 @@ priv fn emit_session_end(ok: bool, turn_count: u64, started_ns: u64, error: Opti
         wall_s: seconds_since(started_ns),
         error: error.clone(),
         ts_ms: aether_exec.status.unix_ms_now(),
+        final_text: final_text.clone(),
+        input_tokens: totals.usage.input,
+        output_tokens: totals.usage.output,
+        cache_read_tokens: totals.usage.cache_read,
+        cache_write_tokens: totals.usage.cache_create,
+        cost_usd: totals.cost_usd,
     })
 }
 
@@ -2609,7 +2372,7 @@ priv fn supervise_sessions(
     }
     let feedback_pending: Option<str> = .None
     let batons: u64 = 0
-    let spent = UsageTally {}
+    let spent = SessionTotals {}
     let active_account = aether_mcp.ClaudeAccounts.pick_next()
     let failovers: u64 = 0
     let pool_len = aether_mcp.ClaudeAccounts.len()
@@ -2628,6 +2391,7 @@ priv fn supervise_sessions(
     let heartbeat = effective_wrap_heartbeat_ms()
     let stall = StallGuard {}
     let no_edits: Vec<str> = []
+    let blockers = aether_agent.substrate.BlockerWatch.open(opts.ledger_path ?? "")
     stall_seed(mut stall, progress_fingerprint(launch.ws_abs, opts.ledger_path, no_edits))
     loop {
         let run = stream_claude(ClaudeCall {
@@ -2640,9 +2404,9 @@ priv fn supervise_sessions(
             status_dir: launch.status_dir.clone(),
             baton_threshold: baton_armed(opts.baton_threshold, opts.baton_max, batons),
             claude_config_dir: active_account.clone(),
-        })?
+        }, mut blockers)?
         let usage = session_usage(run)
-        spent = tally_add(spent, usage)
+        add_session(mut spent, run, usage)
         aether_mcp.Substrate.emit(aether_agent.substrate.SubstrateEvent.TurnUsage {
             engine: "wrap-claude",
             step: batons + 1,
@@ -2663,7 +2427,7 @@ priv fn supervise_sessions(
             let fingerprint = progress_fingerprint(launch.ws_abs, opts.ledger_path, run.progress.notes.edited)
             if stall_observe(mut stall, fingerprint) is .Some(stall_error) {
                 WrapOutput.err("[aether wrap-claude] $stall_error")
-                emit_session_end(false, turns(run.progress), run_started, .Some(stall_error.clone()))
+                emit_session_end(false, turns(run.progress), run_started, .Some(stall_error.clone()), result_text(run), spent)
                 fail WrapError { message: stall_error.clone() }
             }
             batons += 1
@@ -2758,7 +2522,7 @@ priv fn supervise_sessions(
                 .Exhausted { reason, .. } => {
                     WrapOutput.err("[aether wrap-claude] done-check failed: $reason")
                     emit_done_check(false, aether_mcp.DoneCheck.intercepts(), reason)
-                    emit_session_end(false, turns(run.progress), run_started, .Some(reason.clone()))
+                    emit_session_end(false, turns(run.progress), run_started, .Some(reason.clone()), result_text(run), spent)
                     fail WrapError { message: "done_check_failed: $reason" }
                 },
             }
@@ -2767,9 +2531,9 @@ priv fn supervise_sessions(
         if outcome.is_some() && aether_agent.substrate.is_claude_auth_failure(run.progress.final_result, run.stderr) {
             emit_status(.Waiting, .Some(.Auth), .Some("auth_failure"))
         }
-        emit_session_end(outcome.is_none(), turns(run.progress), run_started, outcome)
+        emit_session_end(outcome.is_none(), turns(run.progress), run_started, outcome, result_text(run), spent)
         if batons > 0 {
-            WrapOutput.err("[aether wrap-claude] batons=$batons sessions=${batons + 1} total in=${total_in(spent)} (cache_read=${spent.cache_read}) out=${spent.output}")
+            WrapOutput.err("[aether wrap-claude] batons=$batons sessions=${batons + 1} total in=${total_in(spent.usage)} (cache_read=${spent.usage.cache_read}) out=${spent.usage.output}")
         }
         return outcome
     }

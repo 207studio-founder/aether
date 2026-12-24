@@ -69,8 +69,7 @@ pub shareable service SessionOps {
 pub shareable service TaskJournal {
     fn changed_file(path: str, hash: str);
     fn working_target(path: str, hash: Option<str>);
-    fn verified_fact(statement: str, command: str, output_hash: str);
-    fn dead_end(command: str, reason: str, output_hash: str);
+    fn observed(run: aether_core.ExecObservation, ledger_path: Option<str>);
     fn persist(ledger_path: str);
 }
 
@@ -113,35 +112,31 @@ priv fn mask_and_bump(mut t: aether_core.SessionTree, node_id: str) -> u64 needs
     t.bump_compact_epoch()
 }
 
-pub layer TaskJournal.Ledger(move state: std.sync.Shared<std.sync.Mutex<aether_core.TaskState>>): TaskJournal needs { std.sys.Fs, std.sys.Clock } {
+pub layer TaskJournal.Ledger(move state: std.sync.Shared<std.sync.Mutex<aether_core.TaskState>>): TaskJournal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn changed_file(path: str, hash: str) {
         std.sync.Shared.with_mutex(state, { mut s => s.record_changed_file(path, hash) })
     }
     fn working_target(path: str, hash: Option<str>) {
         std.sync.Shared.with_mutex(state, { mut s => s.record_working_target(path, .None, hash) })
     }
-    fn verified_fact(statement: str, command: str, output_hash: str) {
-        std.sync.Shared.with_mutex(state, { mut s => note_fact(mut s, statement, command, output_hash) })
-    }
-    fn dead_end(command: str, reason: str, output_hash: str) {
-        std.sync.Shared.with_mutex(state, { mut s => note_dead_end(mut s, command, reason, output_hash) })
+    fn observed(run: aether_core.ExecObservation, ledger_path: Option<str>) {
+        std.sync.Shared.with_mutex(state, { mut s => note_exec(mut s, run, ledger_path) })
     }
     fn persist(ledger_path: str) {
         std.sync.Shared.with_mutex(state, { mut s => merge_ledger(mut s, ledger_path) })
     }
 }
 
-priv fn note_fact(mut s: aether_core.TaskState, statement: str, command: str, output_hash: str) needs { std.sys.Clock } {
-    let _ = s.record_verified_fact(statement, .Some(command.clone()), .Some(output_hash.clone()), .None, .Harness)
+priv fn note_exec(mut s: aether_core.TaskState, run: aether_core.ExecObservation, ledger_path: Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if ledger_path is .Some(path) {
+        let synced: Result<(), aether_core.TaskStateError> = try s.sync_locked(path, { mut ledger => ledger.observe_exec(run) })
+        if synced.is_ok() { return }
+    }
+    s.observe_exec(run)
 }
 
-priv fn note_dead_end(mut s: aether_core.TaskState, command: str, reason: str, output_hash: str) needs { std.sys.Clock } {
-    let _ = s.record_dead_end(command, .Some(reason.clone()), .Some(output_hash.clone()), .Harness)
-}
-
-priv fn merge_ledger(mut s: aether_core.TaskState, path: str) needs { std.sys.Fs, std.sys.Clock } {
-    let merged: Result<aether_core.TaskState, aether_core.TaskStateError> = try s.save_locked_merge(path)
-    if merged is .Ok(state) { s = state.clone() }
+priv fn merge_ledger(mut s: aether_core.TaskState, path: str) needs { std.sys.Fs } {
+    let _: Result<(), aether_core.TaskStateError> = try s.sync_locked(path, { mut _ledger => () })
 }
 
 pub layer ReceiptLedger.Durable(move ledger: std.sync.Shared<std.sync.Mutex<aether_core.ToolReceiptLedger>>): ReceiptLedger needs { std.sys.Fs } {

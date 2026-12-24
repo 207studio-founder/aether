@@ -417,7 +417,7 @@ priv fn subcommands(path: str) -> Vec<str> {
 priv fn about(path: str) -> str {
     match path {
         "" => "OAuth-subscription universal Rust agent harness",
-        "note" => "Record or inspect persistent working ledger entries (fact|dead-end|hyp|resolve|target|show)",
+        "note" => "Record or inspect persistent working ledger entries (fact|dead-end|hyp|block|resolve|target|show|merge)",
         "bg" => "Manage detached async jobs (start|status|wait|tail|kill|list)",
         "receipt-service" => "Run on-demand auto-idle local receipt deduplication service (0 processes when idle)",
         "update" => "Check or atomically update aether from GitHub release artifacts",

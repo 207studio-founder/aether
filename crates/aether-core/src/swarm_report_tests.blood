@@ -1,0 +1,92 @@
+namespace aether_core
+
+priv fn saved_worker(dir: str, name: str, state: TaskState) -> SwarmInput needs { std.sys.Fs } fails { TaskStateError } {
+    let path: str = std.path.join(dir, "$name.json")
+    state.save_atomic(path)?
+    SwarmInput { name: name.clone(), ledger_path: path }
+}
+
+test "swarm report merges workers and exposes only real file conflicts" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("swarm")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a: TaskState = TaskState.new("a", "build parser")
+        a.record_changed_file("src/shared.txt", "1111")
+        a.record_changed_file("src/same.txt", "aaaa")
+        a.record_check(CheckRecord { id: "check_1", cmd: "make a", exit_code: 1, state_hash: "s1" }, "/ws")
+        a.record_check(CheckRecord { id: "check_1", cmd: "make a", exit_code: 0, state_hash: "s2" }, "/ws")
+        let b: TaskState = TaskState.new("b", "build lexer")
+        b.record_changed_file("./src/shared.txt", "2222")
+        b.record_changed_file("src/same.txt", "aaaa")
+        b.record_check(CheckRecord { id: "check_1", cmd: "make b", exit_code: 2, state_hash: "s3" }, "/ws")
+        let _ = b.record_blocker("schema missing", .Some("owner"))
+        let first: SwarmInput = saved_worker(dir.path(), "a", a)?
+        let events: str = std.path.join(dir.path(), "a.events.jsonl")
+        std.sys.write_text(events, "{\"event\":\"session_start\"}\n{\"event\":\"session_end\",\"final_text\":\"parser done\",\"input_tokens\":11,\"output_tokens\":7,\"cost_usd\":0.5}\n{\"event\":")?
+        first.events_path = .Some(events)
+        let report: SwarmReport = SwarmReport.build([first, saved_worker(dir.path(), "b", b)?], 4000)
+        assert report.unreadable().is_empty()
+        assert report.file_conflicts.len() == 1
+        assert report.file_conflicts[0].path == "src/shared.txt"
+        assert report.file_conflicts[0].versions == [FileVersion { worker: "a", blake3: "1111" }, FileVersion { worker: "b", blake3: "2222" }]
+        assert report.capsule.contains("blockers:\n- b: schema missing (needs: owner)")
+        assert report.capsule.contains("failed_checks:\n- b: check_1 `make b` exit=2 state=s3\n")
+        assert !report.capsule.contains("exit=1")
+        assert report.capsule.contains("final_text:\n- a: parser done")
+        let json: std.json.Value = parse_value(report.to_json())?
+        let workers: Vec<std.json.Value> = items_field(json, "workers")?
+        assert str_field(workers[0], "goal")? == "build parser"
+        assert items_field(workers[0], "checks")?.len() == 2
+        assert u64_field(member(workers[0], "usage")?, "input_tokens")? == 11
+        assert member(workers[1], "usage")?.is_null()
+        assert items_field(json, "file_conflicts")?.len() == 1
+    }
+}
+
+test "swarm report names missing and corrupt inputs without losing readable workers" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("swarm-bad")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let good: SwarmInput = saved_worker(dir.path(), "good", TaskState.new("g", "goal"))?
+        let raw: str = std.path.join(dir.path(), "claude.jsonl")
+        std.sys.write_text(raw, "{\"type\":\"result\"}\n")?
+        good.events_path = .Some(raw)
+        let corrupt: str = std.path.join(dir.path(), "corrupt.json")
+        std.sys.write_text(corrupt, "{")?
+        let report: SwarmReport = SwarmReport.build([
+            good,
+            SwarmInput { name: "corrupt", ledger_path: corrupt.clone() },
+            SwarmInput { name: "missing", ledger_path: std.path.join(dir.path(), "missing.json") },
+        ], 4000)
+        assert report.workers.len() == 3
+        assert report.workers[0].state.goal == "goal"
+        assert report.unreadable().len() == 3
+        assert report.capsule.contains("unreadable:\n- good: events ")
+        assert !std.sys.Fs.exists(ledger_lock_path(corrupt))?
+    }
+}
+
+test "swarm capsule budget keeps blockers and failed checks for every worker over long file lists" {
+    provide { std.sys.Host } {
+        let workers: Vec<SwarmWorker> = []
+        for name in ["a", "b", "c"] {
+            let state: TaskState = TaskState.new(name, "goal")
+            for i in 0..200 { state.record_changed_file("$name/generated/file_$i.txt", "0123456789abcdef") }
+            let _ = state.record_blocker("$name needs schema", .None)
+            state.record_check(CheckRecord { id: "check_1", cmd: "make $name", exit_code: 1, state_hash: "s" }, "/ws")
+            workers.push(SwarmWorker { name: name.clone(), ledger_path: "", state, final_text: .Some("$name says ${repeated("long ", 2000)}") })
+        }
+        let capsule: str = render_swarm_capsule(workers, [], 600)
+        assert estimate_tokens(capsule) <= 600
+        for name in ["a", "b", "c"] {
+            assert capsule.contains("- $name: $name needs schema")
+            assert capsule.contains("- $name: check_1 `make $name` exit=1")
+            assert capsule.contains("- $name: $name says long")
+        }
+        assert capsule.contains("files=")
+        assert capsule.ends_with("[truncated to capsule budget]")
+        let wide: str = render_swarm_capsule(workers, [], 2400)
+        assert estimate_tokens(wide) <= 2400
+        for name in ["a", "b", "c"] { assert wide.contains("- $name: $name/generated/") }
+    }
+}

@@ -34,37 +34,176 @@ test "capsule budget truncates oversized state" {
     assert tight.len() < full.len()
 }
 
-test "working ledger records merges and filters unverified cross worker facts" {
-    provide { std.sys.Clock.Fixed } {
+test "ledger sections separate agent notes, observations and open failures" {
+    provide { std.sys.Host } {
         let a: TaskState = TaskState.new("t-a", "Audit protocol")
-        let _ = a.record_verified_fact(
-            "schema roundtrip passes",
-            .Some("check-schema"),
-            .Some("abcdef1234567890"),
-            .Some("state123456"),
-            .Harness,
-        )
-        let _ = a.record_verified_fact("unverified agent hunch", .None, .None, .None, .Agent)
-        let _ = a.record_dead_end("flag --legacy fails on darwin", .Some("exit 2"), .Some("deadbeef1234"), .Harness)
+        let _ = a.record_verified_fact("agent hunch", .None, .Some("abcdef1234567890"), .None, .Agent)
+        a.observe_exec(ExecObservation { cmd: "make", cwd: "/ws", exit_code: 0, output_hash: "h", elapsed_ms: .Some(90) })
+        let _ = a.record_dead_end("flag --legacy fails on darwin", .Some("exit 2"), .None, .Agent)
         let hyp_id: str = a.record_hypothesis("parser drops trailing newline", .Agent)
         a.record_working_target("src/parser.rs", .Some("line 40-90"), .Some("112233445566"))
         let capsule: str = a.render_handoff_capsule(2000)
-        assert capsule.contains("verified_facts:")
-        assert capsule.contains("ev:abcdef1234")
-        assert capsule.contains("dead_ends:")
-        assert capsule.contains("active_hypotheses:")
+        assert capsule.contains("agent_notes:\n- [ev:abcdef1234] agent hunch")
+        assert capsule.contains("observed:\n- [ev:h] observed: exit=0 `make`")
+        assert capsule.contains("dead_ends:\n- flag --legacy fails on darwin (exit 2)")
         assert capsule.contains(hyp_id)
-        assert capsule.contains("working_targets:")
-        assert capsule.contains("src/parser.rs")
+        assert capsule.contains("working_targets:\n- src/parser.rs")
+        assert capsule.contains(EXEC_WRITES_UNTRACKED)
         assert a.resolve_hypothesis(hyp_id, .Some("confirmed fixed"))
-        let capsule_after: str = a.render_handoff_capsule(2000)
-        assert !capsule_after.contains("active_hypotheses:")
-        let peer: TaskState = TaskState.new("t-b", "Peer worker")
-        peer.merge_verified_from(a)
-        assert peer.verified_facts.len() == 1
-        assert peer.verified_facts[0].text == "schema roundtrip passes"
-        assert peer.dead_ends.len() == 1
-        assert peer.working_targets.len() == 1
+        assert !a.render_handoff_capsule(2000).contains("active_hypotheses:")
+    }
+}
+
+priv fn note_worker(path: str, index: u64, failures: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let wrote: Result<str, TaskStateError> = try TaskState.update_locked(path, "ledger", "", { mut s => s.record_verified_fact("parallel fact $index", .None, .None, .None, .Agent) })
+    if wrote.is_err() { let _ = failures.fetch_add(1, std.sync.Ordering.SeqCst) }
+}
+
+test "twenty parallel ledger writers keep every fact with distinct ids" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("ledger-race")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("nested/ledger.json")?
+        let failures = std.sync.Atomic.new(0u64)
+        let writers: Vec<u64> = []
+        for i in 0..20 { writers.push(i) }
+        std.tasks.par_for(writers) { i => note_worker(path, i, failures) }
+        assert failures.load(std.sync.Ordering.SeqCst) == 0
+        let saved: TaskState = TaskState.load(path)?
+        let texts: Set<str> = Set.new()
+        let ids: Set<str> = Set.new()
+        for fact in saved.verified_facts {
+            let _ = texts.insert(fact.text.clone())
+            let _ = ids.insert(fact.id.clone())
+        }
+        assert texts.len() == 20
+        assert ids.len() == 20
+    }
+}
+
+test "an agent note written during an exec stays an agent note" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("ledger-source")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("ledger.json")?
+        let harness: TaskState = TaskState.new("run", "goal")
+        let _ = TaskState.update_locked(path, "ledger", "", { mut s => s.record_verified_fact("AGENT CLAIM", .None, .None, .None, .Agent) })?
+        let run: ExecObservation = ExecObservation { cmd: "sleep 0.1; true && note fact 'AGENT CLAIM'", cwd: "/ws", exit_code: 0, output_hash: "feed" }
+        harness.sync_locked(path, { mut s => s.observe_exec(run) })?
+        let _ = harness.record_verified_fact("AGENT CLAIM", .None, .Some("beef"), .None, .Harness)
+        harness.sync_locked(path, { mut _s => () })?
+        let agents: Vec<VerifiedFact> = TaskState.load(path)?.facts_from(.Agent)
+        assert agents.len() == 1
+        assert agents[0].text == "AGENT CLAIM"
+        assert agents[0].evidence_hash == .None
+    }
+}
+
+test "merging independent ledgers with colliding ids loses nothing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let a: TaskState = TaskState.new("a", "first")
+        let b: TaskState = TaskState.new("b", "second")
+        for i in 0..40 {
+            let _ = a.record_verified_fact("a fact $i", .None, .None, .None, .Agent)
+            let _ = b.record_verified_fact("b fact $i", .None, .None, .None, .Agent)
+        }
+        for i in 0..20 {
+            let _ = a.record_dead_end("a dead $i", .None, .None, .Agent)
+            let _ = b.record_dead_end("b dead $i", .None, .None, .Agent)
+        }
+        let _ = a.record_blocker("a blocked", .Some("key"))
+        let _ = b.record_blocker("b blocked", .None)
+        a.record_changed_file("a.txt", "1")
+        b.record_changed_file("b.txt", "2")
+        assert a.verified_facts[0].id == b.verified_facts[0].id
+        a.merge_session_state(b)
+        assert a.verified_facts.len() == 80
+        assert a.dead_ends.len() == 40
+        assert a.blockers.len() == 2
+        assert a.changed_files.len() == 2
+        a.merge_session_state(b)
+        assert a.verified_facts.len() == 80
+        assert TaskState.from_json(a.to_json())? == a
+    }
+}
+
+test "identical reruns dedupe and a later pass resolves only the same command and directory" {
+    provide { std.sys.Host } {
+        let s: TaskState = TaskState.new("t", "g")
+        for ms in [10u64, 20] {
+            s.observe_exec(ExecObservation { cmd: "make test", cwd: "/ws", exit_code: 0, output_hash: "h", elapsed_ms: .Some(ms) })
+        }
+        assert s.verified_facts.len() == 1
+        assert s.verified_facts[0].elapsed_ms == .Some(20)
+        for cwd in ["/ws", "/ws/sub"] {
+            s.observe_exec(ExecObservation { cmd: "sh ok.sh", cwd: cwd.clone(), exit_code: 1, detail: "boom", output_hash: "h" })
+        }
+        assert s.dead_ends[0].reason == .Some("observed: exit=1: boom")
+        let stale: TaskState = s.clone()
+        s.observe_exec(ExecObservation { cmd: "sh ok.sh", cwd: "/ws", exit_code: 0, output_hash: "h", keep_pass: false })
+        assert s.verified_facts.len() == 1
+        assert s.open_dead_ends().len() == 1
+        s.merge_session_state(stale)
+        assert s.open_dead_ends().len() == 1
+        s.observe_exec(ExecObservation { cmd: "sh ok.sh", cwd: "/ws", exit_code: 1, output_hash: "h" })
+        assert s.open_dead_ends().len() == 2
+        assert s.dead_ends.len() == 2
+    }
+}
+
+test "done checks keep history while only the newest result is current" {
+    provide { std.sys.Host } {
+        let s: TaskState = TaskState.new("t", "g")
+        for (code, state) in [(1i32, "s1"), (0, "s2"), (0, "s2")] {
+            s.record_check(CheckRecord { id: "check_1", cmd: "make test", exit_code: code, state_hash: state.clone(), cached: s.checks.len() == 2 }, "/ws")
+        }
+        assert s.checks.len() == 2
+        assert !s.checks[1].cached
+        assert s.current_checks(false).is_empty()
+        assert s.current_checks(true).len() == 1
+        s.record_check(CheckRecord { id: "check_1", cmd: "make test", exit_code: 1, state_hash: "s1" }, "/ws")
+        assert s.current_checks(false).len() == 1
+        assert s.checks.len() == 2
+        assert TaskState.from_json(s.to_json())? == s
+    }
+}
+
+test "commands and reasons are redacted before they are stored" {
+    provide { std.sys.Host } {
+        let s: TaskState = TaskState.new("t", "g")
+        s.observe_exec(ExecObservation { cmd: "curl -H 'Authorization: Bearer planted-1' x", cwd: "/ws", exit_code: 7, detail: "password=planted-2", output_hash: "h" })
+        let _ = s.record_verified_fact("ok", .Some("API_KEY=planted-3 run"), .None, .None, .Agent)
+        let _ = s.record_dead_end("no", .Some("token: planted-4"), .None, .Agent)
+        let _ = s.record_blocker("token=planted-5 expired", .Some("password=planted-6"))
+        s.record_check(CheckRecord { id: "c", cmd: "SECRET=planted-7 make", exit_code: 0, state_hash: "s" }, "/ws")
+        assert !s.to_json().contains("planted")
+    }
+}
+
+test "corrupt ledgers are reported and never overwritten" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("ledger-corrupt")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("ledger.json")?
+        std.sys.write_text(path, "{\"task_id\": ")?
+        let state: TaskState = TaskState.new("t", "g")
+        let synced: Result<(), TaskStateError> = try state.sync_locked(path, { mut _s => () })
+        assert synced.is_err()
+        assert std.sys.Fs.read_text(path)? == "{\"task_id\": "
+    }
+}
+
+test "a tight budget keeps blockers and failed checks ahead of long file lists" {
+    provide { std.sys.Host } {
+        let s: TaskState = TaskState.new("t", "a very long goal ${repeated("word ", 2000)}")
+        for i in 0..300 { s.record_changed_file("src/generated/file_$i.txt", "0123456789abcdef") }
+        let _ = s.record_blocker("waiting for schema", .Some("owner"))
+        s.record_check(CheckRecord { id: "lint", cmd: "make lint", exit_code: 2, state_hash: "abc" }, "/ws")
+        let capsule: str = s.render_handoff_capsule(300)
+        assert estimate_tokens(capsule) <= 300
+        assert capsule.contains("waiting for schema (needs: owner)")
+        assert capsule.contains("lint `make lint` exit=2")
+        assert capsule.contains("omitted: changed_files=")
     }
 }
 

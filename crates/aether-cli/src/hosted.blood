@@ -62,7 +62,7 @@ pub fn run_wrap_claude(paths: aether_rpc.AppPaths, args: WrapClaudeArgs) needs {
     if is_positional_prompt(args.prompt) { std.sys.Stdio.eprintln(POSITIONAL_PROMPT_WARNING) }
     let config = wrap_config(paths, args, roots, ledger, resolve_stdin_prompt(args.prompt)?)
     let settings = open_exec_settings(paths, args.workspace, args.sandbox, args.sandbox_policy, false, roots, ledger, job_dir, aether_exec.supervisor.SupervisorLauncher.resolve_for_cli_binary())?
-    let state: aether_core.TaskState = try { aether_core.TaskState.load_or_create(ledger, run_id, "wrap-claude-done-check")? } catch {
+    let state: aether_core.TaskState = try { aether_core.TaskState.load_or_create(ledger, run_id, config.prompt)? } catch {
         e => fail CliError { message: e.message() },
     }
     let shared = std.sync.Shared.new_mutex(state)
@@ -132,7 +132,7 @@ pub fn run_mcp(args: Vec<str>) -> u8 needs { http.Client, std.sys.Env, std.sys.F
     aether_mcp.run_mcp_command(argv)
 }
 
-pub fn run_note(args: Vec<str>) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError } {
+pub fn run_note(args: Vec<str>) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { CliError } {
     try { aether_rpc.run_note_cli(args, .None)? } catch {
         e => fail CliError { message: e.message.clone() },
     }

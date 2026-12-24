@@ -99,12 +99,8 @@ priv fn build_session(spec: SessionSpec, supervisor: aether_exec.supervisor.Supe
         e => fail EngineError { message: e.message() },
     }
     let state_path: str = task_state_path(spec.paths, spec.session_id)
-    let is_new: bool = !path_present(state_path)
     let state: aether_core.TaskState = try {
-        let loaded: aether_core.TaskState =
-            aether_core.TaskState.load_or_create(state_path, spec.session_id, spec.goal)?
-        if is_new { loaded.save_atomic(state_path)? }
-        loaded
+        aether_core.TaskState.update_locked(state_path, spec.session_id, spec.goal, { mut loaded => loaded.clone() })?
     } catch {
         e => fail EngineError { message: e.message() },
     }

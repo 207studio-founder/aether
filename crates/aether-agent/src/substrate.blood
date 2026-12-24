@@ -3,6 +3,7 @@ namespace aether_agent.substrate
 pub const AETHER_CLAUDE_ACCOUNT_DIRS_ENV: str = "AETHER_CLAUDE_ACCOUNT_DIRS"
 const OSC_7501_PREFIX: str = "\x1b]7501;"
 const OSC_DETAIL_MAX_CHARS: u64 = 120
+const FINAL_TEXT_MAX_CHARS: u64 = 8000
 
 pub struct SubstrateError {
     pub message: str
@@ -40,6 +41,7 @@ pub enum WaitingReason {
     Permission
     Auth
     Question
+    Blocked
 }
 
 pub fn WaitingReason.as_str(r: WaitingReason) -> str {
@@ -47,11 +49,12 @@ pub fn WaitingReason.as_str(r: WaitingReason) -> str {
         .Permission => "permission",
         .Auth => "auth",
         .Question => "question",
+        .Blocked => "blocked",
     }
 }
 
 pub fn WaitingReason.from_name(name: str) -> Option<WaitingReason> {
-    let all: Vec<WaitingReason> = [WaitingReason.Permission, WaitingReason.Auth, WaitingReason.Question]
+    let all: Vec<WaitingReason> = [WaitingReason.Permission, WaitingReason.Auth, WaitingReason.Question, WaitingReason.Blocked]
     for r in all {
         if r.as_str() == name { return .Some(r) }
     }
@@ -172,7 +175,7 @@ pub enum SubstrateEvent {
     Baton { engine: str, ordinal: u32, ctx_tokens: u64, ts_ms: u64 }
     AccountFailover { engine: str, provider: str, from_account: str, to_account: str, reason: str, ts_ms: u64 }
     KvCacheMiss { engine: str, step: u64, provider: str, model: str, reason: str, expected_cached: u64, actual_cached: u64, missed_tokens: u64, prev_cached: u64, ts_ms: u64, first_diverging_slot: Option<str> = .None }
-    SessionEnd { engine: str, ok: bool, turns: u64, wall_s: f64, error: Option<str>, ts_ms: u64 }
+    SessionEnd { engine: str, ok: bool, turns: u64, wall_s: f64, error: Option<str>, ts_ms: u64, final_text: Option<str> = .None, input_tokens: u64 = 0, output_tokens: u64 = 0, cache_read_tokens: u64 = 0, cache_write_tokens: u64 = 0, cost_usd: Option<f64> = .None }
     ProgramStatus { engine: str, state: ProgramState, reason: Option<WaitingReason>, detail: Option<str>, ts_ms: u64 }
 }
 
@@ -286,13 +289,19 @@ pub fn SubstrateEvent.to_json(e: SubstrateEvent) -> str {
             put_opt(mut out, "first_diverging_slot", first_diverging_slot)
             put_num(mut out, "ts_ms", ts_ms)
         }
-        .SessionEnd { engine, ok, turns, wall_s, error, ts_ms } => {
+        .SessionEnd { engine, ok, turns, wall_s, error, ts_ms, final_text, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd } => {
             begin_event(mut out, "session_end", engine)
             put_bool(mut out, "ok", ok)
             put_num(mut out, "turns", turns)
             put_float(mut out, "wall_s", wall_s)
             put_opt(mut out, "error", error)
             put_num(mut out, "ts_ms", ts_ms)
+            put_opt(mut out, "final_text", final_text)
+            put_num(mut out, "input_tokens", input_tokens)
+            put_num(mut out, "output_tokens", output_tokens)
+            put_num(mut out, "cache_read_tokens", cache_read_tokens)
+            put_num(mut out, "cache_write_tokens", cache_write_tokens)
+            if cost_usd is .Some(cost) { put_float(mut out, "cost_usd", cost) } else { out.push_str(",\"cost_usd\":null") }
         }
         .ProgramStatus { engine, state, reason, detail, ts_ms } => {
             begin_event(mut out, "program_status", engine)
@@ -341,6 +350,42 @@ pub fn EventSink.emit(sink: EventSink, event: SubstrateEvent) needs { std.sys.Fs
 
 pub fn now_ms() -> u64 needs { std.sys.Clock } {
     (std.sys.Clock.wall().ns / 1000000).to_u64()
+}
+
+pub fn bounded_final_text(text: str) -> Option<str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    let kept = aether_agent.take_chars(trimmed, FINAL_TEXT_MAX_CHARS)
+    if kept.len() == trimmed.len() { return .Some(kept) }
+    .Some("$kept\n[truncated]")
+}
+
+pub struct BlockerWatch {
+    priv ledger_path: str
+    priv seen: Vec<str>
+}
+
+priv fn ledger_blockers(path: str) -> Vec<aether_core.BlockerRecord> needs { std.sys.Fs } {
+    let loaded: Option<aether_core.TaskState> = try aether_core.TaskState.load(path)
+    let .Some(state) = loaded else { return [] }
+    state.blockers.clone()
+}
+
+pub fn BlockerWatch.open(ledger_path: str) -> BlockerWatch needs { std.sys.Fs } {
+    let watch = BlockerWatch { ledger_path: ledger_path.clone(), seen: [] }
+    let _ = watch.poll()
+    watch
+}
+
+pub fn BlockerWatch.poll(mut w: BlockerWatch) -> Vec<str> needs { std.sys.Fs } {
+    let fresh: Vec<str> = []
+    if w.ledger_path.is_empty() { return fresh }
+    for blocker in ledger_blockers(w.ledger_path) {
+        if w.seen.contains(blocker.id) { continue }
+        w.seen.push(blocker.id.clone())
+        fresh.push("blocked: ${blocker.describe()}")
+    }
+    fresh
 }
 
 pub linear struct ProgramStatusGuard {

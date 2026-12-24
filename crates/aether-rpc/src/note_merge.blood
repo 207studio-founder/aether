@@ -1,0 +1,110 @@
+namespace aether_rpc;
+
+pub const NOTE_MERGE_USAGE: str = "usage: note merge --out <path> [--capsule-tokens N] [--events <name>=<path>]... [name=]<ledger>..."
+
+priv const MIN_CAPSULE_TOKENS: u64 = 128
+
+priv struct MergePlan {
+    out: str,
+    capsule_tokens: u64,
+    inputs: Vec<aether_core.SwarmInput>,
+}
+
+priv struct NamedPath {
+    name: Option<str>,
+    path: str,
+}
+
+priv fn split_named(raw: str) -> NamedPath {
+    let at: u64 = raw.find("=") ?? 0
+    let name: str = raw[0..at].clone()
+    if name.is_empty() || name.contains("/") || name.contains("\\") { return NamedPath { name: .None, path: raw.clone() } }
+    NamedPath { name: .Some(name), path: raw[at + 1..raw.len()].clone() }
+}
+
+priv fn name_from_path(path: str) -> str {
+    let file: str = std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
+    for suffix in [".json", ".ledger"] {
+        if file.len() > suffix.len() && file.ends_with(suffix) { file = file[0..file.len() - suffix.len()].clone() }
+    }
+    file
+}
+
+priv fn input_index(inputs: Vec<aether_core.SwarmInput>, name: str) -> Option<u64> {
+    for i in 0..inputs.len() {
+        if inputs[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn capsule_limit(raw: str) -> u64 fails { CliError } {
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(limit) = parsed else { fail CliError { message: "invalid --capsule-tokens `$raw`" } }
+    if limit < MIN_CAPSULE_TOKENS { cli_fail("--capsule-tokens must be at least $MIN_CAPSULE_TOKENS")? }
+    limit
+}
+
+priv fn parse_merge(args: Vec<str>, from: u64) -> MergePlan fails { CliError } {
+    let plan: MergePlan = MergePlan { out: "", capsule_tokens: aether_core.DEFAULT_SWARM_CAPSULE_TOKENS, inputs: [] }
+    let events: Vec<str> = []
+    loop (i: u64 = from) {
+        if i >= args.len() { break }
+        let arg: str = args[i].clone()
+        if arg == "--out" || arg == "--capsule-tokens" || arg == "--events" {
+            if i + 1 >= args.len() { cli_fail("missing value for $arg")? }
+            let value: str = args[i + 1].clone()
+            match arg {
+                "--out" => plan.out = value,
+                "--events" => events.push(value),
+                _ => plan.capsule_tokens = capsule_limit(value)?,
+            }
+            continue(i + 2)
+        }
+        if arg.starts_with("--") { cli_fail("unknown option `$arg`\n$NOTE_MERGE_USAGE")? }
+        let named: NamedPath = split_named(arg)
+        let name: str = named.name.clone() ?? name_from_path(named.path)
+        if named.path.is_empty() { cli_fail("empty ledger path in `$arg`")? }
+        if input_index(plan.inputs, name).is_some() { cli_fail("duplicate worker name `$name`; pass name=<ledger>")? }
+        plan.inputs.push(aether_core.SwarmInput { name, ledger_path: named.path.clone() })
+        continue(i + 1)
+    }
+    if plan.out.is_empty() || plan.inputs.is_empty() { cli_fail(NOTE_MERGE_USAGE)? }
+    for raw in events {
+        let named: NamedPath = split_named(raw)
+        let .Some(name) = named.name else { fail CliError { message: "--events expects <name>=<path>, got `$raw`" } }
+        let .Some(at) = input_index(plan.inputs, name) else { fail CliError { message: "--events names unknown worker `$name`" } }
+        if plan.inputs[at].events_path.is_some() { cli_fail("duplicate --events for worker `$name`")? }
+        plan.inputs[at].events_path = .Some(named.path.clone())
+    }
+    plan
+}
+
+priv fn resolved_path(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError { .. } => std.path.normalize_in(std.path.host_flavor(), path),
+    }
+}
+
+priv fn refuse_input_overwrite(plan: MergePlan) needs { std.sys.Fs } fails { CliError } {
+    let out: str = resolved_path(plan.out)
+    for input in plan.inputs {
+        let events: str = input.events_path ?? ""
+        if resolved_path(input.ledger_path) == out || (!events.is_empty() && resolved_path(events) == out) {
+            cli_fail("--out ${plan.out} would overwrite an input")?
+        }
+    }
+}
+
+priv fn run_note_merge(args: Vec<str>) -> str needs { std.sys.Fs } fails { CliError } {
+    let plan: MergePlan = parse_merge(args, 1)?
+    refuse_input_overwrite(plan)?
+    let report: aether_core.SwarmReport = aether_core.SwarmReport.build(plan.inputs, plan.capsule_tokens)
+    try { report.save(plan.out)? } catch {
+        e => fail CliError { message: "failed to write swarm report ${plan.out}: ${e.message()}" },
+    }
+    let unreadable: Vec<str> = report.unreadable()
+    if !unreadable.is_empty() {
+        cli_fail("swarm report ${plan.out} has unreadable inputs: ${std.text.join(unreadable, "; ")}")?
+    }
+    report.capsule.clone()
+}

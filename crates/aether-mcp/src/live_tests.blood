@@ -320,9 +320,47 @@ test "live wrap-claude fails over accounts, retries the done check and records a
             assert events.contains("\"passed\":false")
             assert events.contains("\"passed\":true")
             assert events.contains("\"state\":\"finished\"")
+            assert events.contains("\"final_text\":\"FINISHED\",\"input_tokens\":2,\"output_tokens\":2,")
+            assert aether_core.TaskState.load(std.path.join(root, "state/wrap.json"))?.goal == "make ok.txt"
             let recorded = std.sync.Shared.with_mutex(state, { mut t => t.render_handoff_capsule(2000) })
-            assert recorded.contains("done-check `check_1` passed")
+            assert recorded.contains("passed_checks:\n- check_1 `")
         }
+    }
+}
+
+test "live wrap-claude reports a ledger blocker while the session is still running" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = live_root("blocked")?
+        defer drop_live_root(root)
+        let staged = aether_core.TaskState.new("w", "make ok.txt")
+        let _ = staged.record_blocker("schema is missing", .Some("owner decision"))
+        staged.save_atomic(std.path.join(root, "state/staged.json"))?
+        let tail = "cp ../state/staged.json ../state/wrap.json\nn=0\nwhile [ $$n -lt 100 ]; do grep -q blocked ../state/events.jsonl && touch seen_live && break; sleep 0.05; n=$$((n+1)); done\n$OK_TAIL"
+        let bin = std.path.join(root, "bin/claude")
+        std.sys.write_text(bin, "#!/bin/sh\ncat > /dev/null\n$tail")?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args.push("+x")
+        chmod.args.push(bin.clone())
+        let _: Option<std.sys.Output> = try std.sys.Process.run(chmod)
+        let config = wrap_config(root, bin)
+        config.done_check = []
+        config.claude_account_dirs = []
+        let env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("AETHER_HEARTBEAT_MS", "50")])?
+        provide { std.sys.Env.Fixed(env), std.sys.Signals.Test, std.sys.Stdio.Capture } {
+            let executor = aether_agent.live.share_executor(open_executor(root)?)
+            defer aether_agent.live.release_executor(move executor)
+            let state = std.sync.Shared.new_mutex<aether_core.TaskState>(aether_core.TaskState.new("hook", ""))
+            defer std.sync.Shared.release_mutex(move state)
+            provide { aether_exec.services.Seatbelt.Off, aether_exec.shell.Cancellation.Never } {
+                provide { aether_agent.live.Runner.Live(executor.share(), state.share(), .None) } {
+                    aether_mcp.run_wrap_claude_command(config)?
+                }
+            }
+        }
+        assert std.sys.Fs.exists(std.path.join(root, "ws/seen_live"))?
+        let events = std.sys.Fs.read_text(std.path.join(root, "state/events.jsonl"))?
+        let waiting = "\"state\":\"waiting\",\"reason\":\"blocked\",\"detail\":\"blocked: schema is missing (needs: owner decision)\""
+        assert events.split(waiting).len() == 2
     }
 }
 
@@ -365,13 +403,11 @@ test "live task ledger records a harness handoff and renders its capsule" {
         provide { aether_mcp.TaskLedger.Live } {
             let targets: Vec<aether_mcp.WorkingTarget> = []
             targets.push(aether_mcp.WorkingTarget { path: "src/a.rs", blake3: .Some("abc123") })
-            let dead_ends: Vec<aether_mcp.DeadEnd> = []
-            dead_ends.push(aether_mcp.DeadEnd { text: "make all exploded", evidence_hash: "feed" })
-            let capsule = aether_mcp.TaskLedger.record_handoff(path, aether_mcp.Handoff { goal: "ship it", targets, dead_ends }) ?? ""
+            let capsule = aether_mcp.TaskLedger.record_handoff(path, aether_mcp.Handoff { goal: "ship it", targets }) ?? ""
             assert capsule.contains("[TASK_STATE rev=")
             assert capsule.contains("id=wrap-claude")
             assert capsule.contains("src/a.rs")
-            assert capsule.contains("make all exploded")
+            assert capsule.contains("goal: ship it")
             assert aether_mcp.TaskLedger.handoff_capsule(path, "ship it") == .Some(capsule.clone())
         }
         assert std.sys.Fs.read_text(path)?.contains("\"task_id\"")
@@ -381,7 +417,7 @@ test "live task ledger records a harness handoff and renders its capsule" {
 test "live substrate emits OSC 7501 only for program status when there is no sink" {
     provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("AETHER_OSC_STATUS", "1")])?), std.sys.Stdio.Capture } {
         provide { aether_mcp.Substrate.Live(.None) } {
-            emit_session_end(true, 1, std.sys.Clock.now(), .None)
+            emit_session_end(true, 1, std.sys.Clock.now(), .None, .None, SessionTotals {})
             assert (std.sys.Stdio.Capture.stderr_text() ?? "") == ""
             emit_status(.Waiting, .Some(.Auth), .Some("auth_failure"))
             let written = std.sys.Stdio.Capture.stderr_text() ?? ""

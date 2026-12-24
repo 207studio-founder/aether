@@ -38,15 +38,9 @@ pub struct WorkingTarget {
     pub blake3: Option<str>,
 }
 
-pub struct DeadEnd {
-    pub text: str,
-    pub evidence_hash: str,
-}
-
 pub struct Handoff {
     pub goal: str,
     pub targets: Vec<WorkingTarget>,
-    pub dead_ends: Vec<DeadEnd>,
 }
 
 pub service TaskLedger {

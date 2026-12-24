@@ -53,9 +53,8 @@ pub layer Session.Tree(move tree: std.sync.Shared<std.sync.Mutex<aether_core.Ses
     }
 }
 
-priv fn merge_state(mut s: aether_core.TaskState, path: str) needs { std.sys.Fs, std.sys.Clock } {
-    let merged: Result<aether_core.TaskState, aether_core.TaskStateError> = try s.save_locked_merge(path)
-    if merged is .Ok(next) { s = next.clone() }
+priv fn merge_state(mut s: aether_core.TaskState, path: str) needs { std.sys.Fs } {
+    let _: Result<(), aether_core.TaskStateError> = try s.sync_locked(path, { mut _ledger => () })
 }
 
 priv fn copy_state(state: std.sync.Shared<std.sync.Mutex<aether_core.TaskState>>) -> aether_core.TaskState {
@@ -205,16 +204,23 @@ priv fn run_check(executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.
     aether_exec.shell.run_shell_supervised_tracked(cmd, settings.gate, cwd, timeout_s, settings.sandbox, settings.blobs, settings.vault_dir, settings.supervisor, settings.exec_status_dir, mut session)?
 }
 
-priv fn record_line(mut s: aether_core.TaskState, line: str) {
-    s.record_verification(line)
+priv fn ledger_with_check(mut ledger: aether_core.TaskState, check: aether_core.CheckRecord, cwd: str) -> aether_core.TaskState needs { std.sys.Clock, std.sys.Random } {
+    ledger.record_check(check.clone(), cwd)
+    ledger.clone()
 }
 
-priv fn record_fact(mut s: aether_core.TaskState, summary: str, cmd: str, output_hash: str, state_hash: str, ledger_path: Option<str>) needs { std.sys.Fs, std.sys.Clock } {
-    let _ = s.record_verified_fact(summary, .Some(cmd.clone()), .Some(output_hash.clone()), .Some(state_hash.clone()), .Harness)
-    if ledger_path is .Some(path) { merge_state(mut s, path) }
+priv fn note_check(mut s: aether_core.TaskState, check: aether_core.CheckRecord, cwd: str, ledger_path: Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if ledger_path is .Some(path) {
+        let synced: Result<aether_core.TaskState, aether_core.TaskStateError> = try aether_core.TaskState.update_locked(path, s.task_id, s.goal, { mut ledger => ledger_with_check(mut ledger, check, cwd) })
+        if synced is .Ok(ledger) {
+            s.merge_session_state(ledger)
+            return
+        }
+    }
+    s.record_check(check.clone(), cwd)
 }
 
-pub layer Runner.Live(move executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>>, move state: std.sync.Shared<std.sync.Mutex<aether_core.TaskState>>, cache: Option<aether_supervisor.ReceiptCacheClient>): aether_agent.exit_hook.Runner needs { aether_exec.shell.Effects, std.sys.Unix } {
+pub layer Runner.Live(move executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>>, move state: std.sync.Shared<std.sync.Mutex<aether_core.TaskState>>, cache: Option<aether_supervisor.ReceiptCacheClient>): aether_agent.exit_hook.Runner needs { aether_exec.shell.Effects, std.sys.Random, std.sys.Unix } {
     defer release_executor(move executor)
     fn run_shell(cmd: str, cwd: Option<str>, timeout_s: Option<u64>) -> aether_exec.shell.ShellOutcome fails { aether_exec.shell.ShellError } {
         run_check(executor, cmd, cwd, timeout_s)?
@@ -234,12 +240,10 @@ pub layer Runner.Live(move executor: std.sync.Shared<std.sync.Mutex<aether_exec.
     fn release_receipt(key: str) {
         if cache is .Some(client) { client.release(key) }
     }
-    fn record_verification(line: str) {
-        std.sync.Shared.with_mutex(state, { mut s => record_line(mut s, line) })
-    }
-    fn record_verified_fact(summary: str, cmd: str, output_hash: str, state_hash: str) {
-        let ledger_path = std.sync.Shared.with_mutex(executor, { mut e => e.settings.ledger_path.clone() })
-        std.sync.Shared.with_mutex(state, { mut s => record_fact(mut s, summary, cmd, output_hash, state_hash, ledger_path) })
+    fn record_check(check: aether_core.CheckRecord, cwd: Option<str>) {
+        let settings = std.sync.Shared.with_mutex(executor, { mut e => e.settings.clone() })
+        let dir = aether_core.run_directory(settings.gate.workspace(), cwd)
+        std.sync.Shared.with_mutex(state, { mut s => note_check(mut s, check, dir, settings.ledger_path) })
     }
 }
 

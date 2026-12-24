@@ -1,0 +1,311 @@
+namespace aether_core
+
+pub const DEFAULT_SWARM_CAPSULE_TOKENS: u64 = 4000
+priv const UNTRACKED_EVENTS: str = "no aether substrate events found"
+
+pub struct SwarmInput {
+    pub name: str,
+    pub ledger_path: str,
+    pub events_path: Option<str> = .None,
+}
+
+@derive(Eq)
+pub struct SwarmUsage {
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    pub cache_read_tokens: u64 = 0,
+    pub cache_write_tokens: u64 = 0,
+    pub cost_usd: Option<f64> = .None,
+}
+
+priv struct SessionOutcome {
+    final_text: Option<str> = .None,
+    usage: Option<SwarmUsage> = .None,
+}
+
+pub struct SwarmWorker {
+    pub name: str,
+    pub ledger_path: str,
+    pub state: TaskState,
+    pub final_text: Option<str> = .None,
+    pub usage: Option<SwarmUsage> = .None,
+    pub unreadable_error: Option<str> = .None,
+}
+
+@derive(Eq)
+pub struct FileVersion {
+    pub worker: str,
+    pub blake3: str,
+}
+
+@derive(Eq)
+pub struct FileConflict {
+    pub path: str,
+    pub versions: Vec<FileVersion>,
+}
+
+pub struct SwarmReport {
+    pub workers: Vec<SwarmWorker>,
+    pub file_conflicts: Vec<FileConflict>,
+    pub capsule: str,
+}
+
+priv fn u64_or_zero(v: std.json.Value, key: str) -> u64 {
+    let .Some(found) = v.get_view(key) else { return 0 }
+    found.as_u64() ?? 0
+}
+
+priv fn session_outcome(event: std.json.Value) -> SessionOutcome fails { JsonError } {
+    let cost: Option<f64> = if event.get_view("cost_usd") is .Some(value) { value.as_f64() } else { .None }
+    SessionOutcome {
+        final_text: opt_str_field(event, "final_text")?,
+        usage: .Some(SwarmUsage {
+            input_tokens: u64_or_zero(event, "input_tokens"),
+            output_tokens: u64_or_zero(event, "output_tokens"),
+            cache_read_tokens: u64_or_zero(event, "cache_read_tokens"),
+            cache_write_tokens: u64_or_zero(event, "cache_write_tokens"),
+            cost_usd: cost,
+        }),
+    }
+}
+
+priv fn parse_session_events(text: str) -> SessionOutcome fails { JsonError } {
+    let lines: Vec<str> = []
+    for line in text.lines() {
+        if !trim_space(line).is_empty() { lines.push(line.clone()) }
+    }
+    let outcome: SessionOutcome = SessionOutcome {}
+    let known: u64 = 0
+    for i in 0..lines.len() {
+        let parsed: Result<std.json.Value, JsonError> = try parse_value(lines[i])
+        let .Ok(event) = parsed else {
+            if i + 1 == lines.len() && known > 0 { break }
+            fail JsonError.of("malformed event on line ${i + 1}")
+        }
+        if event.get_view("event") is .None { fail JsonError.of(UNTRACKED_EVENTS) }
+        known += 1
+        if str_field(event, "event")? == "session_end" { outcome = session_outcome(event)? }
+    }
+    if known == 0 { fail JsonError.of(UNTRACKED_EVENTS) }
+    outcome
+}
+
+priv fn read_session_events(path: str) -> SessionOutcome needs { std.sys.Fs } fails { TaskStateError } {
+    let text: str = read_state_text(path)?
+    try { parse_session_events(text)? } catch {
+        e => fail TaskStateError.Json(e.message.clone())
+    }
+}
+
+priv fn load_worker(input: SwarmInput) -> SwarmWorker needs { std.sys.Fs } {
+    let worker: SwarmWorker = SwarmWorker { name: input.name.clone(), ledger_path: input.ledger_path.clone(), state: TaskState.new("", "") }
+    let problems: Vec<str> = []
+    try { worker.state = TaskState.load(input.ledger_path)? } catch {
+        e => problems.push("ledger ${input.ledger_path}: ${e.message()}")
+    }
+    if input.events_path is .Some(path) {
+        try {
+            let outcome: SessionOutcome = read_session_events(path)?
+            worker.final_text = outcome.final_text.clone()
+            worker.usage = outcome.usage.clone()
+        } catch {
+            e => problems.push("events $path: ${e.message()}")
+        }
+    }
+    if !problems.is_empty() { worker.unreadable_error = .Some(std.text.join(problems, "; ")) }
+    worker
+}
+
+priv fn find_file_conflicts(workers: Vec<SwarmWorker>) -> Vec<FileConflict> {
+    let by_path: std.BTreeMap<str, Vec<FileVersion>> = std.BTreeMap.new()
+    for worker in workers {
+        for (path, hash) in worker.state.changed_files.entries_cloned() {
+            let key: str = std.path.normalize_in(std.path.host_flavor(), path)
+            let versions: Vec<FileVersion> = if by_path.get_view(key) is .Some(found) { found.to_owned() } else { [] }
+            versions.push(FileVersion { worker: worker.name.clone(), blake3: hash.clone() })
+            by_path.insert(key, versions)
+        }
+    }
+    let conflicts: Vec<FileConflict> = []
+    for (path, versions) in by_path.entries_cloned() {
+        let differs: bool = false
+        for version in versions {
+            if version.blake3 != versions[0].blake3 && version.worker != versions[0].worker { differs = true }
+        }
+        if differs { conflicts.push(FileConflict { path: path.clone(), versions: versions.clone() }) }
+    }
+    conflicts
+}
+
+priv fn lane_section(title: str, workers: Vec<SwarmWorker>, lines_of: SwarmWorker -> Vec<str> from { lines_of }) -> CapsuleSection {
+    let lanes: Vec<Vec<str>> = []
+    for worker in workers {
+        let lane: Vec<str> = []
+        for line in lines_of(worker) { lane.push("${worker.name}: ${one_line(line)}") }
+        lanes.push(move lane)
+    }
+    CapsuleSection { title: title.clone(), lanes }
+}
+
+priv fn opt_lines(text: Option<str>) -> Vec<str> {
+    if text is .Some(found) { [found.clone()] } else { [] }
+}
+
+priv fn check_lines(worker: SwarmWorker, passed: bool) -> Vec<str> {
+    newest(worker.state.current_checks(passed), MAX_CHECKS, { c => c.describe() })
+}
+
+priv fn worker_file_lines(worker: SwarmWorker) -> Vec<str> {
+    changed_file_lines(worker.state)
+}
+
+priv fn agent_note_lines(worker: SwarmWorker) -> Vec<str> {
+    let lines: Vec<str> = newest(worker.state.facts_from(.Agent), MAX_VERIFIED_FACTS, { f => f.describe() })
+    for dead in worker.state.open_dead_ends() {
+        if dead.source == .Agent { lines.push("dead end: ${dead.describe()}") }
+    }
+    for hyp in worker.state.open_hypotheses() { lines.push("hypothesis: ${hyp.text}") }
+    lines
+}
+
+priv fn observed_lines(worker: SwarmWorker) -> Vec<str> {
+    let lines: Vec<str> = []
+    for dead in worker.state.open_dead_ends() {
+        if dead.source == .Harness { lines.push(dead.describe()) }
+    }
+    for fact in worker.state.facts_from(.Harness) { lines.push(fact.describe()) }
+    lines
+}
+
+priv fn conflict_line(conflict: FileConflict) -> str {
+    let versions: Vec<str> = []
+    for version in conflict.versions { versions.push("${version.worker}=${take_chars(version.blake3, 12)}") }
+    "${conflict.path} ${std.text.join(versions, " ")}"
+}
+
+pub fn render_swarm_capsule(workers: Vec<SwarmWorker>, conflicts: Vec<FileConflict>, max_tokens: u64) -> str {
+    let sections: Vec<CapsuleSection> = []
+    sections.push(lane_section("unreadable", workers, { w => opt_lines(w.unreadable_error) }))
+    sections.push(lane_section("blockers", workers, { w => newest(w.state.blockers, MAX_BLOCKERS, { b => b.describe() }) }))
+    sections.push(lane_section("failed_checks", workers, { w => check_lines(w, false) }))
+    sections.push(CapsuleSection.single("file_conflicts", newest(conflicts, conflicts.len(), { c => conflict_line(c) })))
+    sections.push(lane_section("final_text", workers, { w => opt_lines(w.final_text) }))
+    sections.push(lane_section("passed_checks", workers, { w => check_lines(w, true) }))
+    sections.push(lane_section("files", workers, { w => worker_file_lines(w) }))
+    sections.push(lane_section("agent_notes", workers, { w => agent_note_lines(w) }))
+    sections.push(lane_section("observed", workers, { w => observed_lines(w) }))
+    let header: str = "[SWARM_REPORT workers=${workers.len()} unreadable=${sections[0].line_count()} blockers=${sections[1].line_count()} failed_checks=${sections[2].line_count()} file_conflicts=${conflicts.len()}] $EXEC_WRITES_UNTRACKED"
+    render_capsule([header], sections, max_tokens)
+}
+
+pub fn SwarmReport.build(inputs: Vec<SwarmInput>, capsule_tokens: u64) -> SwarmReport needs { std.sys.Fs } {
+    let workers: Vec<SwarmWorker> = []
+    for input in inputs { workers.push(load_worker(input)) }
+    let file_conflicts: Vec<FileConflict> = find_file_conflicts(workers)
+    let capsule: str = render_swarm_capsule(workers, file_conflicts, capsule_tokens)
+    SwarmReport { workers, file_conflicts, capsule }
+}
+
+pub fn SwarmReport.unreadable(r: SwarmReport) -> Vec<str> {
+    let out: Vec<str> = []
+    for worker in r.workers {
+        if worker.unreadable_error is .Some(why) { out.push("${worker.name}: $why") }
+    }
+    out
+}
+
+priv fn write_swarm_usage(mut w: std.json.Writer, usage: Option<SwarmUsage>) {
+    w.key("usage")
+    let .Some(found) = usage else {
+        w.null()
+        return
+    }
+    w.begin_object()
+    w.field_u64("input_tokens", found.input_tokens)
+    w.field_u64("output_tokens", found.output_tokens)
+    w.field_u64("cache_read_tokens", found.cache_read_tokens)
+    w.field_u64("cache_write_tokens", found.cache_write_tokens)
+    w.key("cost_usd")
+    if found.cost_usd is .Some(cost) { w.f64(cost) } else { w.null() }
+    w.end_object()
+}
+
+priv fn write_worker_check(mut w: std.json.Writer, c: CheckRecord, current: bool) {
+    w.begin_object()
+    w.field_str("id", c.id)
+    w.field_str("cmd", c.cmd)
+    w.field_i64("exit_code", c.exit_code.to_i64())
+    w.field_str("state_hash", c.state_hash)
+    w.field_bool("cached", c.cached)
+    w.field_bool("current", current)
+    write_opt_u64(mut w, "elapsed_ms", c.elapsed_ms)
+    w.field_u64("recorded_at_ms", c.recorded_at_ms)
+    w.end_object()
+}
+
+priv fn write_worker(mut w: std.json.Writer, worker: SwarmWorker) {
+    w.begin_object()
+    w.field_str("name", worker.name)
+    w.field_str("ledger", worker.ledger_path)
+    w.field_str("goal", worker.state.goal)
+    w.key("checks")
+    w.begin_array()
+    for i in 0..worker.state.checks.len() {
+        write_worker_check(mut w, worker.state.checks[i], is_current_check(worker.state.checks, i))
+    }
+    w.end_array()
+    w.key("blockers")
+    w.begin_array()
+    for blocker in worker.state.blockers { write_blocker(mut w, blocker) }
+    w.end_array()
+    w.key("files")
+    w.begin_object()
+    for (path, hash) in worker.state.changed_files.entries_cloned() { w.field_str(path, hash) }
+    w.end_object()
+    w.key("dead_ends")
+    w.begin_array()
+    for dead in worker.state.dead_ends { write_dead_end(mut w, dead) }
+    w.end_array()
+    write_strs(mut w, "agent_notes", newest(worker.state.facts_from(.Agent), MAX_VERIFIED_FACTS, { f => f.describe() }))
+    write_strs(mut w, "observed", newest(worker.state.facts_from(.Harness), MAX_VERIFIED_FACTS, { f => f.describe() }))
+    write_opt_str(mut w, "final_text", worker.final_text)
+    write_swarm_usage(mut w, worker.usage)
+    write_opt_str(mut w, "unreadable_error", worker.unreadable_error)
+    w.end_object()
+}
+
+pub fn SwarmReport.to_json(r: SwarmReport) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("workers")
+    w.begin_array()
+    for worker in r.workers { write_worker(mut w, worker) }
+    w.end_array()
+    w.key("file_conflicts")
+    w.begin_array()
+    for conflict in r.file_conflicts {
+        w.begin_object()
+        w.field_str("path", conflict.path)
+        w.key("versions")
+        w.begin_array()
+        for version in conflict.versions {
+            w.begin_object()
+            w.field_str("worker", version.worker)
+            w.field_str("blake3", version.blake3)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.field_str("capsule", r.capsule)
+    w.end_object()
+    w.finish()
+}
+
+pub fn SwarmReport.save(r: SwarmReport, path: str) needs { std.sys.Fs } fails { TaskStateError } {
+    let encoded: str = pretty_json(r.to_json())?
+    try { atomic_write(path, std.bytes.of_str(encoded))? } catch {
+        e => fail TaskStateError.Io(e)
+    }
+}

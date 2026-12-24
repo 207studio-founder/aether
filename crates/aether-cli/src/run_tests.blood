@@ -70,9 +70,45 @@ test "json run executes the requested tool and reports the final answer" {
                 for name in ["session_start", "tool_start", "tool_end", "turn_usage", "session_end"] {
                     assert log.contains("\"event\":\"$name\"")
                 }
+                assert log.contains("\"final_text\":\"bench-turn-done\"")
+                assert log.contains("\"cost_usd\":null")
                 assert !std.sys.Stdio.Capture.stderr_text()?.contains("sk-mock-e2e-key")
             }
         }
+    }
+}
+
+test "run heartbeat reports each new ledger blocker once as program status" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-blocked")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ledger: str = std.path.join(dir.path(), "ledger.json")
+        let events: str = std.path.join(dir.path(), "events.jsonl")
+        let _ = aether_core.TaskState.update_locked(ledger, "t", "g", { mut s => s.record_blocker("from an earlier run", .None) })?
+        provide { E2eHost } {
+            let progress = std.sync.Shared.new_mutex(Progress {
+                json: true,
+                ui: Ui.detect(),
+                sink: open_sink(.Some(events.clone()))?,
+                status_dir: .None,
+                started_ns: std.sys.Clock.now(),
+                last_report_ns: std.sys.Clock.now(),
+                blockers: aether_agent.substrate.BlockerWatch.open(ledger),
+            })
+            defer std.sync.Shared.release_mutex(move progress)
+            let _ = aether_core.TaskState.update_locked(ledger, "t", "g", { mut s => s.record_blocker("schema is missing", .Some("owner")) })?
+            let stop: std.sync.WaitFlag = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move stop)
+            scope {
+                let beat = fork { heartbeat_loop(progress, stop, 50) }
+                std.sys.Clock.sleep(std.time.millis(400))
+                stop.notify_all()
+                std.tasks.Task.join_ok(move beat)
+            }
+        }
+        let log: str = std.sys.Fs.read_text(events)?
+        assert log.split("\"event\":\"program_status\"").len() == 2
+        assert log.contains("\"state\":\"waiting\",\"reason\":\"blocked\",\"detail\":\"blocked: schema is missing (needs: owner)\"")
     }
 }
 

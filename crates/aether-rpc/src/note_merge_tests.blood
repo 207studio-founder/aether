@@ -1,0 +1,88 @@
+namespace aether_rpc;
+
+priv fn parallel_note(ledger: str, index: u64, failures: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        let wrote: Result<str, CliError> = try note(["fact", "claim", "number", "$index"], ledger)
+        if wrote.is_err() { let _ = failures.fetch_add(1, std.sync.Ordering.SeqCst) }
+    }
+}
+
+test "twenty parallel note commands all survive" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("note-race-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ledger: str = std.path.join(dir.path(), "ledger.json")
+        let failures = std.sync.Atomic.new(0u64)
+        let writers: Vec<u64> = []
+        for i in 0..20 { writers.push(i) }
+        std.tasks.par_for(writers) { i => parallel_note(ledger, i, failures) }
+        assert failures.load(std.sync.Ordering.SeqCst) == 0
+        assert aether_core.TaskState.load(ledger)?.verified_facts.len() == 20
+    }
+}
+
+test "note block stores a structured blocker" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("note-block-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ledger: str = std.path.join(dir.path(), "ledger.json")
+        assert note(["block", "schema", "missing", "--needs", "owner decision"], ledger)?.starts_with("recorded block_")
+        let saved: aether_core.TaskState = aether_core.TaskState.load(ledger)?
+        assert saved.blockers.len() == 1
+        assert saved.blockers[0].text == "schema missing"
+        assert saved.blockers[0].needs == .Some("owner decision")
+        assert saved.blockers[0].source == .Agent
+        assert note(["show"], ledger)?.contains("blockers:\n- schema missing (needs: owner decision)")
+        assert note_error(["block"], ledger) == "usage: note block <text...> [--needs WHAT]"
+    }
+}
+
+priv fn merge(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let full: Vec<str> = ["merge"]
+    for arg in args { full.push(arg.clone()) }
+    try { run_note_cli(full, .None)? } catch {
+        CliError { message } => "error: $message",
+    }
+}
+
+test "note merge writes a report, leaves inputs untouched and fails on unreadable ledgers" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("note-merge-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let a: str = std.path.join(dir.path(), "a.ledger.json")
+        let b: str = std.path.join(dir.path(), "b.ledger.json")
+        let out: str = std.path.join(dir.path(), "out/report.json")
+        let _ = note(["block", "a", "blocked"], a)?
+        let _ = note(["fact", "b", "finished"], b)?
+        let before: str = std.sys.Fs.read_text(a)?
+        let capsule: str = merge(["--out", out.clone(), "--capsule-tokens", "500", a.clone(), "beta=$b"])
+        assert capsule.contains("blockers:\n- a: a blocked")
+        assert capsule.contains("agent_notes:\n- beta: b finished")
+        assert std.sys.Fs.read_text(a)? == before
+        let report: std.json.Value = std.json.Value.parse(std.sys.Fs.read_text(out)?)?
+        assert report.get("capsule")? == std.json.Value.Str { value: capsule }
+
+        let missing: str = std.path.join(dir.path(), "missing.json")
+        let failed: str = merge(["--out", out.clone(), a.clone(), missing.clone()])
+        assert failed.starts_with("error: swarm report $out has unreadable inputs: missing: ledger ")
+        assert std.sys.Fs.read_text(out)?.contains("\"name\": \"missing\"")
+        assert !std.sys.Fs.exists(missing)?
+    }
+}
+
+test "note merge rejects ambiguous or destructive arguments" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("note-merge-args-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let a: str = std.path.join(dir.path(), "a.json")
+        let _ = note(["fact", "kept"], a)?
+        assert merge([a.clone()]) == "error: $NOTE_MERGE_USAGE"
+        assert merge(["--out", "x"]) == "error: $NOTE_MERGE_USAGE"
+        assert merge(["--out", a.clone(), a.clone()]).contains("would overwrite an input")
+        assert merge(["--out", "x", a.clone(), a.clone()]).contains("duplicate worker name `a`")
+        assert merge(["--out", "x", "--events", "z=e", a.clone()]).contains("unknown worker `z`")
+        assert merge(["--out", "x", "--capsule-tokens", "5", a.clone()]).contains("at least 128")
+        assert merge(["--out", "x", "--nope", a.clone()]).contains("unknown option `--nope`")
+        assert std.sys.Fs.read_text(a)?.contains("kept")
+    }
+}

@@ -201,3 +201,17 @@ test "kv cache miss json carries the diverging slot or null" {
     assert named.to_json().contains("\"first_diverging_slot\":\"msg[1]\"")
     assert unnamed.to_json().contains("\"first_diverging_slot\":null")
 }
+
+test "session end json carries bounded final text and usage totals" {
+    let long = aether_core.encode_str("x")
+    for _ in 0..9000 { long.push("y") }
+    let bounded = bounded_final_text(long) ?? ""
+    assert bounded.ends_with("\n[truncated]")
+    assert bounded.len() < 8100
+    assert bounded_final_text("  ") == .None
+    let full: SubstrateEvent = .SessionEnd { engine: "run", ok: true, turns: 2, wall_s: 1.5, error: .None, ts_ms: 7, final_text: .Some("done"), input_tokens: 1, output_tokens: 2, cache_read_tokens: 3, cache_write_tokens: 4, cost_usd: .Some(0.25) }
+    assert full.to_json().ends_with("\"final_text\":\"done\",\"input_tokens\":1,\"output_tokens\":2,\"cache_read_tokens\":3,\"cache_write_tokens\":4,\"cost_usd\":0.25}")
+    let bare: SubstrateEvent = .SessionEnd { engine: "run", ok: true, turns: 2, wall_s: 1.5, error: .None, ts_ms: 7 }
+    assert bare.to_json().contains("\"final_text\":null")
+    assert bare.to_json().ends_with("\"cost_usd\":null}")
+}

@@ -197,3 +197,16 @@ priv fn write_strs(mut w: std.json.Writer, key: str, v: Vec<str>) {
     }
     w.end_array()
 }
+
+priv fn opt_u64_field(v: std.json.Value, key: str) -> Option<u64> fails { JsonError } {
+    if !is_present(v, key) { return .None }
+    .Some(u64_field(v, key)?)
+}
+
+priv fn write_opt_u64(mut w: std.json.Writer, key: str, v: Option<u64>) {
+    w.key(key)
+    match v {
+        .Some(n) => w.u64(n),
+        .None => w.null(),
+    }
+}

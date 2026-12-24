@@ -1,0 +1,146 @@
+namespace aether_core
+
+priv const CAPSULE_TRUNCATED: str = "[truncated to capsule budget]"
+priv const MAX_LINE_TOKENS: u64 = 200
+priv const MIN_LINE_TOKENS: u64 = 24
+priv const MIN_CLIPPED_TOKENS: u64 = 12
+
+pub struct CapsuleSection {
+    pub title: str,
+    pub lanes: Vec<Vec<str>>,
+}
+
+priv struct PickedLines {
+    lines: Vec<str>,
+    left: u64,
+    complete: bool,
+}
+
+pub fn CapsuleSection.single(title: str, move lines: Vec<str>) -> CapsuleSection {
+    let lanes: Vec<Vec<str>> = []
+    lanes.push(move lines)
+    CapsuleSection { title: title.clone(), lanes }
+}
+
+pub fn CapsuleSection.line_count(s: CapsuleSection) -> u64 {
+    let total: u64 = 0
+    for lane in s.lanes { total += lane.len() }
+    total
+}
+
+priv fn one_line(text: str) -> str {
+    std.text.join(std.text.split_whitespace(text), " ")
+}
+
+priv fn clip_tokens(line: str, max: u64) -> str {
+    if estimate_tokens(line) <= max { return line.clone() }
+    let keep: u64 = std.num.min(std.u64.saturating_mul(max, 4), line.len())
+    loop {
+        let cut: str = "${head_bytes(line, keep)}..."
+        if keep == 0 || estimate_tokens(cut) <= max { return cut }
+        keep = keep * 3 / 4
+    }
+}
+
+priv fn next_lane(lanes: Vec<Vec<str>>, taken: Vec<u64>, spent: Vec<u64>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..lanes.len() {
+        if taken[i] >= lanes[i].len() { continue }
+        if best is .Some(b) && spent[b] <= spent[i] { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+priv fn unserved_lanes(lanes: Vec<Vec<str>>, taken: Vec<u64>) -> u64 {
+    let count: u64 = 0
+    for i in 0..lanes.len() {
+        if taken[i] == 0 && !lanes[i].is_empty() { count += 1 }
+    }
+    count
+}
+
+priv fn pick_lines(section: CapsuleSection, budget: u64) -> PickedLines {
+    let picked: PickedLines = PickedLines { lines: [], left: budget, complete: false }
+    let taken: Vec<u64> = []
+    let spent: Vec<u64> = []
+    for _ in 0..section.lanes.len() {
+        taken.push(0)
+        spent.push(0)
+    }
+    loop {
+        let .Some(lane) = next_lane(section.lanes, taken, spent) else {
+            picked.complete = true
+            return picked
+        }
+        let line: str = "- ${section.lanes[lane][taken[lane]]}\n"
+        let cost: u64 = estimate_tokens(line)
+        let share: u64 = picked.left / std.num.max(unserved_lanes(section.lanes, taken), 1)
+        let allowed: u64 = std.num.min(std.num.clamp(share, MIN_LINE_TOKENS, MAX_LINE_TOKENS), picked.left)
+        if cost > allowed {
+            if allowed < MIN_CLIPPED_TOKENS { return picked }
+            line = "${clip_tokens(line.trim_end(), allowed - 1)}\n"
+            cost = estimate_tokens(line)
+        }
+        picked.lines.push(line)
+        picked.left = std.u64.saturating_sub(picked.left, cost)
+        taken[lane] += 1
+        spent[lane] += cost
+    }
+}
+
+priv fn omitted_line(sections: Vec<CapsuleSection>, shown: Vec<u64>) -> str {
+    let parts: Vec<str> = []
+    for i in 0..sections.len() {
+        let missing: u64 = std.u64.saturating_sub(sections[i].line_count(), shown[i])
+        if missing > 0 { parts.push("${sections[i].title}=$missing") }
+    }
+    if parts.is_empty() { return "" }
+    "omitted: ${std.text.join(parts, " ")}\n"
+}
+
+priv fn render_whole(header: Vec<str>, sections: Vec<CapsuleSection>) -> str {
+    let out: str = ""
+    for line in header { out.push("$line\n") }
+    for section in sections {
+        if section.line_count() == 0 { continue }
+        out.push("${section.title}:\n")
+        for lane in section.lanes {
+            for line in lane { out.push("- $line\n") }
+        }
+    }
+    out
+}
+
+pub fn render_capsule(header: Vec<str>, sections: Vec<CapsuleSection>, max_tokens: u64) -> str {
+    let whole: str = render_whole(header, sections)
+    if estimate_tokens(whole) <= max_tokens { return whole }
+    let shown: Vec<u64> = []
+    for _ in 0..sections.len() { shown.push(0) }
+    let reserved: u64 = estimate_tokens(omitted_line(sections, shown)) + estimate_tokens(CAPSULE_TRUNCATED)
+    let left: u64 = std.u64.saturating_sub(max_tokens, reserved)
+    let out: str = ""
+    for i in 0..header.len() {
+        let line: str = "${clip_tokens(header[i], std.num.max(max_tokens / 8, MIN_CLIPPED_TOKENS))}\n"
+        let cost: u64 = estimate_tokens(line)
+        if i > 0 && cost > left { continue }
+        out.push(line)
+        left = std.u64.saturating_sub(left, cost)
+    }
+    for i in 0..sections.len() {
+        if sections[i].line_count() == 0 { continue }
+        let title: str = "${sections[i].title}:\n"
+        let title_cost: u64 = estimate_tokens(title)
+        if left < title_cost + MIN_CLIPPED_TOKENS { break }
+        let picked: PickedLines = pick_lines(sections[i], left - title_cost)
+        if picked.lines.is_empty() { break }
+        out.push(title)
+        for line in picked.lines { out.push(line) }
+        shown[i] = picked.lines.len()
+        left = picked.left
+        if !picked.complete { break }
+    }
+    out.push(omitted_line(sections, shown))
+    out.push(CAPSULE_TRUNCATED)
+    out
+}

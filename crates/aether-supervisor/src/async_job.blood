@@ -184,31 +184,24 @@ priv fn fold_log(job_dir: str, spec: aether_exec.job_client.AsyncJobSpec, raw: [
     tail_chars(std.text.from_utf8_lossy(raw), 4000)
 }
 
-priv fn record_outcome(ledger: str, id: str, cmd: str, exit_code: i32, elapsed_ms: u64, output_hash: str) needs { std.sys.Fs, std.sys.Clock } {
+priv fn record_outcome(ledger: str, spec: aether_exec.job_client.AsyncJobSpec, exit_code: i32, elapsed_ms: u64, output_hash: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let run: aether_core.ExecObservation = aether_core.ExecObservation {
+        cmd: spec.cmd.clone(),
+        cwd: aether_core.run_directory(spec.workspace, .Some(spec.cwd.clone())),
+        exit_code,
+        detail: "bg job ${spec.id}",
+        output_hash: output_hash.clone(),
+        elapsed_ms: .Some(elapsed_ms),
+    }
     try {
-        let state: aether_core.TaskState = aether_core.TaskState.load_or_create(ledger, "async-job", "")?
-        let lines: Vec<str> = cmd.lines()
-        let first: str = lines.get_cloned(0) ?? ""
-        let short_cmd: str = first[0..aether_exec.char_end(first, 120)].clone()
-        if exit_code == 0i32 {
-            let _ = state.record_verified_fact(
-                "bg job $id (`$short_cmd`) -> exit=0 (${elapsed_ms}ms)",
-                .Some(short_cmd.clone()),
-                .Some(output_hash.clone()),
-                .None,
-                .Harness,
-            )
-        } else {
-            let _ = state.record_dead_end(short_cmd, .Some("bg job $id exit=$exit_code"), .Some(output_hash.clone()), .Harness)
-        }
-        let _ = state.save_locked_merge(ledger)?
+        aether_core.TaskState.update_locked(ledger, "async-job", "", { mut state => state.observe_exec(run) })?
     } catch {
         aether_core.TaskStateError.Io { .. } | aether_core.TaskStateError.Json { .. } => return
     }
 }
 
 pub fn run_bg_runner_main(job_dir: str, job_id: str) -> u8
-    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, aether_exec.win32.Kernel32 }
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, aether_exec.win32.Kernel32 }
 {
     try { aether_exec.job_client.validate_job_id(job_id)? } catch { aether_exec.job_client.JobError { .. } => return 2 }
     let .Some(raw) = read_optional(aether_exec.job_client.spec_path(job_dir, job_id)) else { return 1 }
@@ -276,7 +269,7 @@ pub fn run_bg_runner_main(job_dir: str, job_id: str) -> u8
     save_quietly(job_dir, rec)
 
     if spec.ledger_path is .Some(ledger) {
-        record_outcome(ledger, spec.id, spec.cmd, exit.code, elapsed_ms, output_hash)
+        record_outcome(ledger, spec, exit.code, elapsed_ms, output_hash)
     }
     if exit.code == 0i32 { 0u8 } else { 1u8 }
 }

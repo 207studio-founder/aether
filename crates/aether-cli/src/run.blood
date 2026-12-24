@@ -23,6 +23,7 @@ struct Progress {
     active: Vec<ActiveTool> = [],
     turns: u64 = 0,
     context_tokens: u64 = 0,
+    blockers: aether_agent.substrate.BlockerWatch,
 }
 
 bundle ProgressHost = {
@@ -154,7 +155,20 @@ priv fn Progress.observe(mut p: Progress, event: aether_agent.AgentEvent) needs 
     }
 }
 
+priv fn Progress.report_blockers(mut p: Progress) needs { ProgressHost } {
+    for detail in p.blockers.poll() {
+        let reason: Option<aether_agent.substrate.WaitingReason> = .Some(.Blocked)
+        if p.sink is .Some(sink) {
+            sink.emit(.ProgramStatus { engine: "run", state: .Waiting, reason, detail: .Some(detail.clone()), ts_ms: aether_agent.substrate.now_ms() })
+        } else {
+            aether_agent.substrate.maybe_emit_osc_7501(.Waiting, reason, .Some(detail.clone()))
+        }
+        std.sys.Stdio.eprintln("[aether] $detail")
+    }
+}
+
 priv fn Progress.heartbeat(mut p: Progress, period_ns: u64) needs { ProgressHost } {
+    p.report_blockers()
     let now: u64 = std.sys.Clock.now()
     if std.u64.saturating_sub(now, p.last_report_ns) < period_ns { return }
     let wall_s: u64 = seconds_between(p.started_ns, now)
@@ -475,7 +489,7 @@ priv fn execute_run(paths: aether_rpc.AppPaths, args: RunArgs, plan: RunPlan, st
     let ui: Ui = Ui.detect()
     if !args.json { ui.print_banner(AETHER_VERSION, plan.config.provider, plan.config.model) }
     let started: u64 = std.sys.Clock.now()
-    let progress = std.sync.Shared.new_mutex(Progress { json: args.json, ui, sink: sink.clone(), status_dir: .Some(status_dir.clone()), started_ns: started, last_report_ns: started })
+    let progress = std.sync.Shared.new_mutex(Progress { json: args.json, ui, sink: sink.clone(), status_dir: .Some(status_dir.clone()), started_ns: started, last_report_ns: started, blockers: aether_agent.substrate.BlockerWatch.open(plan.ledger_path) })
     defer std.sync.Shared.release_mutex(move progress)
     let guard = aether_agent.substrate.ProgramStatusGuard.start("run", sink.clone())
     let turn = aether_agent.live.HostedTurn {
@@ -490,10 +504,28 @@ priv fn execute_run(paths: aether_rpc.AppPaths, args: RunArgs, plan: RunPlan, st
         .Ok(_) => .None,
         .Err(e) => .Some(e.message.clone()),
     }
+    std.sync.Shared.with_mutex(progress, { mut p => p.report_blockers() })
     if failure is .Some(text) && aether_agent.substrate.is_auth_failure_text(text) { guard.waiting_auth("auth_failure") }
     if sink is .Some(events) {
         let wall_s: f64 = std.u64.saturating_sub(std.sys.Clock.now(), started).to_f64() / 1000000000.0
-        events.emit(.SessionEnd { engine: "run", ok: failure.is_none(), turns: agent.meter().turns, wall_s, error: failure.clone(), ts_ms: aether_agent.substrate.now_ms() })
+        let usage: aether_core.Usage = agent.meter().cumulative
+        let final_text: Option<str> = match outcome {
+            .Ok(text) => aether_agent.substrate.bounded_final_text(text),
+            .Err(_) => .None,
+        }
+        events.emit(.SessionEnd {
+            engine: "run",
+            ok: failure.is_none(),
+            turns: agent.meter().turns,
+            wall_s,
+            error: failure.clone(),
+            ts_ms: aether_agent.substrate.now_ms(),
+            final_text,
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+        })
     }
     aether_agent.substrate.ProgramStatusGuard.finish(move guard, failure.is_none(), failure)
     match outcome {

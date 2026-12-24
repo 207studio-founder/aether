@@ -47,8 +47,7 @@ pub service Runner {
     fn claim_receipt(key: str) -> Option<aether_supervisor.CachedReceipt>;
     fn store_receipt(move receipt: aether_supervisor.CachedReceipt);
     fn release_receipt(key: str);
-    fn record_verification(line: str);
-    fn record_verified_fact(summary: str, cmd: str, output_hash: str, state_hash: str);
+    fn record_check(check: aether_core.CheckRecord, cwd: Option<str>);
 }
 
 struct SpecFingerprint {
@@ -146,6 +145,7 @@ pub fn ExitHook.evaluate(mut h: ExitHook, workspace: str) -> ExitHookOutcome nee
     for check in h.checks {
         let key = "${check.id}\x00$state_hash"
         if h.receipts.get_view(key) is .Some(existing) && existing.exit_code == 0 {
+            record_result(check, state_hash, 0, .Some(existing.output_hash.clone()), .None)
             passed.push(existing.to_owned())
             continue
         }
@@ -155,6 +155,7 @@ pub fn ExitHook.evaluate(mut h: ExitHook, workspace: str) -> ExitHookOutcome nee
         if h.receipt_cache && Runner.claim_receipt(cache_key) is .Some(hit) && hit.exit_code == 0 {
             let receipt = ExitReceipt { check_id: check.id.clone(), cmd: check.cmd.clone(), state_hash: state_hash.clone(), exit_code: 0, elapsed_ms: 0, output_hash: hit.output_hash.clone() }
             h.receipts.insert(key, receipt.clone())
+            record_result(check, state_hash, 0, .Some(hit.output_hash.clone()), .None)
             passed.push(receipt)
             continue
         }
@@ -164,6 +165,7 @@ pub fn ExitHook.evaluate(mut h: ExitHook, workspace: str) -> ExitHookOutcome nee
         let ran = try Runner.run_shell(check.cmd, cwd, timeout)
         let exit_code: i32 = -1
         let output: str = ""
+        let elapsed_ms: Option<u64> = .None
         match ran {
             .Ok(res) => {
                 if res.exit_code == 0 {
@@ -175,15 +177,10 @@ pub fn ExitHook.evaluate(mut h: ExitHook, workspace: str) -> ExitHookOutcome nee
                     if h.receipt_cache {
                         Runner.store_receipt(aether_supervisor.CachedReceipt { key: cache_key, state_hash: state_hash.clone(), cmd: check.cmd.clone(), exit_code: 0, elapsed_ms: res.elapsed_ms, output_hash: output_hash.clone(), folded_output: tail_text(res.output, 1500), created_unix_ms: (std.sys.Clock.wall().ns / 1000000).to_u64() })
                     }
-                    let short_state = short_hash(state_hash)
-                    let short_out = short_hash(output_hash)
-                    let id = check.id.clone()
-                    let cmd = check.cmd.clone()
-                    let elapsed = res.elapsed_ms
-                    Runner.record_verification("[done-check:$id] $cmd -> exit=0 (${elapsed}ms, state=$short_state, out=$short_out)")
-                    Runner.record_verified_fact("done-check `$id` passed (${elapsed}ms)", cmd, output_hash, state_hash)
+                    record_result(check, state_hash, 0, .Some(output_hash), .Some(res.elapsed_ms))
                     continue
                 }
+                elapsed_ms = .Some(res.elapsed_ms)
                 exit_code = res.exit_code
                 output = res.output.clone()
             }
@@ -193,6 +190,7 @@ pub fn ExitHook.evaluate(mut h: ExitHook, workspace: str) -> ExitHookOutcome nee
             }
         }
         if h.receipt_cache { Runner.release_receipt(cache_key) }
+        record_result(check, state_hash, exit_code, .Some(text_digest(output)), elapsed_ms)
         let delta = if h.last_failure_output.get_view(check.id) is .Some(prev) { compact_failure_delta(output, .Some("$prev")) } else { compact_failure_delta(output, .None) }
         h.last_failure_output.insert(check.id.clone(), output)
         failed.push(FailedCheck { check_id: check.id.clone(), cmd: check.cmd.clone(), exit_code, delta })
@@ -210,6 +208,18 @@ pub fn ExitHook.evaluate(mut h: ExitHook, workspace: str) -> ExitHookOutcome nee
     }
     let feedback = format_retry_feedback(failed, h.intercepts, h.max_retries, state_hash)
     .Retry { feedback, attempt: h.intercepts, max_retries: h.max_retries, failed }
+}
+
+priv fn record_result(check: DoneCheck, state_hash: str, exit_code: i32, output_hash: Option<str>, elapsed_ms: Option<u64>) needs { Runner } {
+    Runner.record_check(aether_core.CheckRecord {
+        id: check.id.clone(),
+        cmd: check.cmd.clone(),
+        exit_code,
+        state_hash: state_hash.clone(),
+        output_hash: output_hash.clone(),
+        cached: elapsed_ms.is_none() && exit_code == 0,
+        elapsed_ms,
+    }, check.cwd)
 }
 
 priv fn short_hash(hash: str) -> str {
