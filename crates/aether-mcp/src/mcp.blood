@@ -2551,31 +2551,34 @@ priv fn supervise_sessions(
         }
         let failed_report = reported_error(run.progress.final_result)
         let succeeded = status_success(run.status) && !failed_report
-        if !succeeded && failovers < max_failovers {
+        if !succeeded {
             if aether_agent.substrate.classify_claude_account_failure(run.progress.final_result, run.stderr) is .Some(failure) && active_account is .Some(previous) {
                 let previous_dir = previous.clone()
                 aether_mcp.ClaudeAccounts.report_failure(previous_dir, failure)
-                if aether_mcp.ClaudeAccounts.pick_next_healthy() is .Some(next_dir) {
-                    failovers += 1
-                    emit_status(.Waiting, .Some(.Auth), .Some(failure.reason()))
-                    let label = if failure is .RateLimit { "account rate-limited" } else { "account auth/billing failed" }
-                    WrapOutput.err("[aether wrap-claude] $label ($previous_dir, cooldown=${failure.cooldown_s()}s) -> failover to $next_dir")
-                    aether_mcp.Substrate.emit(aether_agent.substrate.SubstrateEvent.AccountFailover {
-                        engine: "wrap-claude",
-                        provider: "anthropic-claude-cli",
-                        from_account: previous_dir.clone(),
-                        to_account: next_dir.clone(),
-                        reason: failure.reason(),
-                        ts_ms: aether_exec.status.unix_ms_now(),
-                    })
-                    active_account = .Some(next_dir.clone())
-                    emit_status(.Working, .None, .None)
-                    if feedback_pending is .Some(feedback) {
-                        session.prompt = build_done_check_fresh_prompt(feedback, opts.prompt, opts.ledger_path, launch.ws_abs)
+                WrapOutput.err("[aether wrap-claude] account_skipped account=$previous_dir reason=${failure.reason()} cooldown_s=${failure.cooldown_s()}")
+                if failovers < max_failovers {
+                    if aether_mcp.ClaudeAccounts.pick_next_healthy() is .Some(next_dir) {
+                        failovers += 1
+                        emit_status(.Waiting, .Some(.Auth), .Some(failure.reason()))
+                        let label = if failure is .RateLimit { "account rate-limited" } else { "account auth/billing failed" }
+                        WrapOutput.err("[aether wrap-claude] $label ($previous_dir, cooldown=${failure.cooldown_s()}s) -> failover to $next_dir")
+                        aether_mcp.Substrate.emit(aether_agent.substrate.SubstrateEvent.AccountFailover {
+                            engine: "wrap-claude",
+                            provider: "anthropic-claude-cli",
+                            from_account: previous_dir.clone(),
+                            to_account: next_dir.clone(),
+                            reason: failure.reason(),
+                            ts_ms: aether_exec.status.unix_ms_now(),
+                        })
+                        active_account = .Some(next_dir.clone())
+                        emit_status(.Working, .None, .None)
+                        if feedback_pending is .Some(feedback) {
+                            session.prompt = build_done_check_fresh_prompt(feedback, opts.prompt, opts.ledger_path, launch.ws_abs)
+                        }
+                        session.args = session_args(opts, launch, fresh_session_mode(aether_mcp.DoneCheck.enabled(), user_disabled))
+                        session.persisted = fresh_persists
+                        continue
                     }
-                    session.args = session_args(opts, launch, fresh_session_mode(aether_mcp.DoneCheck.enabled(), user_disabled))
-                    session.persisted = fresh_persists
-                    continue
                 }
             }
         }

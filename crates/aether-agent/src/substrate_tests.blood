@@ -185,3 +185,12 @@ test "auth failures are distinguished from other errors" {
     assert is_auth_failure_text("provider returned HTTP 403: denied")
     assert !is_auth_failure_text("max turns reached after 401 steps")
 }
+
+test "expired login and billing 403 classify as auth_or_billing failover" {
+    let expired = "Failed to authenticate: this login reached its time limit and cannot be renewed"
+    assert classify_claude_account_failure(.None, expired) == .Some(ClaudeAccountFailure.AuthOrBilling)
+    assert is_claude_auth_failure(.None, expired)
+    let billing = "api_status=403 Your plan has ended or a payment is past due"
+    assert classify_claude_account_failure(.None, billing) == .Some(ClaudeAccountFailure.AuthOrBilling)
+    assert is_claude_auth_failure(.None, billing)
+}
