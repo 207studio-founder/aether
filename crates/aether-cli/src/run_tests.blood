@@ -101,6 +101,64 @@ test "provider error fails the run with the provider message" {
     }
 }
 
+priv fn keep_alive_server(listener: std.os.Fd, requests: u64) needs { std.sys.Net } {
+    try {
+        let served: u64 = 0u64
+        while served < requests {
+            let conn: std.os.Fd = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move conn)
+            loop {
+                let got: std.bytes.Bytes = std.bytes.Bytes.new()
+                if std.sys.Net.recv(conn, mut got)? == 0 { break }
+                std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").view_of())?
+                served += 1
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+}
+
+priv fn get_ok(url: str) -> bool needs { http.Client } {
+    let got: Result<http.ClientResponse, http.ClientError> = try http.Client.get(url)
+    got is .Ok(resp) && resp.status == 200u16
+}
+
+test "idle timeout env overrides the default and falls back when unparsable" {
+    provide { std.sys.Env.Test } {
+        assert provider_client_config() == http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true).with_idle_pool_timeout_ms(120_000)
+        for (raw, want) in [(" 45000 ", 45_000u64), ("0", 0u64), ("", 120_000u64), ("2m", 120_000u64), ("-1", 120_000u64), ("99999999999999999999", 120_000u64)] {
+            std.sys.Env.Test.set("AETHER_HTTP_IDLE_TIMEOUT_MS", raw)
+            assert http_idle_timeout_ms() == want
+        }
+    }
+}
+
+test "provider client reuses a connection idle past the library default until the configured timeout" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.tasks.PoolTasks, http.DnsLookup, std.sys.Clock.Test } {
+            let cases: Vec<(str, i64, u64, u64)> = [("", 60, 1, 1), ("", 121, 2, 0), ("30000", 60, 2, 0)]
+            for (raw, pause_s, dials, reuses) in cases {
+                std.sys.Env.Test.set("AETHER_HTTP_IDLE_TIMEOUT_MS", raw)
+                let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                defer std.sys.Net.close_quiet(move listener)
+                let url: str = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+                scope {
+                    let server = fork { keep_alive_server(listener, 2) }
+                    provide { http.Client.Reactor(provider_client_config()) } {
+                        assert get_ok(url)
+                        std.sys.Clock.Test.advance(std.time.seconds(pause_s))
+                        assert get_ok(url)
+                        assert http.ClientReactorCtrl.dials() == dials
+                        assert http.ClientReactorCtrl.reuses() == reuses
+                    }
+                    std.tasks.Task.join_ok(move server)
+                }
+            }
+        }
+    }
+}
+
 test "critic specs need both halves" {
     assert parse_critic(.None)? == .None
     assert parse_critic(.Some(" openai : gpt "))? == .Some(aether_agent.CriticRoute { provider: "openai", model: "gpt" })

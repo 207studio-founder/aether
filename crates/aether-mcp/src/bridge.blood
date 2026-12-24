@@ -7,6 +7,17 @@ pub service ToolHost {
     fn diet(cmd: str, output: str) -> str;
     fn output_log_path(output: str) -> str;
     fn cancel(call_id: str);
+    fn job_running(job_id: str) -> bool;
+    fn job_kill(job_id: str);
+}
+
+pub fn detach_requested(arguments: std.json.Value) -> bool {
+    if aether_mcp.u64_member(arguments, "detach_after_s") is .Some(secs) {
+        return secs > 0
+    }
+    let .Some(text) = aether_mcp.str_member(arguments, "detach_after_s") else { return false }
+    let parsed: Option<u64> = try std.num.parse_u64(text.trim())
+    (parsed ?? 0) > 0
 }
 
 pub service ClaudeAccounts {

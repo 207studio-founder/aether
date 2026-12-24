@@ -18,10 +18,13 @@ pub const STALE_HINT: str = "[aether] identical command and output seen 3+ times
 priv const SERVER_VERSION: str = "0.1.0"
 priv const MCP_PROTOCOL: str = "2024-11-05"
 priv const REPEAT_COLLAPSE_MIN_BYTES: u64 = 512
+priv const REPEAT_MEMORY_CALLS: u64 = 16
+priv const TICKET_PREFIX: str = "[async job="
 
 pub enum ServerEvent {
     Line { text: str },
     Eof { error: Option<str> },
+    Hangup { error: Option<str> },
     Done { key: str, output: str, is_error: bool },
 }
 
@@ -62,7 +65,7 @@ priv fn exec_tool_description() -> str {
 priv fn tools_list_result(read_only: bool) -> str {
     let annotations = if read_only { "\"annotations\":{\"readOnlyHint\":true}," } else { "" }
     let description = aether_core.encode_str(exec_tool_description())
-    let schema = r#"{"properties":{"cmd":{"type":"string"},"cwd":{"type":"string"},"timeout_s":{"minimum":0,"type":"integer"}},"required":["cmd"],"type":"object"}"#
+    let schema = r#"{"properties":{"cmd":{"type":"string"},"cwd":{"type":"string"},"timeout_s":{"minimum":0,"type":"integer"},"detach_after_s":{"minimum":0,"type":"integer"}},"required":["cmd"],"type":"object"}"#
     "{\"tools\":[{\"_meta\":{\"anthropic/alwaysLoad\":true},$annotations\"description\":$description,\"inputSchema\":$schema,\"name\":\"exec\"}]}"
 }
 
@@ -80,30 +83,33 @@ priv fn tool_payload(output: str, is_error: bool) -> str {
 
 priv struct ResultMemory {
     stale: aether_agent.StaleRepeat,
-    repeat_last: Option<(str, str)> = .None,
+    recent: Vec<(str, str)> = [],
 }
 
 priv fn result_memory() -> ResultMemory {
     ResultMemory { stale: aether_agent.StaleRepeat.new() }
 }
 
-priv fn pair_is(last: Option<(str, str)>, sig: str, output: str) -> bool {
-    let .Some(pair) = last else { return false }
-    pair.0 == sig && pair.1 == output
-}
-
 priv fn observe_repeat(mut memory: ResultMemory, sig: str, eligible: bool, output: str) -> bool {
-    let same = eligible && pair_is(memory.repeat_last, sig, output)
+    let same: bool = false
+    for i in 0..memory.recent.len() {
+        if memory.recent[i].0 == sig {
+            same = eligible && memory.recent[i].1 == output
+            let _ = try memory.recent.remove(i)
+            break
+        }
+    }
     if eligible {
-        memory.repeat_last = .Some((sig.clone(), output.clone()))
-    } else {
-        memory.repeat_last = .None
+        memory.recent.push((sig.clone(), output.clone()))
+        if memory.recent.len() > REPEAT_MEMORY_CALLS {
+            let _ = try memory.recent.remove(0)
+        }
     }
     same && output.len() >= REPEAT_COLLAPSE_MIN_BYTES
 }
 
 priv fn unchanged_notice(output: str, log_path: str) -> str {
-    "[unchanged: same read-only command, exit=0, output identical to the previous call (${output.len()}B) -> full output at $log_path]"
+    "[unchanged: same read-only command, exit=0, output identical to an earlier call (${output.len()}B) -> full output at $log_path]"
 }
 
 priv fn is_shell_tool(name: str) -> bool {
@@ -124,6 +130,56 @@ priv fn is_mutating_call(tool_name: str, arguments: std.json.Value) -> bool need
     }
 }
 
+priv fn is_job_control(cmd: str) -> bool {
+    let line = cmd.trim()
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == ';' || c == '&' || c == '|' || c == '<' || c == '>' || c == '`' || c == '$' || c == '(' || c == '\n' {
+            return false
+        }
+    }
+    let words: Vec<str> = []
+    for word in line.split(" ") {
+        if !word.is_empty() {
+            words.push(word.clone())
+        }
+    }
+    if words.len() < 2 || words[0] != "bg" {
+        return false
+    }
+    match words[1] {
+        "status" | "wait" | "tail" | "kill" | "list" => true,
+        _ => false,
+    }
+}
+
+priv fn job_control_arguments(decoded: std.json.Value, cmd: str) -> str {
+    let out = "{\"cmd\":${aether_core.encode_str("env ${cmd.trim()}")},\"detach_after_s\":0"
+    for key in ["cwd", "timeout_s"] {
+        if decoded.get_view(key) is .Some(value) {
+            out.push(",\"$key\":${aether_agent.canonical_json(value)}")
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn running_ticket(output: str) -> Option<str> {
+    if !output.starts_with(TICKET_PREFIX) {
+        return .None
+    }
+    let rest = output[TICKET_PREFIX.len()..output.len()].clone()
+    let end: u64 = try {
+        rest.find(" ")?
+    } catch {
+        NotFound { .. } => return .None,
+    }
+    if !rest[end..rest.len()].starts_with(" state=running ") {
+        return .None
+    }
+    .Some(rest[0..end].clone())
+}
+
 priv struct Job {
     key: str,
     id: str,
@@ -132,6 +188,7 @@ priv struct Job {
     sig: str,
     arguments: str,
     mutating: bool,
+    detach: bool,
     cancelled: bool,
 }
 
@@ -142,6 +199,7 @@ priv struct Server {
     broken: Option<str> = .None,
     read_error: Option<str> = .None,
     eof: bool = false,
+    barrier: Option<str> = .None,
 }
 
 priv fn call_id(job: Job) -> str {
@@ -224,6 +282,33 @@ priv fn handle_cancel(mut server: Server, key: str) needs { McpOutput, aether_mc
     }
 }
 
+priv fn hang_up(mut server: Server) needs { McpOutput, aether_mcp.ToolHost } {
+    server.eof = true
+    for i in 0..server.running.len() {
+        server.running[i].cancelled = true
+        aether_mcp.ToolHost.cancel(call_id(server.running[i]))
+    }
+    while !server.queue.is_empty() {
+        let taken = try server.queue.remove(0)
+        if taken is .Ok(job) {
+            emit_line(mut server, response_ok(job.id, tool_payload("not started: client closed stdin", true)))
+        }
+    }
+}
+
+priv fn held_by(mut server: Server, job: Job) -> Option<str> needs { aether_mcp.ToolHost } {
+    let .Some(blocker) = server.barrier else { return .None }
+    let id = blocker.clone()
+    if !aether_mcp.ToolHost.job_running(id) {
+        server.barrier = .None
+        return .None
+    }
+    if is_job_control(job.cmd) {
+        return .None
+    }
+    .Some(id)
+}
+
 priv fn handle_line(mut server: Server, line: str) needs { McpOutput, aether_mcp.ToolHost } {
     let trimmed = line.trim()
     if trimmed.is_empty() {
@@ -278,6 +363,9 @@ priv fn handle_line(mut server: Server, line: str) needs { McpOutput, aether_mcp
     let mutating = is_mutating_call(tool_name, decoded)
     let cmd = command_of(decoded) ?? ""
     let sig = aether_agent.call_signature(tool_name, decoded)
+    let control = is_shell_tool(tool_name) && is_job_control(cmd)
+    let detach = mutating && !control && aether_mcp.detach_requested(decoded)
+    let arguments = if control { job_control_arguments(decoded, cmd) } else { arguments }
     server.queue.push(Job {
         key: id.clone(),
         id,
@@ -286,6 +374,7 @@ priv fn handle_line(mut server: Server, line: str) needs { McpOutput, aether_mcp
         sig,
         arguments,
         mutating,
+        detach,
         cancelled: false,
     })
 }
@@ -295,6 +384,15 @@ priv fn handle_done(mut server: Server, key: str, output: str, is_error: bool) n
     let taken = try server.running.remove(at)
     let .Ok(job) = move taken else { return }
     let shown = output.clone()
+    let failed = is_error || (job.detach && job.cancelled)
+    if job.detach && running_ticket(output) is .Some(ticket) {
+        if job.cancelled {
+            aether_mcp.ToolHost.job_kill(ticket)
+            shown = "tool execution cancelled; background job $ticket killed"
+        } else {
+            server.barrier = .Some(ticket.clone())
+        }
+    }
     if !job.cancelled {
         let shapes_exec = is_shell_tool(job.name)
         if shapes_exec {
@@ -304,14 +402,17 @@ priv fn handle_done(mut server: Server, key: str, output: str, is_error: bool) n
         let stale = server.memory.stale.observe(job.sig, shown)
         let repeated = observe_repeat(mut server.memory, job.sig, collapsible, shown)
         if repeated {
-            shown = unchanged_notice(shown, aether_mcp.ToolHost.output_log_path(shown))
+            let log_path = aether_mcp.ToolHost.output_log_path(shown)
+            if !log_path.is_empty() {
+                shown = unchanged_notice(shown, log_path)
+            }
         }
         if stale {
             shown.push("\n")
             shown.push(STALE_HINT)
         }
     }
-    emit_line(mut server, response_ok(job.id, tool_payload(shown, is_error)))
+    emit_line(mut server, response_ok(job.id, tool_payload(shown, failed)))
 }
 
 priv fn server_loop(events: std.sync.Channel<ServerEvent>) -> Server needs { McpOutput, aether_mcp.ToolHost, std.tasks.Tasks } {
@@ -322,6 +423,11 @@ priv fn server_loop(events: std.sync.Channel<ServerEvent>) -> Server needs { Mcp
         loop {
             loop {
                 let .Some(job) = take_ready(mut server) else { break }
+                if held_by(mut server, job) is .Some(blocker) {
+                    let refusal = "not started: blocked by $blocker (detached writer still running; bg wait $blocker | bg kill $blocker)"
+                    emit_line(mut server, response_ok(job.id, tool_payload(refusal, true)))
+                    continue
+                }
                 let _ = jobs.send(Dispatch {
                     key: job.key.clone(),
                     id: call_id(job),
@@ -350,6 +456,10 @@ priv fn server_loop(events: std.sync.Channel<ServerEvent>) -> Server needs { Mcp
                 },
                 .Eof { error } => {
                     server.eof = true
+                    server.read_error = move error
+                },
+                .Hangup { error } => {
+                    hang_up(mut server)
                     server.read_error = move error
                 },
                 .Done { key, output, is_error } => handle_done(mut server, key, output, is_error),
@@ -410,7 +520,7 @@ priv fn pump_stdin(events: std.sync.Channel<ServerEvent>) needs { std.sys.Stdio 
     if !pending.is_empty() {
         let _ = events.send(ServerEvent.Line { text: line_text(pending, 0, pending.len()) })
     }
-    let _ = events.send(ServerEvent.Eof { error })
+    let _ = events.send(ServerEvent.Hangup { error })
 }
 
 pub fn run_mcp_tools_server() needs { McpOutput, aether_mcp.ToolHost, std.sys.Stdio, std.tasks.Tasks } fails { McpServerError } {
@@ -681,6 +791,7 @@ priv struct RunningCall {
     id: str,
     shown: str,
     started_ns: u64,
+    mutating: bool,
 }
 
 priv struct BatonNotes {
@@ -1084,8 +1195,12 @@ priv fn track_tool_use(mut progress: StreamProgress, block: std.json.Value) need
         }
     }
     if !seen {
+        let mutating = match cmd {
+            .Some(raw) => aether_policy.is_mutating_shell_cmd(raw),
+            .None => false,
+        }
         let label = cmd ?? (text_field(block, "name") ?? "exec")
-        progress.running.push(RunningCall { id: id.clone(), shown: one_line_command(label), started_ns: std.sys.Clock.now() })
+        progress.running.push(RunningCall { id: id.clone(), shown: one_line_command(label), started_ns: std.sys.Clock.now(), mutating })
     }
 }
 
@@ -1208,6 +1323,19 @@ priv fn baton_due(progress: StreamProgress) -> Option<u64> {
     .Some(ctx)
 }
 
+priv struct Blocker {
+    cmd: str,
+    status: Option<u64>,
+}
+
+priv fn output_age(statuses: Vec<aether_exec.status.ExecStatusRecord>, status: Option<u64>, now_ms: u64) -> str {
+    let .Some(found) = status else { return "no output yet" }
+    match statuses[found].last_output_unix_ms {
+        .Some(at) => "last output ${(if now_ms > at { now_ms - at } else { 0 }) / 1000}s ago",
+        .None => "no output yet",
+    }
+}
+
 priv fn running_lines(progress: StreamProgress, older_than_ns: u64, statuses: Vec<aether_exec.status.ExecStatusRecord>) -> Vec<str> needs { std.sys.Clock } {
     let now_ns = std.sys.Clock.now()
     let active: Vec<(u64, u64)> = []
@@ -1226,6 +1354,8 @@ priv fn running_lines(progress: StreamProgress, older_than_ns: u64, statuses: Ve
     let used: Set<u64> = Set.new()
     let now_ms = aether_exec.status.unix_ms_now()
     let out: Vec<str> = []
+    let ahead: Option<Blocker> = .None
+    let writer: Option<Blocker> = .None
     for pair in active {
         let index = pair.1
         let elapsed = (now_ns - progress.running[index].started_ns) / 1000000000
@@ -1239,16 +1369,32 @@ priv fn running_lines(progress: StreamProgress, older_than_ns: u64, statuses: Ve
                 }
             }
         }
+        let tracked = progress.running_keys.contains(progress.running[index].id)
+        let mutating = progress.running[index].mutating
+        let behind: Option<str> = .None
+        if tracked && matched.is_none() {
+            if writer is .Some(blocker) {
+                behind = .Some("${blocker.cmd} (elapsed ${elapsed}s, ${output_age(statuses, blocker.status, now_ms)})")
+            } else if mutating && ahead is .Some(blocker) {
+                behind = .Some("${blocker.cmd} (elapsed ${elapsed}s, ${output_age(statuses, blocker.status, now_ms)})")
+            }
+        }
         if matched is .Some(found) {
             let _ = used.insert(found)
-            let output = match statuses[found].last_output_unix_ms {
-                .Some(at) => "last output ${(if now_ms > at { now_ms - at } else { 0 }) / 1000}s ago",
-                .None => "no output yet",
-            }
             let phase = statuses[found].phase.as_str()
-            out.push("[aether wrap-claude] exec $phase ${elapsed}s ($output): $cmd")
+            out.push("[aether wrap-claude] exec $phase ${elapsed}s (${output_age(statuses, matched, now_ms)}): $cmd")
+        } else if behind is .Some(reason) {
+            out.push("[aether wrap-claude] exec queued behind $reason: $cmd")
         } else {
             out.push("[aether wrap-claude] exec running ${elapsed}s: $cmd")
+        }
+        if tracked {
+            if ahead.is_none() {
+                ahead = .Some(Blocker { cmd: cmd.clone(), status: matched })
+            }
+            if mutating && (writer.is_none() || matched.is_some()) {
+                writer = .Some(Blocker { cmd: cmd.clone(), status: matched })
+            }
         }
     }
     out

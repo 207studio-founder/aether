@@ -351,8 +351,18 @@ priv fn update_fetch_config() -> http.ClientFetchConfig needs { std.sys.Env } {
     http.ClientFetchConfig { allow_http: loopback, allow_private_ips: loopback }
 }
 
-priv fn provider_client_config() -> http.ClientReactorConfig {
-    http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+priv const HTTP_IDLE_TIMEOUT_ENV: str = "AETHER_HTTP_IDLE_TIMEOUT_MS"
+priv const HTTP_IDLE_TIMEOUT_MS: u64 = 120_000u64
+
+priv fn http_idle_timeout_ms() -> u64 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(HTTP_IDLE_TIMEOUT_ENV) else { return HTTP_IDLE_TIMEOUT_MS }
+    std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } | std.Overflow => HTTP_IDLE_TIMEOUT_MS,
+    }
+}
+
+priv fn provider_client_config() -> http.ClientReactorConfig needs { std.sys.Env } {
+    http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true).with_idle_pool_timeout_ms(http_idle_timeout_ms())
 }
 
 priv fn run_process() -> u8 needs { CliHost } {

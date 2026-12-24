@@ -1,0 +1,72 @@
+namespace aether_core
+
+priv fn dangling_use(id: str) -> Message fails { JsonError } {
+    let blocks: Vec<ContentBlock> = []
+    blocks.push(ContentBlock.ToolUse(ToolCall { id: id.clone(), name: "read", arguments: parse_value("{}")? }))
+    Message.assistant_blocks(move blocks)
+}
+
+priv fn answered(id: str) -> Message {
+    let results: Vec<ToolResult> = []
+    results.push(ToolResult { tool_call_id: id.clone(), name: "read", output: "ok", is_error: false })
+    Message.tool_results(move results)
+}
+
+priv fn mixed_history() -> Vec<Message> fails { JsonError } {
+    let history: Vec<Message> = []
+    history.push(Message.user_text("start"))
+    history.push(dangling_use("first")?)
+    history.push(Message.user_text("middle"))
+    history.push(dangling_use("second")?)
+    history.push(answered("second"))
+    history.push(dangling_use("third")?)
+    history.push(Message.user_text("end"))
+    history
+}
+
+test "sanitized anchor follows its message across inserted tool results" {
+    let history: Vec<Message> = mixed_history()?
+    for at in 0..history.len() {
+        let (messages, anchor) = sanitize_tool_pairs(mixed_history()?, .Some(at))
+        assert messages.len() == history.len() + 2
+        let .Some(mapped) = anchor else { fail JsonError.of("anchor lost at $at") }
+        assert hash_emitted_message([0u8; 32], messages[mapped]) == hash_emitted_message([0u8; 32], history[at])
+    }
+}
+
+test "sanitized anchor is unchanged without insertions and absent without an anchor" {
+    let history: Vec<Message> = []
+    history.push(Message.user_text("start"))
+    history.push(dangling_use("done")?)
+    history.push(answered("done"))
+    let (messages, anchor) = sanitize_tool_pairs(history, .Some(2))
+    assert messages.len() == 3
+    assert anchor == .Some(2)
+    let (_, absent) = sanitize_tool_pairs(mixed_history()?, .None)
+    assert absent == .None
+}
+
+test "assembled anchor stays on the compaction summary when tool results are inserted" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("anchor")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let tree: SessionTree = SessionTree.open_or_create(dir.path(), "anchor-s1")?
+        for i in 0..8 {
+            let _ = tree.append_message(Message.user_text("turn $i"))?
+        }
+        let assembler: ContextAssembler = ContextAssembler.new()
+        assert assembler.assemble_with_system(tree, "SYS").cache_anchor_index == .None
+        let state: TaskState = TaskState.new("anchor", "session")
+        let .Some(snapshot) = tree.prepare_compaction_snapshot(4, state) else { fail JsonError.of("no snapshot") }
+        let prepared: PreparedCompaction = build_prepared_compaction(move snapshot)
+        let .Some(_) = tree.commit_prepared_compaction(prepared, 0)? else { fail JsonError.of("not committed") }
+        let before: AssembledContext = assembler.assemble_with_system(tree, "SYS")
+        assert before.cache_anchor_index == .Some(0)
+        let _ = tree.append_message(dangling_use("late")?)?
+        let _ = tree.append_message(Message.user_text("next"))?
+        let after: AssembledContext = assembler.assemble_with_system(tree, "SYS")
+        assert after.messages.len() == before.messages.len() + 3
+        assert after.cache_anchor_index == .Some(0)
+        assert after.messages[0].text_content() == before.messages[0].text_content()
+    }
+}

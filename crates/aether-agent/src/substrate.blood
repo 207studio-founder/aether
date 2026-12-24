@@ -171,7 +171,7 @@ pub enum SubstrateEvent {
     DoneCheck { engine: str, passed: bool, attempt: u64, summary: str, ts_ms: u64 }
     Baton { engine: str, ordinal: u32, ctx_tokens: u64, ts_ms: u64 }
     AccountFailover { engine: str, provider: str, from_account: str, to_account: str, reason: str, ts_ms: u64 }
-    KvCacheMiss { engine: str, step: u64, provider: str, model: str, reason: str, expected_cached: u64, actual_cached: u64, missed_tokens: u64, prev_cached: u64, ts_ms: u64 }
+    KvCacheMiss { engine: str, step: u64, provider: str, model: str, reason: str, expected_cached: u64, actual_cached: u64, missed_tokens: u64, prev_cached: u64, ts_ms: u64, first_diverging_slot: Option<str> = .None }
     SessionEnd { engine: str, ok: bool, turns: u64, wall_s: f64, error: Option<str>, ts_ms: u64 }
     ProgramStatus { engine: str, state: ProgramState, reason: Option<WaitingReason>, detail: Option<str>, ts_ms: u64 }
 }
@@ -273,7 +273,7 @@ pub fn SubstrateEvent.to_json(e: SubstrateEvent) -> str {
             put_str(mut out, "reason", reason)
             put_num(mut out, "ts_ms", ts_ms)
         }
-        .KvCacheMiss { engine, step, provider, model, reason, expected_cached, actual_cached, missed_tokens, prev_cached, ts_ms } => {
+        .KvCacheMiss { engine, step, provider, model, reason, expected_cached, actual_cached, missed_tokens, prev_cached, ts_ms, first_diverging_slot } => {
             begin_event(mut out, "kv_cache_miss", engine)
             put_num(mut out, "step", step)
             put_str(mut out, "provider", provider)
@@ -283,6 +283,7 @@ pub fn SubstrateEvent.to_json(e: SubstrateEvent) -> str {
             put_num(mut out, "actual_cached", actual_cached)
             put_num(mut out, "missed_tokens", missed_tokens)
             put_num(mut out, "prev_cached", prev_cached)
+            put_opt(mut out, "first_diverging_slot", first_diverging_slot)
             put_num(mut out, "ts_ms", ts_ms)
         }
         .SessionEnd { engine, ok, turns, wall_s, error, ts_ms } => {

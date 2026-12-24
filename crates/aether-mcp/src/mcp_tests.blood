@@ -68,9 +68,121 @@ priv fn run_shell(state: std.sync.Shared<std.sync.Mutex<HostState>>, root: str, 
     tool_result(call, "[exit=$code, 0ms]\n$text", code != 0)
 }
 
+priv fn fake_detach(root: str, call: aether_core.ToolCall) -> aether_core.ToolResult needs { std.sys.Fs } {
+    let _: Option<()> = try std.sys.write_text(std.path.join(root, "job-j1"), "running")
+    let record = aether_exec.job_client.AsyncJobRecord { id: "j1", cmd: "writer", cwd: root.clone(), state: .Running, started_unix_ms: 0, log_path: "" }
+    tool_result(call, aether_exec.job_client.format_job_ticket(record, 1), false)
+}
+
+pub struct PacedStep {
+    pub after_replies: u64 = 0,
+    pub after_file: Option<str> = .None,
+    pub remove: Option<str> = .None,
+    pub text: str = "",
+}
+
+priv struct PacedState {
+    steps: Vec<PacedStep> = [],
+    written: str = "",
+    errors: str = "",
+    replies_at_close: u64 = 0,
+}
+
+pub service PacedProbe {
+    fn plan(step: PacedStep);
+    fn written() -> str;
+    fn errors() -> str;
+    fn replies_at_close() -> u64;
+}
+
+priv fn step_due(state: std.sync.Shared<std.sync.Mutex<PacedState>>, step: PacedStep) -> bool needs { std.sys.Fs } {
+    let replies = std.sync.Shared.with_mutex<PacedState, u64>(state, |mut s: PacedState| { s.written.lines().len() })
+    if replies < step.after_replies {
+        return false
+    }
+    let .Some(path) = step.after_file else { return true }
+    let found: Option<str> = try std.sys.Fs.read_text(path)
+    (found ?? "").ends_with("\n")
+}
+
+priv fn paced_read(state: std.sync.Shared<std.sync.Mutex<PacedState>>, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let next = std.sync.Shared.with_mutex<PacedState, Option<PacedStep>>(state, |mut s: PacedState| {
+        let taken = try s.steps.remove(0)
+        taken.ok()
+    })
+    let .Some(step) = next else { return 0 }
+    for _ in 0..3000 {
+        if step_due(state, step) {
+            break
+        }
+        std.time.sleep(std.time.millis(20))
+    }
+    if step.remove is .Some(path) {
+        let _: Option<()> = try std.sys.Fs.remove_tree(path)
+    }
+    if step.text.is_empty() {
+        std.sync.Shared.with_mutex<PacedState, ()>(state, |mut s: PacedState| {
+            s.replies_at_close = s.written.lines().len()
+        })
+    }
+    into.push_str(step.text)
+    step.text.len()
+}
+
+pub layer std.sys.Stdio.Paced: std.sys.Stdio, McpOutput, PacedProbe needs { std.sys.Fs, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<PacedState>> = std.sync.Shared.new_mutex<PacedState>(PacedState {})
+    fn plan(step: PacedStep) {
+        std.sync.Shared.with_mutex<PacedState, ()>(state, |mut s: PacedState| {
+            s.steps.push(step.clone())
+        })
+    }
+    fn write_line(line: str) fails { McpWriteError } {
+        std.sync.Shared.with_mutex<PacedState, ()>(state, |mut s: PacedState| {
+            s.written.push(line)
+            s.written.push("\n")
+        })
+    }
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        paced_read(state, mut into)
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let text = std.text.from_utf8_lossy(bytes)
+        std.sync.Shared.with_mutex<PacedState, ()>(state, |mut s: PacedState| {
+            s.written.push(text)
+        })
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        let text = std.text.from_utf8_lossy(bytes)
+        std.sync.Shared.with_mutex<PacedState, ()>(state, |mut s: PacedState| {
+            s.errors.push(text)
+        })
+    }
+    fn eprintln(s_line: str) {
+        std.sync.Shared.with_mutex<PacedState, ()>(state, |mut s: PacedState| {
+            s.errors.push(s_line)
+            s.errors.push("\n")
+        })
+    }
+    fn is_tty(fd: i32) -> bool {
+        false
+    }
+    fn written() -> str {
+        std.sync.Shared.with_mutex<PacedState, str>(state, |mut s: PacedState| { s.written.clone() })
+    }
+    fn errors() -> str {
+        std.sync.Shared.with_mutex<PacedState, str>(state, |mut s: PacedState| { s.errors.clone() })
+    }
+    fn replies_at_close() -> u64 {
+        std.sync.Shared.with_mutex<PacedState, u64>(state, |mut s: PacedState| { s.replies_at_close })
+    }
+}
+
 priv layer aether_mcp.ToolHost.Shell(move root: str, read_only_policy: bool): aether_mcp.ToolHost needs { std.sys.Process, std.sys.Fs } {
     let state: std.sync.Shared<std.sync.Mutex<HostState>> = std.sync.Shared.new_mutex<HostState>(HostState {})
     fn execute(call: aether_core.ToolCall) -> aether_core.ToolResult {
+        if aether_mcp.detach_requested(call.arguments) {
+            return fake_detach(root, call)
+        }
         try {
             run_shell(state, root, call)?
         } catch {
@@ -95,6 +207,13 @@ priv layer aether_mcp.ToolHost.Shell(move root: str, read_only_policy: bool): ae
         std.sync.Shared.with_mutex<HostState, ()>(state, |mut s: HostState| {
             s.cancelled.push(call_id.clone())
         })
+    }
+    fn job_running(job_id: str) -> bool {
+        let found: Option<bool> = try std.sys.Fs.exists(std.path.join(root, "job-$job_id"))
+        found ?? false
+    }
+    fn job_kill(job_id: str) {
+        let _: Option<()> = try std.sys.Fs.remove_tree(std.path.join(root, "job-$job_id"))
     }
 }
 
@@ -437,15 +556,15 @@ priv fn filled(n: u64, c: str) -> str {
     out
 }
 
-test "repeat_guard_collapses_only_consecutive_identical_successful_reads" {
+test "repeat_guard_collapses_only_identical_successful_reads" {
     let big = filled(2048, "x")
     let guard = result_memory()
     assert !observe_repeat(mut guard, "exec:a", true, big)
     assert observe_repeat(mut guard, "exec:a", true, big)
     assert observe_repeat(mut guard, "exec:a", true, big)
     assert !observe_repeat(mut guard, "exec:b", true, big)
-    assert !observe_repeat(mut guard, "exec:a", true, big)
     assert observe_repeat(mut guard, "exec:a", true, big)
+    assert observe_repeat(mut guard, "exec:b", true, big)
     assert !observe_repeat(mut guard, "exec:a", false, big)
     assert !observe_repeat(mut guard, "exec:a", false, big)
     assert !observe_repeat(mut guard, "exec:a", true, big)
@@ -529,4 +648,214 @@ test "npm_batch_shims_unwrap_to_the_native_executable" {
     assert aether_mcp.batch_shim_target(shim, "C:\\npm") == .Some("C:\\npm\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe")
     let script = "IF EXIST \"%dp0%\\node.exe\" (\r\n\"%_prog%\"  \"%dp0%\\node_modules\\x\\cli.js\" %*\r\n"
     assert aether_mcp.batch_shim_target(script, "C:\\npm") is .None
+}
+
+test "repeat_memory_collapses_interleaved_repeats_but_not_changed_or_failed_output" {
+    let big = filled(2048, "x")
+    let changed = filled(2048, "y")
+    let guard = result_memory()
+    assert !observe_repeat(mut guard, "a", true, big)
+    assert !observe_repeat(mut guard, "b", true, changed)
+    assert observe_repeat(mut guard, "a", true, big)
+    assert observe_repeat(mut guard, "b", true, changed)
+    assert !observe_repeat(mut guard, "a", true, changed)
+    assert observe_repeat(mut guard, "a", true, changed)
+    assert !observe_repeat(mut guard, "a", false, changed)
+    assert !observe_repeat(mut guard, "a", true, changed)
+    assert observe_repeat(mut guard, "b", true, changed)
+}
+
+test "repeat_memory_remembers_sixteen_calls" {
+    let big = filled(2048, "x")
+    let guard = result_memory()
+    for i in 0..16 {
+        assert !observe_repeat(mut guard, "call-$i", true, big)
+    }
+    assert observe_repeat(mut guard, "call-0", true, big)
+    assert !observe_repeat(mut guard, "call-16", true, big)
+    assert !observe_repeat(mut guard, "call-1", true, big)
+    assert observe_repeat(mut guard, "call-0", true, big)
+}
+
+test "mcp_tools_collapses_an_interleaved_repeat_and_keeps_the_log_path" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("aba")
+        std.sys.write_text(std.path.join(root, "a.txt"), "${filled(900, "a")}\n")?
+        std.sys.write_text(std.path.join(root, "b.txt"), "${filled(900, "b")}\n")?
+        let steps: Vec<PacedStep> = []
+        steps.push(PacedStep { text: "${call_line(1, "exec", "cat a.txt")}\n" })
+        steps.push(PacedStep { after_replies: 1, text: "${call_line(2, "exec", "cat b.txt")}\n" })
+        steps.push(PacedStep { after_replies: 2, text: "${call_line(3, "exec", "cat a.txt")}\n" })
+        steps.push(PacedStep { after_replies: 3 })
+        let replies = run_paced(root, move steps)?
+        assert output_text(by_id(replies, 2)).contains("bbbb")
+        let stub = output_text(by_id(replies, 3))
+        assert stub.starts_with("[unchanged: ")
+        assert stub.contains("-> full output at $root/log-")
+        drop_root(root)
+    }
+}
+
+priv fn run_paced(root: str, move steps: Vec<PacedStep>) -> Vec<std.json.Value> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { McpServerError } {
+    let replies: Vec<std.json.Value> = []
+    provide { std.sys.Stdio.Paced } {
+        for step in steps {
+            PacedProbe.plan(step)
+        }
+        provide { aether_mcp.ToolHost.Shell(root.clone(), false) } {
+            run_mcp_tools_server()?
+        }
+        for line in PacedProbe.written().lines() {
+            replies.push(std.json.Value.parse(line) ?? std.json.Value.Null)
+        }
+    }
+    replies
+}
+
+priv fn writer_and_readers() -> str {
+    let out = "${call_line(1, "exec", "sleep 1000 > held & echo $$! > pid; wait")}\n"
+    for id in 2..=7 {
+        out.push("${call_line(id, "exec", "cat pid")}\n")
+    }
+    out
+}
+
+priv fn process_alive(pid: u64) -> bool needs { std.sys.Process } {
+    try {
+        std.sys.Process.kill(pid, 0)?
+        true
+    } catch {
+        std.os.Errno { code } => code == std.os.EPERM,
+    }
+}
+
+priv fn process_gone(pid: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let parsed: Option<u64> = try std.num.parse_u64(pid)
+    let .Some(number) = parsed else { return false }
+    for _ in 0..200 {
+        if !process_alive(number) {
+            return true
+        }
+        std.time.sleep(std.time.millis(20))
+    }
+    false
+}
+
+priv fn each_answered_once(replies: Vec<std.json.Value>) -> bool {
+    if replies.len() != 7 {
+        return false
+    }
+    for id in 1..=7 {
+        if reply_id(by_id(replies, id)) != id {
+            return false
+        }
+    }
+    true
+}
+
+test "stdin_eof_behind_an_endless_writer_kills_its_group_and_drains_the_queue" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("hangup")
+        let pid_file = std.path.join(root, "pid")
+        let steps: Vec<PacedStep> = []
+        steps.push(PacedStep { text: writer_and_readers() })
+        steps.push(PacedStep { after_file: .Some(pid_file.clone()) })
+        let started = std.sys.Clock.now()
+        let replies = run_paced(root, move steps)?
+        assert std.sys.Clock.now() - started < 40000000000
+        assert each_answered_once(replies)
+        assert is_error(by_id(replies, 1))
+        for id in 2..=7 {
+            assert is_error(by_id(replies, id))
+            assert output_text(by_id(replies, id)) == "not started: client closed stdin"
+        }
+        assert process_gone(std.sys.Fs.read_text(pid_file)?.trim())
+        drop_root(root)
+    }
+}
+
+test "cancelling_an_endless_writer_releases_the_six_queued_readers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("unblock")
+        let pid_file = std.path.join(root, "pid")
+        let steps: Vec<PacedStep> = []
+        steps.push(PacedStep { text: writer_and_readers() })
+        steps.push(PacedStep { after_file: .Some(pid_file.clone()), text: "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n" })
+        steps.push(PacedStep { after_replies: 7 })
+        let replies = run_paced(root, move steps)?
+        assert each_answered_once(replies)
+        assert reply_id(replies[0]) == 1
+        assert is_error(replies[0])
+        let pid = std.sys.Fs.read_text(pid_file)?.trim().clone()
+        for id in 2..=7 {
+            assert !is_error(by_id(replies, id))
+            assert output_text(by_id(replies, id)).contains(pid)
+        }
+        assert process_gone(pid)
+        drop_root(root)
+    }
+}
+
+priv fn detach_line(id: u64, cmd: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"exec\",\"arguments\":{\"cmd\":${aether_core.encode_str(cmd)},\"detach_after_s\":1}}}"
+}
+
+test "detached_writer_holds_the_barrier_until_its_job_exits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("barrier")
+        let steps: Vec<PacedStep> = []
+        steps.push(PacedStep { text: "${detach_line(1, "touch slow")}\n${call_line(2, "exec", "echo READ")}\n${call_line(3, "exec", "touch late")}\n${call_line(4, "exec", "bg status j1")}\n" })
+        steps.push(PacedStep { after_replies: 4, remove: .Some(std.path.join(root, "job-j1")), text: "${call_line(5, "exec", "echo AFTER")}\n" })
+        steps.push(PacedStep { after_replies: 5 })
+        let replies = run_paced(root, move steps)?
+        assert replies.len() == 5
+        assert output_text(by_id(replies, 1)).starts_with("[async job=j1 state=running ")
+        for id in 2..=3 {
+            assert is_error(by_id(replies, id))
+            assert output_text(by_id(replies, id)).starts_with("not started: blocked by j1")
+        }
+        assert !std.sys.Fs.exists(std.path.join(root, "late"))?
+        assert !output_text(by_id(replies, 4)).starts_with("not started")
+        assert output_text(by_id(replies, 5)).contains("AFTER")
+        drop_root(root)
+    }
+}
+
+test "cancelling_a_detaching_writer_kills_its_job_instead_of_holding_the_barrier" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("detach-cancel")
+        let input = lines2(detach_line(1, "touch slow"), "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}")
+        input.push(call_line(2, "exec", "echo FREE"))
+        let replies = run_server(root, false, input)
+        assert replies.len() == 2
+        assert is_error(by_id(replies, 1))
+        assert output_text(by_id(replies, 1)).contains("job j1 killed")
+        assert output_text(by_id(replies, 2)).contains("FREE")
+        assert !std.sys.Fs.exists(std.path.join(root, "job-j1"))?
+        drop_root(root)
+    }
+}
+
+priv fn json_of(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+test "exec_schema_offers_detach_and_only_positive_values_request_it" {
+    assert tools_list_result(false).contains("\"detach_after_s\":{\"minimum\":0,\"type\":\"integer\"}")
+    assert aether_mcp.detach_requested(json_of(r#"{"detach_after_s":5}"#))
+    assert aether_mcp.detach_requested(json_of(r#"{"detach_after_s":"5"}"#))
+    assert !aether_mcp.detach_requested(json_of(r#"{"detach_after_s":0}"#))
+    assert !aether_mcp.detach_requested(json_of(r#"{"cmd":"ls"}"#))
+    assert is_job_control("bg wait j1 --timeout 5")
+    assert !is_job_control("bg start make")
+    assert !is_job_control("bg status j1; touch x")
+}
+
+test "job_control_runs_the_bg_tool_on_path_instead_of_the_shell_builtin" {
+    let decoded = json_of(r#"{"cmd":" bg wait j1 ","cwd":"sub","timeout_s":9,"detach_after_s":3}"#)
+    let rewritten = json_of(job_control_arguments(decoded, " bg wait j1 "))
+    assert aether_mcp.str_member(rewritten, "cmd") == .Some("env bg wait j1")
+    assert aether_mcp.str_member(rewritten, "cwd") == .Some("sub")
+    assert aether_mcp.u64_member(rewritten, "timeout_s") == .Some(9)
+    assert !aether_mcp.detach_requested(rewritten)
 }

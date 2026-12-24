@@ -27,13 +27,48 @@ priv fn set_remove(mut set: CancelSet, id: str) {
     set.ids = move kept
 }
 
+pub fn kill_detached_jobs(job_dir: str, cmd: str, since_ms: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+    for found in aether_supervisor.list_jobs(job_dir) {
+        if found.cmd == cmd && found.state == .Running && found.started_unix_ms >= since_ms {
+            let _ = try_kill_job(job_dir, found.id)
+        }
+    }
+}
+
+priv fn try_kill_job(job_dir: str, job_id: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+    try {
+        aether_supervisor.kill_job(job_dir, job_id)?.state != .Running
+    } catch {
+        aether_exec.job_client.JobError { .. } => false,
+    }
+}
+
+priv fn job_is_running(job_dir: str, job_id: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    try {
+        aether_exec.job_client.load_job(job_dir, job_id)?.state == .Running
+    } catch {
+        aether_exec.job_client.JobError { .. } => false,
+    }
+}
+
+priv fn watch_detaching(move flags: std.sync.Shared<std.sync.Mutex<CancelSet>>, id: str, job_dir: str, cmd: str, since_ms: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+    defer std.sync.Shared.release_mutex(move flags)
+    let done = "done:$id"
+    while !std.sync.Shared.with_mutex(flags, { mut set => set_has(mut set, done) }) {
+        if std.sync.Shared.with_mutex(flags, { mut set => set_has(mut set, id) }) {
+            kill_detached_jobs(job_dir, cmd, since_ms)
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+}
+
 priv layer aether_exec.shell.Cancellation.ForCall(move flags: std.sync.Shared<std.sync.Mutex<CancelSet>>, id: str): aether_exec.shell.Cancellation {
     fn requested() -> bool {
         std.sync.Shared.with_mutex(flags, { mut set => set_has(mut set, id) })
     }
 }
 
-pub layer ToolHost.Live(move executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>>, sandbox_policy: aether_policy.SandboxPolicy): ToolHost needs {
+pub layer ToolHost.Live(move executor: std.sync.Shared<std.sync.Mutex<aether_exec.executor.ToolExecutor>>, sandbox_policy: aether_policy.SandboxPolicy, job_dir: str): ToolHost needs {
     std.sys.Fs,
     std.sys.Env,
     std.sys.Clock,
@@ -54,11 +89,25 @@ pub layer ToolHost.Live(move executor: std.sync.Shared<std.sync.Mutex<aether_exe
     defer aether_agent.live.release_executor(move executor)
     let flags: std.sync.Shared<std.sync.Mutex<CancelSet>> = std.sync.Shared.new_mutex<CancelSet>(CancelSet {})
     fn execute(call: aether_core.ToolCall) -> aether_core.ToolResult {
-        let result = provide { aether_exec.shell.Cancellation.ForCall(flags.share(), call.id.clone()) } {
-            let own = std.sync.Shared.with_mutex(executor, { mut e => e.share() })
-            defer aether_exec.executor.ToolExecutor.release(move own)
-            own.execute_one(call)
+        let detaching = aether_mcp.detach_requested(call.arguments)
+        let cmd = aether_mcp.str_member(call.arguments, "cmd") ?? ""
+        let since_ms = aether_exec.status.unix_ms_now()
+        let result = scope {
+            let watcher = fork {
+                if detaching {
+                    watch_detaching(flags.share(), call.id, job_dir, cmd, since_ms)
+                }
+            }
+            let done = provide { aether_exec.shell.Cancellation.ForCall(flags.share(), call.id.clone()) } {
+                let own = std.sync.Shared.with_mutex(executor, { mut e => e.share() })
+                defer aether_exec.executor.ToolExecutor.release(move own)
+                own.execute_one(call)
+            }
+            std.sync.Shared.with_mutex(flags, { mut set => set_add(mut set, "done:${call.id}") })
+            std.tasks.Task.join_ok(move watcher)
+            done
         }
+        std.sync.Shared.with_mutex(flags, { mut set => set_remove(mut set, "done:${call.id}") })
         std.sync.Shared.with_mutex(flags, { mut set => set_remove(mut set, call.id) })
         result
     }
@@ -76,6 +125,12 @@ pub layer ToolHost.Live(move executor: std.sync.Shared<std.sync.Mutex<aether_exe
     }
     fn cancel(call_id: str) {
         std.sync.Shared.with_mutex(flags, { mut set => set_add(mut set, call_id) })
+    }
+    fn job_running(job_id: str) -> bool {
+        job_is_running(job_dir, job_id)
+    }
+    fn job_kill(job_id: str) {
+        let _ = try_kill_job(job_dir, job_id)
     }
 }
 

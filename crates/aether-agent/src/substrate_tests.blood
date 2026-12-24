@@ -194,3 +194,10 @@ test "expired login and billing 403 classify as auth_or_billing failover" {
     assert classify_claude_account_failure(.None, billing) == .Some(ClaudeAccountFailure.AuthOrBilling)
     assert is_claude_auth_failure(.None, billing)
 }
+
+test "kv cache miss json carries the diverging slot or null" {
+    let named: SubstrateEvent = .KvCacheMiss { engine: "run", step: 2, provider: "anthropic", model: "m", reason: "prefix_changed", expected_cached: 8500, actual_cached: 0, missed_tokens: 8500, prev_cached: 0, ts_ms: 7, first_diverging_slot: .Some("msg[1]") }
+    let unnamed: SubstrateEvent = .KvCacheMiss { engine: "run", step: 2, provider: "anthropic", model: "m", reason: "cold_or_stalled", expected_cached: 8500, actual_cached: 0, missed_tokens: 8500, prev_cached: 0, ts_ms: 7 }
+    assert named.to_json().contains("\"first_diverging_slot\":\"msg[1]\"")
+    assert unnamed.to_json().contains("\"first_diverging_slot\":null")
+}

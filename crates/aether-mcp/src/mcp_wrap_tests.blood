@@ -617,10 +617,32 @@ test "running_lines_report_supervisor_phase_and_last_output_age_when_tracked" {
         assert cargo.starts_with("[aether wrap-claude] exec draining 0s (last output 1")
         assert cargo.contains("s ago): cargo test")
         assert line_ending(lines, "make all") == "[aether wrap-claude] exec running 0s (no output yet): make all"
-        assert line_ending(lines, "ls") == "[aether wrap-claude] exec running 0s: ls"
+        assert line_ending(lines, "ls") == "[aether wrap-claude] exec queued behind make all (elapsed 0s, no output yet): ls"
         let _ = step(mut progress, ev_user("t1", "ok"), 1.0)
         assert !progress.running_keys.contains("t1")
         assert running_lines(progress, 0, statuses).len() == 2
+    }
+}
+
+test "running_lines_label_calls_behind_a_writer_as_queued" {
+    provide { std.sys.Clock.Live } {
+        let progress = progress_new(.None)
+        let blocks = "[${tool_use("t1", "cat a")},${tool_use("t2", "touch held")},${tool_use("t3", "ls")},${tool_use("t4", "cat b")}]"
+        let _ = step(mut progress, ev_assistant("m1", blocks, usage_json(1, 0, 0, 1)), 0.0)
+        let now = aether_exec.status.unix_ms_now()
+        let statuses: Vec<aether_exec.status.ExecStatusRecord> = []
+        statuses.push(status_record("cat a", .Running, now - 40000, .None))
+        let waiting = running_lines(progress, 0, statuses)
+        assert line_ending(waiting, "touch held") == "[aether wrap-claude] exec queued behind cat a (elapsed 0s, no output yet): touch held"
+        assert line_ending(waiting, "ls") == "[aether wrap-claude] exec queued behind touch held (elapsed 0s, no output yet): ls"
+        let _ = step(mut progress, ev_user("t1", "ok"), 1.0)
+        statuses.clear()
+        statuses.push(status_record("touch held", .Running, now - 40000, .Some(now - 12000)))
+        let held = running_lines(progress, 0, statuses)
+        assert line_ending(held, "touch held").starts_with("[aether wrap-claude] exec running 0s (last output 1")
+        for cmd in ["ls", "cat b"] {
+            assert line_ending(held, cmd).starts_with("[aether wrap-claude] exec queued behind touch held (elapsed 0s, last output 1")
+        }
     }
 }
 

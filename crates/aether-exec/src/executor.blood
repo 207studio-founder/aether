@@ -338,29 +338,27 @@ priv fn absorb(mut batch: BatchOutcome, one: OneOutcome) {
 
 pub fn ToolExecutor.execute_batch_cancellable(e: ToolExecutor, calls: Vec<aether_core.ToolCall>) -> BatchOutcome needs { Services, aether_exec.win32.Kernel32 } {
     let batch = empty_batch()
-    if calls.len() <= 1 || !can_parallelize(e.settings.gate, calls) {
-        batch.cancelled = aether_exec.shell.Cancellation.requested()
-        for call in calls {
-            if batch.cancelled || aether_exec.shell.Cancellation.requested() {
-                batch.cancelled = true
-                let skipped = failed(call, "tool execution skipped: turn cancelled")
-                batch.results.push(skipped.result.clone())
-                continue
-            }
-            let seq = next_seq(e.state, 1)
-            let one = execute_cancellable(e.settings, e.state, call, seq)
-            absorb(mut batch, one)
-        }
-        return batch
-    }
     batch.cancelled = aether_exec.shell.Cancellation.requested()
-    let base = next_seq(e.state, calls.len())
-    let outcomes = run_parallel(e.settings, e.state, calls, base, 0)
-    for one in outcomes { absorb(mut batch, one) }
+    let start: u64 = 0
+    while start < calls.len() {
+        if batch.cancelled || aether_exec.shell.Cancellation.requested() {
+            batch.cancelled = true
+            let skipped = failed(calls[start], "tool execution skipped: turn cancelled")
+            batch.results.push(skipped.result.clone())
+            start += 1
+            continue
+        }
+        let end = start + 1
+        while end < calls.len() && can_parallelize(e.settings.gate, calls[start..end + 1]) { end += 1 }
+        let base = next_seq(e.state, end - start)
+        let outcomes = run_parallel(e.settings, e.state, calls[start..end], base, 0)
+        for one in outcomes { absorb(mut batch, one) }
+        start = end
+    }
     batch
 }
 
-priv fn run_parallel(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, calls: Vec<aether_core.ToolCall>, base: u64, at: u64) -> Vec<OneOutcome> needs { Services, aether_exec.win32.Kernel32 } {
+priv fn run_parallel(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, calls: [aether_core.ToolCall], base: u64, at: u64) -> Vec<OneOutcome> needs { Services, aether_exec.win32.Kernel32 } {
     if at + 1 == calls.len() { return [execute_cancellable(settings, state, calls[at], base + at)] }
     scope {
         let head = fork { execute_cancellable(settings, state, calls[at], base + at) }
@@ -742,7 +740,7 @@ priv fn requires_approval(call: aether_core.ToolCall) -> bool {
     call.name == "patch" && arg_str(call.arguments, "op") != .Some("read")
 }
 
-priv fn can_parallelize(gate: aether_policy.PolicyGate, calls: Vec<aether_core.ToolCall>) -> bool needs { std.sys.Fs } {
+priv fn can_parallelize(gate: aether_policy.PolicyGate, calls: [aether_core.ToolCall]) -> bool needs { std.sys.Fs } {
     let write_paths: Set<str> = Set.new()
     let read_paths: Set<str> = Set.new()
     let has_mutating_sh = false

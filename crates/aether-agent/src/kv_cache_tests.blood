@@ -83,3 +83,49 @@ test "detects unexpected prefix mutation and ignores route switch" {
     mon.begin_request(kv_shape("anthropic", "claude-sonnet-5-5", "sys-v2-mutated", msgs))
     assert mon.finish_request(3, kv_usage(6200, 80, 0, 0)).is_none()
 }
+
+priv fn kv_slot_after(move next: PromptShape) -> Option<str> needs { std.test.Asserts } {
+    let mon = KvCacheMonitor.new()
+    mon.begin_request(kv_shape("anthropic", "claude-sonnet-5-5", "sys", kv_history(["a", "b", "c"])))
+    assert mon.finish_request(1, kv_usage(500, 100, 0, 8000)).is_none()
+    mon.begin_request(move next)
+    let miss = mon.finish_request(2, kv_usage(8500, 100, 0, 0))
+    let .Some(found) = miss else {
+        std.test.fail_msg("cold read must fire miss")
+        return .None
+    }
+    found.first_diverging_slot.clone()
+}
+
+priv fn kv_history(texts: Vec<str>) -> Vec<aether_core.Message> {
+    let out: Vec<aether_core.Message> = []
+    for t in texts { out.push(aether_core.Message.user_text(t)) }
+    out
+}
+
+priv fn kv_next(sys: str, texts: Vec<str>) -> PromptShape {
+    kv_shape("anthropic", "claude-sonnet-5-5", sys, kv_history(texts))
+}
+
+test "miss names system before later message changes" {
+    assert kv_slot_after(kv_next("sys-v2", ["x", "b", "c"])) == .Some("system")
+}
+
+test "miss names changed tool specs" {
+    let tools: Vec<aether_core.ToolSpec> = [aether_core.ToolSpec { name: "read", description: "read", parameters: .Null }]
+    let next = PromptShape.from_request("anthropic", "claude-sonnet-5-5", .Some("k1"), "sys", tools, kv_history(["a", "b", "c"]))
+    assert kv_slot_after(move next) == .Some("tools")
+}
+
+test "miss names the first differing message" {
+    assert kv_slot_after(kv_next("sys", ["a", "B", "C"])) == .Some("msg[1]")
+}
+
+test "miss on truncated history names the previous length" {
+    assert kv_slot_after(kv_next("sys", ["a", "b"])) == .Some("msg[3]")
+}
+
+test "miss on a clean local prefix names no slot" {
+    assert kv_slot_after(kv_next("sys", ["a", "b", "c"])) == .None
+    assert kv_slot_after(kv_next("sys", ["a", "b", "c", "d"])) == .None
+}

@@ -51,6 +51,13 @@ priv fn tools_config(root: str) -> aether_mcp.McpToolsConfig {
     }
 }
 
+priv fn replied_stdin(input: str, replies: u64) -> Vec<aether_mcp.mcp.PacedStep> {
+    let steps: Vec<aether_mcp.mcp.PacedStep> = []
+    steps.push(aether_mcp.mcp.PacedStep { text: input.clone() })
+    steps.push(aether_mcp.mcp.PacedStep { after_replies: replies })
+    steps
+}
+
 priv fn timed_call(id: u64, cmd: str, timeout_s: u64) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"exec\",\"arguments\":{\"cmd\":${aether_core.encode_str(cmd)},\"timeout_s\":$timeout_s}}}"
 }
@@ -81,18 +88,21 @@ test "live mcp-tools session runs real shell commands over stdio, times out and 
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks } {
         let root = live_root("tools")?
         defer drop_live_root(root)
-        provide { std.sys.Env.Fixed(isolated_env(root)?), std.sys.Stdio.Capture } {
-            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
-            std.sys.Stdio.Capture.feed_text("${timed_call(2, "echo hello-$$((40+2)) | tee out.txt", 30)}\n")
-            std.sys.Stdio.Capture.feed_text("${timed_call(3, "seq 1 6000", 30)}\n")
-            std.sys.Stdio.Capture.feed_text("${timed_call(4, "sleep 30", 1)}\n")
-            for id in 5..=36 {
-                std.sys.Stdio.Capture.feed_text("${timed_call(id, "echo parallel-$id", 30)}\n")
+        let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n"
+        input.push("${timed_call(2, "echo hello-$$((40+2)) | tee out.txt", 30)}\n")
+        input.push("${timed_call(3, "seq 1 6000", 30)}\n")
+        input.push("${timed_call(4, "sleep 30", 1)}\n")
+        for id in 5..=36 {
+            input.push("${timed_call(id, "echo parallel-$id", 30)}\n")
+        }
+        provide { std.sys.Env.Fixed(isolated_env(root)?), std.sys.Stdio.Paced } {
+            for step in replied_stdin(input, 36) {
+                aether_mcp.mcp.PacedProbe.plan(step)
             }
             let sid = aether_mcp.run_mcp_tools(tools_config(root))?
             assert sid.starts_with("mcp-")
             assert sid.len() == 16
-            let written = (std.sys.Stdio.Capture.stdout_text() ?? "").lines()
+            let written = aether_mcp.mcp.PacedProbe.written().lines()
             assert written.len() == 36
             for id in 5..=36 {
                 assert reply_text(reply_for(written, id)).contains("parallel-$id")
@@ -113,7 +123,7 @@ test "live mcp-tools session runs real shell commands over stdio, times out and 
             assert reply_failed(slow)
             assert reply_text(slow).contains("timed out")
             assert std.sys.Fs.exists(std.path.join(root, "state/ledger.json"))?
-            assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("[aether] sandbox: test capability")
+            assert aether_mcp.mcp.PacedProbe.errors().contains("[aether] sandbox: test capability")
         }
     }
 }
@@ -128,12 +138,16 @@ test "live mcp-tools read-only calls overlap instead of queueing behind one exec
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks } {
         let root = live_root("overlap")?
         defer drop_live_root(root)
-        provide { std.sys.Env.Fixed(isolated_env(root)?), std.sys.Stdio.Capture } {
-            for id in 1..=2 {
-                std.sys.Stdio.Capture.feed_text("${timed_call(id, "date +%s; sleep 4; date +%s", 25)}\n")
+        let input = ""
+        for id in 1..=2 {
+            input.push("${timed_call(id, "date +%s; sleep 4; date +%s", 25)}\n")
+        }
+        provide { std.sys.Env.Fixed(isolated_env(root)?), std.sys.Stdio.Paced } {
+            for step in replied_stdin(input, 2) {
+                aether_mcp.mcp.PacedProbe.plan(step)
             }
             let _ = aether_mcp.run_mcp_tools(tools_config(root))?
-            let written = (std.sys.Stdio.Capture.stdout_text() ?? "").lines()
+            let written = aether_mcp.mcp.PacedProbe.written().lines()
             let (first_start, first_end) = span_of(reply_text(reply_for(written, 1)))?
             let (second_start, second_end) = span_of(reply_text(reply_for(written, 2)))?
             assert first_start > 0 && second_start > 0
@@ -193,7 +207,7 @@ priv fn provide_tool_host(root: str, move executor: std.sync.Shared<std.sync.Mut
         aether_exec.services.ReceiptLedger.Memory,
     } {
         provide { McpOutput.Recorded } {
-        provide { aether_mcp.ToolHost.Live(move executor, .WorkspaceWrite) } {
+        provide { aether_mcp.ToolHost.Live(move executor, .WorkspaceWrite, std.path.join(root, "jobs")) } {
             exercise_tool_host(root)
         }
         }
@@ -387,5 +401,22 @@ test "live mcp command entry prints help and reports a missing url" {
         list.push("list")
         assert aether_mcp.run_mcp_command(list) == 64
         assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("AETHER_MCP_URL")
+    }
+}
+
+test "cancel watcher kills the matching detached job record and leaves others alone" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = live_root("watch")?
+        defer drop_live_root(root)
+        let jobs = std.path.join(root, "jobs")
+        for pair in [("mine", "make all"), ("other", "make docs")] {
+            let record = aether_exec.job_client.AsyncJobRecord { id: pair.0.clone(), cmd: pair.1.clone(), cwd: root.clone(), state: .Running, started_unix_ms: 10, log_path: "" }
+            aether_exec.job_client.save_job_record(jobs, pair.0, record)?
+        }
+        aether_mcp.kill_detached_jobs(jobs, "make all", 11)
+        assert aether_exec.job_client.load_job(jobs, "mine")?.state == .Running
+        aether_mcp.kill_detached_jobs(jobs, "make all", 10)
+        assert aether_exec.job_client.load_job(jobs, "mine")?.state == .Killed
+        assert aether_exec.job_client.load_job(jobs, "other")?.state == .Running
     }
 }

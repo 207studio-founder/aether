@@ -34,7 +34,7 @@ pub enum AgentEvent {
     LoopFallback { kind: str, stage: u8, summary: str }
     DoneCheck { passed: bool, attempt: u64, summary: str }
     StreamRetry { attempt: u64, max_retries: u64, wait_ms: u64, failover: bool, reason: str }
-    KvCacheMiss { step: u64, provider: str, model: str, reason: str, expected_cached: u64, actual_cached: u64, missed_tokens: u64, prev_cached: u64 }
+    KvCacheMiss { step: u64, provider: str, model: str, reason: str, expected_cached: u64, actual_cached: u64, missed_tokens: u64, prev_cached: u64, first_diverging_slot: Option<str> = .None }
     Error { message: str }
 }
 
@@ -811,7 +811,7 @@ priv fn record_usage(mut a: AgentLoop, step_number: u64, step: StepContext, stre
     a.meter.record_turn(streamed.context_tokens, streamed.usage)
     a.last_turn_usage.add_assign(streamed.usage)
     if a.kv_cache_monitor.finish_request(step_number, streamed.usage) is .Some(miss) {
-        Frontend.emit(AgentEvent.KvCacheMiss { step: miss.step, provider: miss.provider.clone(), model: miss.model.clone(), reason: miss.reason.as_str(), expected_cached: miss.expected_cached, actual_cached: miss.actual_cached, missed_tokens: miss.missed_tokens, prev_cached: miss.prev_cached })
+        Frontend.emit(AgentEvent.KvCacheMiss { step: miss.step, provider: miss.provider.clone(), model: miss.model.clone(), reason: miss.reason.as_str(), expected_cached: miss.expected_cached, actual_cached: miss.actual_cached, missed_tokens: miss.missed_tokens, prev_cached: miss.prev_cached, first_diverging_slot: miss.first_diverging_slot.clone() })
     }
     if a.usage_log_path is .Some(path) { append_usage_jsonl(path, step_number, step, streamed.usage) }
     Frontend.emit(AgentEvent.MeterLine { line: a.meter.format_line() })

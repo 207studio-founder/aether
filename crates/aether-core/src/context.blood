@@ -109,8 +109,8 @@ pub fn ContextAssembler.assemble_with_system(mut a: ContextAssembler, tree: Sess
     let current_epoch: u64 = tree.compact_epoch()
     if current_epoch > a.last_applied_epoch { a.last_applied_epoch = current_epoch }
     let collected: Vec<Message> = []
-    let cache_anchor_index: Option<u64> = collect_messages(tree, chain, a.last_applied_epoch > 0, mut collected)
-    let messages: Vec<Message> = sanitize_tool_pairs(collected)
+    let collected_anchor: Option<u64> = collect_messages(tree, chain, a.last_applied_epoch > 0, mut collected)
+    let (messages, cache_anchor_index) = sanitize_tool_pairs(collected, collected_anchor)
 
     let hashes: Vec<[u8; 32]> = []
     let wire: [u8; 32] = [0u8; 32]
@@ -225,10 +225,12 @@ priv fn has_result(message: Message, id: str) -> bool {
     false
 }
 
-priv fn sanitize_tool_pairs(messages: Vec<Message>) -> Vec<Message> {
+priv fn sanitize_tool_pairs(messages: Vec<Message>, anchor: Option<u64>) -> (Vec<Message>, Option<u64>) {
     let out: Vec<Message> = []
+    let remapped: Option<u64> = .None
     let i: u64 = 0
     while i < messages.len() {
+        if anchor == .Some(i) { remapped = .Some(out.len()) }
         out.push(messages[i].clone())
         if messages[i].role != .Assistant || !messages[i].has_tool_use() {
             i += 1
@@ -241,6 +243,7 @@ priv fn sanitize_tool_pairs(messages: Vec<Message>) -> Vec<Message> {
                     tool_message.blocks.push(ContentBlock.ToolResult(interrupted(call.id, call.name)))
                 }
             }
+            if anchor == .Some(i + 1) { remapped = .Some(out.len()) }
             out.push(tool_message)
             i += 2
             continue
@@ -252,7 +255,7 @@ priv fn sanitize_tool_pairs(messages: Vec<Message>) -> Vec<Message> {
         out.push(Message.tool_results(move results))
         i += 1
     }
-    out
+    (out, remapped)
 }
 
 pub fn auto_compact_conversation(

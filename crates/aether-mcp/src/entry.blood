@@ -156,7 +156,7 @@ pub fn run_mcp_tools(config: McpToolsConfig) -> str needs {
     settings.with_operator_roots(config.read_roots, config.write_scratch)
     settings.with_exec_status_dir(config.exec_status_dir)
     settings.with_ledger_path(.Some(ledger_path.clone()))
-    settings.with_job_dir(.Some(job_dir))
+    settings.with_job_dir(.Some(job_dir.clone()))
     if config.supervisor is .Some(launcher) {
         settings.with_supervisor(launcher)
     } else {
@@ -181,7 +181,7 @@ pub fn run_mcp_tools(config: McpToolsConfig) -> str needs {
         executor.set_default_detach_after(.Some(config.exec_detach_after))
         let shared_executor = aether_agent.live.share_executor(move executor)
         defer aether_agent.live.release_executor(move shared_executor)
-        provide { aether_mcp.ToolHost.Live(shared_executor.share(), config.sandbox_policy), aether_mcp.mcp.McpOutput.Stdio } {
+        provide { aether_mcp.ToolHost.Live(shared_executor.share(), config.sandbox_policy, job_dir.clone()), aether_mcp.mcp.McpOutput.Stdio } {
             try {
                 aether_mcp.mcp.run_mcp_tools_server()?
             } catch {

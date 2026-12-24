@@ -47,6 +47,7 @@ pub struct KvCacheMiss {
     pub actual_cached: u64
     pub missed_tokens: u64
     pub prev_cached: u64
+    pub first_diverging_slot: Option<str> = .None
 }
 
 @derive(std.Eq)
@@ -88,6 +89,16 @@ priv fn is_prefix_extension(next: PromptShape, prev: PromptShape) -> bool {
         if next.message_hashes[i] != prev.message_hashes[i] { return false }
     }
     true
+}
+
+priv fn first_diverging_slot(next: PromptShape, prev: PromptShape) -> Option<str> {
+    if next.system_hash != prev.system_hash { return .Some("system") }
+    if next.tools_hash != prev.tools_hash { return .Some("tools") }
+    for i in 0..prev.message_hashes.len() {
+        if i >= next.message_hashes.len() { return .Some("msg[${prev.message_hashes.len()}]") }
+        if next.message_hashes[i] != prev.message_hashes[i] { return .Some("msg[$i]") }
+    }
+    .None
 }
 
 pub struct TailGapModel {
@@ -224,16 +235,19 @@ pub fn KvCacheMonitor.finish_request(mut k: KvCacheMonitor, step: u64, usage: ae
     let prev_read = k.tail_gap.prev_read ?? 0
     let expected = if !provider_caches_implicitly(shape.provider) && k.last_cached_boundary > 0 { k.last_cached_boundary } else { k.last_prompt_tokens }
 
+    let slot: Option<str> = .None
+    if k.last_shape is .Some(prev) { slot = first_diverging_slot(shape, prev) }
+
     let miss: Option<KvCacheMiss> = .None
     if k.pending_has_baseline && expected >= MIN_MISSED_TOKENS {
         let gap = expected.saturating_sub(read)
         if !k.pending_prefix_preserved && gap >= MIN_MISSED_TOKENS {
-            miss = .Some(cache_miss(step, shape, .PrefixChanged, expected, read, prev_read))
+            miss = .Some(cache_miss(step, shape, .PrefixChanged, expected, read, prev_read, slot.clone()))
             k.tail_gap.reset()
             k.tail_gap.record_read(shape.provider, read)
         } else if k.tail_gap.is_miss(shape.provider, expected, read) {
             let reason: KvCacheMissReason = if k.tail_gap.is_regression(shape.provider, read) { .Regression } else { .ColdOrStalled }
-            miss = .Some(cache_miss(step, shape, reason, expected, read, prev_read))
+            miss = .Some(cache_miss(step, shape, reason, expected, read, prev_read, slot.clone()))
             k.tail_gap.record_read(shape.provider, read)
         } else {
             k.tail_gap.observe_clean(shape.provider, gap, read)
@@ -253,7 +267,7 @@ pub fn KvCacheMonitor.finish_request(mut k: KvCacheMonitor, step: u64, usage: ae
     miss
 }
 
-priv fn cache_miss(step: u64, shape: PromptShape, reason: KvCacheMissReason, expected: u64, read: u64, prev_read: u64) -> KvCacheMiss {
+priv fn cache_miss(step: u64, shape: PromptShape, reason: KvCacheMissReason, expected: u64, read: u64, prev_read: u64, move slot: Option<str>) -> KvCacheMiss {
     KvCacheMiss {
         step,
         provider: shape.provider.clone(),
@@ -263,5 +277,6 @@ priv fn cache_miss(step: u64, shape: PromptShape, reason: KvCacheMissReason, exp
         actual_cached: read,
         missed_tokens: expected.saturating_sub(read),
         prev_cached: prev_read,
+        first_diverging_slot: slot,
     }
 }

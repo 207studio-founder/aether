@@ -426,6 +426,87 @@ test "sequential batch cancel preserves completed first call truthfully" {
     }
 }
 
+test "mixed batch runs contiguous waves in order with monotonic sequence ids" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.write_text(std.path.join(t.path(), "state.txt"), "before\n")?
+        std.sys.write_text(std.path.join(t.path(), "hook.sh"), r"p=$(cat)
+meet() { i=0; while [ ! -e $1 ]; do i=$((i+1)); [ $i -gt 500 ] && exit 2; sleep 0.01; done; }
+case $p in
+*tag-r1*) touch a1; meet a2; sleep 0.1; touch d1 ;;
+*tag-r2*) touch a2; meet a1; sleep 0.1; touch d2 ;;
+*tag-m*) [ -e d1 ] && [ -e d2 ] && [ ! -e a3 ] && [ ! -e a4 ] || exit 2 ;;
+*tag-r3*) touch a3; meet a4 ;;
+*tag-r4*) touch a4; meet a3 ;;
+esac
+")?
+        let exec = make_executor(t.path(), ["sh ./hook.sh"])?
+        defer exec.close()
+        let calls: Vec<aether_core.ToolCall> = [
+            sh("r1", "echo tag-r1; cat state.txt")?,
+            sh("r2", "echo tag-r2; cat state.txt")?,
+            sh("m", "echo tag-m; echo after > state.txt")?,
+            sh("r3", "echo tag-r3; cat state.txt")?,
+            sh("r4", "echo tag-r4; cat state.txt")?,
+        ]
+        let batch = exec.execute_batch_cancellable(calls)
+        assert !batch.cancelled
+        assert batch.results.len() == 5
+        for i in 0..5 {
+            assert batch.results[i].tool_call_id == calls[i].id
+            assert !batch.results[i].is_error
+        }
+        assert batch.results[0].output.contains("before")
+        assert batch.results[1].output.contains("before")
+        assert batch.results[3].output.contains("after")
+        assert batch.results[4].output.contains("after")
+        let mutate_key = aether_exec.services.ReceiptLedger.compute_key("turn_1", "sh", calls[2].arguments, 2)
+        assert aether_exec.services.ReceiptLedger.lookup(mutate_key).is_some()
+        let next = sh("n", "echo next > next.txt")?
+        assert !exec.execute_one(next).is_error
+        let next_key = aether_exec.services.ReceiptLedger.compute_key("turn_1", "sh", next.arguments, 5)
+        assert aether_exec.services.ReceiptLedger.lookup(next_key).is_some()
+    }
+}
+
+test "cancel during a wave skips later waves and keeps termination confirmation" {
+    provide { LibHost } {
+        let t = test_dir()?
+        defer std.test.TempDir.close_quiet(move t)
+        let helper = std.path.join(t.path(), "grandchild_mark.sh")
+        std.sys.write_text(helper, "#!/bin/sh\n(echo started > \"$$1\"; sleep 0.5; echo leaked > \"$$2\") &\nwait\n")?
+        make_mode(helper, 493)?
+        let exec = make_executor(t.path(), [])?
+        defer exec.close()
+        LibCancel.cancel_when_exists(std.path.join(t.path(), "wave1.txt"))
+        LibCancel.cancel_when_exists(std.path.join(t.path(), "wave2.txt"))
+        let calls: Vec<aether_core.ToolCall> = [
+            sh("w1", "./grandchild_mark.sh wave1.txt leak1.txt")?,
+            sh("w2", "./grandchild_mark.sh wave2.txt leak2.txt")?,
+            sh("m", "echo never > mutated.txt")?,
+            call("p", "patch", "{\"op\":\"write\",\"path\":\"later.txt\",\"content\":\"never\"}")?,
+        ]
+        let batch = exec.execute_batch_cancellable(calls)
+        assert batch.cancelled
+        assert batch.termination_confirmed
+        assert batch.unconfirmed_reasons.is_empty()
+        assert batch.termination_scope != .NoSubprocess
+        assert batch.results.len() == 4
+        for i in 0..4 {
+            assert batch.results[i].tool_call_id == calls[i].id
+            assert batch.results[i].is_error
+        }
+        assert batch.results[2].output.contains("skipped")
+        assert batch.results[3].output.contains("skipped")
+        assert !exists(std.path.join(t.path(), "mutated.txt"))?
+        assert !exists(std.path.join(t.path(), "later.txt"))?
+        pause(700)
+        assert !exists(std.path.join(t.path(), "leak1.txt"))?
+        assert !exists(std.path.join(t.path(), "leak2.txt"))?
+    }
+}
+
 test "shell success cleans silent background descendant before marker" {
     provide { LibHost } {
         let t = test_dir()?
