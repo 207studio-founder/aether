@@ -20,16 +20,6 @@ priv fn invalid_limit(raw: str) -> str {
     "invalid limit '$raw': expected positive integer, 0, or \"unlimited\""
 }
 
-pub fn parse_optional_u32_limit(raw: str) -> Option<u32> fails { LimitError } {
-    let .Some(v) = parse_optional_u64_limit(raw)? else { return .None }
-    if v > 4294967295 { fail LimitError { message: "invalid limit '$raw': value exceeds u32::MAX" } }
-    .Some(v.to_u32())
-}
-
-pub fn parse_optional_usize_limit(raw: str) -> Option<u64> fails { LimitError } {
-    parse_optional_u64_limit(raw)?
-}
-
 pub fn parse_json_u64_limit(raw: Option<std.json.Value>, field: str, default: Option<u64>) -> Option<u64> fails { LimitError } {
     if raw is .Some(val) {
         match val {

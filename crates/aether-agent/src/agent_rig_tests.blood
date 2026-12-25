@@ -15,7 +15,17 @@ pub struct RigOptions {
     pub accounts: u64 = 1
     pub healthy: u64 = 1
     pub cancel_batches: bool = false
-    pub handoff: Option<str> = .None
+    pub critic: Vec<ScriptItem> = []
+    pub rollback: Rollback = .Clean
+    pub persist_fails: bool = false
+}
+
+@derive(Copy, std.Eq)
+pub enum Rollback {
+    Clean
+    Untouched
+    Partial
+    SessionRefuses
 }
 
 pub struct RigFile {
@@ -29,12 +39,11 @@ pub struct RigState {
     pub streams: Vec<Vec<ScriptItem>>
     pub cursors: Vec<u64>
     pub requests: Vec<aether_wire.CompletionRequest>
-    pub handoff_requests: Vec<aether_wire.CompletionRequest>
+    pub side_requests: Vec<aether_wire.CompletionRequest>
     pub messages: Vec<aether_core.Message>
     pub epoch: u64
     pub checkpoints: Map<str, u64>
     pub snapshots: Map<str, Vec<RigFile>>
-    pub commits: Vec<Option<str>>
     pub events: Vec<AgentEvent>
     pub sleeps: Vec<u64>
     pub instruction: str
@@ -43,9 +52,7 @@ pub struct RigState {
 pub service RigControl {
     fn request_count() -> u64;
     fn request_text(index: u64) -> str;
-    fn handoff_text() -> str;
-    fn handoff_had_tools() -> bool;
-    fn commits() -> Vec<Option<str>>;
+    fn side_request_count() -> u64;
     fn events() -> Vec<AgentEvent>;
     fn sleeps() -> Vec<u64>;
     fn assistant_texts() -> Vec<str>;
@@ -74,11 +81,11 @@ priv fn rig_open(state: std.sync.Shared<std.sync.Mutex<RigState>>, move request:
         let side = request.tools.is_empty()
         let reply: Option<ScriptReply> = .None
         if side {
-            st.handoff_requests.push(move request)
-            if st.options.handoff is .Some(text) {
-                reply = .Some(ScriptReply.Stream { items: [ScriptItem.Event { event: aether_wire.StreamEvent.TextDelta { text: "$text" } }] })
+            st.side_requests.push(move request)
+            if st.options.critic.is_empty() {
+                reply = .Some(ScriptReply.OpenFails { error: aether_wire.WireError.ApiStatus { status: 500, body: "critic-down" } })
             } else {
-                reply = .Some(ScriptReply.OpenFails { error: aether_wire.WireError.ApiStatus { status: 500, body: "fail" } })
+                reply = .Some(ScriptReply.Stream { items: st.options.critic.clone() })
             }
         } else {
             st.requests.push(move request)
@@ -187,7 +194,6 @@ pub layer Wire.Rig(move state: std.sync.Shared<std.sync.Mutex<RigState>>): Wire,
             .Fail { error } => fail error.clone(),
         }
     }
-    fn finished(stream: u64) -> bool { true }
     fn close(stream: u64) {}
     fn account_count(provider: str, billing: aether_auth.BillingPolicy) -> u64 { rig_options(state).accounts }
     fn healthy_account_count(provider: str, billing: aether_auth.BillingPolicy) -> u64 { rig_options(state).healthy }
@@ -201,8 +207,9 @@ pub layer Wire.Rig(move state: std.sync.Shared<std.sync.Mutex<RigState>>): Wire,
     fn set_latest_instruction(text: str) {
         std.sync.Shared.with_mutex<RigState, ()>(state, { mut st => st.instruction = text.clone() })
     }
-    fn persist_task_state(path: str) {
-        try { std.sys.Fs.write(path, std.bytes.of_str("{}"))? } catch { std.sys.IoError { .. } => return }
+    fn persist_task_state(path: str) fails { SessionError } {
+        if rig_options(state).persist_fails { fail SessionError { message: "ledger is read only" } }
+        try { std.sys.Fs.write(path, std.bytes.of_str("{}"))? } catch { std.sys.IoError { kind, .. } => fail SessionError { message: "$kind" } }
     }
     fn assemble(system_prompt: str) -> aether_core.AssembledContext {
         let messages = rig_messages(state)
@@ -217,23 +224,22 @@ pub layer Wire.Rig(move state: std.sync.Shared<std.sync.Mutex<RigState>>): Wire,
         let cut = messages.len() - keep_recent
         .Some(aether_core.CompactionSnapshot { anchor_head_id: "head", keep_from_node_id: .None, dropped_nodes: cut, dropped_messages: messages.slice(0, cut), task_state: aether_core.TaskState.new("rig", "RIG_GOAL") })
     }
-    fn commit_compaction(move snapshot: aether_core.CompactionSnapshot, handoff: Option<str>) -> Option<aether_core.CompactionReport> {
+    fn commit_compaction(move snapshot: aether_core.CompactionSnapshot) -> Option<aether_core.CompactionReport> {
         let dropped = snapshot.dropped_nodes
         std.sync.Shared.with_mutex<RigState, ()>(state, { mut st =>
-            st.commits.push(handoff.clone())
-            let note = if handoff is .Some(text) { "$text" } else { "" }
-            let next: Vec<aether_core.Message> = [aether_core.Message.user_text("[COMPACTED_CONTEXT]\n$note")]
+            let next: Vec<aether_core.Message> = [aether_core.Message.user_text("[COMPACTED_CONTEXT]")]
             for i in dropped..st.messages.len() { next.push(st.messages[i].clone()) }
             st.messages = next
             st.epoch += 1
         })
-        .Some(aether_core.CompactionReport { compact_epoch: 0, dropped_nodes: dropped, kept_nodes: 0, summary_node_id: "summary", evicted_media: 0, evicted_in_memory: 0 })
+        .Some(aether_core.CompactionReport { compact_epoch: 0, dropped_nodes: dropped, kept_nodes: 0, summary_node_id: "summary", evicted_media: 0 })
     }
     fn checkpoint(label: str) -> bool {
         std.sync.Shared.with_mutex<RigState, ()>(state, { mut st => st.checkpoints.insert(label.clone(), st.messages.len()) })
         true
     }
-    fn rewind(label: str, note: str) -> bool {
+    fn rewind(label: str, note: str) fails { SessionError } {
+        if rig_options(state).rollback == .SessionRefuses { fail SessionError { message: "journal refused" } }
         let found = false
         std.sync.Shared.with_mutex<RigState, ()>(state, { mut st =>
             if st.checkpoints.lookup(label) is .Some(len) {
@@ -241,7 +247,7 @@ pub layer Wire.Rig(move state: std.sync.Shared<std.sync.Mutex<RigState>>): Wire,
                 st.messages = st.messages.slice(0, len)
             }
         })
-        found
+        if !found { fail SessionError { message: "unknown checkpoint" } }
     }
 
     fn definitions() -> Vec<aether_core.ToolSpec> { [aether_core.ToolSpec { name: "exec", description: "run", parameters: .Null }] }
@@ -256,7 +262,10 @@ pub layer Wire.Rig(move state: std.sync.Shared<std.sync.Mutex<RigState>>): Wire,
         std.sync.Shared.with_mutex<RigState, ()>(state, { mut st => st.snapshots.insert(label.clone(), files.clone()) })
         true
     }
-    fn restore_snapshot(label: str) -> bool {
+    fn restore_snapshot(label: str) fails { aether_exec.snapshot.SnapshotError } {
+        let rollback = rig_options(state).rollback
+        if rollback == .Untouched { fail aether_exec.snapshot.SnapshotError.Missing(label.clone()) }
+        if rollback == .Partial { fail aether_exec.snapshot.SnapshotError.Io(std.sys.io(std.sys.IoKind.Denied, "disk full")) }
         let files: Vec<RigFile> = []
         std.sync.Shared.with_mutex<RigState, ()>(state, { mut st =>
             if st.snapshots.get_view(label) is .Some(saved) {
@@ -264,9 +273,8 @@ pub layer Wire.Rig(move state: std.sync.Shared<std.sync.Mutex<RigState>>): Wire,
             }
         })
         for file in files {
-            try { std.sys.Fs.write(file.path, std.bytes.of_str(file.text))? } catch { std.sys.IoError { .. } => return false }
+            try { std.sys.Fs.write(file.path, std.bytes.of_str(file.text))? } catch { std.sys.IoError { kind, path } => fail aether_exec.snapshot.SnapshotError.Io(std.sys.io(kind, std.text.from_utf8_lossy(path))) }
         }
-        true
     }
     fn execute_batch(move calls: Vec<aether_core.ToolCall>) -> aether_exec.executor.BatchOutcome {
         let options = rig_options(state)
@@ -301,23 +309,9 @@ pub layer Wire.Rig(move state: std.sync.Shared<std.sync.Mutex<RigState>>): Wire,
         })
         answer
     }
-    fn handoff_text() -> str {
-        let answer: str = ""
-        std.sync.Shared.with_mutex<RigState, ()>(state, { mut st =>
-            if !st.handoff_requests.is_empty() { answer = request_dump(st.handoff_requests[0]) }
-        })
-        answer
-    }
-    fn handoff_had_tools() -> bool {
-        let answer = true
-        std.sync.Shared.with_mutex<RigState, ()>(state, { mut st =>
-            if !st.handoff_requests.is_empty() { answer = !st.handoff_requests[0].tools.is_empty() }
-        })
-        answer
-    }
-    fn commits() -> Vec<Option<str>> {
-        let answer: Vec<Option<str>> = []
-        std.sync.Shared.with_mutex<RigState, ()>(state, { mut st => answer = st.commits.clone() })
+    fn side_request_count() -> u64 {
+        let answer: u64 = 0
+        std.sync.Shared.with_mutex<RigState, ()>(state, { mut st => answer = st.side_requests.len() })
         answer
     }
     fn events() -> Vec<AgentEvent> {
@@ -350,12 +344,11 @@ priv fn rig_state(move options: RigOptions, move script: Vec<ScriptReply>) -> Ri
         streams: [],
         cursors: [],
         requests: [],
-        handoff_requests: [],
+        side_requests: [],
         messages: [],
         epoch: 0,
         checkpoints: Map.new(),
         snapshots: Map.new(),
-        commits: [],
         events: [],
         sleeps: [],
         instruction: "",

@@ -19,7 +19,7 @@ test "startup percentiles come from the sorted samples" {
 test "compaction and dag lines derive their ratios" {
     let line: str = compaction_line(CompactionSample { raw_bytes: 1000, compacted_bytes: 250, raw_tokens: 400, compacted_tokens: 100, error_preserved: true })
     assert line == "[4] T2-Style Read(66%)+Cargo+Diff Compaction: 1000B -> 250B (75.0% byte cut) | 400 -> 100 tokens (75.0% cut) | error_preserved=true"
-    assert dag_line(DagSample { elapsed_us: 11000 }) == "[8] DAG Throughput (1,100 append/rewind ops): total=11.00ms (100000 ops/s, 10.00 us/op)"
+    assert dag_line(DagSample { elapsed_us: 11000 }) == "[7] DAG Throughput (1,100 append/rewind ops): total=11.00ms (100000 ops/s, 10.00 us/op)"
 }
 
 test "mock sse bodies are well formed events" {
@@ -119,8 +119,8 @@ test "every suite section is measured against the real crates" {
                 assert false
                 return
             }
-            assert items.len() == 12
-            for i in 0..12u64 {
+            assert items.len() == 11
+            for i in 0..11u64 {
                 assert items[i].get("status")? == std.json.Value.Str { value: "measured" }
             }
         }
@@ -128,23 +128,22 @@ test "every suite section is measured against the real crates" {
 }
 
 test "substrate samples hold the invariants the report claims" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-substrate")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let compaction: CompactionSample = bench_compaction(dir.path())?
-        assert compaction.error_preserved
-        assert compaction.compacted_bytes < compaction.raw_bytes
-        let branch: SessionSample = bench_branch_session(dir.path())?
-        assert branch.aether_tokens < branch.raw_reprocessed_tokens
-        assert bench_handoff()?.receipt_hit
-        assert bench_idle_gate(dir.path())? == 0
-        let (long, steer) = bench_long_run_and_steer(dir.path())?
-        assert long.compactions >= 1
-        assert long.epoch >= long.compactions
-        assert steer.prefix_preserved
-        assert steer.conflicts >= 1
-        assert steer.drifts == 1
-        assert steer.ledger_len == 256
-        assert steer.pruned_blobs >= 1
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
+            let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-substrate")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let compaction: CompactionSample = bench_compaction(dir.path())?
+            assert compaction.error_preserved
+            assert compaction.compacted_bytes < compaction.raw_bytes
+            let branch: SessionSample = bench_branch_session(dir.path())?
+            assert branch.aether_tokens < branch.raw_reprocessed_tokens
+            assert bench_handoff()?.receipt_hit
+            let (long, steer) = bench_long_run_and_steer(dir.path())?
+            assert long.compactions >= 1
+            assert long.epoch >= long.compactions
+            assert steer.prefix_preserved
+            assert steer.ledger_len == 256
+            assert steer.pruned_blobs >= 1
+        }
     }
 }

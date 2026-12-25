@@ -31,7 +31,7 @@ test "toml_overrides_replace_and_add_providers" {
         assert ProviderAuthSpec.load_with_overrides(.None)?.len() == 5
         assert ProviderAuthSpec.load_with_overrides(.Some(path.clone()))?.len() == 5
 
-        std.sys.write_text(path, "[providers.local]\nid = \"ignored\"\nwire = \"open_ai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ndefault_model = \"m\"\nheader_name = \"authorization\"\nheader_prefix = \"Bearer \"\nscopes = [\"a\"]\n[providers.local.extra_params]\nresource = \"r\"\n")?
+        std.sys.write_text(path, "[providers.local]\nwire = \"open_ai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ndefault_model = \"m\"\nheader_name = \"authorization\"\nheader_prefix = \"Bearer \"\nscopes = [\"a\"]\n[providers.local.extra_params]\nresource = \"r\"\n")?
         let specs = ProviderAuthSpec.load_with_overrides(.Some(path.clone()))?
         assert specs.len() == 6
         let local = specs.lookup("local") ?? google_spec_at("")
@@ -40,7 +40,7 @@ test "toml_overrides_replace_and_add_providers" {
         assert local.extra_params.lookup("resource") == .Some("r")
         assert local.client_id == .None
 
-        std.sys.write_text(path, "[providers.local]\nid = \"x\"\nwire = \"open_ai_chat\"\n")?
+        std.sys.write_text(path, "[providers.local]\nwire = \"open_ai_chat\"\n")?
         let incomplete = try ProviderAuthSpec.load_with_overrides(.Some(path.clone()))
         assert incomplete.err() == .Some(.Toml { message: "missing field `base_url`" })
 
@@ -48,4 +48,33 @@ test "toml_overrides_replace_and_add_providers" {
         let broken = try ProviderAuthSpec.load_with_overrides(.Some(path.clone()))
         assert broken.err() is .Some(.Toml { .. })
     }
+}
+
+test "shipped_providers_example_loads" {
+    provide { std.sys.Host } {
+        let specs = ProviderAuthSpec.load_with_overrides(.Some("providers.toml.example"))?
+        let openai = specs.lookup("openai") ?? google_spec_at("")
+        assert openai.default_model == "gpt-5.2-codex"
+        assert openai.id == "openai"
+    }
+}
+
+test "unreadable_override_path_is_an_io_error_not_the_builtins" {
+    provide { std.sys.Host } {
+        let outcome = try ProviderAuthSpec.load_with_overrides(.Some("/tmp/${std.text.repeat("a", 300)}"))
+        assert outcome.err() is .Some(.Io { .. })
+    }
+}
+
+test "oauth_flow_follows_provider_identity_and_client_id" {
+    let specs = ProviderAuthSpec.builtin_registry()
+    let google = specs.lookup("google") ?? google_spec_at("")
+    assert google.oauth_flow == .StandardPkce
+    let openrouter = specs.lookup("openrouter") ?? google.clone()
+    assert openrouter.oauth_flow == .OpenRouterKey
+    let openai = specs.lookup("openai") ?? google.clone()
+    assert openai.oauth_flow == .DynamicClient
+    let pinned = openai.with_client_id(.Some("my-app"))
+    assert pinned.oauth_flow == .StandardPkce
+    assert pinned.client_id == .Some("my-app")
 }

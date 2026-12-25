@@ -28,3 +28,19 @@ test "job records round trip with compatible field names and reject bad ids" {
         assert bad == "invalid job id `../x`"
     }
 }
+
+test "the parent never rewrites the record after spawning the runner" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.Host, aether_exec.win32.Kernel32 } {
+        let t = std.test.TempDir.with_prefix("job")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let spec = AsyncJobSpec { id: "j-2", cmd: "true", cwd: dir.clone(), workspace: dir.clone(), sandbox_policy: .WorkspaceWrite, sandbox: .None }
+        let started = start_detached_job(dir, spec, "/bin/sh")?
+        assert started.pid.is_some()
+        assert load_job_raw(dir, "j-2")?.pid.is_none()
+        std.sys.write_text(std.path.join(dir, "j-2.pid"), "999999")?
+        let lost = load_job(dir, "j-2")?
+        assert lost.state == .Failed
+        assert lost.pid == .Some(999999u32)
+    }
+}

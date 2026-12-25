@@ -157,33 +157,6 @@ test "done_check_keeps_sessions_persisted_unless_the_operator_disabled_it" {
     assert fresh_session_mode(false, false) is .Ephemeral
 }
 
-test "wrap_claude_args_filter_permission_bypass_passthrough" {
-    let passthrough = strs([
-        "--max-budget-usd",
-        "5",
-        "--dangerously-skip-permissions",
-        "--allow-dangerously-skip-permissions",
-        "--permission-mode",
-        "bypassPermissions",
-        "--permission-mode=plan",
-        "--add-dir",
-        "/tmp/extra",
-        "bypassPermissions",
-    ])
-    let args = default_args(.Ephemeral, passthrough)
-    assert !has(args, "--dangerously-skip-permissions")
-    assert !has(args, "--allow-dangerously-skip-permissions")
-    assert !has(args, "--permission-mode")
-    for a in args {
-        assert !a.starts_with("--permission-mode=")
-    }
-    assert !has(args, "bypassPermissions")
-    assert value_is(args, "--max-budget-usd", "5")
-    assert value_is(args, "--add-dir", "/tmp/extra")
-    let n = args.len()
-    assert args[n - 4] == "--max-budget-usd" && args[n - 3] == "5" && args[n - 2] == "--add-dir" && args[n - 1] == "/tmp/extra"
-}
-
 test "passthrough_filter_is_case_insensitive_and_keeps_benign_args" {
     let kept = filter_claude_passthrough(strs(["--DANGEROUSLY-SKIP-PERMISSIONS", "--verbose", "--Permission-Mode", "plan"]))
     assert kept.len() == 1 && kept[0] == "--verbose"
@@ -760,7 +733,12 @@ priv fn attempt(call: ClaudeCall) -> Outcome needs { std.sys.Process, std.sys.Si
     let blockers = aether_agent.substrate.BlockerWatch.open("")
     provide { aether_mcp.Substrate.Null } {
         try {
-            outcome.run = .Some(stream_claude(call, mut blockers)?)
+            let run = stream_claude(call, mut blockers)?
+            if run.abort is .Some(message) {
+                outcome.error = message.clone()
+            } else {
+                outcome.run = .Some(move run)
+            }
         } catch {
             WrapError { message } => outcome.error = message.clone(),
         }
@@ -1398,14 +1376,30 @@ test "stream_claude_finishing_cleanly_never_triggers_a_baton" {
     }
 }
 
+priv fn complete(hash: str) -> Evidence {
+    Evidence { workspace: aether_agent.exit_hook.WorkspaceState.Complete { hash: hash.clone() }, record: "r" }
+}
+
+priv fn incomplete() -> Evidence {
+    Evidence { workspace: aether_agent.exit_hook.WorkspaceState.Incomplete { reason: "unreadable" }, record: "r" }
+}
+
 test "stall_guard_aborts_on_repeated_zero_progress_handoffs" {
     let guard = StallGuard {}
-    stall_seed(mut guard, "a")
-    assert stall_observe(mut guard, "a").is_none()
-    assert (stall_observe(mut guard, "a") ?? "").contains("wrap_claude_stalled")
-    assert stall_observe(mut guard, "b").is_none()
-    assert stall_observe(mut guard, "b").is_none()
-    assert (stall_observe(mut guard, "b") ?? "").contains("wrap_claude_stalled")
+    stall_seed(mut guard, complete("a"))
+    assert stall_observe(mut guard, complete("a")).is_none()
+    assert (stall_observe(mut guard, complete("a")) ?? "").contains("wrap_claude_stalled")
+    assert stall_observe(mut guard, complete("b")).is_none()
+    assert stall_observe(mut guard, complete("b")).is_none()
+    assert (stall_observe(mut guard, complete("b")) ?? "").contains("wrap_claude_stalled")
+}
+
+test "stall_guard_never_counts_an_unavailable_workspace_state_as_zero_change" {
+    let guard = StallGuard {}
+    stall_seed(mut guard, incomplete())
+    for _ in 0..4 {
+        assert stall_observe(mut guard, incomplete()).is_none()
+    }
 }
 
 priv struct Counter {
@@ -1432,7 +1426,7 @@ priv layer aether_mcp.DoneCheck.Disabled: aether_mcp.DoneCheck {
         false
     }
     fn evaluate() -> aether_agent.exit_hook.ExitHookOutcome {
-        aether_agent.exit_hook.ExitHookOutcome.Pass { receipts: [], state_hash: "" }
+        aether_agent.exit_hook.ExitHookOutcome.Pass { receipts: [], state: aether_agent.exit_hook.WorkspaceState.Complete { hash: "" } }
     }
     fn intercepts() -> u64 {
         0
@@ -1466,7 +1460,7 @@ priv layer aether_mcp.DoneCheck.RetryOnce: aether_mcp.DoneCheck {
         if n == 1 {
             aether_agent.exit_hook.ExitHookOutcome.Retry { feedback: "DONE_CHECK_FEEDBACK", attempt: 1, max_retries: 3, failed: [] }
         } else {
-            aether_agent.exit_hook.ExitHookOutcome.Pass { receipts: [], state_hash: "h" }
+            aether_agent.exit_hook.ExitHookOutcome.Pass { receipts: [], state: aether_agent.exit_hook.WorkspaceState.Complete { hash: "h" } }
         }
     }
     fn intercepts() -> u64 {
@@ -1598,5 +1592,145 @@ test "public_wrap_entry_fails_before_spawning_when_the_events_file_cannot_open" 
         let shown = std.sys.Stdio.Capture.stderr_text() ?? ""
         assert shown.contains("[aether wrap-claude] sandbox: CAPABILITY_SENTINEL")
         drop_root(dir)
+    }
+}
+
+priv fn session_ends(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let body = text ?? ""
+    let out: Vec<str> = []
+    for line in body.lines() {
+        if line.contains("\"event\":\"session_end\"") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+priv layer WrapOutput.InterruptingSecond: WrapOutput, WrapCapture needs { std.sys.Signals.TestControl } {
+    let state: std.sync.Shared<std.sync.Mutex<Captured>> = std.sync.Shared.new_mutex<Captured>(Captured {})
+    fn out(line: str) {
+        std.sync.Shared.with_mutex<Captured, ()>(state, |mut s: Captured| {
+            s.out.push(line.clone())
+        })
+    }
+    fn err(line: str) {
+        let second = std.sync.Shared.with_mutex<Captured, bool>(state, |mut s: Captured| {
+            s.err.push(line.clone())
+            if !line.contains(" turn=1 ") {
+                return false
+            }
+            let seen: u64 = 0
+            for known in s.err {
+                if known.contains(" turn=1 ") {
+                    seen += 1
+                }
+            }
+            seen == 2
+        })
+        if second {
+            std.sys.Signals.Test.inject(.Int)
+        }
+    }
+    fn outs() -> Vec<str> {
+        std.sync.Shared.with_mutex<Captured, Vec<str>>(state, |mut s: Captured| {
+            s.out.clone()
+        })
+    }
+    fn errs() -> Vec<str> {
+        std.sync.Shared.with_mutex<Captured, Vec<str>>(state, |mut s: Captured| {
+            s.err.clone()
+        })
+    }
+}
+
+test "interrupt_in_the_second_baton_session_still_writes_session_end_with_accumulated_usage" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Signals.Test, std.sys.Stdio.Capture, WrapOutput.InterruptingSecond, aether_mcp.DoneCheck.Disabled, aether_mcp.ClaudeAccounts.None, aether_mcp.TaskLedger.Untouched } {
+        let dir = temp_root("interrupted-baton")
+        let logs = temp_root("interrupted-baton-events")
+        let second: Vec<str> = []
+        second.push(ev_init())
+        second.push(ev_message_start("m9", usage_json(7, 0, 11, 1)))
+        second.push(ev_message_delta(5))
+        let bin = fake_claude(dir, "if [ $$n = 1 ]; then\n${printf_script("", boundary_events(), "exec sleep 60\n")}fi\n${printf_script("", second, "exec sleep 60\n")}")
+        let events = std.path.join(logs, "events.jsonl")
+        let opts = wrap_options(dir)
+        opts.baton_threshold = 180000
+        let message = ""
+        provide { aether_mcp.Substrate.Live(.Some(aether_agent.substrate.EventSink.open(events)?)) } {
+            message = run_to_message(bin, opts)
+        }
+        assert message == "interrupted by SIGINT before claude finished"
+        let ends = session_ends(events)
+        assert ends.len() == 1
+        assert ends[0].contains("\"ok\":false")
+        assert ends[0].contains("\"input_tokens\":12,\"output_tokens\":45,")
+        drop_root(dir)
+        drop_root(logs)
+    }
+}
+
+test "non_git_workspace_edited_through_the_shell_is_not_reported_stalled" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Signals.Test, WrapOutput.Capture, aether_mcp.Substrate.Null, aether_mcp.DoneCheck.Disabled, aether_mcp.ClaudeAccounts.None, aether_mcp.TaskLedger.Untouched } {
+        let dir = temp_root("nongit")
+        let bin = fake_claude(dir, "if [ $$n -lt 4 ]; then\necho $$n >> work.txt\n${printf_script("", boundary_events(), "exec sleep 60\n")}fi\n$OK_TAIL")
+        let opts = wrap_options(dir)
+        opts.baton_threshold = 180000
+        assert run_to_message(bin, opts) == ""
+        assert read_lines(dir, "count")[0] == "4"
+        drop_root(dir)
+    }
+}
+
+test "wrap_claude_filters_permission_bypass_passthrough_before_spawning" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Signals.Test, WrapOutput.Capture, aether_mcp.Substrate.Null, aether_mcp.DoneCheck.Disabled, aether_mcp.ClaudeAccounts.None, aether_mcp.TaskLedger.Untouched } {
+        let dir = temp_root("passthrough")
+        let bin = fake_claude(dir, OK_TAIL)
+        let opts = wrap_options(dir)
+        opts.claude_args = strs([
+            "--max-budget-usd",
+            "5",
+            "--dangerously-skip-permissions",
+            "--allow-dangerously-skip-permissions",
+            "--permission-mode",
+            "bypassPermissions",
+            "--permission-mode=plan",
+            "--add-dir",
+            "/tmp/extra",
+            "bypassPermissions",
+        ])
+        assert run_to_message(bin, opts) == ""
+        let args = read_lines(dir, "args_1")
+        assert !has(args, "--dangerously-skip-permissions")
+        assert !has(args, "--allow-dangerously-skip-permissions")
+        assert !has(args, "--permission-mode")
+        for a in args {
+            assert !a.starts_with("--permission-mode=")
+        }
+        assert !has(args, "bypassPermissions")
+        let n = args.len()
+        assert args[n - 4] == "--max-budget-usd" && args[n - 3] == "5" && args[n - 2] == "--add-dir" && args[n - 1] == "/tmp/extra"
+        drop_root(dir)
+    }
+}
+
+test "unreadable_account_cooldowns_abort_the_run_before_spawning" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Signals.Test, std.sys.Stdio.Capture, WrapOutput.Capture, aether_mcp.DoneCheck.Disabled, aether_mcp.TaskLedger.Untouched } {
+        let dir = temp_root("cooldowns")
+        let logs = temp_root("cooldowns-events")
+        let bin = fake_claude(dir, OK_TAIL)
+        let events = std.path.join(logs, "events.jsonl")
+        let pool = aether_agent.substrate.ClaudeAccountPool.from_cli_or_env(strs(["/acct/a"]), logs)
+        let shared = std.sync.Shared.new_mutex<aether_agent.substrate.ClaudeAccountPool>(move pool)
+        defer std.sync.Shared.release_mutex(move shared)
+        let message = ""
+        provide { aether_mcp.ClaudeAccounts.Live(shared.share()), aether_mcp.Substrate.Live(.Some(aether_agent.substrate.EventSink.open(events)?)) } {
+            message = run_to_message(bin, wrap_options(dir))
+        }
+        assert message.starts_with("claude account cooldowns: ")
+        assert read_lines(dir, "count").is_empty()
+        assert session_ends(events).len() == 1
+        drop_root(dir)
+        drop_root(logs)
     }
 }

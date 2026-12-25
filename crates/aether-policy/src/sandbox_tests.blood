@@ -31,7 +31,7 @@ test "sandbox_config_and_error_wire_forms" {
     assert std.json.encode(SandboxConfig.Auto) == "\"auto\""
     assert std.json.encode(SandboxConfig.MacOsSeatbelt) == "\"mac_os_seatbelt\""
     assert std.json.encode(SandboxConfig.None) == "\"none\""
-    assert "${SandboxError.UnsafePath("p")}" == "unsafe workspace path for SBPL profile: p"
+    assert "${SandboxError.UnsafePath("p")}" == "unsafe path for SBPL profile: p"
 }
 
 test "sbpl_paths_refuse_every_rule_breaking_character" {
@@ -51,8 +51,11 @@ test "seatbelt_probe_reports_the_host" {
 
 test "sbpl_workspace_write_text_is_exact" {
     provide { std.sys.Host } {
-        let ws = "/nonexistent-aether-ws/project"
-        let want = "(version 1)\n(allow default)\n(deny file-read* (subpath \"/nonexistent-v\"))\n(deny file-write* (subpath \"/nonexistent-v\"))\n(deny file-write*)\n(allow file-write* (subpath \"$ws\") (subpath \"/nonexistent-s\") (subpath \"/tmp\") (subpath \"/private/tmp\") (literal \"/dev/null\"))\n(deny file-write* (subpath \"$ws/.aether\"))\n(deny file-write* (subpath \"$ws/.git/hooks\"))\n(deny file-write* (literal \"$ws/.git/config\"))\n(deny file-write* (subpath \"/nonexistent-r\"))\n"
-        assert build_macos_sbpl_operator(ws, SandboxPolicy.WorkspaceWrite, .Some("/nonexistent-v"), .None, ["/nonexistent-r"], .Some("/nonexistent-s"))? == want
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let ws = std.sys.Fs.resolve(t.path())?
+        let want = "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write* (subpath \"$ws\") (subpath \"/nonexistent-s\") (subpath \"/tmp\") (subpath \"/private/tmp\") (literal \"/dev/null\"))\n(deny file-write* (subpath \"$ws/.aether\"))\n(deny file-write* (subpath \"$ws/.git/hooks\"))\n(deny file-write* (literal \"$ws/.git/config\"))\n(deny file-write* (subpath \"/nonexistent-r\"))\n(deny file-read* (subpath \"/nonexistent-v\"))\n(deny file-write* (subpath \"/nonexistent-v\"))\n"
+        let gate = PolicyGate.with_operator_roots(PolicyGate.new(ws, SandboxPolicy.WorkspaceWrite, .Some("/nonexistent-v"))?, ["/nonexistent-r"], .Some("/nonexistent-s"))
+        assert build_macos_sbpl_with_extras(gate, .None, [])? == want
     }
 }

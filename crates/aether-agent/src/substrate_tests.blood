@@ -37,12 +37,12 @@ test "claude account pool rotates and skips rate limited dirs" {
         let cd = std.path.join(root, "pool-cooldowns.json")
         let dirs: Vec<str> = [std.path.join(root, "acct-a"), std.path.join(root, "acct-b")]
         let pool = ClaudeAccountPool.from_dirs(dirs, cd)
-        let first = picked(pool.pick_next())
+        let first = picked(pool.pick_next()?)
         assert !first.is_empty()
-        pool.report_rate_limit(first, 60)
+        pool.report_rate_limit(first, 60)?
 
         let peer = ClaudeAccountPool.from_dirs(dirs, cd)
-        let other = picked(peer.pick_next())
+        let other = picked(peer.pick_next()?)
         assert !other.is_empty()
         assert other != first
     }
@@ -71,20 +71,20 @@ test "claude account pool quarantines auth billing failures and skips dead accou
         let dirs: Vec<str> = [std.path.join(root, "acct-a"), std.path.join(root, "acct-b"), std.path.join(root, "acct-c")]
         let pool = ClaudeAccountPool.from_dirs(dirs, cd)
 
-        let first = picked(pool.pick_next())
-        pool.report_failure(first, .AuthOrBilling)
-        let second = picked(pool.pick_next_healthy())
+        let first = picked(pool.pick_next()?)
+        pool.report_failure(first, .AuthOrBilling)?
+        let second = picked(pool.pick_next_healthy()?)
         assert !second.is_empty()
         assert second != first
-        pool.report_failure(second, .RateLimit)
-        let third = picked(pool.pick_next_healthy())
+        pool.report_failure(second, .RateLimit)?
+        let third = picked(pool.pick_next_healthy()?)
         assert !third.is_empty()
         assert third != first
         assert third != second
-        pool.report_failure(third, .AuthOrBilling)
+        pool.report_failure(third, .AuthOrBilling)?
 
-        assert pool.pick_next_healthy().is_none()
-        assert pool.pick_next() == .Some(second.clone())
+        assert pool.pick_next_healthy()?.is_none()
+        assert pool.pick_next()? == .Some(second.clone())
     }
 }
 
@@ -95,57 +95,27 @@ test "program status serializes snake case and omits empty fields" {
     assert aether_agent.canonical_json(parsed(idle.to_json())) == aether_agent.canonical_json(parsed("{\"event\":\"program_status\",\"engine\":\"run\",\"state\":\"idle\",\"ts_ms\":8}"))
 }
 
-test "osc 7501 roundtrips every state reason and terminator" {
+test "osc 7501 encodes each state and keeps a reason only while waiting" {
     let states: Vec<ProgramState> = [ProgramState.Idle, ProgramState.Working, ProgramState.Waiting, ProgramState.Finished, ProgramState.Failed]
-    let reasons: Vec<Option<WaitingReason>> = [Option<WaitingReason>.None, Option.Some(WaitingReason.Permission), Option.Some(WaitingReason.Auth), Option.Some(WaitingReason.Question)]
     for state in states {
-        for reason in reasons {
-            let bel = format_osc_7501(state, reason, .Some("a b=c"))
-            let body = bel[0..bel.len() - 1].clone()
-            let st = "$body\x1b\\"
-            let kept: Option<WaitingReason> = if state == .Waiting { reason } else { .None }
-            let expected: Option<OscStatus> = .Some(OscStatus { state, reason: kept, detail: .Some("a b=c") })
-            assert parse_osc_7501(bel) == expected
-            assert parse_osc_7501(st) == expected
-        }
+        let name = state.as_str()
+        let reason = if state == .Waiting { ";reason=auth" } else { "" }
+        assert format_osc_7501(state, .Some(WaitingReason.Auth), .Some("a b=c")) == "\x1b]7501;state=$name$reason;detail=a b=c\x07"
     }
-    assert format_osc_7501(.Waiting, .Some(WaitingReason.Auth), .None) == "\x1b]7501;state=waiting;reason=auth\x07"
-    assert parse_osc_7501("\x1b]7501;state=working").is_none()
-    assert parse_osc_7501("\x1b]7501;state=bogus\x07").is_none()
-}
-
-priv fn count_byte(s: str, needle: u8) -> u64 {
-    let count: u64 = 0
-    for i in 0..s.len() {
-        if s.byte(i) == needle { count += 1 }
-    }
-    count
+    assert format_osc_7501(.Waiting, .Some(WaitingReason.Permission), .None) == "\x1b]7501;state=waiting;reason=permission\x07"
 }
 
 test "osc 7501 detail cannot escape or forge parameters" {
     let hostile = "x\x1b]0;t\x07\n;state=failed;reason=auth\x1b\\\x7f\u{9c}y"
-    let seq = format_osc_7501(.Working, .None, .Some(hostile))
-    assert count_byte(seq, 27) == 1
-    assert count_byte(seq, 7) == 1
-    assert count_byte(seq, 59) == 2
-    assert !seq.contains("\n") && !seq.contains("\x7f") && !seq.contains("\u{9c}")
-    if parse_osc_7501(seq) is .Some(status) {
-        assert status.state == .Working
-        assert status.reason.is_none()
-        assert status.detail == .Some("x]0tstate=failedreason=auth\\y")
-    } else {
-        std.test.fail_msg("hostile sequence must still parse")
-    }
+    assert format_osc_7501(.Working, .None, .Some(hostile)) == "\x1b]7501;state=working;detail=x]0tstate=failedreason=auth\\y\x07"
 
     let long = std.bytes.Bytes.new()
     for _ in 0..500 { long.push_str("é") }
+    let kept = std.bytes.Bytes.new()
+    for _ in 0..120 { kept.push_str("é") }
     let text = long.to_str()?
-    let capped = format_osc_7501(.Failed, .None, .Some(text))
-    if parse_osc_7501(capped) is .Some(status) && status.detail is .Some(kept) {
-        assert aether_agent.char_count(kept) == 120
-    } else {
-        std.test.fail_msg("long detail must parse")
-    }
+    let capped = kept.to_str()?
+    assert format_osc_7501(.Failed, .None, .Some(text)) == "\x1b]7501;state=failed;detail=$capped\x07"
     assert format_osc_7501(.Failed, .None, .Some("\x1b;\n")) == "\x1b]7501;state=failed\x07"
 }
 
@@ -158,7 +128,7 @@ test "osc status enabled respects override and rex session" {
     assert !osc_status_enabled_from(.Some("0"), .Some("s1"))
 }
 
-test "status guard records lifecycle and fails when abandoned" {
+test "status guard records lifecycle and its final outcome" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("status")?
         let root = dir.path().clone()
@@ -170,7 +140,7 @@ test "status guard records lifecycle and fails when abandoned" {
         guard.working()
         guard.finish(true, .None)
         let dropped = ProgramStatusGuard.start("run", .Some(sink))
-        dropped.abandon()
+        dropped.finish(false, .None)
         let states: Vec<str> = []
         for line in std.sys.Fs.read_text(path)?.lines() {
             if parsed(line).get_view("state") is .Some(state) && state.as_str() is .Some(name) { states.push(name.clone()) }
@@ -214,4 +184,50 @@ test "session end json carries bounded final text and usage totals" {
     let bare: SubstrateEvent = .SessionEnd { engine: "run", ok: true, turns: 2, wall_s: 1.5, error: .None, ts_ms: 7 }
     assert bare.to_json().contains("\"final_text\":null")
     assert bare.to_json().ends_with("\"cost_usd\":null}")
+}
+
+test "account dir lists split on the path list separator of each host flavor" {
+    assert split_account_dirs("C:\\a;D:\\b", std.path.PathFlavor.Windows) == ["C:\\a", "D:\\b"]
+    assert split_account_dirs("/a,b:/c::", std.path.PathFlavor.Posix) == ["/a,b", "/c"]
+}
+
+test "claude cooldown writes surface their failure" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pool-error")?
+        let root = dir.path().clone()
+        defer aether_agent.close_temp_dir(move dir)
+        let blocker = std.path.join(root, "blocker")
+        std.sys.Fs.write(blocker, std.bytes.of_str("file"))?
+        let pool = ClaudeAccountPool.from_dirs(["acct"], std.path.join(blocker, "cooldowns.json"))
+        assert (try pool.report_failure("acct", .RateLimit)).is_err()
+    }
+}
+
+priv const QUARANTINES_PER_WRITER: u64 = 40
+
+priv fn quarantine_many(cooldowns: str, writer: str, failures: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let pool = ClaudeAccountPool.from_dirs([writer.clone()], cooldowns)
+    for round in 0..QUARANTINES_PER_WRITER {
+        if (try pool.report_rate_limit("$writer-$round", 600)).is_err() {
+            let _ = failures.fetch_add(1, std.sync.Ordering.SeqCst)
+        }
+    }
+}
+
+test "concurrent claude cooldown writers both survive" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("pool-race")?
+        let root = dir.path().clone()
+        defer aether_agent.close_temp_dir(move dir)
+        let cooldowns = std.path.join(root, "pool-cooldowns.json")
+        let failures = std.sync.Atomic.new(0u64)
+        scope {
+            let first = fork { quarantine_many(cooldowns, "a", failures) }
+            let second = fork { quarantine_many(cooldowns, "b", failures) }
+            let _ = std.tasks.Task.join(move first)
+            let _ = std.tasks.Task.join(move second)
+        }
+        assert failures.load(std.sync.Ordering.SeqCst) == 0
+        assert aether_auth.CooldownStore.new(cooldowns).load()?.len() == 2 * QUARANTINES_PER_WRITER
+    }
 }

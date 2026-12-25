@@ -1,5 +1,10 @@
 namespace aether_rpc;
 
+priv fn rootless() -> bool needs { std.sys.Env } {
+    let resolved: Result<AppPaths, PathsError> = try AppPaths.resolve()
+    resolved.is_err()
+}
+
 test "app_paths_derive_from_roots_and_aether_home" {
     let paths: AppPaths = AppPaths.from_roots("/c", "/d")
     assert paths.providers_toml == "/c/providers.toml"
@@ -9,10 +14,22 @@ test "app_paths_derive_from_roots_and_aether_home" {
     assert paths.state_dir == "/d/state"
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("AETHER_HOME", "/h")
-        let home: AppPaths = AppPaths.resolve()
+        let home: AppPaths = AppPaths.resolve()?
         assert home.providers_toml == "/h/config/providers.toml"
         assert home.state_dir == "/h/data/state"
+        std.sys.Env.Test.set("HOME", "/u")
+        std.sys.Env.Test.set("APPDATA", "/u")
+        std.sys.Env.Test.set("LOCALAPPDATA", "/u")
         std.sys.Env.Test.set("AETHER_HOME", "")
-        assert AppPaths.resolve().vault_dir == "data/vault"
+        assert AppPaths.resolve()?.vault_dir.starts_with("/u")
+        std.sys.Env.Test.set("AETHER_HOME", "relative")
+        assert rootless()
+        std.sys.Env.Test.set("AETHER_HOME", "")
+        for bad in ["", "relative"] {
+            std.sys.Env.Test.set("HOME", bad)
+            std.sys.Env.Test.set("APPDATA", bad)
+            std.sys.Env.Test.set("LOCALAPPDATA", bad)
+            assert rootless()
+        }
     }
 }

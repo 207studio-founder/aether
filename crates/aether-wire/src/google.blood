@@ -3,10 +3,16 @@ namespace aether_wire.google
 priv fn part_value(b: aether_core.ContentBlock) -> Option<std.json.Value> {
     match b {
         .Text { text } => .Some(aether_wire.jv.object([("text", aether_wire.jv.string(text))])),
-        .ToolUse { call } => .Some(aether_wire.jv.object([("functionCall", aether_wire.jv.object([
-            ("name", aether_wire.jv.string(call.name)),
-            ("args", call.arguments.clone()),
-        ]))])),
+        .ToolUse { call } => {
+            let part = aether_wire.jv.object([("functionCall", aether_wire.jv.object([
+                ("name", aether_wire.jv.string(call.name)),
+                ("args", call.arguments.clone()),
+            ]))])
+            match call.signature {
+                .Some(signature) => .Some(aether_wire.jv.with_member(part, "thoughtSignature", aether_wire.jv.string(signature))),
+                .None => .Some(part),
+            }
+        },
         .ToolResult { result } => .Some(aether_wire.jv.object([("functionResponse", aether_wire.jv.object([
             ("name", aether_wire.jv.string(result.name)),
             ("response", aether_wire.jv.object([
@@ -65,13 +71,23 @@ pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value {
     body
 }
 
+priv fn stop_reason(native: str, saw_call: bool) -> aether_wire.StopReason {
+    match native {
+        "STOP" => if saw_call { .ToolUse } else { .EndTurn },
+        "MAX_TOKENS" => .MaxTokens,
+        "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "IMAGE_SAFETY" => .Filtered,
+        _ => .Other,
+    }
+}
+
 pub struct GoogleStream {
     last_usage: Option<aether_core.Usage>,
-    done_emitted: bool,
+    saw_call: bool,
+    turn: aether_wire.TurnCompletion,
 }
 
 pub fn GoogleStream.new() -> GoogleStream {
-    GoogleStream { last_usage: .None, done_emitted: false }
+    GoogleStream { last_usage: .None, saw_call: false, turn: aether_wire.TurnCompletion.new() }
 }
 
 pub fn GoogleStream.decode(mut s: GoogleStream, frame: aether_wire.SseFrame) -> Vec<aether_wire.StreamEvent> needs { std.sys.Random } fails { aether_wire.WireError } {
@@ -79,6 +95,9 @@ pub fn GoogleStream.decode(mut s: GoogleStream, frame: aether_wire.SseFrame) -> 
     let trimmed = frame.data.trim()
     if trimmed.is_empty() || trimmed == "[DONE]" { return events }
     let v = aether_wire.jv.parse(frame.data)?
+    if !aether_wire.jv.child(v, "error").is_null() {
+        fail aether_wire.provider_error(v, frame.data)
+    }
 
     if v.get_view("usageMetadata") is .Some(u) {
         let prompt = aether_wire.jv.count_at(u, "promptTokenCount")
@@ -100,29 +119,26 @@ pub fn GoogleStream.decode(mut s: GoogleStream, frame: aether_wire.SseFrame) -> 
             }
             if part.get_view("functionCall") is .Some(fc) {
                 let suffix = aether_wire.jv.random_hex(8)
+                let name: str = aether_wire.jv.text_at(fc, "name") ?? ""
                 let args: std.json.Value = fc.get("args") ?? aether_wire.jv.object([])
+                if !args.is_object() { fail aether_wire.WireError.MalformedToolCall { name } }
+                s.saw_call = true
                 events.push(.ToolCall { call: aether_core.ToolCall {
                     id: "gcall_$suffix",
-                    name: aether_wire.jv.text_at(fc, "name") ?? "",
+                    name,
                     arguments: args,
+                    signature: aether_wire.jv.text_at(part, "thoughtSignature"),
                 } })
             }
         }
         if aether_wire.jv.text_at(cand, "finishReason") is .Some(reason) && !reason.is_empty() {
             if std.mem.replace(mut s.last_usage, .None) is .Some(u) { events.push(.Usage { usage: u }) }
-            if !s.done_emitted {
-                s.done_emitted = true
-                events.push(.Done)
-            }
+            s.turn.finish(stop_reason(reason, s.saw_call), 0, mut events)?
         }
     }
     events
 }
 
 pub fn GoogleStream.is_complete(s: GoogleStream) -> bool {
-    s.done_emitted
-}
-
-pub fn GoogleStream.finish(mut s: GoogleStream) -> Vec<aether_wire.StreamEvent> {
-    []
+    s.turn.is_done()
 }

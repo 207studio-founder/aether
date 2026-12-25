@@ -12,6 +12,8 @@ pub enum WireError {
     ApiStatus { status: u16, body: str }
     RateLimited
     StreamClosed
+    MalformedToolCall { name: str }
+    UnsupportedOption { option: str }
     StreamIdleTimeout { seconds: u64 }
     Cancelled
 }
@@ -27,6 +29,8 @@ impl std.Show for WireError {
             .ApiStatus { status, body } => s.push("provider returned HTTP $status: $body"),
             .RateLimited => s.push("rate limited across all accounts"),
             .StreamClosed => s.push("stream ended prematurely"),
+            .MalformedToolCall { name } => s.push("tool call $name carried arguments that are not a JSON object"),
+            .UnsupportedOption { option } => s.push("request option $option is not supported by this provider wire"),
             .StreamIdleTimeout { seconds } => s.push("stream idle timeout after ${seconds}s"),
             .Cancelled => s.push("request cancelled"),
         }
@@ -48,8 +52,8 @@ pub fn WireError.is_context_overflow(e: WireError) -> bool {
 pub fn WireError.is_retryable_mid_stream(e: WireError) -> bool {
     match e {
         .ApiStatus { status, .. } => !(status >= 400 && status < 500 && status != 408 && status != 429),
-        .RateLimited | .StreamClosed | .Http { .. } | .Json { .. } => true,
-        .Cancelled | .StreamIdleTimeout { .. } | .Auth { .. } | .InvalidUtf8 | .FrameTooLarge => false,
+        .RateLimited | .StreamClosed | .MalformedToolCall { .. } | .Http { .. } | .Json { .. } => true,
+        .Cancelled | .StreamIdleTimeout { .. } | .Auth { .. } | .UnsupportedOption { .. } | .InvalidUtf8 | .FrameTooLarge => false,
     }
 }
 
@@ -74,8 +78,14 @@ pub fn WireError.retry_after(e: WireError) -> Option<std.time.Duration> {
     parse_retry_after_from_body(body)
 }
 
-pub fn classify_sse_error_status(v: std.json.Value) -> u16 {
+pub fn provider_error(v: std.json.Value, frame: str) -> WireError {
+    .ApiStatus { status: provider_error_status(v), body: frame.clone() }
+}
+
+priv fn provider_error_status(v: std.json.Value) -> u16 {
     let err = v.get("error") ?? (aether_wire.jv.child(v, "response").get("error") ?? v.clone())
+    if numeric_status(aether_wire.jv.child(err, "code")) is .Some(status) { return status }
+    if google_status(aether_wire.jv.text_at(err, "status") ?? "") is .Some(status) { return status }
     let err_type = std.text.ascii_lower_str(aether_wire.jv.text_at(err, "type") ?? "")
     let err_code = std.text.ascii_lower_str(aether_wire.jv.text_at(err, "code") ?? "")
     if err_type.contains("service_unavailable")
@@ -96,6 +106,34 @@ pub fn classify_sse_error_status(v: std.json.Value) -> u16 {
         500
     } else {
         400
+    }
+}
+
+priv fn numeric_status(code: std.json.Value) -> Option<u16> {
+    let number: u64 = match code.as_u64() {
+        .Some(n) => n,
+        .None => {
+            let .Some(text) = code.as_str() else { return .None }
+            let parsed: Option<u64> = try std.num.parse_u64(text)
+            let .Some(n) = parsed else { return .None }
+            n
+        },
+    }
+    if number >= 400 && number <= 599 { .Some(number.to_u16()) } else { .None }
+}
+
+priv fn google_status(name: str) -> Option<u16> {
+    match name {
+        "INVALID_ARGUMENT" | "FAILED_PRECONDITION" | "OUT_OF_RANGE" => .Some(400),
+        "UNAUTHENTICATED" => .Some(401),
+        "PERMISSION_DENIED" => .Some(403),
+        "NOT_FOUND" => .Some(404),
+        "RESOURCE_EXHAUSTED" => .Some(429),
+        "INTERNAL" | "UNKNOWN" | "DATA_LOSS" => .Some(500),
+        "UNIMPLEMENTED" => .Some(501),
+        "UNAVAILABLE" => .Some(503),
+        "DEADLINE_EXCEEDED" => .Some(504),
+        _ => .None,
     }
 }
 

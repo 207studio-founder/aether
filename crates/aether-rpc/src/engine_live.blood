@@ -4,6 +4,7 @@ priv const FRONTEND_POLL_MS: u64 = 5
 
 priv linear struct LiveSession {
     pub id: str,
+    pub write_lock: aether_core.SessionWriteLock,
     pub require_approval: bool,
     pub effort_mode: aether_agent.EffortMode,
     pub agent: aether_agent.AgentLoop,
@@ -14,11 +15,12 @@ priv linear struct LiveSession {
 }
 
 priv fn close_session(move session: LiveSession) needs { std.sys.Fs } {
-    let LiveSession { id: _, require_approval: _, effort_mode: _, agent: _, tree, task_state, receipts, executor } = move session
+    let LiveSession { id: _, write_lock, require_approval: _, effort_mode: _, agent: _, tree, task_state, receipts, executor } = move session
     aether_agent.live.release_executor(move executor)
     std.sync.Shared.release_mutex(move tree)
     std.sync.Shared.release_mutex(move task_state)
     std.sync.Shared.release_mutex(move receipts)
+    aether_core.SessionWriteLock.release(move write_lock)
 }
 
 priv fn discard_unclosed(move sessions: Vec<LiveSession>) needs { std.sys.Fs } {
@@ -74,13 +76,31 @@ priv fn engine_fail(message: str) -> () fails { EngineError } {
     fail EngineError { message: message.clone() }
 }
 
-priv fn open_tree(sessions_dir: str, session_id: str) -> aether_core.SessionTree
+priv fn open_tree(sessions_dir: str, session_id: str) -> (aether_core.SessionTree, aether_core.SessionWriteLock)
     needs { std.sys.Fs }
     fails { EngineError }
 {
     try { aether_core.SessionTree.open_or_create(sessions_dir, session_id)? } catch {
         e => fail EngineError { message: e.message() },
     }
+}
+
+priv fn render_stored(sessions_dir: str, session_id: str) -> str
+    needs { std.sys.Fs }
+    fails { EngineError }
+{
+    let journal: str = std.path.join_in(std.path.host_flavor(), sessions_dir, "$session_id.jsonl")
+    let found: bool = try { std.sys.Fs.exists(journal)? } catch {
+        std.sys.IoError { .. } => fail EngineError { message: "cannot inspect session journal: $journal" },
+    }
+    let tree: aether_core.SessionTree = if found {
+        try { aether_core.SessionTree.open_read_only(sessions_dir, session_id)? } catch {
+            e => fail EngineError { message: e.message() },
+        }
+    } else {
+        aether_core.SessionTree.in_memory(session_id)
+    }
+    tree.render_tree()
 }
 
 priv fn build_session(spec: SessionSpec, supervisor: aether_exec.supervisor.SupervisorLauncher) -> LiveSession
@@ -93,15 +113,10 @@ priv fn build_session(spec: SessionSpec, supervisor: aether_exec.supervisor.Supe
     let blobs: aether_core.BlobStore = try { aether_core.BlobStore.new(spec.paths.blobs_dir)? } catch {
         e => fail EngineError { message: e.message() },
     }
-    let tree: aether_core.SessionTree = open_tree(spec.paths.sessions_dir, spec.session_id)?
+    let (tree, write_lock) = open_tree(spec.paths.sessions_dir, spec.session_id)?
+    errdefer aether_core.SessionWriteLock.release(move write_lock)
     let ledger_path: str = std.path.join_in(std.path.host_flavor(), spec.paths.state_dir, "${spec.session_id}.receipts.jsonl")
     let receipts: aether_core.ToolReceiptLedger = try { aether_core.ToolReceiptLedger.open_or_create(ledger_path)? } catch {
-        e => fail EngineError { message: e.message() },
-    }
-    let state_path: str = task_state_path(spec.paths, spec.session_id)
-    let state: aether_core.TaskState = try {
-        aether_core.TaskState.update_locked(state_path, spec.session_id, spec.goal, { mut loaded => loaded.clone() })?
-    } catch {
         e => fail EngineError { message: e.message() },
     }
     let hooks: aether_exec.hook_runner.HookRunner = try {
@@ -115,16 +130,22 @@ priv fn build_session(spec: SessionSpec, supervisor: aether_exec.supervisor.Supe
         e => fail EngineError { message: e.message() },
     }
     let attempt_id: str = identity.attempt_id.clone()
-    let settings: aether_exec.executor.ExecSettings = aether_exec.executor.ExecSettings.new(
-        spec.workspace, spec.sandbox_policy, spec.sandbox, move hooks, move blobs,
-    )
-    settings.with_vault_dir(spec.paths.vault_dir)
+    let settings: aether_exec.executor.ExecSettings = try {
+        aether_exec.executor.ExecSettings.new(
+            spec.workspace, spec.sandbox_policy, spec.sandbox, move hooks, move blobs, .Some(spec.paths.vault_dir.clone()),
+        )?
+    } catch {
+        e => fail EngineError { message: "$e" },
+    }
     settings.with_supervisor(supervisor)
+    let state: aether_core.TaskState = open_task_state(spec)?
+    let state_path: str = task_state_path(spec.paths, spec.session_id)
     let executor: aether_exec.executor.ToolExecutor = aether_exec.executor.ToolExecutor.new(move settings, attempt_id)
     executor.set_default_shell_timeout(spec.default_shell_timeout_s)
     let agent: aether_agent.AgentLoop = aether_agent.AgentLoop.new(move identity, .Some(state_path))
     LiveSession {
         id: spec.session_id.clone(),
+        write_lock,
         require_approval: spec.require_approval,
         effort_mode: spec.effort_mode,
         agent: agent.with_effort_mode(spec.effort_mode),
@@ -229,9 +250,9 @@ priv fn agent_config(request: TurnRequest) -> aether_agent.AgentConfig {
         billing_policy: request.billing_policy,
         max_turns: request.max_turns,
         max_tokens: request.max_tokens,
-        reasoning_effort: request.reasoning_effort.clone(),
+        reasoning_effort: request.reasoning_effort,
         service_tier: request.service_tier.clone(),
-        stream_idle_timeout_s: request.stream_idle_timeout_s.clone(),
+        stream_idle_timeout_s: request.stream_idle_timeout_s,
         system_prompt: request.system_prompt.clone(),
         turn_id: request.turn_id.clone(),
         compaction_threshold_tokens: .Some(request.compaction_threshold_tokens),
@@ -318,6 +339,7 @@ priv fn api_key_record(account_id: str, provider: str, label: str, api_key: str)
         external_cmd: .None,
         model_override: .None,
         oauth_client_id: .None,
+        oauth_token_url: .None,
     }
 }
 
@@ -397,14 +419,14 @@ priv layer LiveEngine(
     }
 
     fn open_session(spec: SessionSpec) fails { EngineError } {
-        let session: LiveSession = provide { std.sys.Env.Fixed(environment.clone()) } { build_session(spec, supervisor)? }
         let replaced: Option<LiveSession> =
             std.sync.Shared.with_mutex(sessions, { mut v => take_session(mut v, spec.session_id) })
-        std.sync.Shared.with_mutex(sessions, { mut v => put_session(mut v, move session) })
         match move replaced {
             .Some(old) => close_session(move old),
             .None => {},
         }
+        let session: LiveSession = provide { std.sys.Env.Fixed(environment.clone()) } { build_session(spec, supervisor)? }
+        std.sync.Shared.with_mutex(sessions, { mut v => put_session(mut v, move session) })
     }
 
     fn close_sessions() {
@@ -419,14 +441,15 @@ priv layer LiveEngine(
     fn session_tree(sessions_dir: str, session_id: str) -> str fails { EngineError } {
         let live: Option<str> = std.sync.Shared.with_mutex(sessions, { mut v => render_live(v, session_id) })
         if live is .Some(rendered) { return rendered.clone() }
-        open_tree(sessions_dir, session_id)?.render_tree()
+        render_stored(sessions_dir, session_id)?
     }
 
     fn rewind_session(sessions_dir: str, session_id: str, target: str, note: str) -> str fails { EngineError } {
         let live: Result<Option<str>, EngineError> =
             std.sync.Shared.with_mutex(sessions, { mut v => try rewind_live(v, session_id, target, note) })
         if live? is .Some(head) { return head.clone() }
-        let tree: aether_core.SessionTree = open_tree(sessions_dir, session_id)?
+        let (tree, write_lock) = open_tree(sessions_dir, session_id)?
+        defer aether_core.SessionWriteLock.release(move write_lock)
         rewind_tree(mut tree, target, note)?
     }
 
@@ -469,12 +492,7 @@ priv fn run_live_turn(
             let result: TurnResult = run_session_turn(
                 mut session, pool, client, request, events, links.steer, links.decisions, links.cancel,
             )
-            let superseded: bool = std.sync.Shared.with_mutex(sessions, { mut v => session_index(v, request.session_id).is_some() })
-            if superseded {
-                close_session(move session)
-            } else {
-                std.sync.Shared.with_mutex(sessions, { mut v => put_session(mut v, move session) })
-            }
+            std.sync.Shared.with_mutex(sessions, { mut v => put_session(mut v, move session) })
             result
         },
     }

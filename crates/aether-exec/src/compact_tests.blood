@@ -1,9 +1,5 @@
 namespace aether_exec.compact
 
-priv fn open_blobs(root: str) -> aether_core.BlobStore needs { std.sys.Fs } fails { aether_core.BlobError } {
-    aether_core.BlobStore.new(std.path.join(root, "blobs"))?
-}
-
 priv fn distinct_rows(count: u64) -> str {
     let letters = "abcdefghijklmnopqrstuvwxyz"
     let out: str = ""
@@ -35,20 +31,19 @@ test "parse_positive_limit ignores zero and invalid values" {
 }
 
 test "fold env overrides change line and char limits" {
-    provide { std.sys.SystemFs, std.sys.Env.Test } {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.SystemFs, std.sys.Env.Test } {
         let t = std.test.TempDir.with_prefix("compact")?
         defer std.test.TempDir.close_quiet(move t)
         std.sys.Env.TestControl.set("TMPDIR", t.path())
-        let blobs = open_blobs(t.path())?
         let raw = distinct_rows(40)
 
-        let unfolded = fold_output_lossless(raw, blobs)
+        let unfolded = fold_output_lossless(raw)
         assert !unfolded.contains("[folded:")
         assert unfolded.lines().len() == 40
 
         std.sys.Env.TestControl.set("AETHER_FOLD_MAX_LINES", "12")
         assert fold_line_limit() == 12
-        let folded = fold_output_lossless(raw, blobs)
+        let folded = fold_output_lossless(raw)
         assert folded.starts_with("[folded:")
         assert folded.contains("full output at")
         assert folded.contains("row_aa_payload")
@@ -64,13 +59,13 @@ test "fold env overrides change line and char limits" {
 
         std.sys.Env.TestControl.set("AETHER_FOLD_MAX_CHARS", "100")
         assert fold_char_limit() == 100
-        assert fold_output_lossless(raw, blobs).starts_with("[folded:")
+        assert fold_output_lossless(raw).starts_with("[folded:")
 
         std.sys.Env.TestControl.set("AETHER_FOLD_MAX_LINES", "0")
         std.sys.Env.TestControl.set("AETHER_FOLD_MAX_CHARS", "not-a-number")
         assert fold_line_limit() == DEFAULT_FOLD_LINE_LIMIT
         assert fold_char_limit() == DEFAULT_FOLD_CHAR_LIMIT
-        assert !fold_output_lossless(raw, blobs).contains("[folded:")
+        assert !fold_output_lossless(raw).contains("[folded:")
 
         std.sys.Env.TestControl.unset("AETHER_FOLD_MAX_LINES")
         std.sys.Env.TestControl.unset("AETHER_FOLD_MAX_CHARS")
@@ -80,10 +75,9 @@ test "fold env overrides change line and char limits" {
 }
 
 test "heavy compactors point at real overflow file instead of blob handle" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.Host } {
         let t = std.test.TempDir.with_prefix("compact")?
         defer std.test.TempDir.close_quiet(move t)
-        let blobs = open_blobs(t.path())?
         let unique = t.path()
 
         let cargo_raw: str = ""
@@ -100,7 +94,7 @@ test "heavy compactors point at real overflow file instead of blob handle" {
         let raws = [cargo_raw.clone(), diff_raw.clone(), rg_raw.clone()]
         for i in 0..3 {
             assert raws[i].len() > aether_core.DEFAULT_SPILL_THRESHOLD
-            let out = compact_shell_output(cmds[i], raws[i], 101, blobs)
+            let out = compact_shell_output(cmds[i], raws[i], 101)
             assert !out.contains("blob://")
             assert out.contains("compacted:")
             let path = header_path(out)
@@ -109,29 +103,28 @@ test "heavy compactors point at real overflow file instead of blob handle" {
             assert_file_is(path, raws[i])?
         }
 
-        let piped_diff = compact_shell_output("git diff | nl -ba", diff_raw, 0, blobs)
+        let piped_diff = compact_shell_output("git diff | nl -ba", diff_raw, 0)
         assert !piped_diff.contains("[compacted:")
-        let grep_diff = compact_shell_output("grep 'git diff' src/a.rs", diff_raw, 0, blobs)
+        let grep_diff = compact_shell_output("grep 'git diff' src/a.rs", diff_raw, 0)
         assert !grep_diff.contains("[compacted:")
     }
 }
 
 test "exact audit reads never fold similar lines and folded runs emit log path" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.Host } {
         let t = std.test.TempDir.with_prefix("compact")?
         defer std.test.TempDir.close_quiet(move t)
-        let blobs = open_blobs(t.path())?
 
         let braces = "fn demo() {\n    if a {\n        if b {\n            x();\n        }\n        }\n        }\n        }\n    }\n}\n"
         for cmd in ["sed -n '1,20p' src/lib.rs", "cat src/lib.rs", "git diff src/lib.rs | sed -n '1,40p'", "git show HEAD -- src/lib.rs", "sort list.txt | uniq -c"] {
-            let out = compact_shell_output(cmd, braces, 0, blobs)
+            let out = compact_shell_output(cmd, braces, 0)
             assert !out.contains("similar lines folded")
             assert out == braces[0..braces.len() - 1]
         }
 
         let noisy: str = ""
         for i in 1..=10 { noisy.push("   Compiling crate_$i v0.1.$i\n") }
-        let folded = compact_shell_output("cargo check", noisy, 0, blobs)
+        let folded = compact_shell_output("cargo check", noisy, 0)
         assert folded.contains("similar lines folded")
         assert folded.contains("full output at ")
         assert_file_is(header_path(folded), noisy)?
@@ -174,7 +167,7 @@ priv fn noisy_build_output(unique: str) -> str {
 }
 
 test "diet folds progress but keeps every error line verbatim" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.Host } {
         let t = std.test.TempDir.with_prefix("diet")?
         defer std.test.TempDir.close_quiet(move t)
         let raw = noisy_build_output(t.path())
@@ -197,7 +190,7 @@ test "diet folds progress but keeps every error line verbatim" {
 }
 
 test "diet leaves file reads short runs and plain output untouched" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.Host } {
         let t = std.test.TempDir.with_prefix("diet")?
         defer std.test.TempDir.close_quiet(move t)
         let raw = noisy_build_output(t.path())
@@ -215,7 +208,7 @@ test "diet leaves file reads short runs and plain output untouched" {
 }
 
 test "diet reuses an existing overflow header" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.Host } {
         let shaped = "[exit=2, 9ms]\n[folded: raw 99B/40 lines -> full output at /tmp/aether-out/abc123.log]\n"
         for i in 0..5 { shaped.push("=== RUN   TestCase$i\n--- PASS: TestCase$i (0.00s)\n") }
         shaped.push("--- FAIL: TestBroken (0.01s)\nFAIL\texample.com/demo\t0.2s")
@@ -236,7 +229,7 @@ test "diet reuses an existing overflow header" {
 }
 
 test "diet absorbs similar line markers only inside progress runs" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.Host } {
         let shaped = "   Compiling dep_0 v0.1.0\n  [... ×298 similar lines folded ...]\n   Compiling dep_299 v0.1.299\nerror[E0599]: boom\nrow 1\n  [... ×5 similar lines folded ...]\nrow 7"
         let dieted = diet_tool_output("cargo build", shaped)
         let lines = dieted.lines()
@@ -296,7 +289,7 @@ test "progress classifier only matches strict noise shapes" {
 }
 
 test "over budget fold keeps head error lines and tail" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.Host } {
         let t = std.test.TempDir.with_prefix("fold")?
         defer std.test.TempDir.close_quiet(move t)
         let unique = t.path()
@@ -314,7 +307,7 @@ test "over budget fold keeps head error lines and tail" {
             }
         }
         raw.push("TAIL_LAST summary line")
-        let out = fold_output_with_limits(raw, false, 4000, 60)
+        let out = fold_output_with_limits(raw, false, 4000, 60, false)
         let body = out[(out.find("\n") ?? 0) + 1..].clone()
         assert body.len() <= 4000
         assert body.starts_with("HEAD_FIRST $unique")
@@ -325,7 +318,7 @@ test "over budget fold keeps head error lines and tail" {
 
         let flood: str = ""
         for i in 0..400 { flood.push("error: flood $i $pad\n") }
-        let flooded = fold_output_with_limits(flood, false, 4000, 60)
+        let flooded = fold_output_with_limits(flood, false, 4000, 60, false)
         let flood_body = flooded[(flooded.find("\n") ?? 0) + 1..].clone()
         assert flood_body.starts_with("error: flood 0 ")
         assert flood_body.contains("more diagnostic lines exceed the 4000-char budget")
@@ -351,5 +344,34 @@ test "cargo compactor keeps whole rustc diagnostics within budget" {
         assert out.contains("help: a local variable with a similar name exists: `w29`")
         assert out.contains("error: could not compile `demo` (lib) due to 30 previous errors")
         assert !out.contains("Compiling dep_")
+    }
+}
+
+test "an overflow log in a refused directory is never returned" {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.test.TempDir.with_prefix("compact")?
+        defer std.test.TempDir.close_quiet(move t)
+        let elsewhere = std.path.join(t.path(), "elsewhere")
+        std.sys.Fs.make_dir_all(elsewhere)?
+        std.sys.Fs.symlink(elsewhere, std.path.join(t.path(), "aether-out"))?
+        let payload = "captured output"
+        let planted = std.path.join(elsewhere, "${aether_exec.blake3_hex(payload)[0..12]}.log")
+        std.sys.write_text(planted, payload)?
+        std.sys.Env.TestControl.set("TMPDIR", t.path())
+        assert output_log_path(payload) == "unavailable"
+    }
+}
+
+test "folding forty thousand diagnostic lines stays linear" {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.Host } {
+        let log = ""
+        for i in 0..40000 { log.push("error: diagnostic number $i failed\n") }
+        let data = std.bytes.Bytes.new()
+        data.push_str(log)
+        let timer = std.time.Timer.start()
+        let folded = fold_output_lossless(data.view_of())
+        assert timer.elapsed_ms() < 1000
+        assert folded.starts_with("[folded:")
+        assert folded.contains("more diagnostic lines exceed")
     }
 }

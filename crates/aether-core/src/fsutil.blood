@@ -89,3 +89,80 @@ priv fn split_lines_bytes(data: [u8]) -> Vec<(u64, u64)> {
     if start < data.len() { spans.push((start, data.len())) }
     spans
 }
+
+struct Journal {
+    path: str,
+    tail_checked: bool,
+}
+
+fn Journal.at(path: str) -> Journal {
+    Journal { path: path.clone(), tail_checked: false }
+}
+
+fn Journal.append(mut j: Journal, record: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if j.path.is_empty() { return }
+    try {
+        if !j.tail_checked { repair_torn_tail(j.path)? }
+        append_durable(j.path, std.bytes.of_str("$record\n"))?
+    } catch {
+        e => {
+            j.tail_checked = false
+            fail e
+        }
+    }
+    j.tail_checked = true
+}
+
+priv fn repair_torn_tail(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return }
+    let data: Vec<u8> = std.sys.Fs.read(path)?
+    if data.is_empty() || data[data.len() - 1] == '\n' { return }
+    let keep: u64 = data.len()
+    while keep > 0 && data[keep - 1] != '\n' {
+        keep -= 1
+    }
+    let parsed: Result<std.json.Value, JsonError> = try json_line(data[keep..data.len()])
+    if parsed.is_ok() {
+        append_durable(path, std.bytes.of_str("\n"))?
+        return
+    }
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, keep)?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
+
+priv fn line_text(line: [u8]) -> str fails { JsonError } {
+    try { std.text.from_utf8_slice(line)? } catch {
+        _ => fail JsonError.of("stream did not contain valid UTF-8")
+    }
+}
+
+priv fn json_line(line: [u8]) -> std.json.Value fails { JsonError } {
+    parse_value(line_text(line)?)?
+}
+
+priv fn is_blank(line: [u8]) -> bool {
+    for i in 0..line.len() {
+        let b: u8 = line[i]
+        if !(b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 12) { return false }
+    }
+    true
+}
+
+priv fn journal_records<T>(data: [u8], parse: [u8] -> Result<T, JsonError> from { parse }) -> Vec<T> fails { JsonError } {
+    let records: Vec<T> = []
+    let spans: Vec<(u64, u64)> = split_lines_bytes(data)
+    for i in 0..spans.len() {
+        let (from, to) = spans[i]
+        if is_blank(data[from..to]) { continue }
+        match parse(data[from..to]) {
+            .Ok(record) => records.push(record),
+            .Err(e) => {
+                if i + 1 == spans.len() { break }
+                fail e
+            },
+        }
+    }
+    records
+}

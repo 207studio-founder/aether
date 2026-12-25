@@ -127,6 +127,16 @@ pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value {
     }
 }
 
+priv fn stop_reason(native: str) -> aether_wire.StopReason {
+    match native {
+        "end_turn" | "stop_sequence" => .EndTurn,
+        "tool_use" => .ToolUse,
+        "max_tokens" | "model_context_window_exceeded" => .MaxTokens,
+        "refusal" => .Filtered,
+        _ => .Other,
+    }
+}
+
 priv struct ActiveBlock {
     id: str,
     name: str,
@@ -137,11 +147,12 @@ priv struct ActiveBlock {
 pub struct AnthropicStream {
     blocks: Map<u64, ActiveBlock>,
     usage: aether_core.Usage,
-    done_emitted: bool,
+    stop: aether_wire.StopReason,
+    turn: aether_wire.TurnCompletion,
 }
 
 pub fn AnthropicStream.new() -> AnthropicStream {
-    AnthropicStream { blocks: Map.new(), usage: aether_core.Usage {}, done_emitted: false }
+    AnthropicStream { blocks: Map.new(), usage: aether_core.Usage {}, stop: .Other, turn: aether_wire.TurnCompletion.new() }
 }
 
 pub fn AnthropicStream.decode(mut s: AnthropicStream, frame: aether_wire.SseFrame) -> Vec<aether_wire.StreamEvent> fails { aether_wire.WireError } {
@@ -164,6 +175,7 @@ pub fn AnthropicStream.decode(mut s: AnthropicStream, frame: aether_wire.SseFram
             }
         }
     } else if kind == "content_block_start" {
+        s.turn.prove(mut events)?
         let cb = aether_wire.jv.child(v, "content_block")
         if aether_wire.jv.text_at(cb, "type") is .Some(block_type) && block_type == "tool_use" {
             let input = aether_wire.jv.child(cb, "input")
@@ -194,14 +206,12 @@ pub fn AnthropicStream.decode(mut s: AnthropicStream, frame: aether_wire.SseFram
     } else if kind == "content_block_stop" {
         if s.blocks.remove(idx) is .Some(b) {
             let raw: str = if !b.delta_json.is_empty() { b.delta_json.clone() } else { b.initial_json.clone() }
-            let arguments = if raw.trim().is_empty() {
-                aether_wire.jv.object([])
-            } else {
-                aether_wire.jv.parse_or_string(raw)
-            }
-            events.push(.ToolCall { call: aether_core.ToolCall { id: b.id.clone(), name: b.name.clone(), arguments } })
+            s.turn.seal(aether_wire.RawCall { id: b.id.clone(), name: b.name.clone(), arguments: raw }, mut events)
         }
     } else if kind == "message_delta" {
+        if aether_wire.jv.text_at(aether_wire.jv.child(v, "delta"), "stop_reason") is .Some(reason) {
+            s.stop = stop_reason(reason)
+        }
         if aether_wire.jv.child(aether_wire.jv.child(v, "usage"), "output_tokens").as_u64() is .Some(out) {
             s.usage = aether_core.Usage {
                 input_tokens: s.usage.input_tokens,
@@ -212,20 +222,13 @@ pub fn AnthropicStream.decode(mut s: AnthropicStream, frame: aether_wire.SseFram
         }
     } else if kind == "message_stop" {
         events.push(.Usage { usage: s.usage })
-        if !s.done_emitted {
-            s.done_emitted = true
-            events.push(.Done)
-        }
+        s.turn.finish(s.stop, s.blocks.len(), mut events)?
     } else if kind == "error" {
-        fail aether_wire.WireError.ApiStatus { status: aether_wire.classify_sse_error_status(v), body: frame.data.clone() }
+        fail aether_wire.provider_error(v, frame.data)
     }
     events
 }
 
 pub fn AnthropicStream.is_complete(s: AnthropicStream) -> bool {
-    s.done_emitted && s.blocks.len() == 0
-}
-
-pub fn AnthropicStream.finish(mut s: AnthropicStream) -> Vec<aether_wire.StreamEvent> {
-    []
+    s.turn.is_done()
 }

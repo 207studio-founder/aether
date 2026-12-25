@@ -1,12 +1,7 @@
 namespace aether_core
 
-pub const DEFAULT_CAPSULE_TOKENS: u64 = 2000
 priv const MAX_IN_MEMORY_RECEIPTS: u64 = 256
-priv const MAX_REQUIREMENTS: u64 = 32
-priv const MAX_CONFLICTS: u64 = 16
-priv const MAX_DRIFTS: u64 = 16
 priv const MAX_EVIDENCE_REFS: u64 = 64
-priv const MAX_DECISIONS: u64 = 32
 priv const MAX_CONSTRAINTS: u64 = 32
 priv const MAX_VERIFIED_RESULTS: u64 = 24
 priv const MAX_VERIFIED_FACTS: u64 = 48
@@ -62,13 +57,6 @@ pub fn AttemptIdentity.new(task_id: str, run_id: str, turn_id: str) -> AttemptId
     }
 }
 
-pub fn AttemptIdentity.next_attempt(a: AttemptIdentity) -> AttemptIdentity
-    needs { std.sys.Random }
-    fails { TaskStateError }
-{
-    AttemptIdentity.new(a.task_id, a.run_id, a.turn_id)?
-}
-
 pub fn AttemptIdentity.to_json(a: AttemptIdentity) -> str {
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
@@ -88,40 +76,6 @@ pub fn AttemptIdentity.from_json(text: str) -> AttemptIdentity fails { JsonError
         turn_id: str_field(v, "turn_id")?,
         attempt_id: str_field(v, "attempt_id")?,
     }
-}
-
-@derive(Copy, Eq)
-pub enum RequirementPolarity {
-    Must
-    MustNot
-}
-
-@derive(Eq)
-pub struct RequirementEntry {
-    pub id: str,
-    pub text: str,
-    pub polarity: RequirementPolarity,
-    pub active: bool,
-    pub superseded_by: Option<str> = .None,
-    pub source: str,
-    pub revision: u64,
-}
-
-@derive(Eq)
-pub struct RequirementConflict {
-    pub older_id: str,
-    pub older_text: str,
-    pub newer_id: str,
-    pub newer_text: str,
-    pub reason: str,
-}
-
-@derive(Eq)
-pub struct PersistenceDrift {
-    pub path: str,
-    pub recorded_blake3: str,
-    pub current_blake3: Option<str> = .None,
-    pub kind: str,
 }
 
 @derive(Copy, Eq)
@@ -245,11 +199,7 @@ pub struct TaskState {
     pub decisions: Vec<str> = [],
     pub changed_files: std.BTreeMap<str, str>,
     pub verified_results: Vec<str> = [],
-    pub pending_effects: Vec<str> = [],
     pub evidence_refs: Vec<str> = [],
-    pub requirements: Vec<RequirementEntry> = [],
-    pub active_conflicts: Vec<RequirementConflict> = [],
-    pub persistence_drifts: Vec<PersistenceDrift> = [],
     pub verified_facts: Vec<VerifiedFact> = [],
     pub dead_ends: Vec<DeadEnd> = [],
     pub active_hypotheses: Vec<ActiveHypothesis> = [],
@@ -292,11 +242,6 @@ priv fn path_exists(path: str) -> bool needs { std.sys.Fs } fails { TaskStateErr
     }
 }
 
-priv fn push_bounded<T>(mut items: Vec<T>, move item: T, limit: u64) {
-    items.push(item)
-    keep_newest(mut items, limit)
-}
-
 priv fn keep_newest<T>(mut items: Vec<T>, limit: u64) {
     while items.len() > limit {
         let _ = items.try_remove(0)
@@ -305,32 +250,6 @@ priv fn keep_newest<T>(mut items: Vec<T>, limit: u64) {
 
 pub fn TaskState.record_changed_file(mut s: TaskState, path: str, blake3_hex: str) {
     s.changed_files.insert(path.clone(), blake3_hex.clone())
-    s.revision += 1
-}
-
-pub fn TaskState.record_constraint(mut s: TaskState, text: str) {
-    if !trim_space(text).is_empty() && !s.constraints.contains(text) {
-        push_bounded(mut s.constraints, text.clone(), MAX_CONSTRAINTS)
-        s.revision += 1
-    }
-}
-
-pub fn TaskState.record_decision(mut s: TaskState, text: str) {
-    if !trim_space(text).is_empty() && !s.decisions.contains(text) {
-        push_bounded(mut s.decisions, text.clone(), MAX_DECISIONS)
-        s.revision += 1
-    }
-}
-
-pub fn TaskState.record_verification(mut s: TaskState, summary: str) {
-    push_bounded(mut s.verified_results, summary.clone(), MAX_VERIFIED_RESULTS)
-    s.revision += 1
-}
-
-pub fn TaskState.record_evidence(mut s: TaskState, handle: str) {
-    if !s.evidence_refs.contains(handle) {
-        push_bounded(mut s.evidence_refs, handle.clone(), MAX_EVIDENCE_REFS)
-    }
     s.revision += 1
 }
 
@@ -803,120 +722,6 @@ pub fn TaskState.sync_locked<R>(mut s: TaskState, path: str, change: (mut TaskSt
     answer
 }
 
-priv fn find_requirement(items: Vec<RequirementEntry>, polarity: RequirementPolarity, text: str) -> bool {
-    for r in items {
-        if r.active && r.polarity == polarity && r.text == text { return true }
-    }
-    false
-}
-
-priv fn has_conflict(items: Vec<RequirementConflict>, older_id: str, newer_text: str) -> bool {
-    for c in items {
-        if c.older_id == older_id && c.newer_text == newer_text { return true }
-    }
-    false
-}
-
-pub fn TaskState.ingest_instruction(mut s: TaskState, text: str, source: str) -> Vec<RequirementConflict> needs { std.sys.Random, std.sys.Clock } {
-    let trimmed: str = trim_space(text)
-    let newly_detected: Vec<RequirementConflict> = []
-    if trimmed.is_empty() { return newly_detected }
-    if s.latest_instruction != trimmed {
-        s.latest_instruction = trimmed.clone()
-        s.revision += 1
-    }
-    for clause in extract_requirement_clauses(trimmed) {
-        let .Some(verdict) = classify_clause_polarity(clause) else { continue }
-        let (polarity, has_override) = verdict
-        let normalized: str = trim_space(clause)
-        if normalized.is_empty() { continue }
-        if find_requirement(s.requirements, polarity, normalized) { continue }
-        let next_rev: u64 = s.revision + 1
-        let new_id: str = record_id("req")
-        let new_tokens: Set<str> = extract_topic_tokens(normalized)
-        for i in 0..s.requirements.len() {
-            if !s.requirements[i].active { continue }
-            let older_tokens: Set<str> = extract_topic_tokens(s.requirements[i].text)
-            let overlap: u64 = topic_overlap_count(older_tokens, new_tokens)
-            let min_need: u64 = if std.num.min(older_tokens.len(), new_tokens.len()) <= 2 { 1 } else { 2 }
-            let flipped: bool = s.requirements[i].polarity != polarity
-            if overlap >= min_need && (flipped || has_override) {
-                let conflict: RequirementConflict = RequirementConflict {
-                    older_id: s.requirements[i].id.clone(),
-                    older_text: s.requirements[i].text.clone(),
-                    newer_id: new_id.clone(),
-                    newer_text: normalized.clone(),
-                    reason: if flipped { "polarity_conflict" } else { "override_cue" },
-                }
-                if !has_conflict(s.active_conflicts, conflict.older_id, conflict.newer_text) {
-                    newly_detected.push(conflict.clone())
-                    push_bounded(mut s.active_conflicts, conflict, MAX_CONFLICTS)
-                }
-            }
-        }
-        s.revision = next_rev
-        push_bounded(
-            mut s.requirements,
-            RequirementEntry {
-                id: new_id,
-                text: normalized,
-                polarity,
-                active: true,
-                source: source.clone(),
-                revision: next_rev,
-            },
-            MAX_REQUIREMENTS,
-        )
-    }
-    newly_detected
-}
-
-priv fn hashes_match(recorded: str, actual: str) -> bool {
-    if recorded.len() <= actual.len() { actual.starts_with(recorded) } else { recorded.starts_with(actual) }
-}
-
-priv fn drift_for(full: str, rel: str, recorded: str) -> Option<PersistenceDrift> needs { std.sys.Fs } {
-    let opened: bool = try {
-        let fd: std.os.Fd = std.sys.Fs.open(full, std.sys.OpenHow.Read)?
-        std.sys.Fs.close_quiet(move fd)
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    if !opened {
-        return .Some(PersistenceDrift { path: rel.clone(), recorded_blake3: recorded.clone(), kind: "deleted_externally" })
-    }
-    let hashed: Result<str, std.sys.IoError> = try hash_file_hex(full)
-    let .Some(actual) = move hashed.ok() else { return .None }
-    if hashes_match(recorded, actual) { return .None }
-    .Some(PersistenceDrift {
-        path: rel.clone(),
-        recorded_blake3: recorded.clone(),
-        current_blake3: .Some(actual),
-        kind: "modified_externally",
-    })
-}
-
-pub fn TaskState.detect_persistence_drift(mut s: TaskState, workspace: str) -> Vec<PersistenceDrift>
-    needs { std.sys.Fs }
-{
-    let drifts: Vec<PersistenceDrift> = []
-    for (rel, recorded) in s.changed_files.entries_cloned() {
-        let full: str = if std.path.is_abs_in(std.path.host_flavor(), rel) { rel.clone() } else { std.path.join_in(std.path.host_flavor(), workspace, rel) }
-        if drift_for(full, rel, recorded) is .Some(drift) { drifts.push(drift.clone()) }
-    }
-    drifts.truncate(MAX_DRIFTS)
-    if s.persistence_drifts != drifts {
-        s.persistence_drifts = drifts.clone()
-        s.revision += 1
-    }
-    drifts
-}
-
-pub fn TaskState.render_default_capsule(s: TaskState) -> str {
-    s.render_handoff_capsule(DEFAULT_CAPSULE_TOKENS)
-}
-
 priv fn tail_start(len: u64, keep: u64) -> u64 {
     std.u64.saturating_sub(len, keep)
 }
@@ -960,14 +765,6 @@ pub fn describe_file(path: str, hash: str) -> str {
     "$path (blake3:${take_chars(hash, 12)})"
 }
 
-priv fn describe_requirement(r: RequirementEntry) -> str {
-    let tag: str = match r.polarity {
-        .Must => "MUST",
-        .MustNot => "MUST_NOT",
-    }
-    "[$tag] ${one_line(r.text)} (${r.id})"
-}
-
 priv fn describe_target(t: WorkingTarget) -> str {
     let out: str = t.path.clone()
     if t.blake3 is .Some(h) { out.push(" (blake3:${head_bytes(h, 10)})") }
@@ -1007,14 +804,6 @@ pub fn TaskState.open_hypotheses(s: TaskState) -> Vec<ActiveHypothesis> {
     out
 }
 
-priv fn active_requirements(s: TaskState) -> Vec<RequirementEntry> {
-    let out: Vec<RequirementEntry> = []
-    for r in s.requirements {
-        if r.active { out.push(r.clone()) }
-    }
-    out
-}
-
 priv fn changed_file_lines(s: TaskState) -> Vec<str> {
     let lines: Vec<str> = []
     for (path, hash) in s.changed_files.entries_cloned() { lines.push(describe_file(path, hash)) }
@@ -1032,9 +821,6 @@ pub fn TaskState.render_handoff_capsule(s: TaskState, max_tokens: u64) -> str {
     sections.push(CapsuleSection.single("blockers", newest(s.blockers, 8, { b => b.describe() })))
     sections.push(CapsuleSection.single("failed_checks", newest(s.current_checks(false), 8, { c => c.describe() })))
     sections.push(CapsuleSection.single("constraints", newest(s.constraints, MAX_CONSTRAINTS, { c => one_line(c) })))
-    sections.push(CapsuleSection.single("requirements", newest(active_requirements(s), 12, { r => describe_requirement(r) })))
-    sections.push(CapsuleSection.single("active_conflicts", newest(s.active_conflicts, MAX_CONFLICTS, { c => "[${c.reason}] '${c.older_text}' vs '${c.newer_text}' (${c.older_id})" })))
-    sections.push(CapsuleSection.single("persistence_drifts", newest(s.persistence_drifts, MAX_DRIFTS, { d => "${d.kind}: ${d.path}" })))
     sections.push(CapsuleSection.single("dead_ends", newest(s.open_dead_ends(), 8, { d => d.describe() })))
     sections.push(CapsuleSection.single("active_hypotheses", newest(s.open_hypotheses(), 8, { h => "[${h.id}] ${one_line(h.text)}" })))
     sections.push(CapsuleSection.single("agent_notes", newest(s.facts_from(.Agent), 12, { f => f.describe() })))
@@ -1043,17 +829,9 @@ pub fn TaskState.render_handoff_capsule(s: TaskState, max_tokens: u64) -> str {
     sections.push(CapsuleSection.single("verified_results", newest(s.verified_results, 6, { v => one_line(v) })))
     sections.push(CapsuleSection.single("changed_files", changed_file_lines(s)))
     sections.push(CapsuleSection.single("working_targets", newest(s.working_targets, 12, { t => describe_target(t) })))
-    sections.push(CapsuleSection.single("pending_effects", newest(s.pending_effects, s.pending_effects.len(), { p => one_line(p) })))
     sections.push(CapsuleSection.single("evidence_refs", newest(s.evidence_refs, MAX_EVIDENCE_REFS, { r => r.clone() })))
     sections.push(CapsuleSection.single("observed", newest(s.facts_from(.Harness), 12, { f => f.describe() })))
     render_capsule(header, sections, max_tokens)
-}
-
-priv fn polarity_name(p: RequirementPolarity) -> str {
-    match p {
-        .Must => "must",
-        .MustNot => "must_not",
-    }
 }
 
 priv fn source_name(s: LedgerSource) -> str {
@@ -1061,37 +839,6 @@ priv fn source_name(s: LedgerSource) -> str {
         .Harness => "harness",
         .Agent => "agent",
     }
-}
-
-priv fn write_requirement(mut w: std.json.Writer, r: RequirementEntry) {
-    w.begin_object()
-    w.field_str("id", r.id)
-    w.field_str("text", r.text)
-    w.field_str("polarity", polarity_name(r.polarity))
-    w.field_bool("active", r.active)
-    write_opt_str(mut w, "superseded_by", r.superseded_by)
-    w.field_str("source", r.source)
-    w.field_u64("revision", r.revision)
-    w.end_object()
-}
-
-priv fn write_conflict(mut w: std.json.Writer, c: RequirementConflict) {
-    w.begin_object()
-    w.field_str("older_id", c.older_id)
-    w.field_str("older_text", c.older_text)
-    w.field_str("newer_id", c.newer_id)
-    w.field_str("newer_text", c.newer_text)
-    w.field_str("reason", c.reason)
-    w.end_object()
-}
-
-priv fn write_drift(mut w: std.json.Writer, d: PersistenceDrift) {
-    w.begin_object()
-    w.field_str("path", d.path)
-    w.field_str("recorded_blake3", d.recorded_blake3)
-    write_opt_str(mut w, "current_blake3", d.current_blake3)
-    w.field_str("kind", d.kind)
-    w.end_object()
 }
 
 priv fn write_fact(mut w: std.json.Writer, f: VerifiedFact) {
@@ -1180,26 +927,7 @@ pub fn TaskState.to_json(s: TaskState) -> str {
     }
     w.end_object()
     write_strs(mut w, "verified_results", s.verified_results)
-    write_strs(mut w, "pending_effects", s.pending_effects)
     write_strs(mut w, "evidence_refs", s.evidence_refs)
-    w.key("requirements")
-    w.begin_array()
-    for r in s.requirements {
-        write_requirement(mut w, r)
-    }
-    w.end_array()
-    w.key("active_conflicts")
-    w.begin_array()
-    for c in s.active_conflicts {
-        write_conflict(mut w, c)
-    }
-    w.end_array()
-    w.key("persistence_drifts")
-    w.begin_array()
-    for d in s.persistence_drifts {
-        write_drift(mut w, d)
-    }
-    w.end_array()
     w.key("verified_facts")
     w.begin_array()
     for f in s.verified_facts {
@@ -1242,17 +970,6 @@ pub fn TaskState.to_json(s: TaskState) -> str {
     w.finish()
 }
 
-priv fn polarity_field(v: std.json.Value) -> RequirementPolarity fails { JsonError } {
-    let name: str = str_field(v, "polarity")?
-    if name == "must" {
-        .Must
-    } else if name == "must_not" {
-        .MustNot
-    } else {
-        fail JsonError.of("unknown variant `$name`")
-    }
-}
-
 priv fn source_field(v: std.json.Value) -> LedgerSource fails { JsonError } {
     if v.get_view("source") is .None { return .Harness }
     let name: str = str_field(v, "source")?
@@ -1268,37 +985,6 @@ priv fn source_field(v: std.json.Value) -> LedgerSource fails { JsonError } {
 priv fn u64_field_or_zero(v: std.json.Value, key: str) -> u64 fails { JsonError } {
     if v.get_view(key) is .None { return 0 }
     u64_field(v, key)?
-}
-
-priv fn requirement_from(v: std.json.Value) -> RequirementEntry fails { JsonError } {
-    RequirementEntry {
-        id: str_field(v, "id")?,
-        text: str_field(v, "text")?,
-        polarity: polarity_field(v)?,
-        active: bool_field(v, "active")?,
-        superseded_by: opt_str_field(v, "superseded_by")?,
-        source: str_field(v, "source")?,
-        revision: u64_field(v, "revision")?,
-    }
-}
-
-priv fn conflict_from(v: std.json.Value) -> RequirementConflict fails { JsonError } {
-    RequirementConflict {
-        older_id: str_field(v, "older_id")?,
-        older_text: str_field(v, "older_text")?,
-        newer_id: str_field(v, "newer_id")?,
-        newer_text: str_field(v, "newer_text")?,
-        reason: str_field(v, "reason")?,
-    }
-}
-
-priv fn drift_from(v: std.json.Value) -> PersistenceDrift fails { JsonError } {
-    PersistenceDrift {
-        path: str_field(v, "path")?,
-        recorded_blake3: str_field(v, "recorded_blake3")?,
-        current_blake3: opt_str_field(v, "current_blake3")?,
-        kind: str_field(v, "kind")?,
-    }
 }
 
 priv fn fact_from(v: std.json.Value) -> VerifiedFact fails { JsonError } {
@@ -1404,19 +1090,9 @@ pub fn TaskState.from_json(text: str) -> TaskState fails { JsonError } {
         decisions: strs_field(v, "decisions")?,
         changed_files: changed_files_from(v)?,
         verified_results: strs_field(v, "verified_results")?,
-        pending_effects: strs_field(v, "pending_effects")?,
         evidence_refs: strs_field(v, "evidence_refs")?,
         next_action: str_field(v, "next_action")?,
         revision: u64_field(v, "revision")?,
-    }
-    for item in items_field_or_empty(v, "requirements")? {
-        state.requirements.push(requirement_from(item)?)
-    }
-    for item in items_field_or_empty(v, "active_conflicts")? {
-        state.active_conflicts.push(conflict_from(item)?)
-    }
-    for item in items_field_or_empty(v, "persistence_drifts")? {
-        state.persistence_drifts.push(drift_from(item)?)
     }
     for item in items_field_or_empty(v, "verified_facts")? {
         state.verified_facts.push(fact_from(item)?)
@@ -1499,12 +1175,12 @@ pub fn ToolReceipt.from_json(text: str) -> ToolReceipt fails { JsonError } {
 }
 
 pub struct ToolReceiptLedger {
-    pub path: Option<str>,
+    priv journal: Journal,
     priv receipts: Map<str, ToolReceipt>,
 }
 
 pub fn ToolReceiptLedger.in_memory() -> ToolReceiptLedger {
-    ToolReceiptLedger { path: .None, receipts: Map.new() }
+    ToolReceiptLedger { journal: Journal.at(""), receipts: Map.new() }
 }
 
 priv fn insert_bounded_receipt(mut ledger: ToolReceiptLedger, move receipt: ToolReceipt) {
@@ -1524,40 +1200,24 @@ priv fn read_receipts(path: str) -> Vec<u8> needs { std.sys.Fs } fails { TaskSta
     }
 }
 
+priv fn receipt_from_line(line: [u8]) -> ToolReceipt fails { JsonError } {
+    ToolReceipt.from_json(line_text(line)?)?
+}
+
 pub fn ToolReceiptLedger.open_or_create(path: str) -> ToolReceiptLedger
     needs { std.sys.Fs }
     fails { TaskStateError }
 {
-    let ledger: ToolReceiptLedger = ToolReceiptLedger { path: .Some(path.clone()), receipts: Map.new() }
+    let ledger: ToolReceiptLedger = ToolReceiptLedger { journal: Journal.at(path), receipts: Map.new() }
     let data: Vec<u8> = read_receipts(path)?
-    let spans: Vec<(u64, u64)> = split_lines_bytes(data)
-    for i in 0..spans.len() {
-        let (from, to) = spans[i]
-        let is_last: bool = i + 1 == spans.len()
-        let parsed: Result<Option<ToolReceipt>, JsonError> = try parse_receipt_line(data[from..to])
-        match parsed {
-            .Ok(found) => {
-                if found is .Some(receipt) { insert_bounded_receipt(mut ledger, receipt.clone()) }
-            },
-            .Err(e) => {
-                if is_last { break }
-                fail TaskStateError.Json(e.message.clone())
-            },
-        }
+    let parsed: Result<Vec<ToolReceipt>, JsonError> = try journal_records(data) { line => try receipt_from_line(line) }
+    match move parsed {
+        .Ok(receipts) => {
+            for receipt in move receipts { insert_bounded_receipt(mut ledger, receipt) }
+        },
+        .Err(e) => fail TaskStateError.Json(e.message.clone()),
     }
     ledger
-}
-
-priv fn line_text(line: [u8]) -> str fails { JsonError } {
-    try { std.text.from_utf8_slice(line)? } catch {
-        _ => fail JsonError.of("stream did not contain valid UTF-8")
-    }
-}
-
-priv fn parse_receipt_line(line: [u8]) -> Option<ToolReceipt> fails { JsonError } {
-    let text: str = line_text(line)?
-    if trim_space(text).is_empty() { return .None }
-    .Some(ToolReceipt.from_json(text)?)
 }
 
 pub fn ToolReceiptLedger.compute_key(turn_id: str, tool_name: str, args: std.json.Value, call_seq: u64) -> str {
@@ -1587,174 +1247,9 @@ pub fn ToolReceiptLedger.record(mut l: ToolReceiptLedger, move receipt: ToolRece
     needs { std.sys.Fs }
     fails { TaskStateError }
 {
-    if l.path is .Some(path) {
-        let line: str = receipt.to_json()
-        line.push("\n")
-        try { append_durable(path, std.bytes.of_str(line))? } catch {
-            e => fail TaskStateError.Io(e)
-        }
+    try { l.journal.append(receipt.to_json())? } catch {
+        e => fail TaskStateError.Io(e)
     }
     insert_bounded_receipt(mut l, receipt)
 }
 
-priv fn extract_requirement_clauses(text: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for line in text.lines() {
-        for piece in line.split(".") {
-            for part in piece.split(";") {
-                let s: str = trim_space(strip_bullets(trim_space(part)))
-                if !s.is_empty() && s.len() <= 240 { out.push(s) }
-            }
-        }
-    }
-    out
-}
-
-priv fn strip_bullets(s: str) -> str {
-    let start: u64 = 0
-    for c in s.chars() {
-        if c != '-' && c != '*' && c != 0x2022 { break }
-        start += char_width(c)
-    }
-    s[start..s.len()].clone()
-}
-
-priv fn contains_any(haystack: str, needles: [str]) -> bool {
-    for needle in needles {
-        if haystack.contains(needle) { return true }
-    }
-    false
-}
-
-priv const OVERRIDE_CUES_LOWER: [str; 3] = ["instead", "actually", "override"]
-priv const OVERRIDE_CUES_KO: [str; 3] = ["말고", "대신", "변경"]
-priv const NEGATION_CUES_LOWER: [str; 7] = ["never ", "do not ", "don't ", "must not ", "no ", "avoid ", "without "]
-priv const NEGATION_CUES_KO: [str; 6] = ["하지 마", "하지마", "금지", "ㄴㄴ", "말고", "없이"]
-priv const POSITIVE_CUES_LOWER: [str; 7] = ["must ", "always ", "keep ", "only ", "require", "preserve", "enable"]
-priv const POSITIVE_CUES_KO: [str; 5] = ["유지", "필수", "해제", "반드시", "꼭"]
-
-priv fn classify_clause_polarity(clause: str) -> Option<(RequirementPolarity, bool)> {
-    let lower: str = std.text.ascii_lower_str(clause)
-    let has_override: bool = contains_any(lower, OVERRIDE_CUES_LOWER) || contains_any(clause, OVERRIDE_CUES_KO)
-    if contains_any(lower, NEGATION_CUES_LOWER) || contains_any(clause, NEGATION_CUES_KO) {
-        return .Some((RequirementPolarity.MustNot, has_override))
-    }
-    if contains_any(lower, POSITIVE_CUES_LOWER) || contains_any(clause, POSITIVE_CUES_KO) {
-        return .Some((RequirementPolarity.Must, has_override))
-    }
-    .None
-}
-
-priv const TOPIC_STOP_WORDS: [str; 31] = [
-    "never", "must", "not", "keep", "always", "only", "the", "and", "for", "with",
-    "that", "this", "from", "into", "instead", "actually", "override", "avoid",
-    "without", "require", "required", "유지", "필수", "금지", "하지", "말고", "대신",
-    "변경", "반드시", "없이", "없이",
-]
-
-priv fn is_hangul(c: u32) -> bool { c >= 0xAC00 && c <= 0xD7A3 }
-
-priv fn extract_topic_tokens(clause: str) -> Set<str> {
-    let tokens: Set<str> = Set.new()
-    let cur: str = ""
-    for c in clause.chars() {
-        if c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '_') {
-            cur.push(std.text.ascii_lower_str(std.text.from_scalar(c)))
-        } else if is_hangul(c) {
-            cur.push(std.text.from_scalar(c))
-        } else if !cur.is_empty() {
-            push_topic_token(cur, mut tokens)
-            cur = ""
-        }
-    }
-    if !cur.is_empty() { push_topic_token(cur, mut tokens) }
-    tokens
-}
-
-priv fn push_topic_token(raw: str, mut out: Set<str>) {
-    for stop in TOPIC_STOP_WORDS {
-        if stop == raw { return }
-    }
-    let count: u64 = char_count(raw)
-    let korean: bool = has_hangul(raw)
-    if (korean && count >= 2) || (!korean && count >= 3) {
-        let _ = out.insert(raw.clone())
-    }
-}
-
-priv fn has_hangul(s: str) -> bool {
-    for c in s.chars() {
-        if is_hangul(c) { return true }
-    }
-    false
-}
-
-priv fn topic_overlap_count(a: Set<str>, b: Set<str>) -> u64 {
-    let n: u64 = 0
-    for token in a.items_view() {
-        if b.contains(token) || overlaps_prefix(token, b) { n += 1 }
-    }
-    n
-}
-
-priv fn overlaps_prefix(token: str, others: Set<str>) -> bool {
-    for other in others.items_view() {
-        let min_len: u64 = std.num.min(char_count(token), char_count(other))
-        if min_len >= 2 && (token.starts_with(other) || other.starts_with(token)) { return true }
-    }
-    false
-}
-
-pub struct DeterministicGate {
-    pub state_path: str,
-    priv hashes: std.BTreeMap<str, str>,
-}
-
-priv fn gate_hashes_from(raw: str) -> std.BTreeMap<str, str> fails { JsonError } {
-    let v: std.json.Value = parse_value(raw)?
-    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
-    match v {
-        .Object { keys, values } => {
-            for i in 0..keys.len() {
-                out.insert(keys[i].clone(), as_string(values[i], keys[i])?)
-            }
-        },
-        _ => fail JsonError.of("invalid type: expected a map"),
-    }
-    out
-}
-
-pub fn DeterministicGate.open_or_create(state_path: str) -> DeterministicGate
-    needs { std.sys.Fs }
-    fails { TaskStateError }
-{
-    let hashes: std.BTreeMap<str, str> = if path_exists(state_path)? {
-        let raw: str = read_state_text(state_path)?
-        try { gate_hashes_from(raw)? } catch {
-            e => fail TaskStateError.Json(e.message.clone())
-        }
-    } else {
-        std.BTreeMap.new()
-    }
-    DeterministicGate { state_path: state_path.clone(), hashes }
-}
-
-pub fn DeterministicGate.has_material_change(mut g: DeterministicGate, scope: str, input_bytes: [u8]) -> bool
-    needs { std.sys.Fs }
-    fails { TaskStateError }
-{
-    let digest: str = hash_hex(input_bytes)
-    if g.hashes.get_view(scope) is .Some(current) && current == digest { return false }
-    g.hashes.insert(scope.clone(), digest)
-    let w: std.json.Writer = std.json.Writer.new()
-    w.begin_object()
-    for (key, value) in g.hashes.entries_cloned() {
-        w.field_str(key, value)
-    }
-    w.end_object()
-    let encoded: str = pretty_json(w.finish())?
-    try { atomic_write(g.state_path, std.bytes.of_str(encoded))? } catch {
-        e => fail TaskStateError.Io(e)
-    }
-    true
-}

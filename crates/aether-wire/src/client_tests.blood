@@ -9,6 +9,7 @@ priv struct TestAccount {
 priv struct TestPool {
     accounts: Vec<TestAccount>,
     cursor: u64,
+    broken_cooldowns: bool = false,
 }
 
 priv fn test_pool(ids: [str]) -> TestPool {
@@ -73,7 +74,16 @@ priv layer TestAccounts(wire: aether_auth.WireKind, base_url: str, move state: s
     fn acquire_with_billing(provider: str, policy: aether_auth.BillingPolicy) -> aether_auth.AcquiredAuth fails { aether_auth.AuthError } {
         let now = std.sys.Clock.now()
         let picked = state.with({ mut p => test_pick(mut p, now) })
-        let .Some(pair) = picked else { fail aether_auth.AuthError.NoAccountAvailable { provider: provider.clone() } }
+        let .Some(pair) = picked else {
+            let least: u64 = state.with({ p =>
+                let best: u64 = std.u64.MAX
+                for a in p.accounts {
+                    best = std.num.min<u64>(best, std.u64.saturating_sub(a.cooldown_until_ns, now))
+                }
+                best
+            })
+            fail aether_auth.AuthError.CoolingDown { remaining: std.time.nanos(least) }
+        }
         aether_auth.AcquiredAuth {
             account_id: pair.0.clone(),
             provider: provider.clone(),
@@ -89,7 +99,8 @@ priv layer TestAccounts(wire: aether_auth.WireKind, base_url: str, move state: s
         fail aether_auth.AuthError.NoAccountAvailable { provider: provider.clone() }
     }
 
-    fn report_rate_limit(account_id: str, retry_after: std.time.Duration) {
+    fn report_rate_limit(account_id: str, retry_after: std.time.Duration) fails { aether_auth.AuthError } {
+        if state.with({ p => p.broken_cooldowns }) { fail aether_auth.AuthError.Io { message: "cooldown store unwritable" } }
         let until = std.sys.Clock.now() + retry_after.ns.to_u64()
         state.with({ mut p =>
             for i in 0..p.accounts.len() {
@@ -265,23 +276,25 @@ priv struct TestRun {
     before_stream: bool = false,
 }
 
+priv fn test_drain(client: WireClient, req: CompletionRequest, mut run: TestRun) needs { http.Client, AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { WireError } {
+    run.before_stream = true
+    let stream = client.open_stream("openai", req, .StrictIsolated, .None)?
+    defer EventStream.close(move stream)
+    run.before_stream = false
+    while stream.next()? is .Some(event) { run.events.push(event.clone()) }
+}
+
 priv fn test_collect(client: WireClient, req: CompletionRequest) -> TestRun needs { http.Client, AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
-    let events: Vec<StreamEvent> = []
-    let opened: Result<Result<(), WireError>, WireError> = try {
-        Result.Ok(client.stream_completion("openai", req, { e =>
-            events.push(e.clone())
-            true
-        })?)
-    } catch {
-        error => Result.Err(move error),
-    }
-    match opened {
-        .Ok(streamed) => match streamed {
-            .Ok(_) => TestRun { events },
-            .Err(error) => TestRun { events, error: .Some(move error) },
-        },
-        .Err(error) => TestRun { events, error: .Some(move error), before_stream: true },
-    }
+    let run = TestRun {}
+    let outcome: Result<(), WireError> = try test_drain(client, req, mut run)
+    if outcome is .Err(error) { run.error = .Some(error.clone()) }
+    run
+}
+
+priv fn test_cancel_after_first(tok: std.tasks.CancelToken) needs { http.Client, AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { WireError } {
+    let stream = test_unbounded().open_stream("openai", test_req(.None), .StrictIsolated, .Some(.None))?
+    defer EventStream.close(move stream)
+    while stream.next()?.is_some() { tok.cancel() }
 }
 
 priv fn test_joined_text(events: [StreamEvent]) -> str {
@@ -293,11 +306,11 @@ priv fn test_joined_text(events: [StreamEvent]) -> str {
 }
 
 priv fn test_idle(ms: i64) -> WireClient {
-    WireClient.with_timeouts(WireTimeouts { stream_idle_timeout: .Some(std.time.millis(ms)) })
+    WireClient.with_timeouts(WireTimeouts { stream_idle_timeout: .Some(std.time.millis(ms)), connect_timeout: .Some(std.time.seconds(5)) })
 }
 
 priv fn test_unbounded() -> WireClient {
-    WireClient.with_timeouts(WireTimeouts { stream_idle_timeout: .None })
+    WireClient.with_timeouts(WireTimeouts { stream_idle_timeout: .None, connect_timeout: .Some(std.time.seconds(5)) })
 }
 
 priv bundle TestNet = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.sys.TlsRoots.Empty }
@@ -428,13 +441,8 @@ test "wire_client_stream_idle_timeout_vs_unlimited_and_cancel" {
 
                 let cancelled: bool = scope {
                     let tok: std.tasks.CancelToken = std.tasks.scope_token()
-                    let result = try {
-                        test_unbounded().stream_completion_with_billing("openai", test_req(.None), aether_auth.BillingPolicy.StrictIsolated, .Some(.None), { _ =>
-                            tok.cancel()
-                            true
-                        })?
-                    }
-                    result is .Ok(streamed) && streamed is .Err(WireError.Cancelled)
+                    let result: Result<(), WireError> = try test_cancel_after_first(tok)
+                    result is .Err(WireError.Cancelled)
                 }
                 assert cancelled
             }
@@ -570,7 +578,7 @@ test "completed_streams_close_promptly_while_server_holds_socket_open (chat)" {
                 let started = std.sys.Clock.now()
                 let run = test_collect(test_idle(120_000), test_req(.None))
                 assert run.error.is_none()
-                let expected: Vec<StreamEvent> = [test_text("hi"), test_usage(7, 2, 0, 0), StreamEvent.Done]
+                let expected: Vec<StreamEvent> = [test_text("hi"), test_usage(7, 2, 0, 0), StreamEvent.Done { reason: .EndTurn }]
                 assert run.events == expected
                 assert std.sys.Clock.now() - started < 5_000_000_000
             }
@@ -590,7 +598,7 @@ test "completed_streams_close_promptly_while_server_holds_socket_open (anthropic
         let replies: Vec<TestReply> = [test_held([
                 TestChunk { data: "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9}}}\n\n" },
                 TestChunk { data: "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" },
-                TestChunk { data: "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n\n" },
+                TestChunk { data: "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n" },
                 TestChunk { data: "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n" },
             ])]
         let pool: std.sync.Mutex<TestPool> = std.sync.Mutex.new(test_pool(["a1"]))
@@ -601,7 +609,7 @@ test "completed_streams_close_promptly_while_server_holds_socket_open (anthropic
                 let started = std.sys.Clock.now()
                 let run = test_collect(test_idle(120_000), test_req(.None))
                 assert run.error.is_none()
-                let expected: Vec<StreamEvent> = [test_text("hi"), test_usage(9, 4, 0, 0), StreamEvent.Done]
+                let expected: Vec<StreamEvent> = [test_text("hi"), test_usage(9, 4, 0, 0), StreamEvent.Done { reason: .EndTurn }]
                 assert run.events == expected
                 assert std.sys.Clock.now() - started < 5_000_000_000
             }
@@ -630,7 +638,7 @@ test "completed_streams_close_promptly_while_server_holds_socket_open (responses
                 let started = std.sys.Clock.now()
                 let run = test_collect(test_idle(120_000), test_req(.None))
                 assert run.error.is_none()
-                let expected: Vec<StreamEvent> = [test_text("hi"), test_usage(5, 3, 0, 0), StreamEvent.Done]
+                let expected: Vec<StreamEvent> = [test_text("hi"), test_usage(5, 3, 0, 0), StreamEvent.Done { reason: .EndTurn }]
                 assert run.events == expected
                 assert std.sys.Clock.now() - started < 5_000_000_000
             }
@@ -657,7 +665,7 @@ test "chat_stream_without_done_still_fails_closed_after_finish_reason" {
             let srv = fork { test_serve(listener, replies, stop) }
             provide { TestAccounts(.OpenAiChat, base, move pool), http.Client.Reactor(test_local_config()) } {
                 let run = test_collect(test_idle(1_000), test_req(.None))
-                let saw_done = run.events.contains(StreamEvent.Done)
+                let saw_done = run.events.contains(StreamEvent.Done { reason: .ToolUse })
                 assert !saw_done
                 assert run.error is .Some(WireError.StreamIdleTimeout { .. })
             }

@@ -28,6 +28,16 @@ priv fn test_record(id: str, provider: str, method: AuthMethod, move token: Opti
         external_cmd: .None,
         model_override: .None,
         oauth_client_id: .None,
+        oauth_token_url: .None,
+    }
+}
+
+priv fn test_pkce(code_verifier: str, state: str) -> PkcePair {
+    PkcePair {
+        code_verifier: SecretText.new(code_verifier),
+        code_challenge: s256_challenge(code_verifier),
+        state: state.clone(),
+        nonce: "test-nonce",
     }
 }
 

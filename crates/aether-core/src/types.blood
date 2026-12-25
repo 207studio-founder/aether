@@ -45,6 +45,7 @@ pub struct ToolCall {
     pub id: str,
     pub name: str,
     pub arguments: std.json.Value,
+    pub signature: Option<str> = .None,
 }
 
 @derive(Eq)
@@ -109,7 +110,7 @@ pub fn Message.tool_results(move results: Vec<ToolResult>) -> Message {
 
 priv fn text_blocks(text: str) -> Vec<ContentBlock> {
     let blocks: Vec<ContentBlock> = []
-    blocks.push(ContentBlock.Text(text.clone()))
+    if !text.is_empty() { blocks.push(ContentBlock.Text(text.clone())) }
     blocks
 }
 
@@ -122,10 +123,6 @@ pub fn Message.text_content(m: Message) -> str {
         }
     }
     out
-}
-
-pub fn Message.serialized_len(m: Message) -> u64 {
-    m.to_json().len()
 }
 
 pub fn Message.estimated_tokens(m: Message) -> u64 {
@@ -247,27 +244,12 @@ pub fn Usage.to_json(u: Usage) -> str {
     w.finish()
 }
 
-pub fn usage_from_value(v: std.json.Value) -> Usage fails { JsonError } {
-    expect_object(v)?
-    Usage {
-        input_tokens: u64_field(v, "input_tokens")?,
-        output_tokens: u64_field(v, "output_tokens")?,
-        cache_read_tokens: u64_field(v, "cache_read_tokens")?,
-        cache_write_tokens: u64_field(v, "cache_write_tokens")?,
-    }
-}
-
 priv fn write_tool_call_fields(mut w: std.json.Writer, c: ToolCall) {
     w.field_str("id", c.id)
     w.field_str("name", c.name)
     w.key("arguments")
     write_value(mut w, c.arguments)
-}
-
-pub fn write_tool_call(mut w: std.json.Writer, c: ToolCall) {
-    w.begin_object()
-    write_tool_call_fields(mut w, c)
-    w.end_object()
+    if c.signature is .Some(signature) { w.field_str("signature", signature) }
 }
 
 pub fn tool_call_from_value(v: std.json.Value) -> ToolCall fails { JsonError } {
@@ -276,6 +258,7 @@ pub fn tool_call_from_value(v: std.json.Value) -> ToolCall fails { JsonError } {
         id: str_field(v, "id")?,
         name: str_field(v, "name")?,
         arguments: member(v, "arguments")?,
+        signature: opt_str_field(v, "signature")?,
     }
 }
 

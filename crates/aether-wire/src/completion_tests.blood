@@ -1,0 +1,262 @@
+namespace aether_wire
+
+priv fn test_add(mut all: Vec<StreamEvent>, events: Vec<StreamEvent>) {
+    for event in events { all.push(event.clone()) }
+}
+
+priv fn test_stop(events: [StreamEvent]) -> Option<StopReason> {
+    for event in events {
+        if event is .Done { reason } { return .Some(reason) }
+    }
+    .None
+}
+
+priv fn test_calls(events: [StreamEvent]) -> Vec<aether_core.ToolCall> {
+    let calls: Vec<aether_core.ToolCall> = []
+    for event in events {
+        if event is .ToolCall { call } { calls.push(call.clone()) }
+    }
+    calls
+}
+
+priv const CHAT_PARTIAL_TOOL: str = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"sh","arguments":"{\"cmd\":"}}]}}]}"#
+
+priv fn test_chat(frames: [str]) -> Vec<StreamEvent> needs { std.sys.Random } fails { WireError } {
+    let stream = aether_wire.openai_chat.OpenAiChatStream.new()
+    let all: Vec<StreamEvent> = []
+    for frame in frames { test_add(mut all, stream.decode(test_data(frame))?) }
+    all
+}
+
+test "chat_length_reports_max_tokens_and_drops_the_partial_tool_call" {
+    provide { std.sys.Random.Live } {
+        let events = test_chat([CHAT_PARTIAL_TOOL, r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#, "[DONE]"])?
+        let expected: Vec<StreamEvent> = [StreamEvent.Done { reason: .MaxTokens }]
+        assert events == expected
+    }
+}
+
+test "chat_content_filter_is_reported_and_never_completes_an_open_tool_call" {
+    provide { std.sys.Random.Live } {
+        let text = test_chat([r#"{"choices":[{"delta":{"content":"a"},"finish_reason":"content_filter"}]}"#, "[DONE]"])?
+        assert test_stop(text) == .Some(.Filtered)
+
+        let filtered = try test_chat([CHAT_PARTIAL_TOOL, r#"{"choices":[{"delta":{},"finish_reason":"content_filter"}]}"#, "[DONE]"])
+        assert filtered is .Err(WireError.StreamClosed)
+        let unfinished = try test_chat([CHAT_PARTIAL_TOOL, "[DONE]"])
+        assert unfinished is .Err(WireError.StreamClosed)
+    }
+}
+
+test "chat_error_frame_fails_before_its_deltas_even_with_choices" {
+    provide { std.sys.Random.Live } {
+        let failed = try test_chat([r#"{"error":{"code":502,"message":"bad gateway"},"choices":[{"delta":{"content":"x"},"finish_reason":"error"}]}"#])
+        assert failed is .Err(WireError.ApiStatus { status: 502, .. })
+    }
+}
+
+test "chat_tool_arguments_are_objects_or_a_retryable_typed_error" {
+    provide { std.sys.Random.Live } {
+        let finish = r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#
+        let broken = try test_chat([CHAT_PARTIAL_TOOL, finish.clone()])
+        assert broken is .Err(WireError.MalformedToolCall { .. })
+        if broken is .Err(error) { assert error.is_retryable_mid_stream() }
+
+        let scalar = try test_chat([r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"sh","arguments":"[1]"}}]}}]}"#, finish.clone()])
+        assert scalar is .Err(WireError.MalformedToolCall { .. })
+
+        let bare = test_chat([r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c3","function":{"name":"sh"}}]}}]}"#, finish])?
+        assert bare.contains(test_tool_call("c3", "sh", "{}"))
+    }
+}
+
+priv fn test_tool_start(index: u64, id: str) -> SseFrame {
+    test_frame("content_block_start", "{\"index\":$index,\"content_block\":{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"sh\",\"input\":{}}}")
+}
+
+priv fn test_json_delta(index: u64, part: str) -> SseFrame {
+    let quoted = aether_wire.jv.string(part).encode()
+    test_frame("content_block_delta", "{\"index\":$index,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":$quoted}}")
+}
+
+priv fn test_block_stop(index: u64) -> SseFrame {
+    test_frame("content_block_stop", "{\"index\":$index}")
+}
+
+priv fn test_stop_reason(reason: str) -> SseFrame {
+    test_frame("message_delta", "{\"delta\":{\"stop_reason\":\"$reason\"}}")
+}
+
+priv fn test_anthropic(frames: [SseFrame]) -> Vec<StreamEvent> fails { WireError } {
+    let stream = aether_wire.anthropic.AnthropicStream.new()
+    let all: Vec<StreamEvent> = []
+    for frame in frames { test_add(mut all, stream.decode(frame)?) }
+    test_add(mut all, stream.decode(test_frame("message_stop", "{}"))?)
+    all
+}
+
+test "anthropic_max_tokens_keeps_complete_calls_and_drops_truncated_ones" {
+    let truncated = test_anthropic([test_tool_start(0, "a"), test_json_delta(0, "{\"n\":1}"), test_block_stop(0), test_tool_start(1, "b"), test_json_delta(1, "{\"cmd\":"), test_block_stop(1), test_stop_reason("max_tokens")])?
+    assert test_stop(truncated) == .Some(.MaxTokens)
+    let kept = test_calls(truncated)
+    assert kept.len() == 1
+    assert kept[0].id == "a"
+
+    let empty = test_anthropic([test_tool_start(0, "a"), test_block_stop(0), test_stop_reason("max_tokens")])?
+    assert test_calls(empty).is_empty()
+
+    let unclosed = test_anthropic([test_tool_start(0, "a"), test_json_delta(0, "{"), test_stop_reason("max_tokens")])?
+    assert test_stop(unclosed) == .Some(.MaxTokens)
+    assert test_calls(unclosed).is_empty()
+}
+
+test "anthropic_message_stop_never_completes_over_open_or_malformed_tool_use" {
+    let unclosed = try test_anthropic([test_tool_start(0, "a"), test_stop_reason("tool_use")])
+    assert unclosed is .Err(WireError.StreamClosed)
+
+    let broken = try test_anthropic([test_tool_start(0, "a"), test_json_delta(0, "{\"cmd\":"), test_block_stop(0), test_stop_reason("tool_use")])
+    assert broken is .Err(WireError.MalformedToolCall { .. })
+
+    let ordered = test_anthropic([test_tool_start(0, "first"), test_block_stop(0), test_tool_start(1, "second"), test_json_delta(1, "{\"n\":1}"), test_block_stop(1), test_stop_reason("tool_use")])?
+    assert test_stop(ordered) == .Some(.ToolUse)
+    let calls = test_calls(ordered)
+    assert calls.len() == 2
+    assert calls[0].id == "first"
+    assert calls[0].arguments == test_json("{}")
+    assert calls[1].id == "second"
+}
+
+priv fn test_google(data: str) -> Vec<StreamEvent> needs { std.sys.Random } fails { WireError } {
+    let stream = aether_wire.google.GoogleStream.new()
+    stream.decode(test_data(data))?
+}
+
+test "google_finish_reasons_map_to_stop_reasons" {
+    provide { std.sys.Random.Live } {
+        assert test_stop(test_google(r#"{"candidates":[{"finishReason":"MAX_TOKENS"}]}"#)?) == .Some(.MaxTokens)
+        assert test_stop(test_google(r#"{"candidates":[{"finishReason":"SAFETY"}]}"#)?) == .Some(.Filtered)
+        assert test_stop(test_google(r#"{"candidates":[{"finishReason":"STOP"}]}"#)?) == .Some(.EndTurn)
+        assert test_stop(test_google(r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"sh"}}]},"finishReason":"STOP"}]}"#)?) == .Some(.ToolUse)
+    }
+}
+
+test "google_thought_signature_round_trips_on_the_function_call_part" {
+    provide { std.sys.Random.Live } {
+        let calls = test_calls(test_google(r#"{"candidates":[{"content":{"parts":[{"thoughtSignature":"sig-1","functionCall":{"name":"sh","args":{"n":1}}}]}}]}"#)?)
+        assert calls.len() == 1
+        assert calls[0].signature == .Some("sig-1")
+
+        let blocks: Vec<aether_core.ContentBlock> = [aether_core.ContentBlock.ToolUse { call: calls[0].clone() }]
+        let messages: Vec<aether_core.Message> = [aether_core.Message.assistant_blocks(move blocks)]
+        let body = aether_wire.google.build_body(CompletionRequest { model: "m", system_prompt: "s", messages })
+        assert test_str(body, "contents.0.parts.0.thoughtSignature") == "sig-1"
+        assert test_str(body, "contents.0.parts.0.functionCall.name") == "sh"
+    }
+}
+
+test "google_rejects_error_frames_and_non_object_arguments" {
+    provide { std.sys.Random.Live } {
+        let exhausted = try test_google(r#"{"error":{"message":"quota","status":"RESOURCE_EXHAUSTED"}}"#)
+        assert exhausted is .Err(WireError.ApiStatus { status: 429, .. })
+        let coded = try test_google(r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}"#)
+        assert coded is .Err(WireError.ApiStatus { status: 429, .. })
+        let scalar = try test_google(r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"sh","args":"x"}}]}}]}"#)
+        assert scalar is .Err(WireError.MalformedToolCall { .. })
+    }
+}
+
+priv fn test_responses(end_event: str, end_data: str, arguments: str) -> Vec<StreamEvent> fails { WireError } {
+    let stream = aether_wire.openai_responses.OpenAiResponsesStream.new()
+    let all: Vec<StreamEvent> = []
+    test_add(mut all, stream.decode(test_frame("response.output_item.added", r#"{"item":{"id":"f","type":"function_call","call_id":"c","name":"sh"}}"#))?)
+    if !arguments.is_empty() {
+        let quoted = aether_wire.jv.string(arguments).encode()
+        test_add(mut all, stream.decode(test_frame("response.function_call_arguments.done", "{\"item_id\":\"f\",\"arguments\":$quoted}"))?)
+    }
+    test_add(mut all, stream.decode(test_frame(end_event, end_data))?)
+    all
+}
+
+priv const FILTERED: str = r#"{"response":{"incomplete_details":{"reason":"content_filter"}}}"#
+priv const OUT_OF_TOKENS: str = r#"{"response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#
+
+test "responses_incomplete_never_silently_discards_an_open_function_call" {
+    let filtered = try test_responses("response.incomplete", FILTERED, "")
+    assert filtered is .Err(WireError.StreamClosed)
+    let unexplained = try test_responses("response.incomplete", "{\"response\":{}}", "")
+    assert unexplained is .Err(WireError.StreamClosed)
+
+    let capped = test_responses("response.incomplete", OUT_OF_TOKENS, "")?
+    let expected: Vec<StreamEvent> = [StreamEvent.Done { reason: .MaxTokens }]
+    assert capped == expected
+
+    let truncated = test_responses("response.incomplete", OUT_OF_TOKENS, "{\"cmd\":")?
+    assert truncated == expected
+}
+
+test "responses_arguments_are_objects_or_a_typed_error" {
+    let broken = try test_responses("response.completed", "{\"response\":{}}", "{\"cmd\":")
+    assert broken is .Err(WireError.MalformedToolCall { .. })
+    let complete = test_responses("response.completed", "{\"response\":{}}", "{\"n\":1}")?
+    let expected: Vec<StreamEvent> = [test_tool_call("c", "sh", "{\"n\":1}"), StreamEvent.Done { reason: .ToolUse }]
+    assert complete == expected
+}
+
+test "provider_errors_classify_numeric_string_and_google_codes" {
+    let cases: Vec<(str, u16)> = [
+        (r#"{"error":{"code":429}}"#, 429),
+        (r#"{"error":{"code":502}}"#, 502),
+        (r#"{"error":{"code":"503"}}"#, 503),
+        (r#"{"error":{"status":"UNAVAILABLE"}}"#, 503),
+        (r#"{"error":{"status":"PERMISSION_DENIED"}}"#, 403),
+        (r#"{"response":{"error":{"code":"rate_limit_exceeded"}}}"#, 429),
+        (r#"{"error":{"type":"overloaded_error"}}"#, 503),
+        (r#"{"error":{"code":7}}"#, 400),
+    ]
+    for case in cases {
+        let checked = false
+        if provider_error(test_json(case.0), case.0) is .ApiStatus { status, .. } {
+            assert status == case.1
+            checked = true
+        }
+        assert checked
+    }
+}
+
+test "reasoning_effort_parses_to_a_closed_set" {
+    for name in ["none", "minimal", "low", "medium", "high", "xhigh"] {
+        assert ReasoningEffort.parse(name) is .Some(effort) && effort.wire_name() == name
+    }
+    assert ReasoningEffort.parse(" High ") == .Some(.High)
+    assert ReasoningEffort.parse("turbo") == .None
+}
+
+test "request_options_map_natively_or_are_refused" {
+    let messages: Vec<aether_core.Message> = [aether_core.Message.user_text("hi")]
+    let tuned = CompletionRequest { model: "m", system_prompt: "s", messages: messages.clone(), reasoning_effort: .Some(.XHigh), service_tier: .Some("priority") }
+    let chat = test_wire_body(.OpenAiChat, tuned)?
+    assert test_str(chat, "reasoning_effort") == "xhigh"
+    assert test_str(chat, "service_tier") == "priority"
+    let responses = test_wire_body(.OpenAiResponses, tuned)?
+    assert test_str(responses, "reasoning.effort") == "xhigh"
+    assert test_str(responses, "service_tier") == "priority"
+
+    let effort_only = CompletionRequest { model: "m", system_prompt: "s", messages: messages.clone(), reasoning_effort: .Some(.None) }
+    let tier_only = CompletionRequest { model: "m", system_prompt: "s", messages, service_tier: .Some("flex") }
+    let wires: Vec<aether_auth.WireKind> = [.AnthropicMessages, .GoogleGenAi]
+    for wire in wires {
+        let effort: Result<(str, std.json.Value), WireError> = try build_endpoint_and_body(test_wire_spec(wire)?, effort_only)
+        assert effort is .Err(WireError.UnsupportedOption { .. })
+        let tier: Result<(str, std.json.Value), WireError> = try build_endpoint_and_body(test_wire_spec(wire)?, tier_only)
+        assert tier is .Err(WireError.UnsupportedOption { .. })
+    }
+}
+
+test "connect_timeout_is_independent_of_the_idle_timeout" {
+    let auth = aether_auth.AcquiredAuth { account_id: "a", provider: "openai", method: .ApiKey, billing_class: .Metered, header_name: "authorization", header_value: aether_auth.SecretText.new("k"), token: aether_auth.SecretText.new("k") }
+    let limits = WireTimeouts { stream_idle_timeout: .Some(std.time.seconds(300)), connect_timeout: .Some(std.time.seconds(7)) }
+    let request = build_request("https://x.test/v1", "{}", test_wire_spec(.OpenAiChat)?, test_req(.None), auth, limits)?
+    assert request.timeout.connect_ms == 7_000
+    assert request.timeout.idle_ms == 300_000
+    assert request.timeout.headers_ms == 300_000
+}

@@ -19,8 +19,32 @@ pub struct BatchOutcome {
     pub unconfirmed_reasons: Vec<str>
 }
 
+const MAX_DURATION_S: u64 = 31536000
+
+@derive(Copy)
+priv struct Seconds {
+    value: u64
+}
+
+priv fn Seconds.clamped(requested: Option<u64>) -> Option<Seconds> {
+    let .Some(n) = requested else { return .None }
+    if n == 0 { return .None }
+    .Some(Seconds { value: std.num.min(n, MAX_DURATION_S) })
+}
+
+priv fn raw_seconds(duration: Option<Seconds>) -> Option<u64> {
+    let .Some(secs) = duration else { return .None }
+    .Some(secs.value)
+}
+
+pub struct ExecOutcome {
+    pub result: aether_core.ToolResult
+    pub detached_job: Option<str> = .None
+}
+
 priv struct OneOutcome {
     result: aether_core.ToolResult
+    detached_job: Option<str> = .None
     cancelled: bool = false
     termination_confirmed: bool = true
     termination_scope: aether_policy.CancelScope = .NoSubprocess
@@ -47,8 +71,8 @@ priv struct MutableState {
     turn_id: str
     attempt_id: str
     call_seq: u64 = 0
-    shell_timeout_s: Option<u64> = .Some(60)
-    detach_after_s: Option<u64> = .None
+    shell_timeout_s: Option<Seconds> = .Some(Seconds { value: 60 })
+    detach_after_s: Option<Seconds> = .None
     watch: aether_exec.workspace_watch.WorkspaceFileWatch
     session: aether_exec.shell.ShellSession
 }
@@ -58,15 +82,14 @@ pub struct ExecSettings {
     pub sandbox: aether_policy.SandboxConfig = .Auto
     pub hooks: aether_exec.hook_runner.HookRunner
     pub blobs: aether_core.BlobStore
-    pub vault_dir: Option<str> = .None
     pub supervisor: aether_exec.supervisor.SupervisorLauncher
     pub exec_status_dir: Option<str> = .None
     pub ledger_path: Option<str> = .None
     pub job_dir: Option<str> = .None
 }
 
-pub fn ExecSettings.new(workspace: str, policy: aether_policy.SandboxPolicy, sandbox: aether_policy.SandboxConfig, move hooks: aether_exec.hook_runner.HookRunner, move blobs: aether_core.BlobStore) -> ExecSettings needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
-    let gate = aether_policy.PolicyGate.new(workspace, policy)
+pub fn ExecSettings.new(workspace: str, policy: aether_policy.SandboxPolicy, sandbox: aether_policy.SandboxConfig, move hooks: aether_exec.hook_runner.HookRunner, move blobs: aether_core.BlobStore, vault_dir: Option<str>) -> ExecSettings needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } fails { aether_policy.PolicyError } {
+    let gate = aether_policy.PolicyGate.new(workspace, policy, vault_dir)?
     hooks.with_workspace_if_unset(workspace)
     ExecSettings { gate, sandbox, hooks, blobs, supervisor: aether_exec.supervisor.SupervisorLauncher.resolve_default() }
 }
@@ -83,17 +106,12 @@ pub fn ExecSettings.with_job_dir(mut s: ExecSettings, dir: Option<str>) {
     s.job_dir = dir.clone()
 }
 
-pub fn ExecSettings.with_vault_dir(mut s: ExecSettings, dir: str) {
-    s.vault_dir = .Some(dir.clone())
-}
-
 pub fn ExecSettings.with_operator_roots(mut s: ExecSettings, read_roots: Vec<str>, write_scratch: Option<str>) needs { std.sys.Fs } {
     let roots: Vec<str> = []
     for root in read_roots { roots.push(aether_exec.services.canonical_or_same(root)) }
     let scratch: Option<str> = .None
     if write_scratch is .Some(dir) { scratch = .Some(aether_exec.services.canonical_or_same(dir)) }
-    let gate = aether_policy.PolicyGate.new(s.gate.workspace(), s.gate.policy())
-    s.gate = aether_policy.PolicyGate.with_operator_roots(move gate, move roots, move scratch)
+    s.gate = aether_policy.PolicyGate.with_operator_roots(s.gate.clone(), move roots, move scratch)
 }
 
 pub fn ExecSettings.with_supervisor(mut s: ExecSettings, supervisor: aether_exec.supervisor.SupervisorLauncher) {
@@ -136,25 +154,26 @@ priv fn reset_attempt(mut s: MutableState, turn_id: str, attempt_id: str) {
     s.call_seq = 0
 }
 
-priv fn positive(v: Option<u64>) -> Option<u64> {
-    if v is .Some(n) && n > 0 { return .Some(n) }
-    .None
-}
-
 pub fn ToolExecutor.set_default_shell_timeout(e: ToolExecutor, timeout_s: Option<u64>) {
-    std.sync.Shared.with_mutex(e.state, { mut s => s.shell_timeout_s = positive(timeout_s) })
+    std.sync.Shared.with_mutex(e.state, { mut s => s.shell_timeout_s = Seconds.clamped(timeout_s) })
 }
 
 pub fn ToolExecutor.default_shell_timeout(e: ToolExecutor) -> Option<u64> {
-    std.sync.Shared.with_mutex(e.state, { mut s => s.shell_timeout_s })
+    raw_seconds(std.sync.Shared.with_mutex(e.state, { mut s => s.shell_timeout_s }))
 }
 
 pub fn ToolExecutor.set_default_detach_after(e: ToolExecutor, detach_after_s: Option<u64>) {
-    std.sync.Shared.with_mutex(e.state, { mut s => s.detach_after_s = positive(detach_after_s) })
+    std.sync.Shared.with_mutex(e.state, { mut s => s.detach_after_s = Seconds.clamped(detach_after_s) })
 }
 
-pub fn ToolExecutor.default_detach_after(e: ToolExecutor) -> Option<u64> {
-    std.sync.Shared.with_mutex(e.state, { mut s => s.detach_after_s })
+pub fn ToolExecutor.detach_after_for(e: ToolExecutor, call: aether_core.ToolCall) -> Option<u64> {
+    if call.name != "exec" && call.name != "sh" { return .None }
+    let requested = try {
+        requested_detach(e.state, call.arguments)?
+    } catch {
+        ArgError { .. } => return .None,
+    }
+    raw_seconds(detach_window(e.settings, arg_str(call.arguments, "cmd") ?? "", requested))
 }
 
 priv fn take_seq(mut s: MutableState, n: u64) -> u64 {
@@ -167,13 +186,10 @@ priv fn next_seq(state: std.sync.Shared<std.sync.Mutex<MutableState>>, n: u64) -
     std.sync.Shared.with_mutex(state, { mut s => take_seq(mut s, n) })
 }
 
-pub fn ToolExecutor.execute_one(e: ToolExecutor, call: aether_core.ToolCall) -> aether_core.ToolResult needs { Services, aether_exec.win32.Kernel32 } {
+pub fn ToolExecutor.execute_one(e: ToolExecutor, call: aether_core.ToolCall) -> ExecOutcome needs { Services, aether_exec.win32.Kernel32 } {
     let seq = next_seq(e.state, 1)
-    execute_cancellable(e.settings, e.state, call, seq).result
-}
-
-pub fn ToolExecutor.execute_one_with_seq(e: ToolExecutor, call: aether_core.ToolCall, seq: u64) -> aether_core.ToolResult needs { Services, aether_exec.win32.Kernel32 } {
-    execute_cancellable(e.settings, e.state, call, seq).result
+    let one = execute_cancellable(e.settings, e.state, call, seq)
+    ExecOutcome { result: one.result.clone(), detached_job: one.detached_job.clone() }
 }
 
 priv fn failed(call: aether_core.ToolCall, output: str) -> OneOutcome {
@@ -312,7 +328,11 @@ priv fn execute_cancellable(settings: ExecSettings, state: std.sync.Shared<std.s
             outcome.unconfirmed_reason = .Some(reason.clone())
             return outcome
         },
-        .Blocked(why) => return failed(call, "blocked by post_tool hook: $why\n${outcome.result.output}"),
+        .Blocked(why) => {
+            let blocked = failed(call, "blocked by post_tool hook: $why\n${outcome.result.output}")
+            blocked.detached_job = outcome.detached_job.clone()
+            return blocked
+        },
     }
 
     record_receipt(settings, state, eligible, key, outcome.result)
@@ -370,7 +390,7 @@ priv fn run_parallel(settings: ExecSettings, state: std.sync.Shared<std.sync.Mut
 }
 
 priv fn copy_outcome(one: OneOutcome) -> OneOutcome {
-    OneOutcome { result: one.result.clone(), cancelled: one.cancelled, termination_confirmed: one.termination_confirmed, termination_scope: one.termination_scope, unconfirmed_reason: one.unconfirmed_reason.clone() }
+    OneOutcome { result: one.result.clone(), detached_job: one.detached_job.clone(), cancelled: one.cancelled, termination_confirmed: one.termination_confirmed, termination_scope: one.termination_scope, unconfirmed_reason: one.unconfirmed_reason.clone() }
 }
 
 priv fn dispatch(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
@@ -401,17 +421,37 @@ priv fn parse_optional_u64_arg(args: std.json.Value, field: str, fallback: Optio
     .Some(n)
 }
 
+priv fn parse_duration_arg(args: std.json.Value, field: str, fallback: Option<Seconds>) -> Option<Seconds> fails { ArgError } {
+    if !(args.get_view(field) is .Some(_)) { return fallback }
+    let .Some(n) = parse_optional_u64_arg(args, field, .None)? else { return .None }
+    if n > MAX_DURATION_S { fail ArgError { message: "invalid $field: expected at most $MAX_DURATION_S seconds (one year)" } }
+    .Some(Seconds { value: n })
+}
+
+priv fn requested_detach(state: std.sync.Shared<std.sync.Mutex<MutableState>>, args: std.json.Value) -> Option<Seconds> fails { ArgError } {
+    let fallback = std.sync.Shared.with_mutex(state, { mut s => s.detach_after_s })
+    parse_duration_arg(args, "detach_after_s", fallback)?
+}
+
+priv fn detach_window(settings: ExecSettings, cmd: str, requested: Option<Seconds>) -> Option<Seconds> {
+    if settings.job_dir is .None || cmd.trim().is_empty() { return .None }
+    let trimmed = std.text.trim_start(cmd)
+    if trimmed.starts_with("bg ") || trimmed == "bg" { return .None }
+    requested
+}
+
 priv struct ShellArgs {
     cmd: str
-    timeout_s: Option<u64>
+    timeout_s: Option<Seconds>
     cwd: Option<str>
-    detach_after_s: Option<u64>
+    detach_after_s: Option<Seconds>
 }
 
 priv fn shell_args(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall) -> ShellArgs needs { std.sys.Fs } fails { ArgError } {
     let cmd = arg_str(call.arguments, "cmd") ?? ""
     if cmd.trim().is_empty() { fail ArgError { message: "missing required string field: cmd" } }
-    let timeout_s = parse_optional_u64_arg(call.arguments, "timeout_s", std.sync.Shared.with_mutex(state, { mut s => s.shell_timeout_s }))?
+    let fallback_timeout = std.sync.Shared.with_mutex(state, { mut s => s.shell_timeout_s })
+    let timeout_s = parse_duration_arg(call.arguments, "timeout_s", fallback_timeout)?
     let cwd: Option<str> = .None
     let raw_cwd = arg_str(call.arguments, "cwd") ?? ""
     if !raw_cwd.trim().is_empty() {
@@ -423,8 +463,7 @@ priv fn shell_args(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex
         if !is_dir(resolved) { fail ArgError { message: "invalid cwd: not a directory: $raw_cwd" } }
         cwd = .Some(resolved)
     }
-    let detach = positive(parse_optional_u64_arg(call.arguments, "detach_after_s", std.sync.Shared.with_mutex(state, { mut s => s.detach_after_s }))?)
-    ShellArgs { cmd, timeout_s, cwd, detach_after_s: detach }
+    ShellArgs { cmd, timeout_s, cwd, detach_after_s: requested_detach(state, call.arguments)? }
 }
 
 priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
@@ -437,13 +476,13 @@ priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn detach(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, args: ShellArgs, job_dir: str, secs: u64) -> Option<OneOutcome> needs { Services, aether_exec.win32.Kernel32 } {
+priv fn detach(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall, args: ShellArgs, job_dir: str, secs: Seconds) -> Option<OneOutcome> needs { Services, aether_exec.win32.Kernel32 } {
     let exe = try {
         std.sys.Process.self_path()?
     } catch {
         std.sys.IoError { .. } => return .None,
     }
-    let spec = aether_exec.job_client.AsyncJobSpec { id: aether_exec.job_client.new_job_id(), cmd: args.cmd.clone(), cwd: args.cwd.clone() ?? settings.gate.workspace().clone(), workspace: settings.gate.workspace().clone(), sandbox_policy: settings.gate.policy(), sandbox: settings.sandbox, timeout_s: args.timeout_s, ledger_path: settings.ledger_path.clone() }
+    let spec = job_spec(settings, args)
     try {
         let started = aether_exec.job_client.start_detached_job(job_dir, spec, exe)?
         let waited = wait_or(job_dir, started, secs)
@@ -451,15 +490,17 @@ priv fn detach(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mut
             let code = waited.exit_code ?? (0 - 1)
             return .Some(finished(call, aether_exec.job_client.format_job_completion(waited), code != 0))
         }
-        .Some(finished(call, aether_exec.job_client.format_job_ticket(waited, secs), false))
+        let ticket = finished(call, aether_exec.job_client.format_job_ticket(waited, secs.value), false)
+        ticket.detached_job = .Some(waited.id.clone())
+        .Some(move ticket)
     } catch {
         aether_exec.job_client.JobError { message } => .Some(failed(call, "async detach failed: $message")),
     }
 }
 
-priv fn wait_or(job_dir: str, move started: aether_exec.job_client.AsyncJobRecord, secs: u64) -> aether_exec.job_client.AsyncJobRecord needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn wait_or(job_dir: str, move started: aether_exec.job_client.AsyncJobRecord, secs: Seconds) -> aether_exec.job_client.AsyncJobRecord needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     try {
-        aether_exec.job_client.wait_job(job_dir, started.id, .Some(secs * 1000))?
+        aether_exec.job_client.wait_job(job_dir, started.id, .Some(secs.value * 1000))?
     } catch {
         aether_exec.job_client.JobError { .. } => started,
     }
@@ -497,6 +538,48 @@ priv fn return_session(mut s: MutableState, used: aether_exec.shell.ShellSession
     s.session = aether_exec.shell.ShellSession { note_shown: shown, session_tmp: used.session_tmp.clone(), session_tmp_tried: used.session_tmp_tried, shim_dir: used.shim_dir.clone(), shim_dir_tried: used.shim_dir_tried, ro_shim_dir: used.ro_shim_dir.clone(), ro_shim_tried: used.ro_shim_tried }
 }
 
+priv fn harness_write_dirs(settings: ExecSettings) -> Vec<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    if settings.ledger_path is .Some(path) {
+        let parent = std.path.parent_in(std.path.host_flavor(), path) catch { std.NotFound { .. } => "" }
+        if !parent.is_empty() {
+            make_parents(parent)
+            dirs.push(parent.clone())
+        }
+    }
+    if settings.job_dir is .Some(dir) {
+        make_parents(dir)
+        dirs.push(dir.clone())
+    }
+    dirs
+}
+
+priv fn shell_request(settings: ExecSettings, args: ShellArgs) -> aether_exec.shell.ShellRequest needs { std.sys.Fs } {
+    let request = aether_exec.shell.ShellRequest.new(args.cmd, raw_seconds(args.timeout_s), settings.sandbox, settings.supervisor)
+    request.cwd_override = args.cwd.clone()
+    request.status_dir = settings.exec_status_dir.clone()
+    request.extra_write_dirs = harness_write_dirs(settings)
+    request.export_harness_paths(settings.ledger_path, settings.job_dir)
+    request
+}
+
+priv fn job_spec(settings: ExecSettings, args: ShellArgs) -> aether_exec.job_client.AsyncJobSpec needs { std.sys.Fs, std.sys.Random } {
+    aether_exec.job_client.AsyncJobSpec {
+        id: aether_exec.job_client.new_job_id(),
+        cmd: args.cmd.clone(),
+        cwd: args.cwd.clone() ?? settings.gate.workspace(),
+        workspace: settings.gate.workspace(),
+        sandbox_policy: settings.gate.policy(),
+        sandbox: settings.sandbox,
+        timeout_s: raw_seconds(args.timeout_s),
+        ledger_path: settings.ledger_path.clone(),
+        vault_dir: settings.gate.vault_dir(),
+        read_roots: settings.gate.read_roots(),
+        write_scratch: settings.gate.write_scratch(),
+        extra_write_dirs: harness_write_dirs(settings),
+    }
+}
+
 priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<MutableState>>, call: aether_core.ToolCall) -> OneOutcome needs { Services, aether_exec.win32.Kernel32 } {
     let args = try {
         shell_args(settings, state, call)?
@@ -504,27 +587,11 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
         ArgError { message } => return failed(call, message),
     }
     let workspace = settings.gate.workspace().clone()
-    if args.detach_after_s is .Some(secs) && settings.job_dir is .Some(job_dir) {
-        let trimmed = std.text.trim_start(args.cmd)
-        if !(trimmed.starts_with("bg ") || trimmed == "bg") {
-            if detach(settings, state, call, args, job_dir, secs) is .Some(done) { return done }
-        }
+    if detach_window(settings, args.cmd, args.detach_after_s) is .Some(secs) && settings.job_dir is .Some(job_dir) {
+        if detach(settings, state, call, args, job_dir, secs) is .Some(done) { return done }
     }
 
-    let request = aether_exec.shell.ShellRequest { cmd: args.cmd.clone(), cwd_override: args.cwd.clone(), timeout_s: args.timeout_s, sandbox: settings.sandbox, vault_dir: settings.vault_dir.clone(), launcher: settings.supervisor.clone(), status_dir: settings.exec_status_dir.clone(), extra_env: [], extra_write_dirs: [] }
-    if settings.ledger_path is .Some(path) {
-        let parent = std.path.parent_in(std.path.host_flavor(), path) catch { std.NotFound { .. } => "" }
-        if !parent.is_empty() {
-            make_parents(parent)
-            request.extra_write_dirs.push(parent.clone())
-        }
-        request.extra_env.push([aether_exec.shell.AETHER_LEDGER_PATH_ENV.clone(), path.clone()])
-    }
-    if settings.job_dir is .Some(dir) {
-        make_parents(dir)
-        request.extra_write_dirs.push(dir.clone())
-        request.extra_env.push([aether_exec.shell.AETHER_JOB_DIR_ENV.clone(), dir.clone()])
-    }
+    let request = shell_request(settings, args)
 
     let cmd_cwd = args.cwd.clone() ?? workspace.clone()
     let mutating = aether_policy.is_mutating_shell_cmd(args.cmd) || args.cmd.contains("apply_patch")
@@ -532,7 +599,7 @@ priv fn exec_sh(settings: ExecSettings, state: std.sync.Shared<std.sync.Mutex<Mu
     let session = std.sync.Shared.with_mutex(state, { mut s => borrow_session(mut s) })
 
     let result: OneOutcome = try {
-        let outcome = aether_exec.shell.run_shell_request(request, settings.gate, settings.blobs, mut session)?
+        let outcome = aether_exec.shell.run_shell_request(request, settings.gate, mut session)?
         if mutating {
             std.sync.Shared.with_mutex(state, { mut s => absorb_mutation(mut s, workspace, cmd_cwd, args.cmd) })
         }

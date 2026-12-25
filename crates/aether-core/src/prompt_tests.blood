@@ -11,11 +11,3 @@ test "system prompt and builtin tools stay within 225 token diet" {
     assert desc.contains("note")
     assert desc.contains("bg")
 }
-
-test "external hint is zero when off and bounded when on" {
-    assert system_prompt_with_external_hint(SYSTEM_PROMPT, false) == SYSTEM_PROMPT
-    let hinted: str = system_prompt_with_external_hint(SYSTEM_PROMPT, true)
-    assert hinted.ends_with(EXTERNAL_MCP_HINT)
-    assert estimate_tokens(EXTERNAL_MCP_HINT) <= 16
-    assert estimate_tokens(hinted) - estimate_tokens(SYSTEM_PROMPT) <= 16
-}

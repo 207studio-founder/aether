@@ -1,10 +1,6 @@
 namespace aether_exec.shell
 
 const MAX_RAM_CAPTURE_BYTES: u64 = 4194304
-const CANCEL_EVENT_WAIT_MS: u64 = 3000
-const HELPER_EXIT_WAIT_MS: u64 = 2500
-const STDIO_EOF_VERIFY_WAIT_MS: u64 = 800
-const EXEC_STATUS_TICK_NS: i64 = 1000000000
 const TIMEOUT_EXIT_CODE: i32 = 124
 const ENV_PASSTHROUGH_VAR: str = "AETHER_ENV_PASSTHROUGH"
 const SHIM_DIR_PREFIX: str = "aether-red-bin-"
@@ -21,6 +17,7 @@ const HEREDOC_FAILURE_MARKER: str = "cannot create temp file for here document"
 const HEREDOC_HINT: str = "[hint: macOS /bin/sh heredocs ignore TMPDIR; use zsh -fc '...' or printf ... | cmd]"
 pub const AETHER_LEDGER_PATH_ENV: str = "AETHER_LEDGER_PATH"
 pub const AETHER_JOB_DIR_ENV: str = "AETHER_JOB_DIR"
+pub const AETHER_VAULT_DIR_ENV: str = "AETHER_VAULT_DIR"
 const RO_MKTEMP_SHIM: str = r#"#!/bin/sh
 real=/usr/bin/mktemp
 [ -x "$real" ] || real=/bin/mktemp
@@ -73,17 +70,21 @@ pub layer Cancellation.Never: Cancellation {
     }
 }
 
-pub bundle Effects = {
+pub bundle LaunchEffects = {
     std.sys.Fs,
     std.sys.Env,
-    std.sys.Clock,
     std.sys.Process,
     std.os.Libc,
-    std.sys.ProcSys,
-    aether_exec.supervisor.ProcInfo,
     aether_exec.supervisor.Posix,
     aether_exec.win32.Kernel32,
     aether_exec.services.Seatbelt,
+}
+
+pub bundle Effects = {
+    LaunchEffects,
+    std.sys.Clock,
+    std.sys.ProcSys,
+    aether_exec.supervisor.ProcInfo,
     Cancellation,
 }
 
@@ -147,7 +148,6 @@ pub struct ShellRequest {
     pub cwd_override: Option<str> = .None
     pub timeout_s: Option<u64> = .None
     pub sandbox: aether_policy.SandboxConfig = .Auto
-    pub vault_dir: Option<str> = .None
     pub launcher: aether_exec.supervisor.SupervisorLauncher
     pub status_dir: Option<str> = .None
     pub extra_env: Vec<Vec<str>>
@@ -158,6 +158,11 @@ pub fn ShellRequest.new(cmd: str, timeout_s: Option<u64>, sandbox: aether_policy
     ShellRequest { cmd: cmd.clone(), timeout_s: timeout_s, sandbox, launcher: launcher.clone(), extra_env: [], extra_write_dirs: [] }
 }
 
+pub fn ShellRequest.export_harness_paths(mut req: ShellRequest, ledger_path: Option<str>, job_dir: Option<str>) {
+    if ledger_path is .Some(path) { req.extra_env.push([AETHER_LEDGER_PATH_ENV.clone(), path.clone()]) }
+    if job_dir is .Some(dir) { req.extra_env.push([AETHER_JOB_DIR_ENV.clone(), dir.clone()]) }
+}
+
 priv fn session_launcher(session: ShellSession) -> aether_exec.supervisor.SupervisorLauncher needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
     match session.launcher {
         .Some(chosen) => chosen.clone(),
@@ -165,68 +170,21 @@ priv fn session_launcher(session: ShellSession) -> aether_exec.supervisor.Superv
     }
 }
 
-pub fn run_shell(cmd: str, gate: aether_policy.PolicyGate, timeout_s: u64, sandbox: aether_policy.SandboxConfig, blobs: aether_core.BlobStore, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
+pub fn run_shell(cmd: str, gate: aether_policy.PolicyGate, timeout_s: u64, sandbox: aether_policy.SandboxConfig, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
     let request = ShellRequest.new(cmd, .Some(timeout_s), sandbox, session_launcher(session))
-    run_shell_request(request, gate, blobs, mut session)?
+    run_shell_request(request, gate, mut session)?
 }
 
-pub fn run_shell_with_vault(cmd: str, gate: aether_policy.PolicyGate, timeout_s: u64, sandbox: aether_policy.SandboxConfig, blobs: aether_core.BlobStore, vault_dir: Option<str>, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
-    let request = ShellRequest.new(cmd, .Some(timeout_s), sandbox, session_launcher(session))
-    request.vault_dir = vault_dir.clone()
-    run_shell_request(request, gate, blobs, mut session)?
-}
-
-pub fn run_shell_cancellable(cmd: str, gate: aether_policy.PolicyGate, timeout_s: u64, sandbox: aether_policy.SandboxConfig, blobs: aether_core.BlobStore, vault_dir: Option<str>, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
-    let request = ShellRequest.new(cmd, .Some(timeout_s), sandbox, session_launcher(session))
-    request.vault_dir = vault_dir.clone()
-    run_shell_request(request, gate, blobs, mut session)?
-}
-
-pub fn run_shell_with_options(cmd: str, gate: aether_policy.PolicyGate, timeout_s: Option<u64>, sandbox: aether_policy.SandboxConfig, blobs: aether_core.BlobStore, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
+pub fn run_shell_with_options(cmd: str, gate: aether_policy.PolicyGate, timeout_s: Option<u64>, sandbox: aether_policy.SandboxConfig, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
     let request = ShellRequest.new(cmd, timeout_s, sandbox, session_launcher(session))
-    run_shell_request(request, gate, blobs, mut session)?
+    run_shell_request(request, gate, mut session)?
 }
 
-pub fn run_shell_supervised(cmd: str, gate: aether_policy.PolicyGate, timeout_s: u64, sandbox: aether_policy.SandboxConfig, blobs: aether_core.BlobStore, vault_dir: Option<str>, launcher: aether_exec.supervisor.SupervisorLauncher, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
-    let request = ShellRequest.new(cmd, .Some(timeout_s), sandbox, session_launcher(session))
-    request.vault_dir = vault_dir.clone()
-    request.launcher = launcher.clone()
-    run_shell_request(request, gate, blobs, mut session)?
-}
-
-pub fn run_shell_supervised_options(cmd: str, gate: aether_policy.PolicyGate, timeout_s: Option<u64>, sandbox: aether_policy.SandboxConfig, blobs: aether_core.BlobStore, vault_dir: Option<str>, launcher: aether_exec.supervisor.SupervisorLauncher, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
-    let request = ShellRequest.new(cmd, timeout_s, sandbox, session_launcher(session))
-    request.vault_dir = vault_dir.clone()
-    request.launcher = launcher.clone()
-    run_shell_request(request, gate, blobs, mut session)?
-}
-
-pub fn run_shell_supervised_in_cwd(cmd: str, gate: aether_policy.PolicyGate, cwd_override: Option<str>, timeout_s: Option<u64>, sandbox: aether_policy.SandboxConfig, blobs: aether_core.BlobStore, vault_dir: Option<str>, launcher: aether_exec.supervisor.SupervisorLauncher, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
-    let request = ShellRequest.new(cmd, timeout_s, sandbox, session_launcher(session))
+pub fn run_shell_supervised_tracked(cmd: str, gate: aether_policy.PolicyGate, cwd_override: Option<str>, timeout_s: Option<u64>, sandbox: aether_policy.SandboxConfig, launcher: aether_exec.supervisor.SupervisorLauncher, status_dir: Option<str>, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
+    let request = ShellRequest.new(cmd, timeout_s, sandbox, launcher)
     request.cwd_override = cwd_override.clone()
-    request.vault_dir = vault_dir.clone()
-    request.launcher = launcher.clone()
-    run_shell_request(request, gate, blobs, mut session)?
-}
-
-pub fn run_shell_supervised_tracked(cmd: str, gate: aether_policy.PolicyGate, cwd_override: Option<str>, timeout_s: Option<u64>, sandbox: aether_policy.SandboxConfig, blobs: aether_core.BlobStore, vault_dir: Option<str>, launcher: aether_exec.supervisor.SupervisorLauncher, status_dir: Option<str>, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
-    let request = ShellRequest.new(cmd, timeout_s, sandbox, session_launcher(session))
-    request.cwd_override = cwd_override.clone()
-    request.vault_dir = vault_dir.clone()
-    request.launcher = launcher.clone()
     request.status_dir = status_dir.clone()
-    run_shell_request(request, gate, blobs, mut session)?
-}
-
-pub fn run_shell_supervised_full(cmd: str, gate: aether_policy.PolicyGate, cwd_override: Option<str>, timeout_s: Option<u64>, sandbox: aether_policy.SandboxConfig, blobs: aether_core.BlobStore, vault_dir: Option<str>, launcher: aether_exec.supervisor.SupervisorLauncher, status_dir: Option<str>, extra_env: Vec<Vec<str>>, extra_write_dirs: Vec<str>, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
-    let request = ShellRequest.new(cmd, timeout_s, sandbox, session_launcher(session))
-    request.cwd_override = cwd_override.clone()
-    request.vault_dir = vault_dir.clone()
-    request.launcher = launcher.clone()
-    request.status_dir = status_dir.clone()
-    request.extra_env = extra_env.clone()
-    request.extra_write_dirs = extra_write_dirs.clone()
-    run_shell_request(request, gate, blobs, mut session)?
+    run_shell_request(request, gate, mut session)?
 }
 
 priv fn io_fail(e: std.sys.IoError) -> str {
@@ -274,7 +232,7 @@ priv fn windows_env_allowlist() -> Vec<str> {
 }
 
 priv fn is_reserved_env(name: str) -> bool {
-    name == "AETHER_WORKSPACE" || name == "AETHER_SANDBOX_POLICY" || name == "AETHER_WRITE_SCRATCH" || name == "AETHER_LEDGER_PATH" || name == "AETHER_JOB_DIR"
+    name == "AETHER_WORKSPACE" || name == "AETHER_SANDBOX_POLICY" || name == "AETHER_WRITE_SCRATCH" || name == "AETHER_LEDGER_PATH" || name == "AETHER_JOB_DIR" || name == AETHER_VAULT_DIR_ENV
 }
 
 priv fn base_environment() -> Vec<Vec<str>> needs { std.sys.Env } {
@@ -292,12 +250,6 @@ priv fn base_environment() -> Vec<Vec<str>> needs { std.sys.Env } {
         }
     }
     env
-}
-
-priv fn temp_root() -> str needs { std.sys.Env } {
-    if std.os.target() is .Windows { return aether_exec.windows_temp_dir() }
-    let dir = std.sys.Env.var("TMPDIR") ?? ""
-    if dir.is_empty() { "/tmp" } else { dir }
 }
 
 priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
@@ -323,18 +275,6 @@ priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
         .Some(st.kind)
     } catch {
         std.sys.IoError { .. } => .None,
-    }
-}
-
-priv fn chmod_path(path: str, mode: u32) -> bool needs { std.sys.Fs } {
-    if std.os.target() is .Windows { return true }
-    try {
-        let fd = std.sys.Fs.open(path, .Read)?
-        defer std.sys.Fs.close_quiet(move fd)
-        std.sys.set_file_mode(fd, mode)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
     }
 }
 
@@ -410,13 +350,7 @@ priv fn ensure_shim_link(dir: str, exe: str, stem: str) -> bool needs { std.sys.
 
 priv fn shim_dir_for_exe(base: str, exe: str) -> Option<str> needs { std.sys.Fs, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
     let dir = std.path.join_in(std.path.host_flavor(), base, "$SHIM_DIR_PREFIX${shim_dir_key(exe)}")
-    try {
-        std.sys.Fs.make_dir_all(dir)?
-    } catch {
-        std.sys.IoError { .. } => return .None,
-    }
-    if !owned_by_me(dir) { return .None }
-    let _ = chmod_path(dir, 448)
+    if !aether_exec.private_dir(dir) { return .None }
     for stem in ["apply_patch", "note", "bg"] {
         if !ensure_shim_link(dir, exe, stem) { return .None }
     }
@@ -428,7 +362,7 @@ priv fn ensure_apply_patch_shim(mut session: ShellSession) -> Option<str> needs 
         session.shim_dir_tried = true
         try {
             let exe = std.sys.Process.self_path()?
-            session.shim_dir = shim_dir_for_exe(temp_root(), exe)
+            session.shim_dir = shim_dir_for_exe(aether_exec.temp_root(), exe)
         } catch {
             std.sys.IoError { .. } => {},
         }
@@ -438,15 +372,7 @@ priv fn ensure_apply_patch_shim(mut session: ShellSession) -> Option<str> needs 
 
 priv fn write_ro_mktemp_shim(shim_dir: str) -> Option<str> needs { std.sys.Fs, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
     let dir = std.path.join_in(std.path.host_flavor(), shim_dir, "ro")
-    try {
-        std.sys.Fs.create_dir_mode(dir, 448)?
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            if !(kind is .Exists) { return .None }
-        },
-    }
-    if !(kind_of(dir) is .Some(.Dir)) || !owned_by_me(dir) { return .None }
-    if !chmod_path(dir, 448) { return .None }
+    if !aether_exec.private_dir(dir) { return .None }
     let target = std.path.join_in(std.path.host_flavor(), dir, "mktemp")
     try {
         if kind_of(target) is .Some(.File) && mode_bits(target) == .Some(493) {
@@ -536,7 +462,7 @@ priv fn create_session_tmp(base: str) -> Option<str> needs { std.sys.Fs, std.sys
                 return .None
             },
         }
-        let vetted: Option<str> = if kind_of(dir) is .Some(.Dir) && owned_by_me(dir) && chmod_path(dir, 448) {
+        let vetted: Option<str> = if aether_exec.private_dir(dir) {
             aether_exec.services.canonical_path(dir)
         } else {
             .None
@@ -551,21 +477,13 @@ priv fn ensure_session_tmp(mut session: ShellSession) -> Option<str> needs { std
     if std.os.windows() { return .None }
     if !session.session_tmp_tried {
         session.session_tmp_tried = true
-        session.session_tmp = create_session_tmp(temp_root())
+        session.session_tmp = create_session_tmp(aether_exec.temp_root())
     }
     session.session_tmp.clone()
 }
 
 priv fn paths_overlap(a: str, b: str) -> bool {
     aether_exec.services.path_under(a, b) || aether_exec.services.path_under(b, a)
-}
-
-priv fn is_sbpl_safe(path: str) -> bool {
-    for i in 0..path.len() {
-        let c = path.byte(i)
-        if c == '"' || c == '\\' || c == '(' || c == ')' || c == ';' || c < 32 || c == 127 { return false }
-    }
-    true
 }
 
 priv fn path_list_separator() -> str {
@@ -1057,9 +975,9 @@ priv fn combine_streams(out_bytes: [u8], err_bytes: [u8]) -> std.bytes.Bytes {
     combined
 }
 
-priv fn format_shell_outcome(cmd: str, out_bytes: [u8], out_capped: bool, err_bytes: [u8], err_capped: bool, exit_code: i32, reaped_background: u32, ro_seatbelt: bool, blobs: aether_core.BlobStore, started_ns: i64) -> ShellOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn format_shell_outcome(cmd: str, out_bytes: [u8], out_capped: bool, err_bytes: [u8], err_capped: bool, exit_code: i32, reaped_background: u32, ro_seatbelt: bool, started_ns: i64) -> ShellOutcome needs { aether_exec.PrivateTemp, std.sys.Clock } {
     let combined = combine_streams(out_bytes, err_bytes)
-    let compacted = aether_exec.compact.compact_shell_output(cmd, combined.view_of(), exit_code, blobs)
+    let compacted = aether_exec.compact.compact_shell_output(cmd, combined.view_of(), exit_code, out_capped || err_capped)
     let elapsed_ns = std.time.wall_ns() - started_ns
     let elapsed_ms: u64 = if elapsed_ns < 0 { 0 } else { (elapsed_ns / 1000000).to_u64() }
     let body: str = if exit_code == 0 {
@@ -1078,141 +996,22 @@ priv fn format_shell_outcome(cmd: str, out_bytes: [u8], out_capped: bool, err_by
     ShellOutcome { exit_code, output: body, elapsed_ms, truncated_ram_cap: out_capped || err_capped, reaped_background }
 }
 
-priv fn timed_out_error(cmd: str, secs: u64, out: ShellCapture, err: ShellCapture, blobs: aether_core.BlobStore) -> ShellError needs { std.sys.Fs, std.sys.Env } {
+priv fn timed_out_error(cmd: str, secs: u64, out: ShellCapture, err: ShellCapture) -> ShellError needs { aether_exec.PrivateTemp } {
     let combined = combine_streams(out.data.view_of(), err.data.view_of())
     if combined.len() == 0 { return .TimedOut(secs) }
-    let folded = aether_exec.compact.compact_shell_output(cmd, combined.view_of(), TIMEOUT_EXIT_CODE, blobs)
+    let folded = aether_exec.compact.compact_shell_output(cmd, combined.view_of(), TIMEOUT_EXIT_CODE, out.capped || err.capped)
     let partial = std.text.trim_end(folded)
     if partial.is_empty() { return .TimedOut(secs) }
     .TimedOutWithPartial { secs, partial }
 }
 
-priv enum Step {
-    Got(aether_exec.supervisor.SupervisorEvent)
-    Nothing
-    Ended
-    Broke(str)
+pub struct LaunchPlan {
+    pub spec: aether_exec.supervisor.SpawnSpec
+    pub ro_seatbelt: bool
+    pub note: Option<str>
 }
 
-priv fn next_step(mut sup: aether_exec.supervisor.SupervisedProcess, wait_ms: u64) -> Step needs { Effects } {
-    try {
-        match sup.next_event(wait_ms)? {
-            .Event(ev) => .Got(ev),
-            .Pending => .Nothing,
-            .Closed => .Ended,
-        }
-    } catch {
-        aether_exec.supervisor.SupervisorError { reason } => .Broke(reason.clone()),
-    }
-}
-
-priv struct Reap {
-    code: i32
-    signaled: bool
-    lingering: u32
-    failure: str
-}
-
-priv fn reap_failed(reason: str) -> Reap {
-    Reap { code: 0, signaled: false, lingering: 0, failure: reason.clone() }
-}
-
-priv fn await_reaped(mut sup: aether_exec.supervisor.SupervisedProcess) -> Reap needs { Effects } {
-    let deadline = std.time.wall_ns() + CANCEL_EVENT_WAIT_MS.to_i64() * 1000000
-    loop {
-        if std.time.wall_ns() >= deadline { return reap_failed("timed out waiting for supervisor Reaped event") }
-        match next_step(mut sup, 50) {
-            .Got(event) => match event {
-                .Reaped { exit_code, pgid_signaled, lingering } => return Reap { code: exit_code, signaled: pgid_signaled, lingering, failure: "" },
-                .ChildExited => continue,
-                .Spawned => continue,
-                .Unconfirmed { reason } => return reap_failed(reason),
-                _ => return reap_failed("unexpected supervisor event: ${std.json.encode(event)}"),
-            },
-            .Nothing => continue,
-            .Ended => return reap_failed("supervisor exited before confirming reap"),
-            .Broke(reason) => return reap_failed(reason),
-        }
-    }
-}
-
-priv fn send_error(mut sup: aether_exec.supervisor.SupervisedProcess, cmd: aether_exec.supervisor.ControlCmd) -> str needs { Effects } {
-    try {
-        sup.send_cmd(cmd)?
-        ""
-    } catch {
-        aether_exec.supervisor.SupervisorError { reason } => reason.clone(),
-    }
-}
-
-priv fn eof_after_drain(mut sup: aether_exec.supervisor.SupervisedProcess, mut out: ShellCapture, mut err: ShellCapture) -> bool needs { std.os.Libc, std.sys.Clock, aether_exec.win32.Kernel32 } {
-    drain_pipes(sup.stdout_fd, sup.stderr_fd, mut out, mut err, STDIO_EOF_VERIFY_WAIT_MS)
-    out.eof && err.eof
-}
-
-priv fn finish_cancel_wait(mut sup: aether_exec.supervisor.SupervisedProcess, mut out: ShellCapture, mut err: ShellCapture) -> ShellError needs { Effects } {
-    let send_failure: str = try {
-        sup.send_cancel_once()?
-        ""
-    } catch {
-        aether_exec.supervisor.SupervisorError { reason } => reason.clone(),
-    }
-    let deadline = std.time.wall_ns() + CANCEL_EVENT_WAIT_MS.to_i64() * 1000000
-    loop {
-        if std.time.wall_ns() >= deadline {
-            sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
-            return .CancelUnconfirmed(if send_failure.is_empty() { "timed out waiting for supervisor cancellation confirmation" } else { send_failure })
-        }
-        let _ = pump_pipe(sup.stdout_fd, mut out)
-        let _ = pump_pipe(sup.stderr_fd, mut err)
-        match next_step(mut sup, 20) {
-            .Got(event) => match event {
-                .ChildExited => continue,
-                .Spawned => continue,
-                .Cancelled { direct_child_reaped, pgid_signaled, scope, .. } if direct_child_reaped && pgid_signaled => {
-                    return cancel_outcome(mut sup, mut out, mut err, scope, "stdio pipe remained open after direct child exit; escaped descendant suspected")
-                },
-                .TimedOut { direct_child_reaped, pgid_signaled, scope, .. } if direct_child_reaped && pgid_signaled => {
-                    return cancel_outcome(mut sup, mut out, mut err, scope, "stdio pipe remained open after direct child exit; escaped descendant suspected")
-                },
-                .Reaped { pgid_signaled, .. } => {
-                    if pgid_signaled {
-                        return cancel_outcome(mut sup, mut out, mut err, aether_policy.CancelScope.after_reap(), "stdio pipe remained open after child reap; escaped descendant suspected")
-                    }
-                    sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
-                    return .CancelUnconfirmed("child exited and reaped before pinned process-group cancel signal was applied")
-                },
-                .Unconfirmed { reason } => {
-                    sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
-                    return .CancelUnconfirmed(reason.clone())
-                },
-                _ => {
-                    sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
-                    return .CancelUnconfirmed("unexpected supervisor cancel event: ${std.json.encode(event)}")
-                },
-            },
-            .Nothing => continue,
-            .Ended => {
-                sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
-                return .CancelUnconfirmed(if send_failure.is_empty() { "supervisor exited before confirming cancellation" } else { send_failure })
-            },
-            .Broke(reason) => {
-                sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
-                return .CancelUnconfirmed(reason.clone())
-            },
-        }
-    }
-}
-
-priv fn cancel_outcome(mut sup: aether_exec.supervisor.SupervisedProcess, mut out: ShellCapture, mut err: ShellCapture, scope: aether_policy.CancelScope, leak: str) -> ShellError needs { Effects } {
-    let eof = eof_after_drain(mut sup, mut out, mut err)
-    sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
-    if eof { .Cancelled(scope) } else { .CancelUnconfirmed(leak.clone()) }
-}
-
-pub fn run_shell_request(req: ShellRequest, gate: aether_policy.PolicyGate, blobs: aether_core.BlobStore, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
-    if Cancellation.requested() { fail ShellError.Cancelled(.NoSubprocess) }
-    let started_ns = std.time.wall_ns()
+pub fn LaunchPlan.build(req: ShellRequest, gate: aether_policy.PolicyGate, mut session: ShellSession) -> LaunchPlan needs { LaunchEffects } fails { ShellError } {
     let timeout_s: u64 = req.timeout_s ?? 0
 
     let use_seatbelt = match req.sandbox {
@@ -1235,7 +1034,7 @@ pub fn run_shell_request(req: ShellRequest, gate: aether_policy.PolicyGate, blob
     let ro_scratch: Option<str> = .None
     if ro_seatbelt {
         if ensure_session_tmp(mut session) is .Some(dir) {
-            if aether_policy.readonly_scratch_is_isolated(gate.workspace(), req.vault_dir, dir) { ro_scratch = .Some(dir.clone()) }
+            if aether_policy.readonly_scratch_is_isolated(gate.workspace(), gate.vault_dir(), dir) { ro_scratch = .Some(dir.clone()) }
         }
     }
 
@@ -1245,7 +1044,7 @@ pub fn run_shell_request(req: ShellRequest, gate: aether_policy.PolicyGate, blob
     let args: Vec<str> = []
     if seatbelt_on {
         let profile = try {
-            aether_policy.build_macos_sbpl_with_extras(gate.workspace(), gate.policy(), req.vault_dir, ro_scratch, gate.read_roots(), gate.write_scratch(), req.extra_write_dirs)?
+            aether_policy.build_macos_sbpl_with_extras(gate, ro_scratch, req.extra_write_dirs)?
         } catch {
             e => fail ShellError.Sandbox("$e"),
         }
@@ -1283,6 +1082,9 @@ pub fn run_shell_request(req: ShellRequest, gate: aether_policy.PolicyGate, blob
     env.push(pair("AETHER_WORKSPACE", native_path_string(gate.workspace())))
     env.push(pair("AETHER_SANDBOX_POLICY", gate.policy().wire_name()))
     if gate.write_scratch() is .Some(dir) { env.push(pair("AETHER_WRITE_SCRATCH", native_path_string(dir))) }
+    if !seatbelt_on {
+        if gate.vault_dir() is .Some(dir) { env.push(pair(AETHER_VAULT_DIR_ENV, native_path_string(dir))) }
+    }
     for e in req.extra_env {
         if e.len() == 2 { env_set(mut env, e[0], e[1]) }
     }
@@ -1295,9 +1097,16 @@ pub fn run_shell_request(req: ShellRequest, gate: aether_policy.PolicyGate, blob
     }
 
     let spec = aether_exec.supervisor.SpawnSpec { program, args, cwd: native_path_string(effective_cwd), env, timeout_ms: if timeout_s > std.u64.MAX / 1000 { std.u64.MAX } else { timeout_s * 1000 }, cancel_grace_ms: 1500, drain_grace_ms: 500 }
+    LaunchPlan { spec, ro_seatbelt, note: shell_note }
+}
+
+pub fn run_shell_request(req: ShellRequest, gate: aether_policy.PolicyGate, mut session: ShellSession) -> ShellOutcome needs { Effects } fails { ShellError } {
+    if Cancellation.requested() { fail ShellError.Cancelled(.NoSubprocess) }
+    let started_ns = std.time.wall_ns()
+    let plan = LaunchPlan.build(req, gate, mut session)?
 
     let sup = try {
-        aether_exec.supervisor.SupervisedProcess.spawn(req.launcher, move spec, false)?
+        aether_exec.supervisor.SupervisedProcess.spawn(req.launcher, plan.spec.clone(), false)?
     } catch {
         aether_exec.supervisor.SupervisorError { reason } => fail ShellError.CancelUnconfirmed("supervisor start failed: $reason"),
     }
@@ -1309,149 +1118,17 @@ pub fn run_shell_request(req: ShellRequest, gate: aether_policy.PolicyGate, blob
 
     let out = ShellCapture.new()
     let err = ShellCapture.new()
-    let last_output_ms: u64 = 0
-    let next_tick = std.time.wall_ns()
-
-    loop {
-        if Cancellation.requested() {
-            mark(mut status, .Reaping)
-            let failure = finish_cancel_wait(mut sup, mut out, mut err)
+    match aether_exec.supervisor.SupervisedProcess.run_to_terminal(mut sup, [], mut out, mut err, mut status) {
+        .Exited { code, lingering } => {
+            let outcome = format_shell_outcome(req.cmd, out.data.view_of(), out.capped, err.data.view_of(), err.capped, code, lingering, plan.ro_seatbelt, started_ns)
+            append_shell_note(outcome, plan.note, mut session.note_shown)
+        },
+        .TimedOut => {
+            let failure = timed_out_error(req.cmd, req.timeout_s ?? 0, out, err)
             fail failure
-        }
-        let got_out = pump_pipe(sup.stdout_fd, mut out)
-        let got_err = pump_pipe(sup.stderr_fd, mut err)
-        if (got_out || got_err) && status.is_some() { last_output_ms = aether_exec.status.unix_ms_now() }
-        if status.is_some() && std.time.wall_ns() >= next_tick {
-            next_tick = std.time.wall_ns() + EXEC_STATUS_TICK_NS
-            note_output(mut status, last_output_ms)
-        }
-        match next_step(mut sup, 5) {
-            .Nothing => continue,
-            .Ended => {
-                sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
-                fail ShellError.CancelUnconfirmed("supervisor exited prematurely without terminal status")
-            },
-            .Broke(reason) => {
-                sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
-                fail ShellError.CancelUnconfirmed(reason.clone())
-            },
-            .Got(event) => match event {
-                .Spawned => continue,
-                .ChildExited => {
-                    mark(mut status, .Draining)
-                    if Cancellation.requested() {
-                        mark(mut status, .Reaping)
-                        let failure = finish_cancel_wait(mut sup, mut out, mut err)
-                        fail failure
-                    }
-                    drain_pipes(sup.stdout_fd, sup.stderr_fd, mut out, mut err, 100)
-                    let clean = !out.failed && !err.failed
-                    let pre_reaped: Option<Reap> = .None
-                    if !out.settled() || !err.settled() {
-                        mark(mut status, .Reaping)
-                        let send_failure = send_error(mut sup, .KillGroup)
-                        if !send_failure.is_empty() {
-                            let early = await_reaped(mut sup)
-                            if !early.failure.is_empty() {
-                                sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
-                                let reason = if early.failure.contains("before confirming reap") { send_failure } else { early.failure.clone() }
-                                fail ShellError.CancelUnconfirmed(reason)
-                            }
-                            if !early.signaled {
-                                sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
-                                fail ShellError.CancelUnconfirmed("child reaped without pinned process-group cleanup signal")
-                            }
-                            pre_reaped = .Some(move early)
-                        }
-                        drain_pipes(sup.stdout_fd, sup.stderr_fd, mut out, mut err, 250)
-                        if !out.eof || !err.eof { clean = false }
-                    }
-                    if Cancellation.requested() {
-                        if pre_reaped is .Some(early) {
-                            sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
-                            if early.signaled && clean { fail ShellError.Cancelled(aether_policy.CancelScope.after_reap()) }
-                            fail ShellError.CancelUnconfirmed("child reaped during cancellation with incomplete process-group cleanup")
-                        }
-                        let failure = finish_cancel_wait(mut sup, mut out, mut err)
-                        fail failure
-                    }
-                    let exit_code: i32 = 0
-                    let lingering: u32 = 0
-                    if pre_reaped is .Some(early) {
-                        sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
-                        exit_code = early.code
-                        lingering = early.lingering
-                    } else {
-                        mark(mut status, .Reaping)
-                        let send_failure = send_error(mut sup, .CleanupAndReap)
-                        let reaped = await_reaped(mut sup)
-                        sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
-                        if !reaped.failure.is_empty() {
-                            if !send_failure.is_empty() && reaped.failure.contains("before confirming reap") {
-                                fail ShellError.CancelUnconfirmed(send_failure)
-                            }
-                            fail ShellError.CancelUnconfirmed(reaped.failure.clone())
-                        }
-                        if !reaped.signaled { fail ShellError.CancelUnconfirmed("child reaped without pinned process-group cleanup signal") }
-                        exit_code = reaped.code
-                        lingering = reaped.lingering
-                    }
-                    drain_pipes(sup.stdout_fd, sup.stderr_fd, mut out, mut err, 50)
-                    if !clean {
-                        fail ShellError.CancelUnconfirmed("direct child exited but stdio pipe remained open after process-group cleanup; escaped descendant suspected")
-                    }
-                    let outcome = format_shell_outcome(req.cmd, out.data.view_of(), out.capped, err.data.view_of(), err.capped, exit_code, lingering, ro_seatbelt, blobs, started_ns)
-                    return append_shell_note(outcome, shell_note, mut session.note_shown)
-                },
-                .Reaped { exit_code, pgid_signaled, lingering } => {
-                    mark(mut status, .Reaping)
-                    let eof = eof_after_drain(mut sup, mut out, mut err)
-                    sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
-                    if !pgid_signaled { fail ShellError.CancelUnconfirmed("child reaped without pinned process-group cleanup signal") }
-                    if !eof { fail ShellError.CancelUnconfirmed("child reaped but stdio pipe remained open; escaped descendant suspected") }
-                    if Cancellation.requested() { fail ShellError.Cancelled(aether_policy.CancelScope.after_reap()) }
-                    let outcome = format_shell_outcome(req.cmd, out.data.view_of(), out.capped, err.data.view_of(), err.capped, exit_code, lingering, ro_seatbelt, blobs, started_ns)
-                    return append_shell_note(outcome, shell_note, mut session.note_shown)
-                },
-                .TimedOut { direct_child_reaped, pgid_signaled, .. } if direct_child_reaped && pgid_signaled => {
-                    let eof = eof_after_drain(mut sup, mut out, mut err)
-                    sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
-                    if eof {
-                        let failure = timed_out_error(req.cmd, timeout_s, out, err, blobs)
-                        fail failure
-                    }
-                    fail ShellError.CancelUnconfirmed("command timed out after ${timeout_s}s and stdio pipe remained open; escaped descendant suspected")
-                },
-                .Cancelled { direct_child_reaped, pgid_signaled, scope, .. } if direct_child_reaped && pgid_signaled => {
-                    let failure = cancel_outcome(mut sup, mut out, mut err, scope, "stdio pipe remained open after cancellation; escaped descendant suspected")
-                    fail failure
-                },
-                .Unconfirmed { reason } => {
-                    sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
-                    fail ShellError.CancelUnconfirmed(reason.clone())
-                },
-                _ => {
-                    sup.wait_helper_exit(HELPER_EXIT_WAIT_MS)
-                    fail ShellError.CancelUnconfirmed("unexpected supervisor terminal state")
-                },
-            },
-        }
-    }
-}
-
-priv fn mark(mut status: Option<aether_exec.status.ExecStatusFile>, phase: aether_exec.status.ExecPhase) needs { std.sys.Fs } {
-    if status is .Some(file) {
-        let updated = aether_exec.status.ExecStatusFile { path: file.path.clone(), record: file.record.clone() }
-        updated.mark_phase(phase)
-        status = .Some(move updated)
-    }
-}
-
-priv fn note_output(mut status: Option<aether_exec.status.ExecStatusFile>, unix_ms: u64) needs { std.sys.Fs } {
-    if status is .Some(file) {
-        let updated = aether_exec.status.ExecStatusFile { path: file.path.clone(), record: file.record.clone() }
-        updated.note_output_at(unix_ms)
-        status = .Some(move updated)
+        },
+        .Cancelled(scope) => fail ShellError.Cancelled(scope),
+        .Unconfirmed(reason) => fail ShellError.CancelUnconfirmed(reason.clone()),
     }
 }
 

@@ -47,7 +47,6 @@ pub struct LongRunSample {
     pub commit_avg_us: u64,
     pub assemble_p50_us: u64,
     pub assemble_p95_us: u64,
-    pub evicted_ram: u64,
     pub reopened_messages: u64,
     pub rss_before_mb: f64,
     pub rss_after_mb: f64,
@@ -56,9 +55,6 @@ pub struct LongRunSample {
 @derive(std.Eq, std.Show, Copy)
 pub struct SteerSample {
     pub prefix_preserved: bool,
-    pub conflicts: u64,
-    pub drifts: u64,
-    pub detect_us: u64,
     pub ledger_len: u64,
     pub pruned_blobs: u64,
 }
@@ -170,32 +166,28 @@ pub fn handoff_line(s: HandoffSample) -> str {
     "[6] Limit-Hit Handoff & Receipt Idempotency: TaskState capsule=${s.capsule_tokens} tokens (vs 181k-367k full reload) | receipt_hit=${s.receipt_hit}"
 }
 
-pub fn idle_gate_line(dispatched: u64) -> str {
-    "[7] Deterministic Routine Pre-Gate (100 unchanged ticks): llm_calls_dispatched=$dispatched (0-token skip)"
-}
-
 pub fn dag_line(s: DagSample) -> str {
     let us: f64 = std.num.max(s.elapsed_us, 1u64).to_f64()
     let total: str = fixed_decimals(us / 1000.0, 2)
     let ops: str = fixed_decimals(1100.0 / (us / 1000000.0), 0)
     let per_op: str = fixed_decimals(us / 1100.0, 2)
-    "[8] DAG Throughput (1,100 append/rewind ops): total=${total}ms ($ops ops/s, $per_op us/op)"
+    "[7] DAG Throughput (1,100 append/rewind ops): total=${total}ms ($ops ops/s, $per_op us/op)"
 }
 
 pub fn parallel_line(s: ParallelSample) -> str {
     let speedup: f64 = s.sequential_ms / (if s.parallel_ms > 0.1 { s.parallel_ms } else { 0.1 })
-    "[9] Parallel Tool Batch (8x 50ms tasks): seq=${fixed_decimals(s.sequential_ms, 1)}ms vs parallel=${fixed_decimals(s.parallel_ms, 1)}ms (${fixed_decimals(speedup, 2)}x speedup, outputs=${s.outputs})"
+    "[8] Parallel Tool Batch (8x 50ms tasks): seq=${fixed_decimals(s.sequential_ms, 1)}ms vs parallel=${fixed_decimals(s.parallel_ms, 1)}ms (${fixed_decimals(speedup, 2)}x speedup, outputs=${s.outputs})"
 }
 
 pub fn long_run_line(s: LongRunSample) -> str {
     let stability: str = fixed_decimals(s.post_compact_stability_percent, 1)
     let before: str = fixed_decimals(s.rss_before_mb, 2)
     let after: str = fixed_decimals(s.rss_after_mb, 2)
-    "[10] Long-Run 200-Turn + BG Compaction: compactions=${s.compactions} epoch=${s.epoch} post_compact_stability(T+2..T+10)=$stability% | commit_avg=${s.commit_avg_us}us | assemble p50=${s.assemble_p50_us}us p95=${s.assemble_p95_us}us | evicted_ram=${s.evicted_ram} | reopened_msgs=${s.reopened_messages} | rss=$before->$after MB"
+    "[9] Long-Run 200-Turn + BG Compaction: compactions=${s.compactions} epoch=${s.epoch} post_compact_stability(T+2..T+10)=$stability% | commit_avg=${s.commit_avg_us}us | assemble p50=${s.assemble_p50_us}us p95=${s.assemble_p95_us}us | reopened_msgs=${s.reopened_messages} | rss=$before->$after MB"
 }
 
 pub fn steer_line(s: SteerSample) -> str {
-    "[11] Steer, Conflict/Drift & Hygiene: steer_prefix_preserved=${s.prefix_preserved} | conflicts=${s.conflicts} drifts=${s.drifts} (${s.detect_us}us) | ledger_len=${s.ledger_len} (<=256) | pruned_blobs=${s.pruned_blobs}"
+    "[10] Steer & Hygiene: steer_prefix_preserved=${s.prefix_preserved} | ledger_len=${s.ledger_len} (<=256) | pruned_blobs=${s.pruned_blobs}"
 }
 
 priv fn substrate_sections(mut sections: Vec<BenchSection>, launcher: aether_exec.supervisor.SupervisorLauncher) needs { ExecHost } fails { CliError } {
@@ -209,12 +201,11 @@ priv fn substrate_sections(mut sections: Vec<BenchSection>, launcher: aether_exe
     sections.push(measured(4, "compaction", compaction_line(bench_compaction(dir)?)))
     sections.push(measured(5, "branch_session", branch_session_line(bench_branch_session(dir)?)))
     sections.push(measured(6, "handoff_receipts", handoff_line(bench_handoff()?)))
-    sections.push(measured(7, "idle_gate", idle_gate_line(bench_idle_gate(dir)?)))
-    sections.push(measured(8, "dag_throughput", dag_line(bench_dag()?)))
-    sections.push(measured(9, "parallel_batch", parallel_line(bench_parallel_batch(dir, launcher)?)))
+    sections.push(measured(7, "dag_throughput", dag_line(bench_dag()?)))
+    sections.push(measured(8, "parallel_batch", parallel_line(bench_parallel_batch(dir, launcher)?)))
     let (long, steer) = bench_long_run_and_steer(dir)?
-    sections.push(measured(10, "long_run", long_run_line(long)))
-    sections.push(measured(11, "steer_hygiene", steer_line(steer)))
+    sections.push(measured(9, "long_run", long_run_line(long)))
+    sections.push(measured(10, "steer_hygiene", steer_line(steer)))
 }
 
 pub fn bench_report_json(sections: Vec<BenchSection>) -> str {
@@ -405,7 +396,7 @@ pub fn swarm_line(s: SwarmSample) -> str {
     let mb10: str = fixed_decimals(mebibytes(s.rss_all), 2)
     let live: str = fixed_decimals(mebibytes(s.live_all_active), 2)
     let peak: str = fixed_decimals(mebibytes(s.peak_all_active), 2)
-    "[12] 10-Session Concurrent Serve Memory (live PID):\n  0-turn empty: idle=$mb0 MB | 1-sess=$mb1 MB | ${s.sessions}-sess=$mb10 MB (+$idle_kib KiB/session)\n  5-turn real-tool (50 turns total): 10-sess live=$live MB | 10-sess peak=$peak MB | +$active_kib KiB/session | turns_completed=${s.turns_completed}\n  eof_archived: state_archived=${s.state_archived} session_jsonl_archived=${s.sessions_archived}"
+    "[11] 10-Session Concurrent Serve Memory (live PID):\n  0-turn empty: idle=$mb0 MB | 1-sess=$mb1 MB | ${s.sessions}-sess=$mb10 MB (+$idle_kib KiB/session)\n  5-turn real-tool (50 turns total): 10-sess live=$live MB | 10-sess peak=$peak MB | +$active_kib KiB/session | turns_completed=${s.turns_completed}\n  eof_archived: state_archived=${s.state_archived} session_jsonl_archived=${s.sessions_archived}"
 }
 
 priv fn count_files_with_suffix(dir: str, suffix: str) -> u64 needs { std.sys.Fs } {
@@ -514,7 +505,7 @@ priv fn swarm_in(exe: str, home: str, port: u16) -> SwarmSample needs { std.sys.
     try {
         std.sys.Fs.make_dir_all(std.path.join_in(std.path.host_flavor(), home, "ws"))?
         std.sys.Fs.make_dir_all(config_dir)?
-        let providers: str = "[providers.benchmock]\nid = \"benchmock\"\nwire = \"open_ai_chat\"\nbase_url = \"http://127.0.0.1:$port/v1\"\ndefault_model = \"bench-mock-model\"\nheader_name = \"authorization\"\nheader_prefix = \"Bearer \"\n"
+        let providers: str = "[providers.benchmock]\nwire = \"open_ai_chat\"\nbase_url = \"http://127.0.0.1:$port/v1\"\ndefault_model = \"bench-mock-model\"\nheader_name = \"authorization\"\nheader_prefix = \"Bearer \"\n"
         std.sys.write_text(std.path.join_in(std.path.host_flavor(), config_dir, "providers.toml"), providers)?
     } catch {
         std.sys.IoError { kind, path } => fail io_failure("prepare swarm home", kind, path),
@@ -580,7 +571,7 @@ pub fn run_bench_suite(
     sections.push(section_rss())
     sections.push(section_turn_zero()?)
     substrate_sections(mut sections, launcher)?
-    sections.push(measured(12, "swarm_serve_memory", swarm_line(run_swarm_serve_memory_bench(exe)?)))
+    sections.push(measured(11, "swarm_serve_memory", swarm_line(run_swarm_serve_memory_bench(exe)?)))
     if json {
         print_line(bench_report_json(sections))?
     } else {

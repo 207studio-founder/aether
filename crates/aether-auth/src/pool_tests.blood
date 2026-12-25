@@ -10,7 +10,7 @@ priv fn acquire_command(dir: str, command: str) -> Result<AcquiredAuth, AuthErro
     let vault = CredentialVault.new(dir)
     vault.upsert_account(command_record("ext-1", command))?
     let pool = AccountPool.load(vault, ProviderAuthSpec.builtin_registry())?
-    let outcome = try pool.acquire("openai")
+    let outcome = try pool.acquire_with_billing("openai", .StrictIsolated)
     AccountPool.close(move pool)
     outcome
 }
@@ -44,8 +44,8 @@ test "external_cmd_token_is_cached_between_acquires" {
         vault.upsert_account(command_record("ext-1", "echo x >> '$marker'; echo tok"))?
         let pool = AccountPool.load(vault, ProviderAuthSpec.builtin_registry())?
         defer AccountPool.close(move pool)
-        let first = pool.acquire("openai")?
-        let second = pool.acquire("openai")?
+        let first = pool.acquire_with_billing("openai", .StrictIsolated)?
+        let second = pool.acquire_with_billing("openai", .StrictIsolated)?
         assert first == second
         assert std.sys.Fs.read_text(marker)? == "x\n"
     }
@@ -65,13 +65,13 @@ test "cooldown_store_is_persisted_and_shared_between_pools" {
         defer AccountPool.close(move reader)
 
         let before = epoch_seconds()
-        writer.report_rate_limit("a1", std.time.seconds(120))
-        let saved = read_cooldown_map(store)
+        writer.report_rate_limit("a1", std.time.seconds(120))?
+        let saved = CooldownStore.new(store).load()?
         let until = saved.lookup("a1") ?? 0
         assert until >= before + 120 && until <= epoch_seconds() + 120
         assert reader.healthy_account_count_for_billing("openai", .StrictIsolated) == 0
-        let outcome = try reader.acquire("openai")
-        assert outcome == .Err(.NoAccountAvailable { provider: "openai" })
+        let outcome = try reader.acquire_with_billing("openai", .StrictIsolated)
+        assert outcome is .Err(.CoolingDown { remaining }) && remaining.ns > 0 && remaining.ns <= std.time.seconds(120).ns
 
         let late = AccountPool.load(vault, ProviderAuthSpec.builtin_registry())?.with_cooldown_store(store)
         defer AccountPool.close(move late)
@@ -90,36 +90,178 @@ test "add_update_remove_and_refresh_failures" {
         let pool = AccountPool.load(vault, specs_with_google_at("http://127.0.0.1:1"))?
         defer AccountPool.close(move pool)
 
-        let unknown = try pool.acquire("nope")
+        let unknown = try pool.acquire_with_billing("nope", .StrictIsolated)
         assert unknown == .Err(.ProviderNotFound { provider: "nope" })
-        let empty = try pool.acquire("google")
+        let empty = try pool.acquire_with_billing("google", .StrictIsolated)
         assert empty == .Err(.NoAccountAvailable { provider: "google" })
 
         pool.add_or_update(test_record("g1", "google", .OAuthPkce, .Some(test_token("old", .Some("ref"), .Some(1u64)))))?
         let failure: AuthError = .OAuth { message: "token refresh HTTP 401 Unauthorized: denied" }
-        let first = try pool.acquire("google")
+        let first = try pool.acquire_with_billing("google", .StrictIsolated)
         assert first == .Err(failure.clone())
-        let again = try pool.acquire("google")
+        let again = try pool.acquire_with_billing("google", .StrictIsolated)
         assert again == .Err(failure.clone())
         let forced = try pool.force_refresh("google", "g1")
         assert forced == .Err(failure.clone())
         assert http.ClientStubCtrl.request_count() == 3
 
         pool.add_or_update(test_record("g1", "google", .OAuthPkce, .Some(test_token("old", .None, .Some(1u64)))))?
-        let stranded = try pool.acquire("google")
+        let stranded = try pool.acquire_with_billing("google", .StrictIsolated)
         assert stranded == .Err(.OAuth { message: "token expired and no refresh_token present" })
         let unforced = try pool.force_refresh("google", "g1")
         assert unforced == .Err(.OAuth { message: "missing refresh_token for force refresh" })
 
         pool.add_or_update(api_key_record("g1", "google", "key"))?
-        let replaced = pool.acquire("google")?
+        let replaced = pool.acquire_with_billing("google", .StrictIsolated)?
         assert replaced.token.expose() == "key"
         let not_oauth = try pool.force_refresh("google", "g1")
         assert not_oauth == .Err(.NoAccountAvailable { provider: "google" })
 
         assert pool.remove("g1")?
         assert !(pool.remove("g1")?)
-        assert pool.provider_account_count("google") == 0
+        assert pool.provider_account_count_for_billing("google", .StrictIsolated) == 0
         assert vault.load_accounts()?.len() == 0
+    }
+}
+
+priv fn set_mode(path: str, mode: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let chmod = std.sys.command("/bin/chmod")
+    chmod.args = [mode.clone(), path.clone()]
+    let _ = std.sys.Process.run(chmod)?
+}
+
+priv fn seed_expired_oauth(dir: str) needs { std.sys.Fs, std.sys.Random } fails { AuthError } {
+    CredentialVault.new(dir).upsert_account(test_record("g1", "google", .OAuthPkce, .Some(test_token("old", .Some("ref-1"), .Some(1u64)))))?
+}
+
+priv fn google_pool(dir: str) -> AccountPool needs { std.sys.Fs, std.sys.Random } fails { AuthError } {
+    AccountPool.load(CredentialVault.new(dir), specs_with_google_at("http://127.0.0.1:1"))?
+}
+
+priv const ROTATED_TOKEN_BODY: str = "{\"access_token\":\"new\",\"refresh_token\":\"ref-2\",\"expires_in\":3600}"
+
+test "failed_vault_write_fails_acquire_and_leaves_memory_unchanged" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/token", 200u16, ROTATED_TOKEN_BODY)
+        let temp = std.r#test.TempDir.with_prefix("aether-auth")?
+        let dir = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_expired_oauth(dir)?
+        let pool = google_pool(dir)?
+        defer AccountPool.close(move pool)
+
+        set_mode(dir, "500")?
+        let outcome = try pool.acquire_with_billing("google", .StrictIsolated)
+        set_mode(dir, "700")?
+        assert outcome.err() is .Some(.Io { .. })
+        assert pool.list_status()[0].expires_in_s is .Some(left) && left < 0
+
+        let retried = pool.acquire_with_billing("google", .StrictIsolated)?
+        assert retried.token.expose() == "new"
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "second_pool_adopts_the_token_another_pool_refreshed" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/token", 200u16, ROTATED_TOKEN_BODY)
+        let temp = std.r#test.TempDir.with_prefix("aether-auth")?
+        let dir = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_expired_oauth(dir)?
+        let first = google_pool(dir)?
+        defer AccountPool.close(move first)
+        let second = google_pool(dir)?
+        defer AccountPool.close(move second)
+        let third = google_pool(dir)?
+        defer AccountPool.close(move third)
+
+        let refreshed = first.acquire_with_billing("google", .StrictIsolated)?
+        let adopted = second.acquire_with_billing("google", .StrictIsolated)?
+        assert adopted == refreshed
+        let forced = third.force_refresh("google", "g1")?
+        assert forced == refreshed
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "refresh_does_not_resurrect_an_account_removed_from_the_vault" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/token", 200u16, ROTATED_TOKEN_BODY)
+        let temp = std.r#test.TempDir.with_prefix("aether-auth")?
+        let dir = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed_expired_oauth(dir)?
+        let pool = google_pool(dir)?
+        defer AccountPool.close(move pool)
+        assert CredentialVault.new(dir).remove_account("g1")?
+
+        let outcome = try pool.acquire_with_billing("google", .StrictIsolated)
+        assert outcome == .Err(.NoAccountAvailable { provider: "google" })
+        assert http.ClientStubCtrl.request_count() == 0
+        assert CredentialVault.new(dir).load_accounts()?.len() == 0
+    }
+}
+
+test "refresh_uses_the_client_id_and_token_url_stored_on_the_record" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/issuer", 200u16, ROTATED_TOKEN_BODY)
+        let temp = std.r#test.TempDir.with_prefix("aether-auth")?
+        let dir = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let record = test_record("g1", "google", .OAuthPkce, .Some(test_token("old", .Some("ref-1"), .Some(1u64))))
+        record.oauth_client_id = .Some("issued-client")
+        record.oauth_token_url = .Some("http://127.0.0.1:1/issuer")
+        CredentialVault.new(dir).upsert_account(record)?
+        let pool = google_pool(dir)?
+        defer AccountPool.close(move pool)
+
+        let auth = pool.acquire_with_billing("google", .StrictIsolated)?
+        assert auth.token.expose() == "new"
+        assert request_body(http.ClientStubCtrl.requests()[0]).contains("client_id=issued-client")
+        assert CredentialVault.new(dir).load_accounts()?[0].oauth_token_url == .Some("http://127.0.0.1:1/issuer")
+    }
+}
+
+priv const WRITES_PER_WRITER: u64 = 40
+
+priv fn record_cooldowns(store: CooldownStore, writer: str, failures: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Clock } {
+    for round in 0..WRITES_PER_WRITER {
+        let written = try store.record("$writer-$round", epoch_seconds() + 600)
+        if written.is_err() {
+            let _ = failures.fetch_add(1, std.sync.Ordering.SeqCst)
+        }
+    }
+}
+
+test "concurrent_cooldown_writers_both_survive" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("aether-auth")?
+        let dir = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let store = CooldownStore.new(std.path.join(dir, "state/pool-cooldowns.json"))
+        let failures = std.sync.Atomic.new(0u64)
+        scope {
+            let first = fork { record_cooldowns(store, "a", failures) }
+            let second = fork { record_cooldowns(store, "b", failures) }
+            let _ = std.tasks.Task.join(move first)
+            let _ = std.tasks.Task.join(move second)
+        }
+        assert failures.load(std.sync.Ordering.SeqCst) == 0
+        assert store.load()?.len() == 2 * WRITES_PER_WRITER
+    }
+}
+
+test "cooldown_write_failure_is_surfaced" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("aether-auth")?
+        let dir = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let blocker = std.path.join(dir, "blocker")
+        std.sys.write_text(blocker, "file")?
+        let pool = AccountPool.load(CredentialVault.new(dir), ProviderAuthSpec.builtin_registry())?.with_cooldown_store(std.path.join(blocker, "cooldowns.json"))
+        defer AccountPool.close(move pool)
+        let outcome = try pool.report_rate_limit("a1", std.time.seconds(60))
+        assert outcome.err() is .Some(.Io { .. })
     }
 }

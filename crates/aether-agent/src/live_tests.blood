@@ -25,7 +25,6 @@ priv struct Plan {
     keys: Vec<str>
     history: u64 = 0
     checks: Vec<str>
-    compaction: aether_core.CompactionPolicy = aether_core.CompactionPolicy {}
     threshold: Option<u64> = .None
     cancel_after_ms: Option<u64> = .None
 }
@@ -124,7 +123,6 @@ priv fn read_request(peer: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock 
 
 priv fn next_reply(mut s: Script, request: str) -> Reply {
     s.requests.push(request.clone())
-    if request.contains("working-memory handoff note") { return says("HANDOFF_NOTE from model") }
     if s.at >= s.replies.len() { return says("out of script") }
     let at = s.at
     s.at += 1
@@ -192,6 +190,7 @@ priv fn account(id: str, key: str) -> aether_auth.AccountRecord {
         external_cmd: .None,
         model_override: .None,
         oauth_client_id: .None,
+        oauth_token_url: .None,
     }
 }
 
@@ -229,13 +228,15 @@ priv fn cancel_deadline(after_ms: Option<u64>) -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() + ms * 1000000
 }
 
-priv fn drive_plan(fx: Fixture, plan: Plan, script: std.sync.Shared<std.sync.Mutex<Script>>, base: str) -> Seen needs { LiveHost, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, http.Client, std.tasks.Tasks, aether_exec.win32.Kernel32 } fails { std.sys.IoError, aether_auth.AuthError, aether_core.SessionError, aether_core.TaskStateError, aether_core.BlobError, aether_agent.exit_hook.HookError, aether_agent.TurnError } {
+priv fn drive_plan(fx: Fixture, plan: Plan, script: std.sync.Shared<std.sync.Mutex<Script>>, base: str) -> Seen needs { LiveHost, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, http.Client, std.tasks.Tasks, aether_exec.win32.Kernel32 } fails { std.sys.IoError, aether_auth.AuthError, aether_core.SessionError, aether_core.TaskStateError, aether_core.BlobError, aether_agent.exit_hook.HookError, aether_agent.TurnError, aether_policy.PolicyError } {
     let vault = aether_auth.CredentialVault.new(std.path.join(fx.root, "vault"))
     for i in 0..plan.keys.len() { vault.upsert_account(account("acct$i", plan.keys[i]))? }
     let pool = std.sync.Shared.new(aether_auth.AccountPool.load(vault, loopback_specs(base))?)
     defer aether_wire.release_account_pool(move pool)
 
-    let tree = std.sync.Shared.new_mutex(aether_core.SessionTree.open_or_create(std.path.join(fx.root, "sessions"), "s1")?)
+    let (session, lock) = aether_core.SessionTree.open_or_create(std.path.join(fx.root, "sessions"), "s1")?
+    defer aether_core.SessionWriteLock.release(move lock)
+    let tree = std.sync.Shared.new_mutex(move session)
     defer std.sync.Shared.release_mutex(move tree)
     seed_history(tree, plan.history)?
     let state = std.sync.Shared.new_mutex(aether_core.TaskState.load_or_create(fx.ledger_path, "s1", plan.prompt)?)
@@ -244,7 +245,7 @@ priv fn drive_plan(fx: Fixture, plan: Plan, script: std.sync.Shared<std.sync.Mut
     defer std.sync.Shared.release_mutex(move receipts)
 
     let blobs = aether_core.BlobStore.new(std.path.join(fx.root, "blobs"))?
-    let settings = aether_exec.executor.ExecSettings.new(fx.workspace, .WorkspaceWrite, .Auto, aether_exec.hook_runner.HookRunner.disabled(), move blobs)
+    let settings = aether_exec.executor.ExecSettings.new(fx.workspace, .WorkspaceWrite, .Auto, aether_exec.hook_runner.HookRunner.disabled(), move blobs, .None)?
     settings.with_supervisor(.InProcess)
     settings.with_ledger_path(.Some(fx.ledger_path.clone()))
     settings.with_job_dir(.Some(std.path.join(fx.root, "jobs")))
@@ -257,7 +258,7 @@ priv fn drive_plan(fx: Fixture, plan: Plan, script: std.sync.Shared<std.sync.Mut
     let cache_dir = std.path.join(fx.root, "receipt-cache")
     let turn = HostedTurn {
         client: aether_wire.WireClient.new(),
-        config: aether_agent.AgentConfig { provider: "openai", model: "loop-model", max_turns: .Some(8), compaction_threshold_tokens: plan.threshold, compaction: plan.compaction },
+        config: aether_agent.AgentConfig { provider: "openai", model: "loop-model", max_turns: .Some(8), compaction_threshold_tokens: plan.threshold },
         prompt: plan.prompt.clone(),
         media: [],
         receipt_cache: .Some(aether_supervisor.ReceiptCacheClient.new(cache_dir, .None)),
@@ -376,45 +377,6 @@ test "account failover retries the request with a different token" {
     }
 }
 
-test "high water compaction commits a model handoff as compacted context" {
-    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
-        let temp = std.r#test.TempDir.with_prefix("agent-live-compact")?
-        defer std.r#test.TempDir.close_quiet(move temp)
-        let fx = fixture(temp.path())?
-        let policy = aether_core.CompactionPolicy { pre_compact_tokens: 200, high_water_tokens: 400, keep_recent_messages: 2, min_turns_between_compactions: 0 }
-        let .Some(seen) = run_plan(fx, Plan { prompt: "continue", replies: [says("compacted answer")], keys: ["key-a"], checks: [], history: 8, compaction: policy })? else {
-            assert false
-            return
-        }
-        assert seen.failure == ""
-        assert seen.answer == "compacted answer"
-        assert seen.requests[0].contains("working-memory handoff note")
-        assert seen.requests[1].contains("[COMPACTED_CONTEXT]")
-        assert seen.requests[1].contains("HANDOFF_NOTE from model")
-        assert has_event(seen.events) { e => e is .ContextCompacted { .. } }
-    }
-}
-
-test "background handoff started below high water is committed on a later step" {
-    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
-        let temp = std.r#test.TempDir.with_prefix("agent-live-bg")?
-        defer std.r#test.TempDir.close_quiet(move temp)
-        let fx = fixture(temp.path())?
-        let policy = aether_core.CompactionPolicy { pre_compact_tokens: 200, high_water_tokens: 1000000, keep_recent_messages: 2, min_turns_between_compactions: 0 }
-        let .Some(seen) = run_plan(fx, Plan { prompt: "continue", replies: [shell("c1", "sleep 1"), says("done")], keys: ["key-a"], checks: [], history: 8, compaction: policy })? else {
-            assert false
-            return
-        }
-        assert seen.failure == ""
-        assert seen.answer == "done"
-        assert seen.requests.len() == 3
-        assert seen.requests[0].contains("working-memory handoff note")
-        assert seen.requests[2].contains("[COMPACTED_CONTEXT]")
-        assert seen.requests[2].contains("HANDOFF_NOTE from model")
-        assert has_event(seen.events) { e => e is .ContextCompacted { .. } }
-    }
-}
-
 test "threshold auto compaction runs through the live session" {
     provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
         let temp = std.r#test.TempDir.with_prefix("agent-live-auto")?
@@ -492,12 +454,14 @@ test "live tools report finished jobs once and roll the workspace back to a snap
         defer std.r#test.TempDir.close_quiet(move temp)
         let fx = fixture(temp.path())?
         let jobs = std.path.join(fx.root, "jobs")
-        let tree = std.sync.Shared.new_mutex(aether_core.SessionTree.open_or_create(std.path.join(fx.root, "sessions"), "s1")?)
+        let (session, lock) = aether_core.SessionTree.open_or_create(std.path.join(fx.root, "sessions"), "s1")?
+        defer aether_core.SessionWriteLock.release(move lock)
+        let tree = std.sync.Shared.new_mutex(move session)
         defer std.sync.Shared.release_mutex(move tree)
         let state = std.sync.Shared.new_mutex(aether_core.TaskState.new("s1", "goal"))
         defer std.sync.Shared.release_mutex(move state)
         let blobs = aether_core.BlobStore.new(std.path.join(fx.root, "blobs"))?
-        let settings = aether_exec.executor.ExecSettings.new(fx.workspace, .WorkspaceWrite, .Auto, aether_exec.hook_runner.HookRunner.disabled(), move blobs)
+        let settings = aether_exec.executor.ExecSettings.new(fx.workspace, .WorkspaceWrite, .Auto, aether_exec.hook_runner.HookRunner.disabled(), move blobs, .None)?
         settings.with_job_dir(.Some(jobs.clone()))
         let executor = share_executor(aether_exec.executor.ToolExecutor.new(move settings, "attempt-1"))
         defer release_executor(move executor)
@@ -526,15 +490,17 @@ test "live tools report finished jobs once and roll the workspace back to a snap
 
             let file = std.path.join(fx.workspace, "kept.txt")
             std.sys.Fs.write(file, std.bytes.of_str("verified"))?
-            assert !aether_agent.Tools.restore_snapshot("cp_1")
+            assert (try aether_agent.Tools.restore_snapshot("cp_1")).is_err()
             assert aether_agent.Tools.capture_snapshot("s1", "cp_1")
             aether_agent.Session.append(aether_core.Message.user_text("before"))?
             assert aether_agent.Session.checkpoint("cp_1")
             std.sys.Fs.write(file, std.bytes.of_str("broken"))?
             aether_agent.Session.append(aether_core.Message.user_text("ABANDONED"))?
-            assert aether_agent.Tools.restore_snapshot("cp_1")
-            assert aether_agent.Session.rewind("cp_1", "branch collapsed")
-            assert !aether_agent.Session.rewind("missing", "no")
+            assert (try aether_agent.Tools.restore_snapshot("cp_1")).is_ok()
+            assert (try aether_agent.Session.rewind("cp_1", "branch collapsed")).is_ok()
+            assert (try aether_agent.Session.rewind("missing", "no")).is_err()
+            std.sys.Fs.write(std.path.join(fx.root, "blocker"), std.bytes.of_str("file"))?
+            assert (try aether_agent.Session.persist_task_state(std.path.join(fx.root, "blocker/task.json"))).is_err()
             assert std.sys.Fs.read_text(file)? == "verified"
             let context = aether_agent.Session.assemble(aether_agent.Session.base_system_prompt())
             let text = std.bytes.Bytes.new()

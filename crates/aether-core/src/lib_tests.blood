@@ -45,6 +45,18 @@ priv fn picture(data: str) -> Vec<(str, str)> {
     media
 }
 
+priv fn compact(mut tree: SessionTree, keep: u64, summary: str) -> CompactionReport
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { SessionError }
+{
+    let state: TaskState = TaskState.new("compact", "session")
+    let .Some(snapshot) = tree.prepare_compaction_snapshot(keep, state) else { fail SessionError.TargetNotFound("no snapshot") }
+    let prepared: PreparedCompaction = build_prepared_compaction(move snapshot)
+    prepared.summary = summary.clone()
+    let .Some(report) = tree.commit_prepared_compaction(prepared)? else { fail SessionError.TargetNotFound("not committed") }
+    report
+}
+
 priv fn repeated_text(piece: str, times: u64) -> str {
     let out: str = ""
     for _ in 0..times {
@@ -111,7 +123,8 @@ test "session tree rewinds while preserving ancestor prefix hashes" {
     provide { std.sys.Host } {
         let dir: std.test.TempDir = std.test.TempDir.with_prefix("tree")?
         defer std.test.TempDir.close_quiet(move dir)
-        let tree: SessionTree = SessionTree.open_or_create(dir.path(), "s1")?
+        let (tree, lock) = SessionTree.open_or_create(dir.path(), "s1")?
+        defer SessionWriteLock.release(move lock)
         let n1: str = tree.append_message(Message.user_text("fix bug"))?
         let cp: str = tree.checkpoint("clean-base")?
         let .Some(cp_node) = tree.get(cp) else { fail JsonError.of("missing checkpoint") }
@@ -125,8 +138,8 @@ test "session tree rewinds while preserving ancestor prefix hashes" {
         assert chain[1].id == cp
         assert chain[1].prefix_hash == cp_node.prefix_hash
         assert chain[2].id == rewound
-        assert tree.branches().len() == 2
-        let reloaded: SessionTree = SessionTree.open_or_create(dir.path(), "s1")?
+        assert tree.node_count() == 5
+        let reloaded: SessionTree = SessionTree.open_read_only(dir.path(), "s1")?
         assert reloaded.node_count() == tree.node_count()
         assert reloaded.head() == tree.head()
         assert reloaded.active_chain().len() == 3
@@ -137,7 +150,8 @@ test "context assembler preserves prefix until epoch bump" {
     provide { std.sys.Host } {
         let dir: std.test.TempDir = std.test.TempDir.with_prefix("epoch")?
         defer std.test.TempDir.close_quiet(move dir)
-        let tree: SessionTree = SessionTree.open_or_create(dir.path(), "s2")?
+        let (tree, lock) = SessionTree.open_or_create(dir.path(), "s2")?
+        defer SessionWriteLock.release(move lock)
         let assembler: ContextAssembler = ContextAssembler.new()
         let _ = tree.append_message(Message.user_text("step 1"))?
         let tool_node: str = tree.append_message(result_of("c1", "sh", repeated_text("huge output", 40)))?
@@ -149,7 +163,7 @@ test "context assembler preserves prefix until epoch bump" {
         let c2: AssembledContext = assembler.assemble(tree)
         assert c2.prefix_stability_ratio >= 0.7
         assert !c2.messages[1].to_json().contains("[masked stale output")
-        let _ = tree.bump_compact_epoch()
+        let _ = tree.bump_compact_epoch()?
         let c3: AssembledContext = assembler.assemble(tree)
         assert c3.messages[1].to_json().contains("[masked stale output")
     }
@@ -176,8 +190,8 @@ test "task state capsule stays compact and roundtrips" {
         state.constraints.push("Keep zero comments")
         state.decisions.push("Use single-flight Mutex per account")
         state.record_changed_file("crates/aether-auth/src/pool.rs", "abcdef0123456789")
-        state.record_verification("cargo test -p aether-auth: 5 passed")
-        state.record_evidence("blob://112233445566")
+        state.verified_results.push("cargo test -p aether-auth: 5 passed")
+        state.evidence_refs.push("blob://112233445566")
         state.next_action = "Run workspace tests"
         state.save_atomic(path)?
         let loaded: TaskState = TaskState.load(path)?
@@ -197,7 +211,7 @@ test "tool receipt ledger prevents reexecution across attempts" {
         let args: std.json.Value = parse_value("{\"path\":\"a.rs\",\"op\":\"write\"}")?
         let key: str = ToolReceiptLedger.compute_key("turn1", "patch", args, 1)
         let first: AttemptIdentity = AttemptIdentity.new("t1", "r1", "turn1")?
-        let second: AttemptIdentity = first.next_attempt()?
+        let second: AttemptIdentity = AttemptIdentity.new("t1", "r1", "turn1")?
         assert first.attempt_id != second.attempt_id
         assert first.turn_id == second.turn_id
         {
@@ -217,27 +231,17 @@ test "tool receipt ledger prevents reexecution across attempts" {
     }
 }
 
-test "deterministic gate skips unchanged ticks with zero calls" {
-    provide { std.sys.Host } {
-        let dir: std.test.TempDir = std.test.TempDir.with_prefix("gate")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let gate: DeterministicGate = DeterministicGate.open_or_create(dir.join("gate.json")?)?
-        assert gate.has_material_change("routine-ci", std.bytes.of_str("status=green;rev=1"))?
-        assert !gate.has_material_change("routine-ci", std.bytes.of_str("status=green;rev=1"))?
-        assert gate.has_material_change("routine-ci", std.bytes.of_str("status=red;rev=2"))?
-    }
-}
-
 priv fn rejects_id(dir: str, id: str) -> bool needs { std.sys.Fs } {
     try {
-        let _ = SessionTree.open_or_create(dir, id)?
+        let _ = SessionTree.open_read_only(dir, id)?
         false
     } catch {
         SessionError.InvalidSessionId { .. } => true,
         SessionError.Io { .. }
         | SessionError.Json { .. }
         | SessionError.TargetNotFound { .. }
-        | SessionError.LockBusy { .. } => false
+        | SessionError.LockBusy { .. }
+        | SessionError.ReadOnly { .. } => false
     }
 }
 
@@ -248,11 +252,12 @@ test "session id rejects traversal and persists compact epoch" {
         assert rejects_id(dir.path(), "../../escape")
         assert rejects_id(dir.path(), "/abs/path")
         {
-            let tree: SessionTree = SessionTree.open_or_create(dir.path(), "valid_s1-a")?
+            let (tree, lock) = SessionTree.open_or_create(dir.path(), "valid_s1-a")?
+            defer SessionWriteLock.release(move lock)
             let _ = tree.append_message(Message.user_text("hi"))?
-            assert tree.bump_compact_epoch() == 1
+            assert tree.bump_compact_epoch()? == 1
         }
-        let reopened: SessionTree = SessionTree.open_or_create(dir.path(), "valid_s1-a")?
+        let reopened: SessionTree = SessionTree.open_read_only(dir.path(), "valid_s1-a")?
         assert reopened.compact_epoch() == 1
     }
 }
@@ -291,7 +296,8 @@ test "context assembler sanitizes dangling tool use without bricking session" {
     provide { std.sys.Host } {
         let dir: std.test.TempDir = std.test.TempDir.with_prefix("dangling")?
         defer std.test.TempDir.close_quiet(move dir)
-        let tree: SessionTree = SessionTree.open_or_create(dir.path(), "dangling")?
+        let (tree, lock) = SessionTree.open_or_create(dir.path(), "dangling")?
+        defer SessionWriteLock.release(move lock)
         let _ = tree.append_message(Message.user_text("run"))?
         let _ = tree.append_message(use_of("call_dangling", "sh", "{\"cmd\":\"sleep 10\"}")?)?
         let _ = tree.append_message(Message.user_text("retry"))?
@@ -311,7 +317,8 @@ test "auto compaction shrinks tokens preserves tool pairs and keeps rewind histo
     provide { std.sys.Host } {
         let dir: std.test.TempDir = std.test.TempDir.with_prefix("auto")?
         defer std.test.TempDir.close_quiet(move dir)
-        let tree: SessionTree = SessionTree.open_or_create(dir.path(), "compact-s1")?
+        let (tree, lock) = SessionTree.open_or_create(dir.path(), "compact-s1")?
+        defer SessionWriteLock.release(move lock)
         let _ = tree.append_message(Message.user_text("initial task: inspect auth"))?
         let _ = tree.checkpoint("pre-compact-cp")?
         for i in 0..8 {
@@ -333,12 +340,12 @@ test "auto compaction shrinks tokens preserves tool pairs and keeps rewind histo
         for i in 1..ctx.messages.len() {
             if ctx.messages[i].role == .Tool { assert ctx.messages[i - 1].role == .Assistant }
         }
-        let reloaded: SessionTree = SessionTree.open_or_create(dir.path(), "compact-s1")?
+        let reloaded: SessionTree = SessionTree.open_read_only(dir.path(), "compact-s1")?
         let fresh: ContextAssembler = ContextAssembler.new()
         assert fresh.assemble_with_system(reloaded, "SYS").messages.len() == ctx.messages.len()
-        let _ = reloaded.rewind("pre-compact-cp", "test rewind")?
+        let _ = tree.rewind("pre-compact-cp", "test rewind")?
         let after: ContextAssembler = ContextAssembler.new()
-        let rewound: AssembledContext = after.assemble_with_system(reloaded, "SYS")
+        let rewound: AssembledContext = after.assemble_with_system(tree, "SYS")
         assert rewound.messages.len() == 2
         assert rewound.messages[0].text_content().contains("initial task")
         assert rewound.messages[1].text_content().contains("test rewind")
@@ -349,7 +356,8 @@ test "compaction preserves tool pairs and post compaction prefix stability" {
     provide { std.sys.Host } {
         let dir: std.test.TempDir = std.test.TempDir.with_prefix("edge")?
         defer std.test.TempDir.close_quiet(move dir)
-        let tree: SessionTree = SessionTree.open_or_create(dir.path(), "compact-edge")?
+        let (tree, lock) = SessionTree.open_or_create(dir.path(), "compact-edge")?
+        defer SessionWriteLock.release(move lock)
         let assembler: ContextAssembler = ContextAssembler.new()
         let _ = tree.append_message(Message.user_text("initial goal"))?
         for i in 1..=6 {
@@ -357,7 +365,7 @@ test "compaction preserves tool pairs and post compaction prefix stability" {
             let _ = tree.append_message(result_of("call_$i", "sh", "output_$i"))?
         }
         let _ = assembler.assemble(tree)
-        let report: CompactionReport = tree.compact_active_chain(3, "[COMPACTED_CONTEXT]\ngoal: initial goal\n")?
+        let report: CompactionReport = compact(mut tree, 3, "[COMPACTED_CONTEXT]\ngoal: initial goal\n")?
         assert report.dropped_nodes >= 1
         assert report.compact_epoch == 1
         let after: AssembledContext = assembler.assemble(tree)
@@ -393,7 +401,8 @@ test "background compaction snapshot commits forward turns and rejects rewind" {
     provide { std.sys.Host } {
         let dir: std.test.TempDir = std.test.TempDir.with_prefix("bg")?
         defer std.test.TempDir.close_quiet(move dir)
-        let tree: SessionTree = SessionTree.open_or_create(dir.path(), "bg-compact")?
+        let (tree, lock) = SessionTree.open_or_create(dir.path(), "bg-compact")?
+        defer SessionWriteLock.release(move lock)
         let ts: TaskState = TaskState.new("bg-compact", "Long task")
         for i in 1..=12 {
             let _ = tree.append_message(Message.user_text("u$i"))?
@@ -405,7 +414,7 @@ test "background compaction snapshot commits forward turns and rejects rewind" {
         let .Some(snapshot) = tree.prepare_compaction_snapshot(4, ts) else { fail JsonError.of("no snapshot") }
         let prepared: PreparedCompaction = build_prepared_compaction(move snapshot)
         let _ = tree.append_message(Message.user_text("u13-concurrent"))?
-        let committed: Option<CompactionReport> = tree.commit_prepared_compaction(prepared, ts.active_conflicts.len())?
+        let committed: Option<CompactionReport> = tree.commit_prepared_compaction(prepared)?
         assert committed.is_some()
         let assembler: ContextAssembler = ContextAssembler.new()
         let ctx: AssembledContext = assembler.assemble(tree)
@@ -417,65 +426,51 @@ test "background compaction snapshot commits forward turns and rejects rewind" {
         let .Some(stale) = tree.prepare_compaction_snapshot(4, ts) else { fail JsonError.of("no snapshot") }
         let stale_prepared: PreparedCompaction = build_prepared_compaction(move stale)
         let _ = tree.rewind("before-bg", "rewind")?
-        let rejected: Option<CompactionReport> = tree.commit_prepared_compaction(stale_prepared, ts.active_conflicts.len())?
+        let rejected: Option<CompactionReport> = tree.commit_prepared_compaction(stale_prepared)?
         assert rejected is .None
     }
 }
 
-test "compaction evicts stale media and repairs dangling tool use" {
+test "compaction strips stale media from the emitted view only" {
     provide { std.sys.Host } {
         let dir: std.test.TempDir = std.test.TempDir.with_prefix("media")?
         defer std.test.TempDir.close_quiet(move dir)
-        let tree: SessionTree = SessionTree.open_or_create(dir.path(), "media-repair")?
-        let _ = tree.append_message(Message.user_with_media("img1", picture("AAAA")))?
-        let _ = tree.append_message(Message.assistant_text("ok1"))?
-        let _ = tree.append_message(Message.user_with_media("img2", picture("BBBB")))?
+        let (tree, lock) = SessionTree.open_or_create(dir.path(), "media-view")?
+        defer SessionWriteLock.release(move lock)
+        let _ = tree.append_message(Message.user_text("goal"))?
+        let first: str = tree.append_message(Message.user_with_media("img1", picture("AAAA")))?
+        let second: str = tree.append_message(Message.user_with_media("img2", picture("BBBB")))?
         let _ = tree.append_message(Message.assistant_text("ok2"))?
         let _ = tree.append_message(Message.user_with_media("img3", picture("CCCC")))?
         let _ = tree.append_message(Message.assistant_text("ok3"))?
         let _ = tree.append_message(Message.user_text("u4"))?
-        let _ = tree.append_message(use_of("dangling_1", "sh", "{\"cmd\":\"pwd\"}")?)?
-        assert tree.repair_dangling_tool_uses()? == 1
-        let report: CompactionReport = tree.compact_active_chain(7, "summary")?
-        assert report.evicted_media >= 1
+        let report: CompactionReport = compact(mut tree, 5, "summary")?
+        assert report.evicted_media == 1
+        assert report.kept_nodes == 5
+        let assembler: ContextAssembler = ContextAssembler.new()
+        let ctx: AssembledContext = assembler.assemble_with_system(tree, "SYS")
+        assert ctx.messages[1].blocks[1] is .Text { text } && text == "[compacted media: image/png (800B)]"
+        assert ctx.messages[3].blocks[1] is .Media { .. }
+        for id in [first, second] {
+            let .Some(node) = tree.get(id) else { fail JsonError.of("missing node") }
+            assert node.payload is .Message { message } && message.blocks[1] is .Media { .. }
+        }
     }
 }
 
-test "requirement conflict and persistence drift are detected and pinned" {
-    provide { std.sys.Host } {
-        let dir: std.test.TempDir = std.test.TempDir.with_prefix("drift")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let file: str = dir.join("lib.rs")?
-        std.sys.Fs.write(file, std.bytes.of_str("pub fn a() {}\n"))?
-        let original: str = hash_hex(std.bytes.of_str("pub fn a() {}\n"))
-        let ts: TaskState = TaskState.new("conflict-1", "Keep standalone CLI")
-        ts.record_changed_file("lib.rs", original)
-        assert ts.ingest_instruction("always keep standalone CLI independent", "user").is_empty()
-        let conflicts: Vec<RequirementConflict> = ts.ingest_instruction("never keep standalone CLI independent", "steer")
-        assert conflicts.len() == 1
-        assert ts.active_conflicts.len() == 1
-        std.sys.Fs.write(file, std.bytes.of_str("pub fn b() {}\n"))?
-        let drifts: Vec<PersistenceDrift> = ts.detect_persistence_drift(dir.path())
-        assert drifts.len() == 1
-        assert drifts[0].kind == "modified_externally"
-        let capsule: str = ts.render_handoff_capsule(2000)
-        assert capsule.contains("active_conflicts:")
-        assert capsule.contains("persistence_drifts:")
-    }
-}
-
-test "evict before compaction preserves ancestors of overwritten checkpoint labels" {
+test "compaction never rewrites node payloads" {
     provide { std.sys.Host } {
         let dir: std.test.TempDir = std.test.TempDir.with_prefix("overwrite")?
         defer std.test.TempDir.close_quiet(move dir)
-        let tree: SessionTree = SessionTree.open_or_create(dir.path(), "cp-overwrite")?
+        let (tree, lock) = SessionTree.open_or_create(dir.path(), "cp-overwrite")?
+        defer SessionWriteLock.release(move lock)
         let early: str = tree.append_message(Message.user_text("early important context"))?
         let _ = tree.checkpoint("milestone")?
         let _ = tree.append_message(Message.user_text("middle step"))?
         let _ = tree.checkpoint("milestone")?
         let _ = tree.append_message(Message.user_text("recent 1"))?
         let _ = tree.append_message(Message.user_text("recent 2"))?
-        let _ = tree.compact_active_chain(1, "summary")?
+        let _ = compact(mut tree, 1, "summary")?
         let .Some(node) = tree.get(early) else { fail JsonError.of("missing early_msg node") }
         assert node.payload is .Message { message } && !message.blocks.is_empty()
     }
@@ -483,17 +478,15 @@ test "evict before compaction preserves ancestors of overwritten checkpoint labe
 
 test "compaction policy defaults fit large context windows" {
     let policy: CompactionPolicy = CompactionPolicy {}
-    assert policy.pre_compact_tokens == 0
-    assert policy.high_water_tokens == 0
     assert policy.keep_recent_messages == 16
-    assert policy.min_turns_between_compactions == 4
 }
 
 test "compaction preserves findings action trace and carries forward prior handoff" {
     provide { std.sys.Host } {
         let dir: std.test.TempDir = std.test.TempDir.with_prefix("handoff")?
         defer std.test.TempDir.close_quiet(move dir)
-        let tree: SessionTree = SessionTree.open_or_create(dir.path(), "handoff-mem")?
+        let (tree, lock) = SessionTree.open_or_create(dir.path(), "handoff-mem")?
+        defer SessionWriteLock.release(move lock)
         let ts: TaskState = TaskState.new("t-mem", "Audit auth.rs cleanly")
         let _ = tree.append_message(Message.user_text("Inspect auth.rs"))?
         let _ = tree.append_message(narrated_use(
@@ -520,7 +513,7 @@ test "compaction preserves findings action trace and carries forward prior hando
         assert prep1.summary.contains("Verified lines 3506..4100 contain session issuance tests")
         assert prep1.summary.contains("sh: sed -n '3506,4100p' auth.rs")
         assert prep1.summary.contains("patch(read auth.rs L4101..4400)")
-        let _ = tree.commit_prepared_compaction(prep1, 0)?
+        let _ = tree.commit_prepared_compaction(prep1)?
         let _ = tree.append_message(narrated_use(
             "Confirmed lines 4401..5000 duplicates ready to prune",
             "c3",

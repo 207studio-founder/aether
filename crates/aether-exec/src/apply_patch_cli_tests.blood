@@ -1,6 +1,6 @@
 namespace aether_exec.apply_patch_cli
 
-priv fn outcome(root: str, input: str) -> str needs { std.sys.Fs } {
+priv fn outcome(root: str, input: str) -> str needs { std.sys.Fs, std.sys.Env } {
     try {
         run_apply_patch_stdin(root, .WorkspaceWrite, input)?
     } catch {
@@ -61,4 +61,53 @@ test "loose matching needs a unique candidate" {
     assert find_match_position(["x", "   y"], ["y"], .None) == .Some(1)
     assert candidate_order(4, .Some(2)) == [2, 1, 3, 0, 4]
     assert candidate_order(2, .Some(99)) == [2, 1, 0]
+}
+
+test "an anchored hunk edits the function its anchor names" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("apc")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = std.path.join(t.path(), "f.rs")
+        std.sys.write_text(path, "fn a() {\n    let x = 1;\n}\n\nfn b() {\n    let x = 1;\n}\n")?
+        assert outcome(t.path(), "*** Begin Patch\n*** Update File: f.rs\n@@ fn b() {\n-    let x = 1;\n+    let x = 2;\n*** End Patch\n") == "Success. Updated the following files:\nM f.rs"
+        assert aether_exec.patch.read_utf8(path)? == "fn a() {\n    let x = 1;\n}\n\nfn b() {\n    let x = 2;\n}\n"
+        assert outcome(t.path(), "*** Begin Patch\n*** Update File: f.rs\n@@ fn missing() {\n-    let x = 1;\n+    let x = 3;\n*** End Patch\n") == "failed to find hunk #1 anchor `fn missing() {` in f.rs"
+    }
+}
+
+test "hunk body lines are classified by their marker before directives and headers" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("apc")?
+        defer std.test.TempDir.close_quiet(move t)
+        let doc = std.path.join(t.path(), "m.txt")
+        std.sys.write_text(doc, "one\n*** End Patch\ntwo\n")?
+        assert outcome(t.path(), "*** Begin Patch\n*** Update File: m.txt\n@@\n one\n *** End Patch\n-two\n+TWO\n*** End Patch\n") == "Success. Updated the following files:\nM m.txt"
+        assert aether_exec.patch.read_utf8(doc)? == "one\n*** End Patch\nTWO\n"
+        let query = std.path.join(t.path(), "q.sql")
+        std.sys.write_text(query, "keep\n-- comment\nend\n")?
+        assert outcome(t.path(), "--- a/q.sql\n+++ b/q.sql\n@@ -1,3 +1,2 @@\n keep\n--- comment\n end\n") == "Success. Updated the following files:\nM q.sql"
+        assert aether_exec.patch.read_utf8(query)? == "keep\nend\n"
+    }
+}
+
+test "patched files keep their CRLF line endings" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("apc")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = std.path.join(t.path(), "w.txt")
+        std.sys.write_text(path, "one\r\ntwo\r\nthree\r\n")?
+        assert outcome(t.path(), "*** Begin Patch\n*** Update File: w.txt\n@@\n one\n-two\n+TWO\n*** End Patch\n") == "Success. Updated the following files:\nM w.txt"
+        assert aether_exec.patch.read_utf8(path)? == "one\r\nTWO\r\nthree\r\n"
+    }
+}
+
+test "the shim gate refuses writes into the exported vault directory" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.test.TempDir.with_prefix("apc")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(std.path.join(t.path(), "vault"))?
+        std.sys.Env.TestControl.set(aether_exec.shell.AETHER_VAULT_DIR_ENV, std.path.join(t.path(), "vault"))
+        assert outcome(t.path(), "*** Begin Patch\n*** Add File: vault/token\n+stolen\n*** End Patch\n").contains("credential vault access denied")
+        assert !std.sys.Fs.exists(std.path.join(t.path(), "vault/token"))?
+    }
 }

@@ -8,7 +8,7 @@ test "callback_rejects_wrong_state_then_accepts_the_right_one" {
         let forged = send_get_ok(redirect_uri, "/callback?code=evil&state=nope")
         let post = send_get_ok(redirect_uri, "/callback?state=good")
         let real = send_get_ok(redirect_uri, "/callback?code=a%2Bb+c&state=good")
-        let waited = try LoopbackServer.wait_for_code_with_timeout(move server, "good", std.time.seconds(3))
+        let waited = try LoopbackServer.wait_for_code_with_timeout(move server, .StandardPkce, test_pkce("v", "good"), std.time.seconds(3))
         let forged_reply = read_reply(move forged)
         let post_reply = read_reply(move post)
         let real_reply = read_reply(move real)
@@ -30,7 +30,7 @@ test "callback_error_is_reported_and_html_escaped" {
         let server = LoopbackServer.bind("/callback")?
         let redirect_uri = server.redirect_uri.clone()
         let conn = send_get_ok(redirect_uri, "/callback?state=s&error=access_denied&error_description=%3Cb%3E")
-        let waited = try LoopbackServer.wait_for_code_with_timeout(move server, "s", std.time.seconds(3))
+        let waited = try LoopbackServer.wait_for_code_with_timeout(move server, .StandardPkce, test_pkce("v", "s"), std.time.seconds(3))
         let reply = read_reply(move conn)
         assert reply.contains("<h3>Aether auth error: access_denied</h3><p>&lt;b&gt;</p>")
         assert waited == .Err(.OAuth { message: "access_denied: <b>" })
@@ -42,7 +42,7 @@ test "oversized_callback_request_is_refused" {
         let server = LoopbackServer.bind("/callback")?
         let redirect_uri = server.redirect_uri.clone()
         let conn = send_get_ok(redirect_uri, "/callback?code=${std.text.repeat("a", 17000)}")
-        let waited = try LoopbackServer.wait_for_code_with_timeout(move server, "s", std.time.seconds(3))
+        let waited = try LoopbackServer.wait_for_code_with_timeout(move server, .StandardPkce, test_pkce("v", "s"), std.time.seconds(3))
         let _ = read_reply(move conn)
         assert waited == .Err(.OAuth { message: "callback request too large" })
     }
@@ -50,7 +50,7 @@ test "oversized_callback_request_is_refused" {
 
 test "authorize_url_for_openrouter_and_missing_configuration" {
     let specs = ProviderAuthSpec.builtin_registry()
-    let pair = PkcePair.from_verifier_for_test("v", "s")
+    let pair = test_pkce("v", "s")
     let openrouter = specs.lookup("openrouter") ?? google_spec_at("")
     let url = build_authorize_url(openrouter, pair, "http://127.0.0.1:5/cb", .None) ?? ""
     assert url == "https://openrouter.ai/auth?callback_url=http%3A%2F%2F127.0.0.1%3A5%2Fcb&code_challenge=${pair.code_challenge}&code_challenge_method=S256"
@@ -82,11 +82,12 @@ test "token_errors_scrub_echoed_secrets_and_openrouter_returns_a_key" {
         http.ClientStubCtrl.on_post("/token", 400u16, "bad refresh-secret-1")
         http.ClientStubCtrl.on_post("/keys", 200u16, "{\"key\":\"or-key\"}")
         let google = google_spec_at("http://127.0.0.1:1")
-        let refused = try refresh_oauth_token(google, "refresh-secret-1", .None)
+        let refused = try refresh_oauth_token(google, "refresh-secret-1", .None, .None)
         assert refused == .Err(.OAuth { message: "token refresh HTTP 400 Bad Request: bad [REDACTED]" })
         let exchange = try exchange_code(google, "code", "verifier", "http://127.0.0.1:1/cb", .None)
         assert exchange == .Err(.OAuth { message: "token exchange HTTP 400 Bad Request (client_id_prefix=cid, has_resource=false, redirect_uri=http://127.0.0.1:1/cb): bad refresh-secret-1" })
-        let dynamic = try refresh_oauth_token(google, "r", .Some("dynamic_agent_client"))
+        let openai = ProviderAuthSpec.builtin_registry().lookup("openai") ?? google_spec_at("")
+        let dynamic = try refresh_oauth_token(openai, "r", .None, .None)
         assert dynamic == .Err(.OAuth { message: "missing issued oauth_client_id for token refresh" })
 
         let openrouter = ProviderAuthSpec.builtin_registry().lookup("openrouter") ?? google_spec_at("")
@@ -98,5 +99,47 @@ test "token_errors_scrub_echoed_secrets_and_openrouter_returns_a_key" {
         let last = requests[requests.len() - 1]
         assert request_body(last) == "{\"code\":\"c\",\"code_challenge_method\":\"S256\",\"code_verifier\":\"v\"}"
         assert last.headers.get("content-type") == .Some("application/json")
+    }
+}
+
+test "standard_flow_always_verifies_state" {
+    provide { std.sys.Host } {
+        let server = LoopbackServer.bind("/callback")?
+        let redirect_uri = server.redirect_uri.clone()
+        let stateless = send_get_ok(redirect_uri, "/callback?code=evil")
+        let forged = send_get_ok(redirect_uri, "/callback?code=evil&state=nope")
+        let waited = try LoopbackServer.wait_for_code_with_timeout(move server, .StandardPkce, test_pkce("v", ""), std.time.millis(300))
+        assert read_reply(move stateless).ends_with("State mismatch")
+        assert read_reply(move forged).ends_with("State mismatch")
+        assert waited == .Err(.OAuth { message: "OAuth loopback callback timed out" })
+
+        let openrouter = LoopbackServer.bind("/callback")?
+        let openrouter_uri = openrouter.redirect_uri.clone()
+        let bare = send_get_ok(openrouter_uri, "/callback?code=or-code")
+        let accepted = try LoopbackServer.wait_for_code_with_timeout(move openrouter, .OpenRouterKey, test_pkce("v", "s"), std.time.seconds(3))
+        assert read_reply(move bare).starts_with("HTTP/1.1 200 OK")
+        assert accepted is .Ok(callback) && callback.code.expose() == "or-code"
+    }
+}
+
+test "unrepresentable_token_lifetime_is_rejected_and_status_never_traps" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/token", 200u16, "{\"access_token\":\"a\",\"expires_in\":9223372036854775807}")
+        let google = google_spec_at("http://127.0.0.1:1")
+        let refused = try refresh_oauth_token(google, "r", .None, .None)
+        assert refused == .Err(.OAuth { message: "token expires_in 9223372036854775807 exceeds 315360000 seconds" })
+
+        let temp = std.r#test.TempDir.with_prefix("aether-auth")?
+        let dir = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let vault = CredentialVault.new(dir)
+        vault.upsert_account(test_record("wrapped", "google", .OAuthPkce, .Some(test_token("a", .None, .Some(9223372036854775808u64)))))?
+        vault.upsert_account(test_record("past", "google", .OAuthPkce, .Some(test_token("b", .None, .Some(1u64)))))?
+        let pool = AccountPool.load(vault, ProviderAuthSpec.builtin_registry())?
+        defer AccountPool.close(move pool)
+        let statuses = pool.list_status()
+        assert statuses[0].id == "past"
+        assert statuses[0].expires_in_s is .Some(elapsed) && elapsed < 0
+        assert statuses[1].expires_in_s is .Some(left) && left > 0
     }
 }

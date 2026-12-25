@@ -109,7 +109,7 @@ pub layer SessionOps.Tree(move tree: std.sync.Shared<std.sync.Mutex<aether_core.
 
 priv fn mask_and_bump(mut t: aether_core.SessionTree, node_id: str) -> u64 needs { std.sys.Fs } fails { aether_core.SessionError } {
     t.mask_node(node_id, true)?
-    t.bump_compact_epoch()
+    t.bump_compact_epoch()?
 }
 
 pub layer TaskJournal.Ledger(move state: std.sync.Shared<std.sync.Mutex<aether_core.TaskState>>): TaskJournal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {

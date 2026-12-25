@@ -1,7 +1,7 @@
 namespace aether_auth;
 
 test "pkce_s256_vector_matches_rfc7636" {
-    let pair = PkcePair.from_verifier_for_test("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "state-xyz")
+    let pair = test_pkce("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "state-xyz")
     assert pair.code_challenge == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
 }
 
@@ -18,7 +18,7 @@ test "loopback_pkce_and_exchange_succeeds" {
         assert auth_url.contains("code_challenge_method=S256")
 
         let conn = send_get_ok(redirect_uri, "/callback?code=auth-code-123&state=${pkce.state}")
-        let waited = try LoopbackServer.wait_for_code(move server, pkce.state)
+        let waited = try LoopbackServer.wait_for_code(move server, spec.oauth_flow, pkce)
         assert read_reply(move conn).starts_with("HTTP/1.1 200 OK")
         let .Ok(callback) = waited else {
             assert false
@@ -91,7 +91,7 @@ test "vault_encrypts_atomically_with_owner_only_permissions" {
 }
 
 priv fn acquire_expecting(pool: AccountPool, expected: str, matched: std.sync.Atomic<u64>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } {
-    let outcome = try pool.acquire("google")
+    let outcome = try pool.acquire_with_billing("google", .StrictIsolated)
     if outcome is .Ok(auth) && auth.token.expose() == expected {
         let _ = matched.fetch_add(1, std.sync.Ordering.SeqCst)
     }
@@ -145,24 +145,24 @@ test "pool_rotates_away_from_rate_limited_account" {
         let pool = AccountPool.load(vault, ProviderAuthSpec.builtin_registry())?
         defer AccountPool.close(move pool)
 
-        let first = pool.acquire("openai")?
+        let first = pool.acquire_with_billing("openai", .StrictIsolated)?
         assert pool.healthy_account_count_for_billing("openai", .StrictIsolated) == 2
         assert pool.min_cooldown_remaining_for_billing("openai", .StrictIsolated) == .Some(std.time.millis(0))
-        pool.report_rate_limit(first.account_id, std.time.seconds(60))
+        pool.report_rate_limit(first.account_id, std.time.seconds(60))?
         assert pool.healthy_account_count_for_billing("openai", .StrictIsolated) == 1
-        let second = pool.acquire("openai")?
+        let second = pool.acquire_with_billing("openai", .StrictIsolated)?
         assert first.account_id != second.account_id
-        let third = pool.acquire("openai")?
+        let third = pool.acquire_with_billing("openai", .StrictIsolated)?
         assert third.account_id == second.account_id
 
-        pool.report_rate_limit(second.account_id, std.time.seconds(12))
+        pool.report_rate_limit(second.account_id, std.time.seconds(12))?
         assert pool.healthy_account_count_for_billing("openai", .StrictIsolated) == 0
         let shortest = pool.min_cooldown_remaining_for_billing("openai", .StrictIsolated) ?? std.time.millis(0)
         assert shortest.ns > 0 && shortest.ns <= std.time.seconds(12).ns
 
-        pool.report_rate_limit(second.account_id, std.time.Duration { ns: std.i64.MAX })
-        let outcome = try pool.acquire("openai")
-        assert outcome == .Err(.NoAccountAvailable { provider: "openai" })
+        pool.report_rate_limit(second.account_id, std.time.Duration { ns: std.i64.MAX })?
+        let outcome = try pool.acquire_with_billing("openai", .StrictIsolated)
+        assert outcome is .Err(.CoolingDown { remaining }) && remaining.ns > 0 && remaining.ns <= std.time.seconds(86400).ns
         let statuses = pool.list_status()
         for status in statuses {
             assert status.cooldown_remaining_s <= 86400
@@ -202,7 +202,7 @@ test "loopback_ignores_non_callback_probe_and_times_out" {
         let redirect_uri = server.redirect_uri.clone()
         let probe = send_get_ok(redirect_uri, "/favicon.ico")
         let real = send_get_ok(redirect_uri, "/callback?code=ok-code&state=good-state")
-        let waited = try LoopbackServer.wait_for_code_with_timeout(move server, "good-state", std.time.seconds(3))
+        let waited = try LoopbackServer.wait_for_code_with_timeout(move server, .StandardPkce, test_pkce("v", "good-state"), std.time.seconds(3))
         let probe_reply = read_reply(move probe)
         let real_reply = read_reply(move real)
         assert probe_reply.starts_with("HTTP/1.1 404 Not Found")
@@ -214,7 +214,7 @@ test "loopback_ignores_non_callback_probe_and_times_out" {
         assert callback.code.expose() == "ok-code"
 
         let idle = LoopbackServer.bind("/callback")?
-        let outcome = try LoopbackServer.wait_for_code_with_timeout(move idle, "s", std.time.millis(40))
+        let outcome = try LoopbackServer.wait_for_code_with_timeout(move idle, .StandardPkce, test_pkce("v", "s"), std.time.millis(40))
         assert outcome == .Err(.OAuth { message: "OAuth loopback callback timed out" })
     }
 }
@@ -245,7 +245,7 @@ test "openai_dynamic_agent_client_flow_captures_issued_client_id" {
         assert url.contains("resource=https%3A%2F%2Fapi.openai.com%2Fv1")
 
         let conn = send_get_ok(redirect_uri, "/callback?code=oai-code-99&state=${pkce.state}&client_id=oaiapp_test123")
-        let waited = try LoopbackServer.wait_for_code(move server, pkce.state)
+        let waited = try LoopbackServer.wait_for_code(move server, spec.oauth_flow, pkce)
         assert read_reply(move conn).starts_with("HTTP/1.1 200 OK")
         let .Ok(callback) = waited else {
             assert false
@@ -278,7 +278,7 @@ test "force_refresh_updates_unexpired_oauth_token" {
 
         let refreshed = pool.force_refresh("google", "oauth-1")?
         assert refreshed.token.expose() == "forced-fresh-tok"
-        let after = pool.acquire("google")?
+        let after = pool.acquire_with_billing("google", .StrictIsolated)?
         assert after.token.expose() == "forced-fresh-tok"
         assert after.header_name == "authorization"
         assert after.header_value.expose() == "Bearer forced-fresh-tok"
@@ -297,7 +297,7 @@ test "google_api_key_uses_x_goog_api_key_while_oauth_uses_bearer" {
         vault.upsert_account(api_key_record("google-key-1", "google", "AIzaTestKey123"))?
         let pool = AccountPool.load(vault, ProviderAuthSpec.builtin_registry())?
         defer AccountPool.close(move pool)
-        let auth = pool.acquire("google")?
+        let auth = pool.acquire_with_billing("google", .StrictIsolated)?
         assert auth.header_name == "x-goog-api-key"
         assert auth.header_value.expose() == "AIzaTestKey123"
         assert auth.billing_class == .Metered
@@ -318,12 +318,11 @@ test "billing_isolation_blocks_mixed_pool_and_prevents_metered_fallback" {
         let pool = AccountPool.load(vault, ProviderAuthSpec.builtin_registry())?
         defer AccountPool.close(move pool)
 
-        let mixed = try pool.acquire("openai")
+        let mixed = try pool.acquire_with_billing("openai", .StrictIsolated)
         assert mixed == .Err(.MixedBillingPool { provider: "openai" })
         assert pool.provider_account_count_for_billing("openai", .StrictIsolated) == 0
         assert pool.provider_account_count_for_billing("openai", .SubscriptionOnly) == 1
         assert pool.provider_account_count_for_billing("openai", .MeteredOnly) == 1
-        assert pool.provider_account_count("openai") == 2
 
         let sub = pool.acquire_with_billing("openai", .SubscriptionOnly)?
         assert sub.account_id == "openai-sub-1"
@@ -332,9 +331,9 @@ test "billing_isolation_blocks_mixed_pool_and_prevents_metered_fallback" {
         assert metered.account_id == "openai-key-1"
         assert metered.billing_class == .Metered
 
-        pool.report_rate_limit("openai-sub-1", std.time.seconds(60))
+        pool.report_rate_limit("openai-sub-1", std.time.seconds(60))?
         let cooled = try pool.acquire_with_billing("openai", .SubscriptionOnly)
-        assert cooled == .Err(.NoAccountAvailable { provider: "openai" })
+        assert cooled is .Err(.CoolingDown { remaining }) && remaining.ns > 0 && remaining.ns <= std.time.seconds(60).ns
         let still_metered = pool.acquire_with_billing("openai", .MeteredOnly)?
         assert still_metered.account_id == "openai-key-1"
     }

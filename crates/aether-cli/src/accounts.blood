@@ -15,7 +15,7 @@ const STDIN_LINE_MAX_BYTES: u64 = 65536
 
 struct OAuthOutcome {
     token: aether_auth.TokenSet,
-    issued_client_id: Option<str>,
+    client_id: Option<str>,
 }
 
 priv fn auth_failure(e: aether_auth.AuthError) -> CliError {
@@ -47,7 +47,7 @@ pub fn short_hex(chars: u64) -> str needs { std.sys.Random } fails { CliError } 
     aether_exec.hex_encode(raw)[0..chars].clone()
 }
 
-priv fn save_account(pool: aether_auth.AccountPool, provider: str, label: str, method: aether_auth.AuthMethod, token: Option<aether_auth.TokenSet>, external_cmd: Option<str>, client_id: Option<str>) -> str needs { std.sys.Fs, std.sys.Random } fails { CliError } {
+priv fn save_account(pool: aether_auth.AccountPool, provider: str, label: str, method: aether_auth.AuthMethod, token: Option<aether_auth.TokenSet>, external_cmd: Option<str>, client_id: Option<str>, token_url: Option<str>) -> str needs { std.sys.Fs, std.sys.Random } fails { CliError } {
     let id: str = "$provider-${short_hex(6)?}"
     let record: aether_auth.AccountRecord = aether_auth.AccountRecord {
         id: id.clone(),
@@ -58,6 +58,7 @@ priv fn save_account(pool: aether_auth.AccountPool, provider: str, label: str, m
         external_cmd: external_cmd.clone(),
         model_override: .None,
         oauth_client_id: client_id.clone(),
+        oauth_token_url: token_url.clone(),
     }
     try { pool.add_or_update(record)? } catch {
         e => fail auth_failure(e),
@@ -85,8 +86,24 @@ priv fn open_browser(url: str) needs { std.sys.Process } {
     let cmd: std.sys.Command = std.sys.command(opener)
     if std.os.windows() { cmd.args.push("url.dll,FileProtocolHandler") }
     cmd.args.push(url.clone())
-    let opened: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
-    if opened.is_err() { return }
+    launch_detached(move cmd)
+}
+
+priv fn launch_detached(move cmd: std.sys.Command) needs { std.sys.Process } {
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, options)
+    match move spawned {
+        .Ok(child) => {
+            match move std.sys.IoChild.detach(move child) {
+                .Ok(_) => return,
+                .Err(failed) => {
+                    let std.sys.IoDetachError { child: orphan, error: _ } = move failed
+                    std.sys.IoChild.abort(move orphan)
+                }
+            }
+        }
+        .Err(_) => return,
+    }
 }
 
 priv fn oauth_login(spec: aether_auth.ProviderAuthSpec, vault_dir: str, callback_path: str, no_browser: bool) -> OAuthOutcome needs { AccountHost } fails { CliError } {
@@ -105,14 +122,11 @@ priv fn oauth_login(spec: aether_auth.ProviderAuthSpec, vault_dir: str, callback
         aether_auth.LoopbackServer.close(move server)
         fail e.clone()
     }
-    let expected: str = if spec.id == "openrouter" { "" } else { pkce.state.clone() }
     try {
-        let callback: aether_auth.CallbackResult = aether_auth.LoopbackServer.wait_for_code(move server, expected)?
-        if spec.client_id == .Some("dynamic_agent_client") && callback.issued_client_id.is_none() {
-            fail aether_auth.AuthError.OAuth { message: "callback did not return issued client_id for dynamic_agent_client registration" }
-        }
+        let callback: aether_auth.CallbackResult = aether_auth.LoopbackServer.wait_for_code(move server, spec.oauth_flow, pkce)?
         let token: aether_auth.TokenSet = aether_auth.exchange_code(spec, callback.code.expose(), pkce.code_verifier.expose(), redirect, callback.issued_client_id)?
-        OAuthOutcome { token, issued_client_id: callback.issued_client_id.clone() }
+        let client_id: Option<str> = if callback.issued_client_id is .Some(issued) { .Some(issued.clone()) } else { spec.client_id.clone() }
+        OAuthOutcome { token, client_id }
     } catch {
         e => fail auth_failure(e),
     }
@@ -195,26 +209,26 @@ priv fn auth_with_pool(paths: aether_rpc.AppPaths, specs: Map<str, aether_auth.P
             let spec: aether_auth.ProviderAuthSpec = provider_spec(specs, provider)?
             if auth_url.is_some() { spec.auth_url = auth_url.clone() }
             if token_url.is_some() { spec.token_url = token_url.clone() }
-            if client_id.is_some() { spec.client_id = client_id.clone() }
+            if client_id.is_some() { spec = aether_auth.ProviderAuthSpec.with_client_id(move spec, client_id.clone()) }
             let out: OAuthOutcome = oauth_login(spec, paths.vault_dir, callback_path, no_browser)?
-            let id: str = save_account(pool, provider, label, .OAuthPkce, .Some(out.token), .None, out.issued_client_id)?
+            let id: str = save_account(pool, provider, label, .OAuthPkce, .Some(out.token), .None, out.client_id, token_url)?
             print_line("Saved PKCE OAuth account: $id")?
         }
         .Device { provider, label, device_url, token_url, client_id } => {
             let spec: aether_auth.ProviderAuthSpec = provider_spec(specs, provider)?
             if device_url.is_some() { spec.device_url = device_url.clone() }
             if token_url.is_some() { spec.token_url = token_url.clone() }
-            if client_id.is_some() { spec.client_id = client_id.clone() }
-            let id: str = save_account(pool, provider, label, .OAuthDevice, .Some(device_login(spec)?), .None, .None)?
+            if client_id.is_some() { spec = aether_auth.ProviderAuthSpec.with_client_id(move spec, client_id.clone()) }
+            let id: str = save_account(pool, provider, label, .OAuthDevice, .Some(device_login(spec)?), .None, spec.client_id, token_url)?
             print_line("Saved Device OAuth account: $id")?
         }
         .AddKey { provider, key, key_stdin, label } => {
             let token: aether_auth.TokenSet = bearer_token(supplied_key(key, key_stdin)?)
-            let id: str = save_account(pool, provider, label, .ApiKey, .Some(token), .None, .None)?
+            let id: str = save_account(pool, provider, label, .ApiKey, .Some(token), .None, .None, .None)?
             print_line("Saved API key account: $id")?
         }
         .AddCmd { provider, cmd, label } => {
-            let id: str = save_account(pool, provider, label, .ExternalCmd, .None, .Some(cmd.clone()), .None)?
+            let id: str = save_account(pool, provider, label, .ExternalCmd, .None, .Some(cmd.clone()), .None, .None)?
             print_line("Saved external command bridge account: $id")?
         }
         .Status => {
@@ -242,7 +256,7 @@ pub fn run_auth(paths: aether_rpc.AppPaths, sub: AuthCmd) needs { AccountHost } 
 
 priv fn setup_oauth(ui: Ui, paths: aether_rpc.AppPaths, specs: Map<str, aether_auth.ProviderAuthSpec>, pool: aether_auth.AccountPool, provider: str) needs { AccountHost } fails { CliError } {
     let out: OAuthOutcome = oauth_login(provider_spec(specs, provider)?, paths.vault_dir, "/callback", false)?
-    let id: str = save_account(pool, provider, "default", .OAuthPkce, .Some(out.token), .None, out.issued_client_id)?
+    let id: str = save_account(pool, provider, "default", .OAuthPkce, .Some(out.token), .None, out.client_id, .None)?
     print_line("${ui.ok_badge()} Saved $provider OAuth account: $id")?
     print_line("Try: aether run --provider $provider \"Inspect this repo and report status\"")?
 }
@@ -255,7 +269,7 @@ priv fn setup_api_key(ui: Ui, specs: Map<str, aether_auth.ProviderAuthSpec>, poo
     prompt_text("Paste API key for $provider: ")?
     let key: str = stdin_line()?
     if key.is_empty() { fail CliError { message: "empty API key" } }
-    let id: str = save_account(pool, provider, "default", .ApiKey, .Some(bearer_token(key)), .None, .None)?
+    let id: str = save_account(pool, provider, "default", .ApiKey, .Some(bearer_token(key)), .None, .None, .None)?
     print_line("${ui.ok_badge()} Saved API key account: $id")?
 }
 

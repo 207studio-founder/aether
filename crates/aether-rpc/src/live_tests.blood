@@ -145,6 +145,7 @@ priv fn test_key() -> aether_auth.AccountRecord {
         external_cmd: .None,
         model_override: .None,
         oauth_client_id: .None,
+        oauth_token_url: .None,
     }
 }
 
@@ -570,6 +571,73 @@ test "live turns and restarts do not replay stale shell results" {
         let requests: Vec<str> = requests_of(script)
         assert requests.len() == 4
         assert requests[3].contains("value-2")
+    }
+    }
+}
+
+priv fn second_writer(sessions_dir: str, sid: str) -> str needs { std.sys.Fs } {
+    try {
+        let (_tree, lock) = aether_core.SessionTree.open_or_create(sessions_dir, sid)?
+        aether_core.SessionWriteLock.release(move lock)
+        "opened"
+    } catch {
+        e => e.message(),
+    }
+}
+
+test "live sessions hold the write lock, replace cleanly and stay fail-closed" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks, LoopbackNet } {
+    provide { http.Client.Reactor(loopback_client()) } {
+        let t = std.r#test.TempDir.with_prefix("rpc-live-lock")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "ws"))?
+        let sessions_dir: str = AppPaths.from_roots(std.path.join(root, "cfg"), std.path.join(root, "data")).sessions_dir
+        let base: str = "http://127.0.0.1:9/v1"
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 1, "session/create", "{\"session_id\":\"s-lock\",\"sandbox_policy\":\"read_only\"}")
+                assert json_at(next_reply(lines, 1), "result.session_id") == quoted("s-lock")
+                assert second_writer(sessions_dir, "s-lock") != "opened"
+                send_request(events, 2, "session/create", "{\"session_id\":\"s-lock\",\"sandbox_policy\":\"read_only\"}")
+                assert json_at(next_reply(lines, 2), "result.session_id") == quoted("s-lock")
+                send_request(events, 3, "session/create", "{\"session_id\":\"s-lock\",\"workspace\":\"/nonexistent/aether-ws\"}")
+                assert json_at(next_reply(lines, 3), "error.code") == "-32000"
+                send_request(events, 4, "turn/run", "{\"session_id\":\"s-lock\",\"prompt\":\"hi\",\"provider\":\"openai\"}")
+                assert json_at(reply_with(collect_until(lines, "id", "4"), 4), "error.message") == quoted("unknown session: s-lock")
+                send_request(events, 9, "shutdown", "{}")
+                assert json_at(next_reply(lines, 9), "result.ok") == "true"
+                true
+            }
+            assert run_live_server(root, base, events, lines) == ""
+            assert std.tasks.Task.join_ok(move client)
+        }
+        assert second_writer(sessions_dir, "s-lock") == "opened"
+        release_pipes(move events, move lines)
+
+        let holder: std.os.Fd = std.sys.Fs.open(std.path.join(sessions_dir, "s-lock.lock"), std.sys.OpenHow.ReadWriteCreateNoFollow)?
+        defer std.sys.Fs.close_quiet(move holder)
+        std.sys.Fs.lock(holder, std.os.FlockMode.Exclusive)?
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 1, "session/tree", "{\"session_id\":\"s-lock\"}")
+                assert json_at(next_reply(lines, 1), "result.tree") != "missing"
+                send_request(events, 2, "session/rewind", "{\"session_id\":\"s-lock\",\"target\":\"missing\"}")
+                assert json_at(next_reply(lines, 2), "error.message").contains("lock")
+                send_request(events, 9, "shutdown", "{}")
+                assert json_at(next_reply(lines, 9), "result.ok") == "true"
+                true
+            }
+            assert run_live_server(root, base, events, lines) == ""
+            assert std.tasks.Task.join_ok(move client)
+        }
+        release_pipes(move events, move lines)
     }
     }
 }

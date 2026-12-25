@@ -1,10 +1,9 @@
 Package {
     name: "aether_exec"
-    ffi: Ffi { symbols: ["proc_listpgrppids", "proc_pidinfo", "geteuid", "getppid", "getdtablesize", "GetLastError", "CloseHandle", "GetCurrentProcessId", "SetHandleInformation", "WaitForSingleObject", "CreatePipe", "SetNamedPipeHandleState", "PeekNamedPipe", "CreateFileW", "GetStdHandle", "GetFileType", "CreateHardLinkW", "ReadFile", "WriteFile", "GetProcessHeap", "HeapAlloc", "HeapFree", "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute", "DeleteProcThreadAttributeList", "CreateProcessW", "ResumeThread", "TerminateProcess", "GetExitCodeProcess", "OpenProcess", "GetProcessTimes", "CreateJobObjectW", "SetInformationJobObject", "QueryInformationJobObject", "AssignProcessToJobObject", "TerminateJobObject", "CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW"] }
+    ffi: Ffi { symbols: ["proc_listpgrppids", "proc_pidinfo", "geteuid", "getppid", "GetLastError", "CloseHandle", "GetCurrentProcessId", "SetHandleInformation", "WaitForSingleObject", "CreatePipe", "SetNamedPipeHandleState", "PeekNamedPipe", "CreateFileW", "GetStdHandle", "GetFileType", "CreateHardLinkW", "ReadFile", "WriteFile", "GetProcessHeap", "HeapAlloc", "HeapFree", "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute", "DeleteProcThreadAttributeList", "CreateProcessW", "ResumeThread", "TerminateProcess", "GetExitCodeProcess", "OpenProcess", "GetProcessTimes", "CreateJobObjectW", "SetInformationJobObject", "QueryInformationJobObject", "AssignProcessToJobObject", "TerminateJobObject", "CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW"] }
     deps: [
         Dep { name: "aether_core", source: .Path { path: "../aether-core" } }
         Dep { name: "aether_policy", source: .Path { path: "../aether-policy" } }
         Dep { name: "regex", source: .Blood }
-        Dep { name: "toml", source: .Blood }
     ]
 }

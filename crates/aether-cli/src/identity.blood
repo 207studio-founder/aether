@@ -1,0 +1,4 @@
+namespace aether_cli
+
+pub const AETHER_GIT_HASH: str = "unknown"
+pub const AETHER_GIT_COMMIT_EPOCH: u64 = 0

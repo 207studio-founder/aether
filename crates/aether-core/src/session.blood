@@ -18,6 +18,7 @@ pub enum SessionError {
     TargetNotFound { target: str }
     InvalidSessionId { id: str }
     LockBusy { busy: SessionLockBusy }
+    ReadOnly { session_id: str }
 }
 
 pub fn SessionError.message(e: SessionError) -> str {
@@ -30,6 +31,7 @@ pub fn SessionError.message(e: SessionError) -> str {
         .TargetNotFound { target } => "target node or label not found: $target",
         .InvalidSessionId { id } => "invalid session id: $id",
         .LockBusy { busy } => busy.message(),
+        .ReadOnly { session_id } => "session $session_id is open read-only",
     }
 }
 
@@ -76,13 +78,6 @@ priv enum JournalEntry {
     CompactEpoch { epoch: u64 }
 }
 
-pub struct BranchSummary {
-    pub leaf_id: str,
-    pub is_active: bool,
-    pub depth: u64,
-    pub last_label: Option<str>,
-}
-
 @derive(Eq)
 pub struct CompactionReport {
     pub compact_epoch: u64,
@@ -90,7 +85,6 @@ pub struct CompactionReport {
     pub kept_nodes: u64,
     pub summary_node_id: str,
     pub evicted_media: u64,
-    pub evicted_in_memory: u64,
 }
 
 pub struct CompactionSnapshot {
@@ -106,14 +100,12 @@ pub struct PreparedCompaction {
     pub keep_from_node_id: Option<str>,
     pub dropped_nodes: u64,
     pub summary: str,
-    pub task_state_rev: u64,
-    pub conflict_count: u64,
 }
 
 pub struct SessionTree {
     priv id: str,
-    priv path: str,
-    priv tail_checked: bool,
+    priv journal: Journal,
+    priv read_only: bool,
     priv nodes: Vec<SessionNode>,
     priv index: Map<str, u64>,
     priv order: Vec<str>,
@@ -121,6 +113,48 @@ pub struct SessionTree {
     priv labels: Map<str, str>,
     priv head: Option<str>,
     priv epoch: u64,
+}
+
+pub linear struct SessionWriteLock {
+    priv fd: std.os.Fd,
+}
+
+priv struct EmissionWindow {
+    nodes: Vec<u64> = [],
+    summarized: bool = false,
+    kept: u64 = 0,
+    media_floor: u64 = 0,
+}
+
+priv fn open_locked(sessions_dir: str, path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(sessions_dir)?
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+    fd
+}
+
+pub fn SessionWriteLock.acquire(sessions_dir: str, session_id: str) -> SessionWriteLock
+    needs { std.sys.Fs }
+    fails { SessionError }
+{
+    validate_session_id(session_id)?
+    let path: str = std.path.join_in(std.path.host_flavor(), sessions_dir, "$session_id.lock")
+    let fd: std.os.Fd = try { open_locked(sessions_dir, path)? } catch {
+        e => {
+            if e.kind is std.sys.IoKind.WouldBlock {
+                fail SessionError.LockBusy(SessionLockBusy { session_id: session_id.clone() })
+            }
+            fail SessionError.Io(e)
+        }
+    }
+    SessionWriteLock { fd }
+}
+
+pub fn SessionWriteLock.release(move l: SessionWriteLock) needs { std.sys.Fs } {
+    let SessionWriteLock { fd } = move l
+    let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)
+    std.sys.Fs.close_quiet(move fd)
 }
 
 priv fn write_hash(mut w: std.json.Writer, hash: [u8; 32]) {
@@ -276,14 +310,6 @@ priv fn entry_from_bytes(line: [u8]) -> JournalEntry fails { JsonError } {
     entry_from_line(line_text(line)?)?
 }
 
-priv fn is_blank(line: [u8]) -> bool {
-    for i in 0..line.len() {
-        let b: u8 = line[i]
-        if !(b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 12) { return false }
-    }
-    true
-}
-
 priv fn prefix_hash_of(parent_hash: [u8; 32], payload: NodeKind) -> [u8; 32] {
     let w: std.json.Writer = std.json.Writer.new()
     write_node_kind(mut w, payload)
@@ -294,11 +320,11 @@ priv fn prefix_hash_of(parent_hash: [u8; 32], payload: NodeKind) -> [u8; 32] {
     hasher.finish()
 }
 
-pub fn SessionTree.in_memory(session_id: str, temp_path: str) -> SessionTree {
+pub fn SessionTree.in_memory(session_id: str) -> SessionTree {
     SessionTree {
         id: session_id.clone(),
-        path: temp_path.clone(),
-        tail_checked: false,
+        journal: Journal.at(""),
+        read_only: false,
         nodes: [],
         index: Map.new(),
         order: [],
@@ -319,39 +345,30 @@ priv fn read_journal(path: str) -> Vec<u8> needs { std.sys.Fs } fails { SessionE
     }
 }
 
-pub fn SessionTree.open_or_create(sessions_dir: str, session_id: str) -> SessionTree
+priv fn SessionTree.replay(mut t: SessionTree, data: [u8]) fails { SessionError } {
+    let parsed: Result<Vec<JournalEntry>, JsonError> = try journal_records(data) { line => try entry_from_bytes(line) }
+    match move parsed {
+        .Ok(entries) => {
+            for entry in move entries { t.apply_entry(entry) }
+        },
+        .Err(e) => fail SessionError.Json(e.message.clone()),
+    }
+}
+
+pub fn SessionTree.open_or_create(sessions_dir: str, session_id: str) -> (SessionTree, SessionWriteLock)
     needs { std.sys.Fs }
     fails { SessionError }
 {
-    validate_session_id(session_id)?
+    let lock: SessionWriteLock = SessionWriteLock.acquire(sessions_dir, session_id)?
+    errdefer SessionWriteLock.release(move lock)
     let path: str = session_file(sessions_dir, session_id)
-    let found: bool = try {
-        std.sys.Fs.make_dir_all(sessions_dir)?
-        std.sys.Fs.exists(path)?
-    } catch {
+    let found: bool = try { std.sys.Fs.exists(path)? } catch {
         e => fail SessionError.Io(e)
     }
-    let tree: SessionTree = SessionTree.in_memory(session_id, path)
-    if found {
-        let data: Vec<u8> = read_journal(path)?
-        let spans: Vec<(u64, u64)> = split_lines_bytes(data)
-        for i in 0..spans.len() {
-            let (from, to) = spans[i]
-            let is_last: bool = i + 1 == spans.len()
-            let line: view [u8] = data[from..to]
-            if is_blank(line) { continue }
-            let parsed: Result<JournalEntry, JsonError> = try entry_from_bytes(line)
-            match parsed {
-                .Ok(entry) => tree.apply_entry(entry.clone()),
-                .Err(e) => {
-                    if is_last { break }
-                    fail SessionError.Json(e.message.clone())
-                },
-            }
-        }
-    }
-    let _ = tree.evict_before_compaction()
-    tree
+    let tree: SessionTree = SessionTree.in_memory(session_id)
+    tree.journal = Journal.at(path)
+    if found { tree.replay(read_journal(path)?)? }
+    (tree, lock)
 }
 
 pub fn SessionTree.open_read_only(sessions_dir: str, session_id: str) -> SessionTree
@@ -360,47 +377,14 @@ pub fn SessionTree.open_read_only(sessions_dir: str, session_id: str) -> Session
 {
     validate_session_id(session_id)?
     let data: Vec<u8> = read_journal(session_file(sessions_dir, session_id))?
-    let spans: Vec<(u64, u64)> = []
-    for span in split_lines_bytes(data) {
-        let (from, to) = span
-        if to < data.len() && !is_blank(data[from..to]) { spans.push((from, to)) }
+    let complete: u64 = data.len()
+    while complete > 0 && data[complete - 1] != '\n' {
+        complete -= 1
     }
-    let tree: SessionTree = SessionTree.in_memory(session_id, "")
-    for i in 0..spans.len() {
-        let (from, to) = spans[i]
-        let parsed: Result<JournalEntry, JsonError> = try entry_from_bytes(data[from..to])
-        match parsed {
-            .Ok(entry) => tree.apply_entry(entry.clone()),
-            .Err(e) => {
-                if i + 1 == spans.len() { break }
-                fail SessionError.Json(e.message.clone())
-            },
-        }
-    }
+    let tree: SessionTree = SessionTree.in_memory(session_id)
+    tree.read_only = true
+    tree.replay(data[0..complete])?
     tree
-}
-
-pub fn SessionTree.open_or_create_locked(sessions_dir: str, session_id: str) -> (SessionTree, SessionWriteLock)
-    needs { std.sys.Fs }
-    fails { SessionError }
-{
-    let lock: SessionWriteLock = SessionWriteLock.acquire(sessions_dir, session_id)?
-    errdefer SessionWriteLock.release(move lock)
-    let tree: SessionTree = SessionTree.open_or_create(sessions_dir, session_id)?
-    (tree, lock)
-}
-
-pub fn SessionTree.export_active_chain(t: SessionTree) -> Vec<u8> {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    for i in t.chain_indices() {
-        out.push_str(node_line(t.nodes[i]))
-        out.push_byte('\n')
-    }
-    if t.epoch > 0 {
-        out.push_str(entry_line(JournalEntry.CompactEpoch(t.epoch)))
-        out.push_byte('\n')
-    }
-    std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn SessionTree.id(t: SessionTree) -> str { t.id.clone() }
@@ -493,17 +477,6 @@ pub fn SessionTree.rewind(mut t: SessionTree, target: str, note: str) -> str
     t.add_node(.Some(target_id), NodeKind.RewindNote { from_head, note: note.clone() })?
 }
 
-pub fn SessionTree.set_head(mut t: SessionTree, target: str) -> str
-    needs { std.sys.Fs }
-    fails { SessionError }
-{
-    let target_id: str = t.resolve_target(target)?
-    let entry: JournalEntry = JournalEntry.SetHead(target_id.clone())
-    t.persist_entry(entry)?
-    t.apply_entry(entry)
-    target_id
-}
-
 pub fn SessionTree.mask_node(mut t: SessionTree, node_id: str, masked: bool)
     needs { std.sys.Fs }
     fails { SessionError }
@@ -514,23 +487,11 @@ pub fn SessionTree.mask_node(mut t: SessionTree, node_id: str, masked: bool)
     t.apply_entry(entry)
 }
 
-pub fn SessionTree.bump_compact_epoch(mut t: SessionTree) -> u64 needs { std.sys.Fs } {
+pub fn SessionTree.bump_compact_epoch(mut t: SessionTree) -> u64 needs { std.sys.Fs } fails { SessionError } {
     let entry: JournalEntry = JournalEntry.CompactEpoch(t.epoch + 1)
-    let _ = try t.persist_entry(entry)
+    t.persist_entry(entry)?
     t.apply_entry(entry)
     t.epoch
-}
-
-pub fn SessionTree.active_compaction_boundary(t: SessionTree) -> Option<(u64, SessionNode, Option<str>)> {
-    let chain: Vec<u64> = t.chain_indices()
-    let at: u64 = chain.len()
-    while at > 0 {
-        at -= 1
-        if t.nodes[chain[at]].payload is .CompactionSummary { keep_from_node_id, .. } {
-            return .Some((at, t.nodes[chain[at]].clone(), keep_from_node_id.clone()))
-        }
-    }
-    .None
 }
 
 pub fn SessionTree.is_ancestor_of_head(t: SessionTree, target_id: str) -> bool {
@@ -574,28 +535,64 @@ priv fn last_summary_position(t: SessionTree, chain: Vec<u64>) -> Option<u64> {
     .None
 }
 
-priv fn push_emittable(t: SessionTree, chain: Vec<u64>, from: u64, to: u64, mut window: Vec<u64>) {
-    for at in from..to {
-        if is_emittable(t.nodes[chain[at]]) { window.push(chain[at]) }
+fn SessionTree.emission_window(t: SessionTree) -> EmissionWindow {
+    let chain: Vec<u64> = t.chain_indices()
+    let window: EmissionWindow = EmissionWindow {}
+    let start: u64 = 0
+    let summary_at: u64 = chain.len()
+    if last_summary_position(t, chain) is .Some(ci) {
+        summary_at = ci
+        start = ci
+        if t.nodes[chain[ci]].payload is .CompactionSummary { keep_from_node_id, .. }
+            && keep_from_node_id is .Some(kid)
+            && chain_position(t, chain, ci, kid) is .Some(found)
+        {
+            start = found
+        }
+        window.summarized = true
+        window.nodes.push(chain[ci])
+    }
+    let users: Vec<u64> = []
+    for at in start..chain.len() {
+        if at == summary_at || !is_emittable(t.nodes[chain[at]]) { continue }
+        if window.summarized && at < summary_at {
+            window.kept += 1
+            if t.nodes[chain[at]].payload is .Message { message } && message.role == .User {
+                users.push(window.nodes.len())
+            }
+        }
+        window.nodes.push(chain[at])
+    }
+    if users.len() >= 2 { window.media_floor = users[users.len() - 2] }
+    window
+}
+
+fn SessionTree.window_message(t: SessionTree, window: EmissionWindow, at: u64) -> (Message, u64) {
+    match t.nodes[window.nodes[at]].payload {
+        .Message { message } => {
+            if at < window.media_floor { strip_media(message) } else { (message.clone(), 0) }
+        },
+        .RewindNote { from_head, note } => (
+            Message.user_text("[context branch resumed from ancestor; discarded branch $from_head: $note]"),
+            0,
+        ),
+        .CompactionSummary { summary, .. } => (Message.user_text(summary), 0),
+        .Checkpoint { .. } => (Message.user_text(""), 0),
     }
 }
 
-priv fn compaction_window(t: SessionTree) -> Vec<u64> {
-    let chain: Vec<u64> = t.chain_indices()
-    let window: Vec<u64> = []
-    let .Some(ci) = last_summary_position(t, chain) else {
-        push_emittable(t, chain, 0, chain.len(), mut window)
-        return window
+priv fn strip_media(message: Message) -> (Message, u64) {
+    let blocks: Vec<ContentBlock> = []
+    let replaced: u64 = 0
+    for block in message.blocks {
+        if block is .Media { mime_type, data_base64 } {
+            blocks.push(ContentBlock.Text("[compacted media: $mime_type (${data_base64.len()}B)]"))
+            replaced += 1
+        } else {
+            blocks.push(block.clone())
+        }
     }
-    window.push(chain[ci])
-    if t.nodes[chain[ci]].payload is .CompactionSummary { keep_from_node_id, .. }
-        && keep_from_node_id is .Some(kid)
-        && chain_position(t, chain, ci, kid) is .Some(k_pos)
-    {
-        push_emittable(t, chain, k_pos, ci, mut window)
-    }
-    push_emittable(t, chain, ci + 1, chain.len(), mut window)
-    window
+    (Message { role: message.role, blocks }, replaced)
 }
 
 priv fn node_role_is_tool(n: SessionNode) -> bool {
@@ -628,31 +625,25 @@ priv fn earliest_tool_use(t: SessionTree, window: Vec<u64>, cut: u64) -> Option<
 pub fn SessionTree.plan_compaction_cut(t: SessionTree, keep_recent_messages: u64)
     -> Option<(Option<str>, u64, Vec<Message>)>
 {
-    let window: Vec<u64> = compaction_window(t)
+    let window: EmissionWindow = t.emission_window()
     let min_keep: u64 = std.num.max(keep_recent_messages, 1)
-    if window.len() <= std.u64.saturating_add(min_keep, 1) { return .None }
-    let cut: u64 = window.len() - min_keep
+    if window.nodes.len() <= std.u64.saturating_add(min_keep, 1) { return .None }
+    let cut: u64 = window.nodes.len() - min_keep
     while cut > 0 {
-        if node_role_is_tool(t.nodes[window[cut]]) {
+        if node_role_is_tool(t.nodes[window.nodes[cut]]) {
             cut -= 1
             continue
         }
-        let .Some(earliest) = earliest_tool_use(t, window, cut) else { break }
+        let .Some(earliest) = earliest_tool_use(t, window.nodes, cut) else { break }
         cut = earliest
     }
-    let min_drop: u64 = if is_summary(t.nodes[window[0]]) { 2 } else { 1 }
+    let min_drop: u64 = if window.summarized { 2 } else { 1 }
     if cut < min_drop { return .None }
-    let keep_from: Option<str> = .Some(t.nodes[window[cut]].id.clone())
+    let keep_from: Option<str> = .Some(t.nodes[window.nodes[cut]].id.clone())
     let dropped: Vec<Message> = []
     for at in 0..cut {
-        match t.nodes[window[at]].payload {
-            .Message { message } => {
-                if !message.blocks.is_empty() { dropped.push(message.clone()) }
-            },
-            .CompactionSummary { summary, .. } => dropped.push(Message.user_text(summary)),
-            .RewindNote { from_head, note } => dropped.push(Message.user_text("[rewind from $from_head: $note]")),
-            .Checkpoint { .. } => {},
-        }
+        let (message, _) = t.window_message(window, at)
+        dropped.push(message.clone())
     }
     .Some((keep_from, cut, dropped))
 }
@@ -672,205 +663,34 @@ pub fn SessionTree.prepare_compaction_snapshot(t: SessionTree, keep_recent_messa
     })
 }
 
-pub fn SessionTree.commit_prepared_compaction(
-    mut t: SessionTree,
-    prepared: PreparedCompaction,
-    current_conflict_count: u64,
-) -> Option<CompactionReport>
+pub fn SessionTree.commit_prepared_compaction(mut t: SessionTree, prepared: PreparedCompaction) -> Option<CompactionReport>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { SessionError }
 {
-    if prepared.conflict_count != current_conflict_count { return .None }
     if !t.is_ancestor_of_head(prepared.anchor_head_id) { return .None }
     if prepared.keep_from_node_id is .Some(kid) && !t.is_ancestor_of_head(kid) { return .None }
-    .Some(t.apply_compaction_commit(prepared.keep_from_node_id.clone(), prepared.dropped_nodes, prepared.summary)?)
-}
-
-pub fn SessionTree.compact_active_chain(mut t: SessionTree, keep_recent_messages: u64, summary: str) -> CompactionReport
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
-    fails { SessionError }
-{
-    let .Some(plan) = t.plan_compaction_cut(keep_recent_messages) else {
-        return CompactionReport {
-            compact_epoch: t.epoch,
-            dropped_nodes: 0,
-            kept_nodes: t.chain_indices().len(),
-            summary_node_id: t.head.clone() ?? "",
-            evicted_media: 0,
-            evicted_in_memory: 0,
-        }
-    }
-    let (keep_from, dropped_nodes, _) = plan
-    t.apply_compaction_commit(keep_from.clone(), dropped_nodes, summary)?
-}
-
-priv fn SessionTree.apply_compaction_commit(
-    mut t: SessionTree,
-    move keep_from_node_id: Option<str>,
-    dropped_nodes: u64,
-    summary: str,
-) -> CompactionReport
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
-    fails { SessionError }
-{
     let next_epoch: u64 = t.epoch + 1
-    let summary_hash: [u8; 32] = std.hash.blake3(std.bytes.of_str(summary))
-    let evicted_media: u64 = t.evict_stale_media(keep_from_node_id)
     let summary_node_id: str = t.append_payload(NodeKind.CompactionSummary {
-        summary: summary.clone(),
-        dropped_nodes,
+        summary: prepared.summary.clone(),
+        dropped_nodes: prepared.dropped_nodes,
         compact_epoch: next_epoch,
-        summary_hash,
-        keep_from_node_id: keep_from_node_id.clone(),
+        summary_hash: std.hash.blake3(std.bytes.of_str(prepared.summary)),
+        keep_from_node_id: prepared.keep_from_node_id.clone(),
     })?
-    let entry: JournalEntry = JournalEntry.CompactEpoch(next_epoch)
-    t.persist_entry(entry)?
-    t.apply_entry(entry)
-    let kept_nodes: u64 = t.count_kept_nodes(keep_from_node_id, summary_node_id)
-    let evicted_in_memory: u64 = t.evict_before_compaction()
-    CompactionReport {
+    let _ = t.bump_compact_epoch()?
+    let window: EmissionWindow = t.emission_window()
+    let evicted_media: u64 = 0
+    for at in 0..window.media_floor {
+        let (_, replaced) = t.window_message(window, at)
+        evicted_media += replaced
+    }
+    .Some(CompactionReport {
         compact_epoch: next_epoch,
-        dropped_nodes,
-        kept_nodes,
+        dropped_nodes: prepared.dropped_nodes,
+        kept_nodes: window.kept,
         summary_node_id,
         evicted_media,
-        evicted_in_memory,
-    }
-}
-
-priv fn SessionTree.count_kept_nodes(t: SessionTree, keep_from: Option<str>, summary_id: str) -> u64 {
-    let chain: Vec<u64> = t.chain_indices()
-    let .Some(s_pos) = chain_position(t, chain, chain.len(), summary_id) else { return 0 }
-    let start: u64 = s_pos
-    if keep_from is .Some(kid) && chain_position(t, chain, s_pos, kid) is .Some(found) { start = found }
-    let count: u64 = 0
-    for at in start..s_pos {
-        if is_emittable(t.nodes[chain[at]]) { count += 1 }
-    }
-    count
-}
-
-priv fn strip_media(message: Message) -> (Message, u64) {
-    let blocks: Vec<ContentBlock> = []
-    let replaced: u64 = 0
-    for block in message.blocks {
-        if block is .Media { mime_type, data_base64 } {
-            blocks.push(ContentBlock.Text("[compacted media: $mime_type (${data_base64.len()}B)]"))
-            replaced += 1
-        } else {
-            blocks.push(block.clone())
-        }
-    }
-    (Message { role: message.role, blocks }, replaced)
-}
-
-priv fn SessionTree.evict_stale_media(mut t: SessionTree, keep_from: Option<str>) -> u64 {
-    let chain: Vec<u64> = t.chain_indices()
-    let start: u64 = 0
-    if keep_from is .Some(kid) && chain_position(t, chain, chain.len(), kid) is .Some(found) { start = found }
-    let user_positions: Vec<u64> = []
-    for at in start..chain.len() {
-        if t.nodes[chain[at]].payload is .Message { message } && message.role == .User {
-            user_positions.push(at)
-        }
-    }
-    let preserve_from: u64 = if user_positions.len() > 2 { user_positions[user_positions.len() - 2] } else { start }
-    let evicted: u64 = 0
-    for at in start..preserve_from {
-        let i: u64 = chain[at]
-        let rewritten: Option<NodeKind> = match t.nodes[i].payload {
-            .Message { message } => {
-                let (stripped, replaced) = strip_media(message)
-                evicted += replaced
-                if replaced > 0 { .Some(NodeKind.Message(stripped.clone())) } else { .None }
-            },
-            _ => .None,
-        }
-        if rewritten is .Some(payload) { t.nodes[i].payload = payload.clone() }
-    }
-    evicted
-}
-
-priv fn SessionTree.protected_ids(t: SessionTree) -> Set<str> {
-    let frontier: Vec<str> = []
-    for label in t.labels.keys_view() {
-        if t.labels.lookup(label) is .Some(id) { frontier.push(id.clone()) }
-    }
-    for n in t.nodes {
-        if n.payload is .Checkpoint { .. } { frontier.push(n.id.clone()) }
-    }
-    for parent in t.children.keys_view() {
-        if t.children.get_view(parent) is .Some(kids) && kids.len() > 1 { frontier.push(parent.clone()) }
-    }
-    let protected: Set<str> = Set.new()
-    while frontier.len() > 0 {
-        let id: str = frontier[frontier.len() - 1].clone()
-        frontier.truncate(frontier.len() - 1)
-        if !protected.insert(id.clone()) { continue }
-        if t.index.lookup(id) is .Some(i) && t.nodes[i].parent is .Some(parent) {
-            frontier.push(parent.clone())
-        }
-    }
-    protected
-}
-
-pub fn SessionTree.evict_before_compaction(mut t: SessionTree) -> u64 {
-    let chain: Vec<u64> = t.chain_indices()
-    let .Some(comp_idx) = last_summary_position(t, chain) else { return 0 }
-    let keep_idx: u64 = comp_idx
-    if t.nodes[chain[comp_idx]].payload is .CompactionSummary { keep_from_node_id, .. }
-        && keep_from_node_id is .Some(kid)
-        && chain_position(t, chain, comp_idx, kid) is .Some(found)
-    {
-        keep_idx = found
-    }
-    if keep_idx == 0 { return 0 }
-    let protected: Set<str> = t.protected_ids()
-    let evicted: u64 = 0
-    for at in 0..keep_idx {
-        let i: u64 = chain[at]
-        if protected.contains(t.nodes[i].id) { continue }
-        let cleared: Option<Role> = match t.nodes[i].payload {
-            .Message { message } => if message.blocks.is_empty() { .None } else { .Some(message.role) },
-            _ => .None,
-        }
-        if cleared is .Some(role) {
-            t.nodes[i].payload = NodeKind.Message(Message { role, blocks: [] })
-            evicted += 1
-        }
-    }
-    evicted
-}
-
-pub fn SessionTree.repair_dangling_tool_uses(mut t: SessionTree) -> u64
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
-    fails { SessionError }
-{
-    let chain: Vec<u64> = t.chain_indices()
-    let dangling: Vec<ToolResult> = []
-    let at: u64 = chain.len()
-    while at > 0 {
-        at -= 1
-        if t.nodes[chain[at]].payload is .Message { message } {
-            if message.role == .Assistant {
-                for block in message.blocks {
-                    if block is .ToolUse { call } {
-                        dangling.push(ToolResult {
-                            tool_call_id: call.id.clone(),
-                            name: call.name.clone(),
-                            output: "previous run terminated before tool completion",
-                            is_error: true,
-                        })
-                    }
-                }
-            }
-            break
-        }
-    }
-    let count: u64 = dangling.len()
-    if count == 0 { return 0 }
-    let _ = t.append_message(Message.tool_results(move dangling))?
-    count
+    })
 }
 
 pub fn SessionTree.resolve_target(t: SessionTree, target: str) -> str fails { SessionError } {
@@ -882,29 +702,6 @@ pub fn SessionTree.resolve_target(t: SessionTree, target: str) -> str fails { Se
     }
     if matches.len() != 1 { fail SessionError.TargetNotFound(target.clone()) }
     matches[0].clone()
-}
-
-priv fn SessionTree.branch_of(t: SessionTree, leaf: str) -> BranchSummary {
-    let depth: u64 = 0
-    let last_label: Option<str> = .None
-    let cursor: Option<str> = .Some(leaf.clone())
-    while cursor is .Some(id) {
-        let .Some(i) = t.index.lookup(id) else { break }
-        depth += 1
-        if last_label is .None && t.nodes[i].payload is .Checkpoint { label } {
-            last_label = .Some(label.clone())
-        }
-        cursor = t.nodes[i].parent.clone()
-    }
-    BranchSummary { leaf_id: leaf.clone(), is_active: t.head == .Some(leaf.clone()), depth, last_label }
-}
-
-pub fn SessionTree.branches(t: SessionTree) -> Vec<BranchSummary> {
-    let out: Vec<BranchSummary> = []
-    for id in t.order {
-        if !t.children.contains(id) { out.push(t.branch_of(id)) }
-    }
-    out
 }
 
 priv fn repeated(piece: str, times: u64) -> str {
@@ -1015,42 +812,14 @@ priv fn SessionTree.apply_entry(mut t: SessionTree, move entry: JournalEntry) {
     }
 }
 
-priv fn repair_torn_tail(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !std.sys.Fs.exists(path)? { return }
-    let data: Vec<u8> = std.sys.Fs.read(path)?
-    if data.is_empty() || data[data.len() - 1] == '\n' { return }
-    let keep: u64 = data.len()
-    while keep > 0 && data[keep - 1] != '\n' {
-        keep -= 1
-    }
-    let parsed: Result<JournalEntry, JsonError> = try entry_from_bytes(data[keep..data.len()])
-    if parsed.is_ok() {
-        append_durable(path, std.bytes.of_str("\n"))?
-        return
-    }
-    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.truncate(fd, keep)?
-    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-}
-
 priv fn SessionTree.persist_entry(mut t: SessionTree, entry: JournalEntry)
     needs { std.sys.Fs }
     fails { SessionError }
 {
-    if t.path.is_empty() { return }
-    let line: str = entry_line(entry)
-    line.push("\n")
-    try {
-        if !t.tail_checked { repair_torn_tail(t.path)? }
-        append_durable(t.path, std.bytes.of_str(line))?
-    } catch {
-        e => {
-            t.tail_checked = false
-            fail SessionError.Io(e)
-        }
+    if t.read_only { fail SessionError.ReadOnly(t.id.clone()) }
+    try { t.journal.append(entry_line(entry))? } catch {
+        e => fail SessionError.Io(e)
     }
-    t.tail_checked = true
 }
 
 priv fn SessionTree.next_node_id(t: SessionTree) -> str needs { std.sys.Random } fails { SessionError } {
@@ -1176,8 +945,6 @@ pub fn build_prepared_compaction_with_handoff(move snapshot: CompactionSnapshot,
         keep_from_node_id: snapshot.keep_from_node_id.clone(),
         dropped_nodes: snapshot.dropped_nodes,
         summary,
-        task_state_rev: snapshot.task_state.revision,
-        conflict_count: snapshot.task_state.active_conflicts.len(),
     }
 }
 

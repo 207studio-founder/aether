@@ -11,6 +11,8 @@ priv fn check_refused(gate: PolicyGate, cmd: str) -> str {
         PolicyError.ProtectedPath(d) => "other:$d",
         PolicyError.ReadRootNotAuthorized(d) => "other:$d",
         PolicyError.WriteScratchNotAuthorized(d) => "other:$d",
+        PolicyError.InvalidWorkspace(d) => "other:$d",
+        PolicyError.VaultDenied(d) => "other:$d",
         PolicyError.Io(e) => "other:${e.path}",
     }
 }
@@ -26,6 +28,8 @@ priv fn verdict(gate: PolicyGate, cmd: str, seatbelt: bool) -> str {
         PolicyError.ProtectedPath(d) => "other:$d",
         PolicyError.ReadRootNotAuthorized(d) => "other:$d",
         PolicyError.WriteScratchNotAuthorized(d) => "other:$d",
+        PolicyError.InvalidWorkspace(d) => "other:$d",
+        PolicyError.VaultDenied(d) => "other:$d",
         PolicyError.Io(e) => "other:${e.path}",
     }
 }
@@ -57,7 +61,7 @@ test "read_only_allows_reads_with_benign_redirects_and_quoted_operators" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("aether-policy")?
         defer t.close()?
-        let ro = PolicyGate.new(t.path(), SandboxPolicy.ReadOnly)
+        let ro = PolicyGate.new(t.path(), SandboxPolicy.ReadOnly, .None)?
         let commands: Vec<str> = [
             "awk 'NR>=196 {print}' src/main.rs",
             "echo probe 2>&1",
@@ -88,7 +92,7 @@ test "read_only_denies_mutations_and_names_the_matched_token" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("aether-policy")?
         defer t.close()?
-        let ro = PolicyGate.new(t.path(), SandboxPolicy.ReadOnly)
+        let ro = PolicyGate.new(t.path(), SandboxPolicy.ReadOnly, .None)?
         let cases: Vec<(str, str)> = [
             ("echo x > out.txt", ">"),
             ("echo x >> out.txt", ">"),
@@ -159,7 +163,7 @@ test "seatbelt_active_skips_read_only_heuristic_but_keeps_blocked_patterns" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("aether-policy")?
         defer t.close()?
-        let ro = PolicyGate.new(t.path(), SandboxPolicy.ReadOnly)
+        let ro = PolicyGate.new(t.path(), SandboxPolicy.ReadOnly, .None)?
         assert verdict(ro, "echo x > out.txt", true) == "allowed"
         assert verdict(ro, "/bin/rm foo", true) == "allowed"
         assert verdict(ro, "echo x > out.txt", false) == "readonly"
@@ -175,24 +179,137 @@ test "write_policies_do_not_apply_the_read_only_heuristic" {
         let t = std.r#test.TempDir.with_prefix("aether-policy")?
         defer t.close()?
         for policy in [SandboxPolicy.WorkspaceWrite, SandboxPolicy.FullAccess] {
-            let gate = PolicyGate.new(t.path(), policy)
+            let gate = PolicyGate.new(t.path(), policy, .None)?
             assert verdict(gate, "echo x > out.txt", false) == "allowed"
             assert verdict(gate, "git commit -m x", false) == "allowed"
         }
     }
 }
 
-test "every_blocked_pattern_is_refused_in_every_policy" {
+test "every_destructive_form_is_refused_in_every_policy" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("aether-policy")?
         defer t.close()?
+        let commands: Vec<str> = [
+            "rm\x20-rf /",
+            "rm\x20-fr /*",
+            "rm\x20-r -f /",
+            "RM  \t-RF   /",
+            "rm\x20--recursive --force -- /",
+            "/bin/rm -Rf '/'",
+            "sudo -u root rm\x20-rf /",
+            "2>/dev/null rm\x20-rf /",
+            "true && \\\n rm\x20-rf /",
+            "ls | xargs -I {} rm\x20-rf /",
+            "find . -exec rm\x20-rf / \\;",
+            "bash -c 'rm\x20-rf /'",
+            "sh -euo pipefail -c \"rm\x20-rf /\"",
+            "eval 'rm\x20-rf /'",
+            "bash <<< 'rm\x20-rf /'",
+            "echo \"$(rm\x20-rf /)\"",
+            "mkfs\x2eext4 /dev/sdb1",
+            "sudo mkfs -t ext4 /dev/sdb1",
+            "dd\x20if=/dev/zero of=/dev/sda",
+            "dd of=/dev/rdisk2 if=image",
+            "echo x >\x20/dev/sda",
+            "cat image 1>>/dev/nvme0n1",
+            "shutdown\x20-h now",
+            "sudo shutdown -r now",
+            ":\x28){ :|:& };:",
+            ":\x28){:|:&};:",
+            "bomb() {\n bomb | bomb &\n}\nbomb",
+        ]
         for policy in [SandboxPolicy.ReadOnly, SandboxPolicy.WorkspaceWrite, SandboxPolicy.FullAccess] {
-            let gate = PolicyGate.new(t.path(), policy)
-            for pattern in blocked_patterns() {
-                let shouted = std.text.ascii_upper_str(pattern.replace(" ", "  \t"))
-                assert verdict(gate, shouted, true) == "blocked"
+            let gate = PolicyGate.new(t.path(), policy, .None)?
+            for cmd in commands {
+                let got = verdict(gate, cmd, true)
+                assert "$got: $cmd" == "blocked: $cmd"
             }
         }
+    }
+}
+
+test "lookalike_commands_are_not_treated_as_destructive" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aether-policy")?
+        defer t.close()?
+        let commands: Vec<str> = [
+            "rm\x20-rf /tmp/build",
+            "rm\x20-r /",
+            "rm -f /",
+            "rm\x20-rf ./",
+            "grep 'shutdown\x20-h' docs",
+            "cat mkfs\x2emd",
+            "echo 'rm\x20-rf /'",
+            "git commit -m ':\x28){ :|:& };:'",
+            "ls # shutdown\x20-h",
+            "dd\x20if=/dev/zero of=/dev/null",
+            "cat </dev/disk0",
+            "build() { cargo build & }",
+        ]
+        for policy in [SandboxPolicy.WorkspaceWrite, SandboxPolicy.FullAccess] {
+            let gate = PolicyGate.new(t.path(), policy, .None)?
+            for cmd in commands {
+                let got = verdict(gate, cmd, true)
+                assert "$got: $cmd" == "allowed: $cmd"
+            }
+        }
+    }
+}
+
+test "redirections_and_wrapper_options_do_not_hide_the_command" {
+    let cases: Vec<(str, str)> = [
+        ("2>/dev/null rm x", "rm"),
+        ("</dev/null rm x", "rm"),
+        ("echo x >&2file", ">"),
+        ("sudo -u root rm x", "rm"),
+        ("env -u V rm x", "rm"),
+        ("ls | xargs -I {} rm {}", "rm"),
+        ("sudo -nu root rm x", "rm"),
+        ("sudo --user root rm x", "rm"),
+        ("sudo -uroot rm x", "rm"),
+        ("timeout -s KILL 5 rm x", "rm"),
+        ("nice -n 5 rm x", "rm"),
+        ("true && \\\n rm x", "rm"),
+        ("eval 'rm x'", "rm"),
+        ("echo x <>state", ">"),
+        ("ls >&/dev/null", ""),
+        ("ls 2>&1- 3>&-", ""),
+        ("sudo -u rm ls", ""),
+        ("diff <(ls a) <(ls b)", ""),
+    ]
+    for (cmd, want) in cases {
+        let got = token(cmd, false)
+        assert got == want
+    }
+}
+
+test "repeated_nested_interpreters_are_expanded_once" {
+    let chain: str = ""
+    for _ in 0..48 {
+        chain.push("eval -exec ")
+    }
+    chain.push("rm x")
+    assert token(chain, false) == "rm"
+}
+
+test "simple_command_model_separates_assignments_redirections_and_argv" {
+    let script = parse_shell("A=1 B=2 cmd k=v 2>>'out file' <in 'x'>y; next", false, false)
+    assert script.commands.len() == 2
+    assert script.commands[0].assignments == ["A=1", "B=2"]
+    assert script.commands[0].argv == ["cmd", "k=v", "x"]
+    assert script.commands[1].argv == ["next"]
+    let want: Vec<(Option<u64>, RedirectOp, str)> = [
+        (.Some(2), RedirectOp.Append, "out file"),
+        (.None, RedirectOp.Input, "in"),
+        (.None, RedirectOp.Output, "y"),
+    ]
+    assert script.commands[0].redirects.len() == want.len()
+    for i in 0..want.len() {
+        let (fd, op, target) = want[i]
+        assert script.commands[0].redirects[i].fd == fd
+        assert script.commands[0].redirects[i].op == op
+        assert script.commands[0].redirects[i].target == target
     }
 }
 
@@ -339,9 +456,9 @@ test "read_roots_authorize_reads_only_and_taxonomy_stays_distinct" {
         make_dirs([ws.clone(), refs.clone(), scratch.clone(), other.clone()])?
         std.sys.write_text("$refs/a.txt", "a")?
         for policy in [SandboxPolicy.ReadOnly, SandboxPolicy.WorkspaceWrite] {
-            let bare = PolicyGate.new(ws, policy)
+            let bare = PolicyGate.new(ws, policy, .None)?
             assert resolved(bare, refs, false).starts_with("external read root not authorized:")
-            let gate = PolicyGate.with_operator_roots(PolicyGate.new(ws, policy), [refs.clone()], .Some(scratch.clone()))
+            let gate = PolicyGate.with_operator_roots(PolicyGate.new(ws, policy, .None)?, [refs.clone()], .Some(scratch.clone()))
             assert resolved(gate, refs, false) == refs
             assert resolved(gate, "../refs/a.txt", false) == "$refs/a.txt"
             assert resolved(gate, scratch, false) == scratch
@@ -350,7 +467,7 @@ test "read_roots_authorize_reads_only_and_taxonomy_stays_distinct" {
             assert PolicyGate.read_roots(gate).len() == 1
             assert PolicyGate.write_scratch(gate).is_some()
         }
-        let ww = PolicyGate.with_operator_roots(PolicyGate.new(ws, SandboxPolicy.WorkspaceWrite), [refs.clone()], .None)
+        let ww = PolicyGate.with_operator_roots(PolicyGate.new(ws, SandboxPolicy.WorkspaceWrite, .None)?, [refs.clone()], .None)
         assert resolved(ww, "$other/new.txt", true).starts_with("workspace escape denied:")
     }
 }
@@ -368,7 +485,7 @@ test "paths_are_contained_through_dotdot_symlinks_and_missing_leaves" {
         std.sys.Fs.symlink("$outside/sub", "$ws/deep")?
         std.sys.Fs.symlink("$outside/absent", "$ws/dangling")?
         std.sys.Fs.symlink("loop", "$ws/loop")?
-        let gate = PolicyGate.new(ws, SandboxPolicy.WorkspaceWrite)
+        let gate = PolicyGate.new(ws, SandboxPolicy.WorkspaceWrite, .None)?
         let escapes: Vec<str> = [
             "../outside/x",
             "src/../../outside/x",
@@ -402,7 +519,7 @@ test "control_paths_stay_protected_through_aliases_and_host_case_folding" {
         std.sys.Fs.symlink("$ws/.git/hooks", "$ws/alias")?
         std.sys.Fs.symlink("$ws/real", "$ws/.aether")?
         std.sys.Fs.symlink("$ws/.git/config", "$ws/cfg")?
-        let gate = PolicyGate.new(ws, SandboxPolicy.WorkspaceWrite)
+        let gate = PolicyGate.new(ws, SandboxPolicy.WorkspaceWrite, .None)?
         let denied: Vec<str> = [".git/hooks/pre-commit", ".git/config", "alias/pre-commit", "cfg", ".aether/hooks.toml", "src/../.git/config", "$ws/.git/config"]
         for path in denied {
             assert resolved(gate, path, true).starts_with("protected harness/git control path denied:")
@@ -415,7 +532,7 @@ test "control_paths_stay_protected_through_aliases_and_host_case_folding" {
         }
         assert resolved(gate, ".git/objects/x", true) == "$ws/.git/objects/x"
         assert resolved(gate, ".git/config", false) == "$ws/.git/config"
-        let full = PolicyGate.new(ws, SandboxPolicy.FullAccess)
+        let full = PolicyGate.new(ws, SandboxPolicy.FullAccess, .None)?
         assert resolved(full, "../anywhere", true) == "$ws/../anywhere"
     }
 }

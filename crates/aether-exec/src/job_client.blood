@@ -35,6 +35,23 @@ pub struct AsyncJobSpec {
     pub timeout_s: Option<u64> = .None
     pub ledger_path: Option<str> = .None
     pub blobs_dir: Option<str> = .None
+    pub vault_dir: Option<str> = .None
+    pub read_roots: Vec<str> = []
+    pub write_scratch: Option<str> = .None
+    pub extra_write_dirs: Vec<str> = []
+}
+
+pub fn AsyncJobSpec.gate(s: AsyncJobSpec) -> aether_policy.PolicyGate needs { std.sys.Fs } fails { aether_policy.PolicyError } {
+    let gate = aether_policy.PolicyGate.new(s.workspace, s.sandbox_policy, s.vault_dir)?
+    aether_policy.PolicyGate.with_operator_roots(move gate, s.read_roots.clone(), s.write_scratch.clone())
+}
+
+pub fn AsyncJobSpec.shell_request(s: AsyncJobSpec, job_dir: str, launcher: aether_exec.supervisor.SupervisorLauncher) -> aether_exec.shell.ShellRequest {
+    let request = aether_exec.shell.ShellRequest.new(s.cmd, s.timeout_s, s.sandbox, launcher)
+    request.cwd_override = .Some(s.cwd.clone())
+    for dir in s.extra_write_dirs { request.extra_write_dirs.push(dir.clone()) }
+    request.export_harness_paths(s.ledger_path, .Some(job_dir.clone()))
+    request
 }
 
 @derive(std.Json)
@@ -136,20 +153,39 @@ pub fn start_detached_job(job_dir: str, spec: AsyncJobSpec, runner_exe: str) -> 
     let overrides: Vec<str> = ["AETHER_JOB_DIR=$job_dir", "AETHER_WORKSPACE=${spec.workspace}"]
     if spec.ledger_path is .Some(ledger) { overrides.push("AETHER_LEDGER_PATH=$ledger") }
     let pid = spawn_runner(job_dir, spec.id, runner_exe, aether_exec.spawn.env_entries(overrides))?
-    initial.pid = .Some(pid.to_u32())
-    if !std.os.windows() { initial.pgid = .Some(pid) }
+    try {
+        write_json_file(pid_path(job_dir, spec.id), "$pid")?
+    } catch {
+        JobError { .. } => {},
+    }
     try {
         let existing = load_job_raw(job_dir, spec.id)?
         if existing.state.is_terminal() { return existing }
     } catch {
         JobError { .. } => {},
     }
-    try {
-        save_job_record(job_dir, spec.id, initial)?
-    } catch {
-        JobError { .. } => {},
-    }
+    adopt_runner_pid(mut initial, pid.to_u32())
     initial
+}
+
+priv fn pid_path(job_dir: str, job_id: str) -> str {
+    std.path.join_in(std.path.host_flavor(), job_dir, "$job_id.pid")
+}
+
+priv fn adopt_runner_pid(mut rec: AsyncJobRecord, pid: u32) {
+    rec.pid = .Some(pid)
+    if !std.os.windows() { rec.pgid = .Some(pid.to_i32()) }
+}
+
+priv fn spawned_runner_pid(job_dir: str, job_id: str) -> Option<u32> needs { std.sys.Fs } {
+    let raw = try {
+        aether_exec.patch.read_utf8(pid_path(job_dir, job_id))?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let pid = std.num.parse_u64(raw.trim()) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if pid == 0 || pid > 2147483647 { return .None }
+    .Some(pid.to_u32())
 }
 
 priv fn touch_append(path: str) needs { std.sys.Fs } {
@@ -235,6 +271,9 @@ priv fn process_is_alive(pid: u32) -> bool needs { std.sys.Process } {
 pub fn load_job(job_dir: str, job_id: str) -> AsyncJobRecord needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { JobError } {
     let rec = load_job_raw(job_dir, job_id)?
     if rec.state != .Running { return rec }
+    if rec.pid is .None {
+        if spawned_runner_pid(job_dir, job_id) is .Some(spawned) { adopt_runner_pid(mut rec, spawned) }
+    }
     let .Some(pid) = rec.pid else { return rec }
     if process_is_alive(pid) { return rec }
     try {

@@ -113,7 +113,7 @@ priv const SPAWNED_WIRE: str = "{\"kind\":\"spawned\"}"
 priv const EXITED_WIRE: str = "{\"kind\":\"child_exited\"}"
 
 test "supervisor normal exit cleans silent background descendant" {
-    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys } {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.os.Libc } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
         defer std.r#test.TempDir.close(move dir)?
         let root: str = dir.path().clone()
@@ -133,7 +133,7 @@ test "supervisor normal exit cleans silent background descendant" {
 }
 
 test "supervisor cancel kills grandchild and leaks no ipc fds" {
-    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.os.Libc, std.tasks.PoolTasks } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
         defer std.r#test.TempDir.close(move dir)?
         let root: str = dir.path().clone()
@@ -157,7 +157,7 @@ test "supervisor cancel kills grandchild and leaks no ipc fds" {
 }
 
 test "supervisor cancel during a fork burst leaves the group empty" {
-    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.os.Libc, std.tasks.PoolTasks } {
         for _ in 0..12 {
             let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
             defer std.r#test.TempDir.close(move dir)?
@@ -182,7 +182,7 @@ test "supervisor cancel during a fork burst leaves the group empty" {
 }
 
 test "supervisor timeout kills grandchild before marker" {
-    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys } {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.os.Libc } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
         defer std.r#test.TempDir.close(move dir)?
         let root: str = dir.path().clone()
@@ -199,7 +199,7 @@ test "supervisor timeout kills grandchild before marker" {
 }
 
 test "supervisor ctrl hangup cancels and kills descendants" {
-    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.os.Libc, std.tasks.PoolTasks } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
         defer std.r#test.TempDir.close(move dir)?
         let root: str = dir.path().clone()
@@ -221,7 +221,7 @@ test "supervisor ctrl hangup cancels and kills descendants" {
 }
 
 test "supervisor duplicate cancel is idempotent" {
-    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys } {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.os.Libc } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
         defer std.r#test.TempDir.close(move dir)?
         let h: Harness = harness()?
@@ -241,7 +241,7 @@ test "supervisor duplicate cancel is idempotent" {
 }
 
 test "supervisor child runs in own pgid distinct from parent" {
-    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys } {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.os.Libc } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
         defer std.r#test.TempDir.close(move dir)?
         let root: str = dir.path().clone()
@@ -259,7 +259,7 @@ test "supervisor child runs in own pgid distinct from parent" {
 }
 
 test "supervisor early child exit kills same pgid pipe holder and preserves exit code" {
-    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys } {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.os.Libc } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
         defer std.r#test.TempDir.close(move dir)?
         let root: str = dir.path().clone()
@@ -276,7 +276,7 @@ test "supervisor early child exit kills same pgid pipe holder and preserves exit
 }
 
 test "supervisor closes non cloexec parent canary fd and ipc fds" {
-    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys } {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.os.Libc } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
         defer std.r#test.TempDir.close(move dir)?
         let root: str = dir.path().clone()
@@ -307,7 +307,7 @@ priv fn inherit_hostile_signals() needs { std.sys.ProcSys } {
 }
 
 test "supervisor recovers from inherited sigchld ign and blocked mask" {
-    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.os.Libc, std.tasks.PoolTasks } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
         defer std.r#test.TempDir.close(move dir)?
         let root: str = dir.path().clone()
@@ -339,7 +339,7 @@ test "supervisor recovers from inherited sigchld ign and blocked mask" {
 }
 
 priv fn reap_after_exit(root: str, script: str, kill_first: bool) -> aether_exec.supervisor.SupervisorEvent
-    needs { aether_exec.supervisor.ProcInfo, std.sys.Unix, std.sys.ProcSys, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    needs { aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.os.Libc, std.sys.Unix, std.sys.ProcSys, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
     fails { std.sys.IoError, std.json.Bad }
 {
     let h: Harness = harness()?
@@ -360,7 +360,7 @@ priv fn reap_after_exit(root: str, script: str, kill_first: bool) -> aether_exec
 }
 
 test "reap event round trips lingering through supervisor" {
-    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.os.Libc, std.tasks.PoolTasks } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
         defer std.r#test.TempDir.close(move dir)?
         let root: str = dir.path().clone()
@@ -386,14 +386,14 @@ priv fn wait_for_count(pid: i32, want: u32) -> u32 needs { aether_exec.superviso
 }
 
 priv fn destroy_group(pid: i32) needs { std.sys.ProcSys } {
-    let _ = std.sys.ProcSys.kill(0i32 - pid, SIGKILL)
+    let _ = std.sys.ProcSys.kill(0i32 - pid, 9)
     let status: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 }
     let _ = try { std.sys.ProcSys.wait(pid, mut status, 0i32)? } catch { std.os.Errno { code } => 0i32 - code }
 }
 
 test "straggler count includes running group members but not leader" {
-    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys } {
-        let pid: i32 = spawn_supervised(shell_spec("/", "sleep 30 & sleep 30 & wait", 0, 0))?
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.os.Libc } {
+        let pid: i32 = spawn_supervised(shell_spec("/", "sleep 30 & sleep 30 & wait", 0, 0), [0i32, 1i32, 2i32])?
         let counted: u32 = wait_for_count(pid, 2)
         destroy_group(pid)
         assert counted == 2u32
@@ -402,13 +402,13 @@ test "straggler count includes running group members but not leader" {
 }
 
 test "straggler count ignores exited leader and unreaped zombies" {
-    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys } {
-        let quick: i32 = spawn_supervised(shell_spec("/", "exit 0", 0, 0))?
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.os.Libc } {
+        let quick: i32 = spawn_supervised(shell_spec("/", "exit 0", 0, 0), [0i32, 1i32, 2i32])?
         pause_ms(300)
         assert aether_exec.supervisor.count_group_stragglers(quick, quick) == 0u32
         destroy_group(quick)
 
-        let parent: i32 = spawn_supervised(shell_spec("/", "sh -c 'exit 0' & exec sleep 30", 0, 0))?
+        let parent: i32 = spawn_supervised(shell_spec("/", "sh -c 'exit 0' & exec sleep 30", 0, 0), [0i32, 1i32, 2i32])?
         pause_ms(500)
         let counted: u32 = aether_exec.supervisor.count_group_stragglers(parent, parent)
         destroy_group(parent)
@@ -420,5 +420,29 @@ test "straggler count of unknown group is zero" {
     provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32 } {
         let unknown: i32 = std.i32.MAX - 7i32
         assert aether_exec.supervisor.count_group_stragglers(unknown, unknown) == 0u32
+    }
+}
+
+test "a signalled child reports the same exit code through the helper and the in-process path" {
+    provide { std.sys.Host, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, std.sys.ProcSys, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.services.Seatbelt.Off, aether_exec.shell.Cancellation.Never } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aesup")?
+        defer std.r#test.TempDir.close(move dir)?
+        let spec: aether_exec.supervisor.SpawnSpec = shell_spec(dir.path(), "kill -KILL $$$$", 5000, 100)
+        let h: Harness = harness()?
+        send(h.driver, aether_exec.supervisor.ControlCmd.Spawn { spec: spec.clone() })
+        assert supervise(h.opts) == 0u8
+        assert next_event(mut h.driver)? == SPAWNED_WIRE
+        assert next_event(mut h.driver)? == EXITED_WIRE
+        assert next_event(mut h.driver)?.starts_with("{\"kind\":\"reaped\",\"exit_code\":137,")
+        close_harness(h)
+
+        spec.cwd = ""
+        let child: aether_exec.supervisor.SupervisedProcess = aether_exec.supervisor.SupervisedProcess.spawn(.InProcess, move spec, false)?
+        defer child.close()
+        let out: aether_exec.shell.ShellCapture = aether_exec.shell.ShellCapture.new()
+        let err: aether_exec.shell.ShellCapture = aether_exec.shell.ShellCapture.new()
+        let status: Option<aether_exec.status.ExecStatusFile> = .None
+        let verdict: aether_exec.supervisor.Verdict = child.run_to_terminal([], mut out, mut err, mut status)
+        assert verdict is .Exited { code: 137, .. }
     }
 }

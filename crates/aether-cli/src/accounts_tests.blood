@@ -1,0 +1,58 @@
+namespace aether_cli
+
+priv const DEVICE_URL: str = "http://127.0.0.1:1/device"
+priv const ISSUER_URL: str = "http://127.0.0.1:1/issuer-token"
+
+priv fn body_of(req: http.ClientRequest) -> str {
+    match req.body {
+        .Text(data) => data.clone(),
+        .Json(data) => data.clone(),
+        .Bytes(data) => std.text.from_utf8_slice(data.view_of()) catch { std.Malformed { .. } => "" },
+        .Empty => "",
+    }
+}
+
+test "device login with a client id override refreshes with that id at the overridden token url" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+            let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-device")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let paths: aether_rpc.AppPaths = aether_rpc.AppPaths.from_roots(std.path.join(dir.path(), "config"), std.path.join(dir.path(), "data"))
+            http.ClientStubCtrl.on_post("/device", 200, "{\"device_code\":\"dc\",\"user_code\":\"UC\",\"verification_uri\":\"http://127.0.0.1:1/v\",\"expires_in\":600,\"interval\":1}")
+            http.ClientStubCtrl.on_post("/issuer-token", 200, "{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expires_in\":3600,\"token_type\":\"Bearer\"}")
+            run_auth(paths, .Device { provider: "openai", label: "d", device_url: .Some(DEVICE_URL), token_url: .Some(ISSUER_URL), client_id: .Some("my-client") })?
+
+            let stored: aether_auth.AccountRecord = aether_auth.CredentialVault.new(paths.vault_dir).load_accounts()?[0].clone()
+            assert stored.oauth_client_id == .Some("my-client")
+            assert stored.oauth_token_url == .Some(ISSUER_URL)
+
+            let pool: aether_auth.AccountPool = open_account_pool(paths, load_provider_specs(paths)?)?
+            defer aether_auth.AccountPool.close(move pool)
+            http.ClientStubCtrl.clear_requests()
+            let _ = pool.force_refresh("openai", stored.id)?
+            let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert sent.len() == 1
+            assert sent[0].url == ISSUER_URL
+            assert body_of(sent[0].clone()).contains("client_id=my-client")
+        }
+    }
+}
+
+test "browser launch returns before the opener exits and gives it null stdio" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-open")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let marker: str = std.path.join(dir.path(), "marker")
+        let cmd: std.sys.Command = std.sys.command("/bin/sh")
+        cmd.args.push("-c")
+        cmd.args.push(r#"sleep 1; r=; for fd in 0 1 2; do if [ /dev/fd/$fd -ef /dev/null ]; then r="${r}n"; else r="${r}x"; fi; done; echo $r > "$0.tmp"; mv "$0.tmp" "$0""#)
+        cmd.args.push(marker.clone())
+        launch_detached(move cmd)
+        assert !std.sys.Fs.exists(marker)?
+        for _ in 0..200u64 {
+            if std.sys.Fs.exists(marker)? { break }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        assert std.sys.Fs.read_text(marker)?.trim() == "nnn"
+    }
+}

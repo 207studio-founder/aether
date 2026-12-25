@@ -286,9 +286,9 @@ priv fn plan_run(paths: aether_rpc.AppPaths, pool: aether_auth.AccountPool, args
             model,
             max_turns: args.max_turns,
             max_tokens: limit_u32(args.max_tokens),
-            reasoning_effort: args.reasoning_effort.clone(),
+            reasoning_effort: args.reasoning_effort,
             service_tier: args.service_tier.clone(),
-            stream_idle_timeout_s: .Some(args.stream_idle_timeout),
+            stream_idle_timeout_s: .Some(whole_seconds(args.stream_idle_timeout)),
         },
         media: attachments.blocks.clone(),
         orient,
@@ -297,15 +297,16 @@ priv fn plan_run(paths: aether_rpc.AppPaths, pool: aether_auth.AccountPool, args
     }
 }
 
-pub fn open_exec_settings(paths: aether_rpc.AppPaths, workspace: str, sandbox: SandboxArg, policy: SandboxPolicyArg, trust_hooks: bool, roots: OperatorRoots, ledger_path: str, job_dir: str, launcher: aether_exec.supervisor.SupervisorLauncher) -> aether_exec.executor.ExecSettings needs { ExecHost } fails { CliError } {
+pub fn open_exec_settings(paths: aether_rpc.AppPaths, workspace: str, sandbox: SandboxArg, policy: aether_policy.SandboxPolicy, trust_hooks: bool, roots: OperatorRoots, ledger_path: str, job_dir: str, launcher: aether_exec.supervisor.SupervisorLauncher) -> aether_exec.executor.ExecSettings needs { ExecHost } fails { CliError } {
     let blobs: aether_core.BlobStore = try { aether_core.BlobStore.new(paths.blobs_dir)? } catch {
         e => fail CliError { message: e.message() },
     }
     let hooks: aether_exec.hook_runner.HookRunner = try { aether_exec.hook_runner.HookRunner.load_from_workspace(workspace, trust_hooks)? } catch {
         e => fail CliError { message: "$e" },
     }
-    let settings = aether_exec.executor.ExecSettings.new(workspace, policy.to_policy(), sandbox.to_config(), move hooks, move blobs)
-    settings.with_vault_dir(paths.vault_dir)
+    let settings = try { aether_exec.executor.ExecSettings.new(workspace, policy, sandbox.to_config(), move hooks, move blobs, .Some(paths.vault_dir.clone()))? } catch {
+        e => fail CliError { message: "$e" },
+    }
     settings.with_operator_roots(roots.read_roots, roots.write_scratch)
     settings.with_ledger_path(.Some(ledger_path.clone()))
     settings.with_job_dir(.Some(job_dir.clone()))
@@ -414,15 +415,17 @@ priv fn drive_run(
 }
 
 linear struct RunStores {
+    lock: aether_core.SessionWriteLock,
     tree: std.sync.Shared<std.sync.Mutex<aether_core.SessionTree>>,
     state: std.sync.Shared<std.sync.Mutex<aether_core.TaskState>>,
     receipts: std.sync.Shared<std.sync.Mutex<aether_core.ToolReceiptLedger>>,
 }
 
-priv fn RunStores.open(paths: aether_rpc.AppPaths, sid: str, ledger_path: str, goal: str) -> RunStores needs { std.sys.Fs } fails { CliError } {
-    let tree: aether_core.SessionTree = try { aether_core.SessionTree.open_or_create(paths.sessions_dir, sid)? } catch {
+fn RunStores.open(paths: aether_rpc.AppPaths, sid: str, ledger_path: str, goal: str) -> RunStores needs { std.sys.Fs } fails { CliError } {
+    let (tree, lock) = try { aether_core.SessionTree.open_or_create(paths.sessions_dir, sid)? } catch {
         e => fail session_failure(e),
     }
+    errdefer aether_core.SessionWriteLock.release(move lock)
     let (receipts, state) = try {
         let ledger: aether_core.ToolReceiptLedger = aether_core.ToolReceiptLedger.open_or_create(std.path.join_in(std.path.host_flavor(), paths.state_dir, "$sid.receipts.jsonl"))?
         (ledger, aether_core.TaskState.load_or_create(ledger_path, sid, goal)?)
@@ -430,17 +433,19 @@ priv fn RunStores.open(paths: aether_rpc.AppPaths, sid: str, ledger_path: str, g
         e => fail CliError { message: e.message() },
     }
     RunStores {
+        lock,
         tree: std.sync.Shared.new_mutex(tree),
         state: std.sync.Shared.new_mutex(state),
         receipts: std.sync.Shared.new_mutex(receipts),
     }
 }
 
-priv fn RunStores.close(move s: RunStores) {
-    let RunStores { tree, state, receipts } = move s
+fn RunStores.close(move s: RunStores) needs { std.sys.Fs } {
+    let RunStores { lock, tree, state, receipts } = move s
     std.sync.Shared.release_mutex(move tree)
     std.sync.Shared.release_mutex(move state)
     std.sync.Shared.release_mutex(move receipts)
+    aether_core.SessionWriteLock.release(move lock)
 }
 
 priv fn open_sink(path: Option<str>) -> Option<aether_agent.substrate.EventSink> needs { std.sys.Fs } fails { CliError } {
@@ -473,7 +478,7 @@ priv fn announce_run(sink: Option<aether_agent.substrate.EventSink>, plan: RunPl
 priv fn execute_run(paths: aether_rpc.AppPaths, args: RunArgs, plan: RunPlan, status_dir: str, launcher: aether_exec.supervisor.SupervisorLauncher) needs { aether_wire.AccountPool, RunHost } fails { CliError } {
     let sink: Option<aether_agent.substrate.EventSink> = open_sink(args.events)?
     let roots: OperatorRoots = authorize_operator_roots(args.workspace, paths.vault_dir, args.read_root, args.write_scratch)?
-    std.sys.Stdio.eprintln("[aether] sandbox: ${capability_line(args.sandbox_policy.to_policy(), args.sandbox.to_config(), roots.read_roots, roots.write_scratch)}")
+    std.sys.Stdio.eprintln("[aether] sandbox: ${capability_line(args.sandbox_policy, args.sandbox.to_config(), roots.read_roots, roots.write_scratch)}")
     let settings = open_exec_settings(paths, args.workspace, args.sandbox, args.sandbox_policy, args.trust_hooks, roots, plan.ledger_path, plan.job_dir, launcher)?
     settings.with_exec_status_dir(.Some(status_dir.clone()))
     let identity: aether_core.AttemptIdentity = new_identity(plan.session_id, "run_1")?
@@ -481,8 +486,8 @@ priv fn execute_run(paths: aether_rpc.AppPaths, args: RunArgs, plan: RunPlan, st
     let stores: RunStores = RunStores.open(paths, plan.session_id, plan.ledger_path, plan.prompt)?
     defer RunStores.close(move stores)
     let tools = aether_exec.executor.ToolExecutor.new(move settings, identity.attempt_id)
-    tools.set_default_shell_timeout(args.sh_timeout)
-    tools.set_default_detach_after(args.exec_detach_after)
+    tools.set_default_shell_timeout(whole_seconds(args.sh_timeout))
+    tools.set_default_detach_after(whole_seconds(args.exec_detach_after))
     let executor = std.sync.Shared.new_mutex<aether_exec.executor.ToolExecutor>(move tools)
     defer aether_agent.live.release_executor(move executor)
     announce_run(sink, plan, args.workspace)
@@ -493,7 +498,7 @@ priv fn execute_run(paths: aether_rpc.AppPaths, args: RunArgs, plan: RunPlan, st
     defer std.sync.Shared.release_mutex(move progress)
     let guard = aether_agent.substrate.ProgramStatusGuard.start("run", sink.clone())
     let turn = aether_agent.live.HostedTurn {
-        client: wire_client(args.stream_idle_timeout),
+        client: wire_client(args.stream_idle_timeout, args.connect_timeout),
         config: plan.config.clone(),
         prompt: plan.prompt.clone(),
         media: plan.media.clone(),

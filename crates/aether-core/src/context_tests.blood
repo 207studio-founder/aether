@@ -50,7 +50,8 @@ test "assembled anchor stays on the compaction summary when tool results are ins
     provide { std.sys.Host } {
         let dir: std.test.TempDir = std.test.TempDir.with_prefix("anchor")?
         defer std.test.TempDir.close_quiet(move dir)
-        let tree: SessionTree = SessionTree.open_or_create(dir.path(), "anchor-s1")?
+        let (tree, lock) = SessionTree.open_or_create(dir.path(), "anchor-s1")?
+        defer SessionWriteLock.release(move lock)
         for i in 0..8 {
             let _ = tree.append_message(Message.user_text("turn $i"))?
         }
@@ -59,7 +60,7 @@ test "assembled anchor stays on the compaction summary when tool results are ins
         let state: TaskState = TaskState.new("anchor", "session")
         let .Some(snapshot) = tree.prepare_compaction_snapshot(4, state) else { fail JsonError.of("no snapshot") }
         let prepared: PreparedCompaction = build_prepared_compaction(move snapshot)
-        let .Some(_) = tree.commit_prepared_compaction(prepared, 0)? else { fail JsonError.of("not committed") }
+        let .Some(_) = tree.commit_prepared_compaction(prepared)? else { fail JsonError.of("not committed") }
         let before: AssembledContext = assembler.assemble_with_system(tree, "SYS")
         assert before.cache_anchor_index == .Some(0)
         let _ = tree.append_message(dangling_use("late")?)?

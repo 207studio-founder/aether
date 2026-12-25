@@ -1,5 +1,9 @@
 namespace aether_rpc;
 
+pub struct PathsError {
+    pub message: str,
+}
+
 pub struct AppPaths {
     pub providers_toml: str,
     pub vault_dir: str,
@@ -18,13 +22,19 @@ pub fn AppPaths.from_roots(config_dir: str, data_dir: str) -> AppPaths {
     }
 }
 
-pub fn AppPaths.resolve() -> AppPaths needs { std.sys.Env } {
-    if std.sys.Env.var("AETHER_HOME") is .Some(home) {
+pub fn AppPaths.resolve() -> AppPaths needs { std.sys.Env } fails { PathsError } {
+    if env_non_empty("AETHER_HOME") is .Some(found) {
+        let home: str = require_absolute(.Some(found))?
         return AppPaths.from_roots(join_path(home, "config"), join_path(home, "data"))
     }
-    let cfg: str = join_path(platform_dir(true) ?? ".", "aether")
-    let data: str = join_path(platform_dir(false) ?? ".", "aether")
-    AppPaths.from_roots(cfg, data)
+    let cfg: str = require_absolute(platform_dir(true))?
+    let data: str = require_absolute(platform_dir(false))?
+    AppPaths.from_roots(join_path(cfg, "aether"), join_path(data, "aether"))
+}
+
+priv fn require_absolute(root: Option<str>) -> str fails { PathsError } {
+    if root is .Some(path) && std.path.OsPath.from_str(path).is_absolute() { return path.clone() }
+    fail PathsError { message: "no absolute data root: set AETHER_HOME or HOME to an absolute path" }
 }
 
 priv fn join_path(base: str, name: str) -> str {

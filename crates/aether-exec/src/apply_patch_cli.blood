@@ -8,7 +8,15 @@ priv enum FilePatchOp {
 
 priv struct PatchHunk {
     hint_old_start: Option<u64>
+    anchors: Vec<str>
     lines: Vec<HunkLine>
+}
+
+@derive(Copy)
+priv struct HunkRange {
+    old_start: u64
+    old_count: u64
+    new_count: u64
 }
 
 priv enum HunkLine {
@@ -37,10 +45,14 @@ priv fn write_file(path: str, content: str) needs { std.sys.Fs } fails { ApplyPa
     }
 }
 
-pub fn run_apply_patch_stdin(workspace: str, policy: aether_policy.SandboxPolicy, input: str) -> str needs { std.sys.Fs } fails { ApplyPatchError } {
+pub fn run_apply_patch_stdin(workspace: str, policy: aether_policy.SandboxPolicy, input: str) -> str needs { std.sys.Fs, std.sys.Env } fails { ApplyPatchError } {
     let ops = parse_patch_input(input)?
     if ops.len() == 0 { fail ApplyPatchError { message: "empty patch: no file operations found" } }
-    let gate = aether_policy.PolicyGate.new(workspace, policy)
+    let gate = try {
+        aether_policy.PolicyGate.new(workspace, policy, std.sys.Env.var(aether_exec.shell.AETHER_VAULT_DIR_ENV))?
+    } catch {
+        e => fail ApplyPatchError { message: "$e" },
+    }
     let summary: Vec<str> = []
     for op in ops {
         summary.push(apply_file_op(gate, op)?)
@@ -52,7 +64,7 @@ priv fn apply_file_op(gate: aether_policy.PolicyGate, op: FilePatchOp) -> str ne
     match op {
         .Add { path, lines } => {
             let resolved = resolve(gate, path)?
-            write_file(resolved, join_lines(lines, true))?
+            write_file(resolved, aether_exec.patch.TextLines.join(aether_exec.patch.TextLines { lines: lines.clone(), ending: "\n", trailing: true }))?
             "A $path"
         },
         .Delete { path } => {
@@ -73,13 +85,11 @@ priv fn apply_file_op(gate: aether_policy.PolicyGate, op: FilePatchOp) -> str ne
             } catch {
                 e => fail ApplyPatchError { message: "failed to read $path: $e" },
             }
-            let trailing_nl = existing.ends_with("\n") || existing.is_empty()
-            let file_lines: Vec<str> = []
-            for line in existing.lines() { file_lines.push(line.clone()) }
+            let file = aether_exec.patch.TextLines.split(existing)
             for i in 0..hunks.len() {
-                apply_hunk(mut file_lines, hunks[i], path, i + 1)?
+                apply_hunk(mut file.lines, hunks[i], path, i + 1)?
             }
-            let updated = join_lines(file_lines, trailing_nl)
+            let updated = aether_exec.patch.TextLines.join(file)
             match move_to {
                 .Some(dest) => {
                     let dest_resolved = resolve(gate, dest)?
@@ -94,13 +104,6 @@ priv fn apply_file_op(gate: aether_policy.PolicyGate, op: FilePatchOp) -> str ne
             }
         },
     }
-}
-
-priv fn join_lines(lines: Vec<str>, trailing_nl: bool) -> str {
-    if lines.len() == 0 { return "" }
-    let out = std.text.join(lines, "\n")
-    if trailing_nl { out.push("\n") }
-    out
 }
 
 priv fn parse_patch_input(input: str) -> Vec<FilePatchOp> fails { ApplyPatchError } {
@@ -129,13 +132,11 @@ priv fn is_file_directive(line: str) -> bool {
     line.starts_with("*** Add File:") || line.starts_with("*** Delete File:") || line.starts_with("*** Update File:")
 }
 
-priv fn flush_hunk(mut hunks: Vec<PatchHunk>, mut hint: Option<u64>, mut lines: Vec<HunkLine>) {
-    if lines.len() > 0 {
-        let taken: Vec<HunkLine> = []
-        for line in lines { taken.push(line.clone()) }
-        hunks.push(PatchHunk { hint_old_start: hint, lines: taken })
-    }
+priv fn flush_hunk(mut hunks: Vec<PatchHunk>, mut hint: Option<u64>, mut anchors: Vec<str>, mut lines: Vec<HunkLine>) {
+    if lines.len() == 0 { return }
+    hunks.push(PatchHunk { hint_old_start: hint, anchors: anchors.clone(), lines: lines.clone() })
     hint = .None
+    anchors = []
     lines = []
 }
 
@@ -185,28 +186,34 @@ priv fn parse_codex_patch(lines: Vec<str>) -> Vec<FilePatchOp> fails { ApplyPatc
             }
             let hunks: Vec<PatchHunk> = []
             let hint: Option<u64> = .None
+            let anchors: Vec<str> = []
             let current: Vec<HunkLine> = []
             while idx < lines.len() {
                 let cur = lines[idx].clone()
+                if hunk_line(cur) is .Some(parsed) {
+                    current.push(parsed.clone())
+                    idx += 1
+                    continue
+                }
                 if cur.trim() == "*** End Patch" || is_file_directive(cur) { break }
                 if cur.trim() == "*** End of File" {
                     idx += 1
                     continue
                 }
                 if cur.starts_with("@@") {
-                    flush_hunk(mut hunks, mut hint, mut current)
-                    hint = parse_unified_hunk_start(cur)
+                    flush_hunk(mut hunks, mut hint, mut anchors, mut current)
+                    if parse_hunk_range(cur) is .Some(range) {
+                        hint = .Some(range_hint(range))
+                    } else {
+                        let anchor = cur[2..].trim()
+                        if !anchor.is_empty() { anchors.push(anchor.clone()) }
+                    }
                     idx += 1
                     continue
                 }
-                if hunk_line(cur) is .Some(parsed) {
-                    current.push(parsed.clone())
-                } else {
-                    fail ApplyPatchError { message: "invalid hunk line in $path: $cur" }
-                }
-                idx += 1
+                fail ApplyPatchError { message: "invalid hunk line in $path: $cur" }
             }
-            flush_hunk(mut hunks, mut hint, mut current)
+            flush_hunk(mut hunks, mut hint, mut anchors, mut current)
             ops.push(.Update { path, move_to, hunks })
             continue
         }
@@ -243,24 +250,18 @@ priv fn parse_unified_diff(lines: Vec<str>) -> Vec<FilePatchOp> fails { ApplyPat
         while idx < lines.len() && !ends_diff_file(lines[idx]) {
             let cur = lines[idx].clone()
             if !cur.starts_with("@@") {
+                if hunks.len() > 0 && is_stray_body_line(cur) {
+                    fail ApplyPatchError { message: "unified diff hunk is longer than its header counts in $old_path: $cur" }
+                }
                 idx += 1
                 continue
             }
-            let hint = parse_unified_hunk_start(cur)
-            idx += 1
-            let body: Vec<HunkLine> = []
-            while idx < lines.len() {
-                let hl = lines[idx].clone()
-                if hl.starts_with("@@") || ends_diff_file(hl) { break }
-                if hl == "\\ No newline at end of file" {
-                    idx += 1
-                    continue
-                }
-                let .Some(parsed) = hunk_line(hl) else { break }
-                body.push(parsed.clone())
-                idx += 1
+            let .Some(range) = parse_hunk_range(cur) else {
+                fail ApplyPatchError { message: "invalid unified diff hunk header in $old_path: $cur" }
             }
-            hunks.push(PatchHunk { hint_old_start: hint, lines: body })
+            idx += 1
+            let body = read_counted_body(lines, mut idx, range, old_path)?
+            hunks.push(PatchHunk { hint_old_start: .Some(range_hint(range)), anchors: [], lines: body })
         }
 
         if old_path == "/dev/null" {
@@ -295,12 +296,54 @@ priv fn normalize_diff_path(raw: str) -> str {
     token
 }
 
-priv fn parse_unified_hunk_start(header: str) -> Option<u64> {
-    let minus = header.find("-") catch { std.NotFound { .. } => return .None }
-    let end = minus + 1
-    while end < header.len() && header.byte(end) >= '0' && header.byte(end) <= '9' { end += 1 }
-    let n = std.num.parse_u64(header[minus + 1..end]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
-    .Some(if n == 0 { 0 } else { n - 1 })
+priv fn parse_line_span(word: str, sign: str) -> Option<(u64, u64)> {
+    let .Some(body) = after(word, sign) else { return .None }
+    let parts = body.split(",")
+    if parts.len() == 0 || parts.len() > 2 { return .None }
+    let start = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if parts.len() == 1 { return .Some((start, 1)) }
+    let count = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    .Some((start, count))
+}
+
+priv fn parse_hunk_range(header: str) -> Option<HunkRange> {
+    let words = std.text.split_whitespace(header)
+    if words.len() < 3 || words[0] != "@@" { return .None }
+    let .Some(old) = parse_line_span(words[1], "-") else { return .None }
+    let .Some(new) = parse_line_span(words[2], "+") else { return .None }
+    .Some(HunkRange { old_start: old.0, old_count: old.1, new_count: new.1 })
+}
+
+priv fn range_hint(range: HunkRange) -> u64 {
+    if range.old_start == 0 { 0 } else { range.old_start - 1 }
+}
+
+priv fn is_stray_body_line(line: str) -> bool {
+    line != "-- " && (line.starts_with(" ") || line.starts_with("+") || line.starts_with("-"))
+}
+
+priv fn read_counted_body(lines: Vec<str>, mut idx: u64, range: HunkRange, path: str) -> Vec<HunkLine> fails { ApplyPatchError } {
+    let old_left = range.old_count
+    let new_left = range.new_count
+    let body: Vec<HunkLine> = []
+    while old_left > 0 || new_left > 0 {
+        if idx >= lines.len() { fail ApplyPatchError { message: "unified diff hunk is shorter than its header counts in $path" } }
+        let line = lines[idx].clone()
+        idx += 1
+        if line.starts_with("\\") { continue }
+        let .Some(parsed) = hunk_line(line) else {
+            fail ApplyPatchError { message: "unified diff hunk is shorter than its header counts in $path: $line" }
+        }
+        let takes_old = !(parsed is .Add(_))
+        let takes_new = !(parsed is .Remove(_))
+        if (takes_old && old_left == 0) || (takes_new && new_left == 0) {
+            fail ApplyPatchError { message: "unified diff hunk does not match its header counts in $path: $line" }
+        }
+        if takes_old { old_left -= 1 }
+        if takes_new { new_left -= 1 }
+        body.push(parsed.clone())
+    }
+    body
 }
 
 priv fn splice(mut file_lines: Vec<str>, at: u64, removed: u64, inserted: Vec<str>) {
@@ -324,18 +367,31 @@ priv fn apply_hunk(mut file_lines: Vec<str>, hunk: PatchHunk, path: str, hunk_nu
             .Add(s) => new_seq.push(s.clone()),
         }
     }
+    let from: u64 = 0
+    for anchor in hunk.anchors {
+        let .Some(at) = find_anchor(file_lines, anchor, from) else {
+            fail ApplyPatchError { message: "failed to find hunk #$hunk_num anchor `$anchor` in $path" }
+        }
+        from = at + 1
+    }
     if old_seq.len() == 0 {
         let insert_at = match hunk.hint_old_start {
             .Some(i) => std.num.min(i, file_lines.len()),
-            .None => file_lines.len(),
+            .None => if hunk.anchors.len() > 0 { from } else { file_lines.len() },
         }
         splice(mut file_lines, insert_at, 0, new_seq)
         return
     }
-    let .Some(pos) = find_match_position(file_lines, old_seq, hunk.hint_old_start) else {
+    let rest: Vec<str> = []
+    for i in from..file_lines.len() { rest.push(file_lines[i].clone()) }
+    let hint: Option<u64> = match hunk.hint_old_start {
+        .Some(i) => .Some(if i > from { i - from } else { 0 }),
+        .None => .None,
+    }
+    let .Some(pos) = find_match_position(rest, old_seq, hint) else {
         fail ApplyPatchError { message: "failed to find hunk #$hunk_num context in $path" }
     }
-    splice(mut file_lines, pos, old_seq.len(), new_seq)
+    splice(mut file_lines, from + pos, old_seq.len(), new_seq)
 }
 
 @derive(Copy)
@@ -353,6 +409,16 @@ priv fn lines_match(a: str, b: str, mode: Looseness) -> bool {
         .Trimmed => a.trim() == b.trim(),
         .Collapsed => std.text.split_whitespace(a) == std.text.split_whitespace(b),
     }
+}
+
+priv fn find_anchor(haystack: Vec<str>, anchor: str, from: u64) -> Option<u64> {
+    let modes: Vec<Looseness> = [.Exact, .TrailingSpace, .Trimmed, .Collapsed]
+    for mode in modes {
+        for i in from..haystack.len() {
+            if lines_match(haystack[i], anchor, mode) { return .Some(i) }
+        }
+    }
+    .None
 }
 
 priv fn matches_at(haystack: Vec<str>, needle: Vec<str>, start: u64, mode: Looseness) -> bool {

@@ -16,6 +16,15 @@ pub fn SandboxPolicy.wire_name(p: SandboxPolicy) -> str {
     }
 }
 
+pub fn SandboxPolicy.from_wire_name(name: str) -> Option<SandboxPolicy> {
+    match name {
+        "read_only" | "read-only" => .Some(SandboxPolicy.ReadOnly),
+        "workspace_write" | "workspace-write" => .Some(SandboxPolicy.WorkspaceWrite),
+        "full_access" | "full-access" => .Some(SandboxPolicy.FullAccess),
+        _ => .None,
+    }
+}
+
 pub enum PolicyError {
     PathEscape(str),
     ProtectedPath(str),
@@ -23,6 +32,8 @@ pub enum PolicyError {
     BlockedCommand(str),
     ReadRootNotAuthorized(str),
     WriteScratchNotAuthorized(str),
+    InvalidWorkspace(str),
+    VaultDenied(str),
     Io(std.sys.IoError),
 }
 
@@ -35,6 +46,8 @@ impl std.Show for PolicyError {
             PolicyError.BlockedCommand(d) => s.push("blocked destructive shell command: $d"),
             PolicyError.ReadRootNotAuthorized(d) => s.push("external read root not authorized: $d"),
             PolicyError.WriteScratchNotAuthorized(d) => s.push("write scratch not authorized: $d"),
+            PolicyError.InvalidWorkspace(d) => s.push("workspace is not an existing directory: $d"),
+            PolicyError.VaultDenied(d) => s.push("credential vault access denied: $d"),
             PolicyError.Io(e) => s.push("io error: ${e.kind.message()}: ${e.path}"),
         }
     }
@@ -45,14 +58,35 @@ pub struct PolicyGate {
     priv mode: SandboxPolicy,
     priv refs: Vec<str>,
     priv scratch: Option<str>,
+    priv vault: Option<str>,
 }
 
-pub fn PolicyGate.new(workspace: str, policy: SandboxPolicy) -> PolicyGate needs { std.sys.Fs } {
-    PolicyGate { root: canonical_or_self(workspace), mode: policy, refs: [], scratch: .None }
+pub fn PolicyGate.new(workspace: str, policy: SandboxPolicy, vault_dir: Option<str>) -> PolicyGate needs { std.sys.Fs } fails { PolicyError } {
+    let root = try { canonical(workspace)? } catch { std.sys.IoError { .. } => fail PolicyError.InvalidWorkspace(workspace.clone()) }
+    let is_dir = try { std.sys.Fs.lstat(root)?.kind == std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false }
+    if !is_dir {
+        fail PolicyError.InvalidWorkspace(workspace.clone())
+    }
+    let vault: Option<str> = .None
+    if vault_dir is .Some(dir) {
+        vault = .Some(absolute_path(dir)?)
+    }
+    PolicyGate { root, mode: policy, refs: [], scratch: .None, vault }
+}
+
+priv fn absolute_path(path: str) -> str needs { std.sys.Fs } fails { PolicyError } {
+    try {
+        let _ = std.sys.Fs.resolve(path)?
+        std.path.join_in(std.path.host_flavor(), std.sys.Fs.resolve(".")?, path)
+    } catch { std.sys.IoError { kind, path: at } => fail PolicyError.Io(std.sys.IoError { kind, path: at.clone() }) }
 }
 
 pub fn PolicyGate.with_operator_roots(move gate: PolicyGate, move read_roots: Vec<str>, move write_scratch: Option<str>) -> PolicyGate {
-    PolicyGate { root: gate.root.clone(), mode: gate.mode, refs: read_roots, scratch: write_scratch }
+    PolicyGate { root: gate.root.clone(), mode: gate.mode, refs: read_roots, scratch: write_scratch, vault: gate.vault.clone() }
+}
+
+pub fn PolicyGate.vault_dir(gate: PolicyGate) -> Option<str> {
+    gate.vault.clone()
 }
 
 pub fn PolicyGate.read_roots(gate: PolicyGate) -> Vec<str> {
@@ -76,6 +110,7 @@ pub fn PolicyGate.resolve_path(gate: PolicyGate, rel_or_abs: str, is_write: bool
         fail PolicyError.ReadOnlyViolation(rel_or_abs.clone())
     }
     let joined = std.path.join_in(std.path.host_flavor(), gate.root, rel_or_abs)
+    refuse_vault(gate, rel_or_abs, joined)?
     if gate.mode == SandboxPolicy.FullAccess {
         return joined
     }
@@ -87,6 +122,24 @@ pub fn PolicyGate.resolve_path(gate: PolicyGate, rel_or_abs: str, is_write: bool
         fail PolicyError.ProtectedPath(rel_or_abs.clone())
     }
     resolved.clone()
+}
+
+priv fn refuse_vault(gate: PolicyGate, raw: str, joined: str) needs { std.sys.Fs } fails { PolicyError } {
+    let .Some(vault) = gate.vault else { return }
+    let lexical = std.path.normalize_in(std.path.host_flavor(), joined)
+    let reached: Vec<str> = [lexical.clone()]
+    let forms: Vec<str> = []
+    try {
+        reached.push(try { physical(joined)? } catch { std.sys.IoError { .. } => physical(lexical)? })
+        forms = vault_forms(vault)?
+    } catch { std.sys.IoError { kind, path } => fail PolicyError.Io(std.sys.IoError { kind, path: path.clone() }) }
+    for form in forms {
+        for path in reached {
+            if paths_overlap(path, form) {
+                fail PolicyError.VaultDenied(raw.clone())
+            }
+        }
+    }
 }
 
 priv fn resolve_external(gate: PolicyGate, joined: str, raw: str, is_write: bool) -> str needs { std.sys.Fs } fails { PolicyError } {
@@ -109,39 +162,13 @@ priv fn resolve_external(gate: PolicyGate, joined: str, raw: str, is_write: bool
     fail PolicyError.PathEscape(raw.clone())
 }
 
-priv fn blocked_patterns() -> Vec<str> {
-    let root = "/"
-    let colon = ":"
-    let self_pipe = "$colon|$colon&"
-    let mk = "mk"
-    let flag = "-"
-    let if_arg = "if="
-    [
-        "rm ${flag}rf $root",
-        "rm ${flag}rf $root*",
-        "rm ${flag}fr $root",
-        "rm ${flag}r ${flag}f $root",
-        "$colon(){$self_pipe};$colon",
-        "$colon(){ $self_pipe };$colon",
-        "${mk}fs.",
-        "dd $if_arg${root}dev/zero of=${root}dev/",
-        ">${root}dev/sda",
-        "> ${root}dev/sda",
-        "shutdown ${flag}h",
-    ]
-}
-
 pub fn PolicyGate.check_shell(gate: PolicyGate, cmd: str) fails { PolicyError } {
     PolicyGate.check_shell_with_seatbelt(gate, cmd, false)?
 }
 
 pub fn PolicyGate.check_shell_with_seatbelt(gate: PolicyGate, cmd: str, seatbelt_active: bool) fails { PolicyError } {
-    let lower = std.text.ascii_lower_str(cmd)
-    let compact = std.text.join(std.text.split_whitespace(lower), " ")
-    for pat in blocked_patterns() {
-        if compact.contains(pat) {
-            fail PolicyError.BlockedCommand(pat.clone())
-        }
+    if destructive_shell_command(cmd) is .Some(what) {
+        fail PolicyError.BlockedCommand(what)
     }
     if gate.mode == SandboxPolicy.ReadOnly && !seatbelt_active {
         if first_shell_mutation_token(cmd) is .Some(tok) {

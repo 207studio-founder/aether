@@ -105,12 +105,15 @@ pub fn FileReceiptCache.store(cache: FileReceiptCache, receipt: CachedReceipt) n
     let .Some(path) = entry_path(cache, receipt.key) else {
         fail aether_exec.supervisor.SupervisorError { reason: "invalid receipt key `${receipt.key}`" }
     }
-    write_replace(path, pretty(receipt.encode()))?
+    try {
+        std.sys.Fs.make_dir_all(cache.dir)?
+        std.sys.Fs.write_durable(path, std.bytes.of_str(receipt.encode()), std.os.SyncMode.Stable)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail aether_exec.supervisor.SupervisorError { reason: io_text(kind) }
+    }
 }
 
 priv enum ServiceReq {
-    Ping,
-    Lookup { key: str },
     Claim { key: str },
     Release { key: str },
     Store { receipt: CachedReceipt },
@@ -126,11 +129,6 @@ priv enum ServiceResp {
 
 priv fn ServiceReq.encode(r: ServiceReq) -> str {
     match r {
-        .Ping => "{\"op\":\"ping\"}",
-        .Lookup { key } => {
-            let text: str = std.json.encode(key.clone())
-            "{\"op\":\"lookup\",\"key\":$text}"
-        },
         .Claim { key } => {
             let text: str = std.json.encode(key.clone())
             "{\"op\":\"claim\",\"key\":$text}"
@@ -165,8 +163,6 @@ priv fn ServiceResp.encode(r: ServiceResp) -> str {
 priv fn decode_request(line: str) -> ServiceReq fails { aether_exec.supervisor.SupervisorError } {
     let doc: std.json.Value = parse_object(line)?
     let op: str = str_member(doc, "op")?
-    if op == "ping" { return .Ping }
-    if op == "lookup" { return .Lookup { key: str_member(doc, "key")? } }
     if op == "claim" { return .Claim { key: str_member(doc, "key")? } }
     if op == "release" { return .Release { key: str_member(doc, "key")? } }
     if op == "store" {
@@ -262,16 +258,10 @@ priv fn serve_line(mut state: ServiceState, at: u64, line: str) needs { std.sys.
     match decoded {
         .Err(e) => reply(raw, ServiceResp.Failed { message: e.reason.clone() }),
         .Ok(req) => match req {
-            .Ping => reply(raw, ServiceResp.Done),
-            .Lookup { key } => match state.cache.lookup(key) {
-                .Some(receipt) => reply(raw, ServiceResp.Hit { receipt: receipt.duplicate() }),
-                .None => reply(raw, ServiceResp.Miss),
-            },
             .Claim { key } => match state.cache.lookup(key) {
                 .Some(receipt) => reply(raw, ServiceResp.Hit { receipt: receipt.duplicate() }),
                 .None => {
                     let now: u64 = std.sys.Clock.now()
-                    expire_claims(mut state, now)
                     let held: bool = false
                     for claim in state.claims {
                         if claim.key == key { held = true }
@@ -357,20 +347,25 @@ priv fn read_conn(mut conn: Conn, mut poller: std.sys.Poller) needs { std.sys.Fs
     }
 }
 
-priv fn serve(mut state: ServiceState, mut poller: std.sys.Poller, listener: std.os.Fd, listen_raw: i32, idle_ns: u64)
+priv fn next_wait_ns(state: ServiceState, now: u64, poll_ns: u64) -> u64 {
+    let wait: u64 = poll_ns
+    for claim in state.claims {
+        let remaining: u64 = if claim.expires_ns > now { claim.expires_ns - now } else { 0u64 }
+        wait = std.num.min(wait, remaining)
+    }
+    wait
+}
+
+priv fn serve(mut state: ServiceState, mut poller: std.sys.Poller, listener: std.os.Fd, idle_ns: u64)
     needs { std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock }
     fails { std.sys.IoError }
 {
     let poll_ns: u64 = std.num.min(std.num.max(idle_ns / 4, 25000000u64), 1000000000u64)
     let events: Vec<std.sys.PollEvent> = []
     loop {
-        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(poll_ns))?
-        if ready == 0 {
-            let now: u64 = std.sys.Clock.now()
-            if state.conns.is_empty() && state.claims.is_empty() && now - state.last_activity_ns >= idle_ns { return }
-            continue
-        }
-        for i in 0..events.len() {
+        let wait_ns: u64 = next_wait_ns(state, std.sys.Clock.now(), poll_ns)
+        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
+        for i in 0..ready {
             let token: u64 = events[i].token.raw
             if token == 0 {
                 let accepted: std.os.Fd = std.sys.Unix.accept(listener)?
@@ -386,8 +381,28 @@ priv fn serve(mut state: ServiceState, mut poller: std.sys.Poller, listener: std
                 }
             }
         }
+        expire_claims(mut state, std.sys.Clock.now())
         drain_lines(mut state)
         reap_closed(mut state)
+        if ready == 0 && state.conns.is_empty() && state.claims.is_empty() && std.sys.Clock.now() - state.last_activity_ns >= idle_ns { return }
+    }
+}
+
+priv fn lock_socket(socket_path: str) -> i32 needs { std.sys.Fs } fails { aether_exec.supervisor.SupervisorError } {
+    try {
+        let lock: std.os.Fd = std.sys.Fs.open("$socket_path.lock", std.sys.OpenHow.ReadWriteCreate)?
+        let locked: Result<(), std.sys.IoError> = try std.sys.Fs.lock(lock, std.os.FlockMode.ExclusiveNonBlocking)
+        let raw: i32 = std.os.into_raw(move lock)
+        if locked is .Err(e) {
+            close_raw(raw)
+            fail e.clone()
+        }
+        raw
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let why: str = if kind is .WouldBlock { "another daemon holds the socket lock" } else { io_text(kind) }
+            fail aether_exec.supervisor.SupervisorError { reason: "lock $socket_path: $why" }
+        }
     }
 }
 
@@ -406,6 +421,8 @@ pub fn serve_auto_idle_receipt_daemon(socket_path: str, cache_dir: str, idle_tim
             fail aether_exec.supervisor.SupervisorError { reason: "create socket dir: $why" }
         }
     }
+    let lock_raw: i32 = lock_socket(socket_path)?
+    defer close_raw(lock_raw)
     aether_exec.unlink_quiet(socket_path)
     let listener: std.os.Fd = try { std.sys.Unix.listen(socket_path, 64i32)? } catch {
         std.sys.IoError { kind, .. } => {
@@ -413,6 +430,7 @@ pub fn serve_auto_idle_receipt_daemon(socket_path: str, cache_dir: str, idle_tim
             fail aether_exec.supervisor.SupervisorError { reason: "bind $socket_path: $why" }
         }
     }
+    defer aether_exec.unlink_quiet(socket_path)
     let listen_raw: i32 = std.os.into_raw(move listener)
     let listening: std.os.Fd = std.os.from_raw(listen_raw)
     let state: ServiceState = ServiceState {
@@ -425,7 +443,7 @@ pub fn serve_auto_idle_receipt_daemon(socket_path: str, cache_dir: str, idle_tim
     let failure: Option<str> = try {
         let poller: std.sys.Poller = std.sys.Poll.open()?
         std.sys.Poll.register(mut poller, listen_raw, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
-        serve(mut state, mut poller, listening, listen_raw, idle_ns)?
+        serve(mut state, mut poller, listening, idle_ns)?
         std.sys.Poll.close(mut poller)?
         Option<str>.None
     } catch {
@@ -434,7 +452,6 @@ pub fn serve_auto_idle_receipt_daemon(socket_path: str, cache_dir: str, idle_tim
     for conn in state.conns { close_raw(conn.raw) }
     close_raw(std.os.into_raw(move listening))
     if failure is .Some(why) { fail aether_exec.supervisor.SupervisorError { reason: "accept failed: $why" } }
-    try { std.sys.Fs.remove(socket_path)? } catch { std.sys.IoError { .. } => return }
 }
 
 pub struct ReceiptCacheClient {

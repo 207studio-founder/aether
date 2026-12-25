@@ -139,15 +139,6 @@ pub fn PkcePair.generate() -> PkcePair needs { std.sys.Random } fails { AuthErro
     }
 }
 
-pub fn PkcePair.from_verifier_for_test(code_verifier: str, state: str) -> PkcePair {
-    PkcePair {
-        code_verifier: SecretText.new(code_verifier),
-        code_challenge: s256_challenge(code_verifier),
-        state: state.clone(),
-        nonce: "test-nonce",
-    }
-}
-
 priv fn append_url_query(base: str, query: str) -> str {
     let head = base.clone()
     let fragment: str = ""
@@ -173,14 +164,32 @@ pub fn build_authorize_url(spec: ProviderAuthSpec, pkce: PkcePair, redirect_uri:
     } catch {
         std.Malformed { .. } => fail .Url { message: "relative URL without a base" },
     }
-    let query: str = ""
-    if spec.id == "openrouter" {
-        form_push(mut query, "callback_url", redirect_uri)
-        form_push(mut query, "code_challenge", pkce.code_challenge)
-        form_push(mut query, "code_challenge_method", "S256")
-        return append_url_query(base, query)
+    let query = match spec.oauth_flow {
+        .OpenRouterKey => openrouter_authorize_query(pkce, redirect_uri),
+        .StandardPkce => pkce_authorize_query(spec, pkce, redirect_uri)?,
+        .DynamicClient => {
+            let query = pkce_authorize_query(spec, pkce, redirect_uri)?
+            form_push(mut query, "agent_name_hint", "Aether")
+            if host_id is .Some(hid) {
+                form_push(mut query, "ext_agent_host_id", hid)
+            }
+            query
+        },
     }
+    append_url_query(base, query)
+}
+
+priv fn openrouter_authorize_query(pkce: PkcePair, redirect_uri: str) -> str {
+    let query: str = ""
+    form_push(mut query, "callback_url", redirect_uri)
+    form_push(mut query, "code_challenge", pkce.code_challenge)
+    form_push(mut query, "code_challenge_method", "S256")
+    query
+}
+
+priv fn pkce_authorize_query(spec: ProviderAuthSpec, pkce: PkcePair, redirect_uri: str) -> str fails { AuthError } {
     let .Some(client_id) = spec.client_id else { fail .InvalidConfig { message: "missing client_id for PKCE" } }
+    let query: str = ""
     form_push(mut query, "response_type", "code")
     form_push(mut query, "client_id", client_id)
     form_push(mut query, "redirect_uri", redirect_uri)
@@ -188,12 +197,6 @@ pub fn build_authorize_url(spec: ProviderAuthSpec, pkce: PkcePair, redirect_uri:
     form_push(mut query, "code_challenge_method", "S256")
     form_push(mut query, "state", pkce.state)
     form_push(mut query, "nonce", pkce.nonce)
-    if client_id == "dynamic_agent_client" {
-        form_push(mut query, "agent_name_hint", "Aether")
-        if host_id is .Some(hid) {
-            form_push(mut query, "ext_agent_host_id", hid)
-        }
-    }
     if !spec.scopes.is_empty() {
         let scope = std.text.join(spec.scopes, " ")
         form_push(mut query, "scope", scope)
@@ -202,7 +205,7 @@ pub fn build_authorize_url(spec: ProviderAuthSpec, pkce: PkcePair, redirect_uri:
         let value = spec.extra_params.lookup(key.clone()) ?? ""
         form_push(mut query, key, value)
     }
-    append_url_query(base, query)
+    query
 }
 
 pub linear struct LoopbackServer {
@@ -239,11 +242,15 @@ pub fn LoopbackServer.close(move server: LoopbackServer) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move listener)
 }
 
-pub fn LoopbackServer.wait_for_code(move server: LoopbackServer, expected_state: str) -> CallbackResult needs { std.sys.Net, std.sys.Clock } fails { AuthError } {
-    LoopbackServer.wait_for_code_with_timeout(move server, expected_state, std.time.millis(CALLBACK_TIMEOUT_MS.to_i64()))?
+pub fn LoopbackServer.wait_for_code(move server: LoopbackServer, flow: OAuthFlow, pkce: PkcePair) -> CallbackResult needs { std.sys.Net, std.sys.Clock } fails { AuthError } {
+    LoopbackServer.wait_for_code_with_timeout(move server, flow, pkce, std.time.millis(CALLBACK_TIMEOUT_MS.to_i64()))?
 }
 
-pub fn LoopbackServer.wait_for_code_with_timeout(move server: LoopbackServer, expected_state: str, timeout: std.time.Duration) -> CallbackResult needs { std.sys.Net, std.sys.Clock } fails { AuthError } {
+pub fn LoopbackServer.wait_for_code_with_timeout(move server: LoopbackServer, flow: OAuthFlow, pkce: PkcePair, timeout: std.time.Duration) -> CallbackResult needs { std.sys.Net, std.sys.Clock } fails { AuthError } {
+    let expected_state: Option<str> = match flow {
+        .StandardPkce | .DynamicClient => .Some(pkce.state.clone()),
+        .OpenRouterKey => .None,
+    }
     let outcome: Result<CallbackResult, AuthError> = try {
         .Ok(serve_callbacks(server.listener, server.expected_path, expected_state, deadline_after(timeout))?)
     } catch {
@@ -272,7 +279,7 @@ priv fn callback_timed_out() -> AuthError {
     .OAuth { message: "OAuth loopback callback timed out" }
 }
 
-priv fn serve_callbacks(listener: std.os.Fd, expected_path: str, expected_state: str, deadline: u64) -> CallbackResult needs { std.sys.Net, std.sys.Clock } fails { AuthError } {
+priv fn serve_callbacks(listener: std.os.Fd, expected_path: str, expected_state: Option<str>, deadline: u64) -> CallbackResult needs { std.sys.Net, std.sys.Clock } fails { AuthError } {
     loop {
         if monotonic_ns() >= deadline {
             fail callback_timed_out()
@@ -383,7 +390,7 @@ priv fn callback_params(query: str) -> Map<str, str> fails { std.Malformed } {
     params
 }
 
-priv fn handle_callback(stream: std.os.Fd, expected_path: str, expected_state: str, deadline: u64) -> Option<CallbackResult> needs { std.sys.Net, std.sys.Clock } fails { AuthError } {
+priv fn handle_callback(stream: std.os.Fd, expected_path: str, expected_state: Option<str>, deadline: u64) -> Option<CallbackResult> needs { std.sys.Net, std.sys.Clock } fails { AuthError } {
     let .Some(request) = read_request_head(stream, deadline)? else { return .None }
     let lines = request.lines()
     let first_line: str = if lines.is_empty() { "" } else { lines[0].clone() }
@@ -422,9 +429,12 @@ priv fn handle_callback(stream: std.os.Fd, expected_path: str, expected_state: s
         respond_text(stream, "400 Bad Request", "Invalid URL")
         return .None
     }
-    if !expected_state.is_empty() {
-        let got_state: str = params.lookup("state") ?? ""
-        if !std.crypto.ct_eq(got_state, expected_state) {
+    if expected_state is .Some(expected) {
+        let matched = match params.lookup("state") {
+            .None => false,
+            .Some(got) => std.crypto.ct_eq(got, expected),
+        }
+        if !matched {
             respond_text(stream, "400 Bad Request", "State mismatch")
             return .None
         }
@@ -487,11 +497,17 @@ priv fn epoch_seconds() -> u64 needs { std.sys.Clock } {
     if ns <= 0 { 0 } else { ns.to_u64() / 1000000000 }
 }
 
-priv fn token_from_response(response: TokenEndpointResponse) -> TokenSet needs { std.sys.Clock } {
-    let now = epoch_seconds()
+priv const MAX_TOKEN_TTL_S: u64 = 315360000
+
+priv fn token_from_response(response: TokenEndpointResponse) -> TokenSet needs { std.sys.Clock } fails { AuthError } {
     let expires_at: Option<u64> = match response.expires_in {
         .None => .None,
-        .Some(ttl) => .Some(std.u64.saturating_add(now, ttl)),
+        .Some(ttl) => {
+            if ttl > MAX_TOKEN_TTL_S {
+                fail .OAuth { message: "token expires_in $ttl exceeds $MAX_TOKEN_TTL_S seconds" }
+            }
+            .Some(epoch_seconds() + ttl)
+        },
     }
     let refresh: Option<SecretText> = match response.refresh_token {
         .None => .None,
@@ -514,32 +530,42 @@ priv fn client_id_for(spec: ProviderAuthSpec, client_id_override: Option<str>) -
     id.clone()
 }
 
+priv fn issued_client_id(spec: ProviderAuthSpec, client_id_override: Option<str>, unissued: str) -> str fails { AuthError } {
+    let id = client_id_for(spec, client_id_override)?
+    if id == DYNAMIC_CLIENT_ID {
+        fail .OAuth { message: unissued.clone() }
+    }
+    id
+}
+
+priv fn exchange_openrouter_key(token_url: str, code: str, code_verifier: str) -> TokenSet needs { http.Client } fails { AuthError } {
+    let payload = std.json.encode(OpenRouterExchange { code: code.clone(), code_challenge_method: "S256", code_verifier: code_verifier.clone() })
+    let response = auth_post(token_url, JSON_CONTENT_TYPE, payload)?
+    if !is_success(response.status) {
+        let body = scrub_secrets(response_text(response), [code.clone(), code_verifier.clone()])
+        fail .OAuth { message: "openrouter exchange HTTP ${status_line(response.status)}: $body" }
+    }
+    let text = response_text(response)
+    let parsed = try {
+        std.json.decode<OpenRouterKeyResponse>(text)?
+    } catch {
+        std.json.Bad { .. } => fail decode_body_error(),
+    }
+    TokenSet {
+        access_token: SecretText.new(parsed.key),
+        refresh_token: .None,
+        expires_at_epoch_s: .None,
+        token_type: .Some("Bearer"),
+        scope: .None,
+    }
+}
+
 pub fn exchange_code(spec: ProviderAuthSpec, code: str, code_verifier: str, redirect_uri: str, client_id_override: Option<str>) -> TokenSet needs { http.Client, std.sys.Clock } fails { AuthError } {
     let .Some(token_url) = spec.token_url else { fail .InvalidConfig { message: "missing token_url" } }
-    if spec.id == "openrouter" {
-        let payload = std.json.encode(OpenRouterExchange { code: code.clone(), code_challenge_method: "S256", code_verifier: code_verifier.clone() })
-        let response = auth_post(token_url, JSON_CONTENT_TYPE, payload)?
-        if !is_success(response.status) {
-            let body = scrub_secrets(response_text(response), [code.clone(), code_verifier.clone()])
-            fail .OAuth { message: "openrouter exchange HTTP ${status_line(response.status)}: $body" }
-        }
-        let text = response_text(response)
-        let parsed = try {
-            std.json.decode<OpenRouterKeyResponse>(text)?
-        } catch {
-            std.json.Bad { .. } => fail decode_body_error(),
-        }
-        return TokenSet {
-            access_token: SecretText.new(parsed.key),
-            refresh_token: .None,
-            expires_at_epoch_s: .None,
-            token_type: .Some("Bearer"),
-            scope: .None,
-        }
-    }
-    let client_id = client_id_for(spec, client_id_override)?
-    if client_id == "dynamic_agent_client" {
-        fail .OAuth { message: "dynamic_agent_client registration requires issued client_id from callback" }
+    let client_id = match spec.oauth_flow {
+        .OpenRouterKey => return exchange_openrouter_key(token_url, code, code_verifier)?,
+        .StandardPkce => client_id_for(spec, client_id_override)?,
+        .DynamicClient => issued_client_id(spec, client_id_override, "dynamic_agent_client registration requires issued client_id from callback")?,
     }
     let form: str = ""
     form_push(mut form, "grant_type", "authorization_code")
@@ -557,14 +583,19 @@ pub fn exchange_code(spec: ProviderAuthSpec, code: str, code_verifier: str, redi
         let has_resource = spec.extra_params.contains("resource")
         fail .OAuth { message: "token exchange HTTP ${status_line(response.status)} (client_id_prefix=$prefix, has_resource=$has_resource, redirect_uri=$redirect_uri): $body" }
     }
-    token_from_response(parse_token_response(response)?)
+    token_from_response(parse_token_response(response)?)?
 }
 
-pub fn refresh_oauth_token(spec: ProviderAuthSpec, refresh_token: str, client_id_override: Option<str>) -> TokenSet needs { http.Client, std.sys.Clock } fails { AuthError } {
-    let .Some(token_url) = spec.token_url else { fail .InvalidConfig { message: "missing token_url" } }
-    let client_id = client_id_for(spec, client_id_override)?
-    if client_id == "dynamic_agent_client" {
-        fail .OAuth { message: "missing issued oauth_client_id for token refresh" }
+pub fn refresh_oauth_token(spec: ProviderAuthSpec, refresh_token: str, client_id_override: Option<str>, token_url_override: Option<str>) -> TokenSet needs { http.Client, std.sys.Clock } fails { AuthError } {
+    let endpoint: Option<str> = match token_url_override {
+        .Some(url) => .Some(url.clone()),
+        .None => spec.token_url.clone(),
+    }
+    let .Some(token_url) = endpoint else { fail .InvalidConfig { message: "missing token_url" } }
+    let client_id = match spec.oauth_flow {
+        .OpenRouterKey => fail .InvalidConfig { message: "openrouter keys cannot be refreshed" },
+        .StandardPkce => client_id_for(spec, client_id_override)?,
+        .DynamicClient => issued_client_id(spec, client_id_override, "missing issued oauth_client_id for token refresh")?,
     }
     let form: str = ""
     form_push(mut form, "grant_type", "refresh_token")
@@ -582,5 +613,5 @@ pub fn refresh_oauth_token(spec: ProviderAuthSpec, refresh_token: str, client_id
     if parsed.refresh_token.is_none() {
         parsed.refresh_token = .Some(refresh_token.clone())
     }
-    token_from_response(parsed)
+    token_from_response(parsed)?
 }

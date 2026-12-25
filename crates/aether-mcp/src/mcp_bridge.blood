@@ -114,10 +114,6 @@ priv fn clip(text: str, max_chars: u64) -> str {
     out
 }
 
-priv fn one_line(text: str) -> str {
-    std.text.join(std.text.split_whitespace(text), " ")
-}
-
 priv struct Settings {
     url: str,
     token: Option<str>,
@@ -437,10 +433,6 @@ priv fn client_tools(mut client: McpClient) -> Vec<std.json.Value> needs { McpHt
     tools
 }
 
-priv fn str_field(tool: std.json.Value, key: str) -> str {
-    aether_mcp.str_member(tool, key) ?? ""
-}
-
 priv fn read_stdin() -> str needs { std.sys.Stdio } fails { Fail } {
     let buffer = std.bytes.Bytes.new()
     loop {
@@ -588,7 +580,7 @@ priv fn parse_cli(args: Vec<str>) -> Invocation fails { Fail } {
 
 priv fn tool_named(tools: Vec<std.json.Value>, name: str) -> Option<std.json.Value> {
     for tool in tools {
-        if str_field(tool, "name") == name {
+        if (aether_mcp.str_member(tool, "name") ?? "") == name {
             return .Some(tool.clone())
         }
     }
@@ -605,8 +597,8 @@ priv fn run_command(cli: Invocation, settings: Settings, redactor: Redactor) -> 
         }
         let client = connect(settings)?
         for tool in client_tools(mut client)? {
-            let name = str_field(tool, "name")
-            let description = str_field(tool, "description")
+            let name = aether_mcp.str_member(tool, "name") ?? ""
+            let description = aether_mcp.str_member(tool, "description") ?? ""
             if name.is_empty() {
                 continue
             }
@@ -618,7 +610,7 @@ priv fn run_command(cli: Invocation, settings: Settings, redactor: Redactor) -> 
                 }
             }
             if all {
-                out_line(redactor, "$name\t${one_line(description)}")
+                out_line(redactor, "$name\t${aether_mcp.collapse_whitespace(description)}")
             }
         }
         return EXIT_OK
@@ -635,7 +627,7 @@ priv fn run_command(cli: Invocation, settings: Settings, redactor: Redactor) -> 
             .None => "{}",
         }
         out_line(redactor, "name: $tool")
-        out_line(redactor, "description: ${str_field(found, "description")}")
+        out_line(redactor, "description: ${aether_mcp.str_member(found, "description") ?? ""}")
         out_line(redactor, "inputSchema: $schema")
         return EXIT_OK
     }

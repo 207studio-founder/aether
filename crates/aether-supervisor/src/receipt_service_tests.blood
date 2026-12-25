@@ -68,3 +68,120 @@ test "auto idle receipt daemon deduplicates single flight and exits when idle" {
         assert !(std.sys.Fs.exists(sock) ?? false)
     }
 }
+
+priv layer SkewedClock(expired_flag: str): std.sys.Clock needs { std.sys.Clock, std.sys.Fs } {
+    fn now() -> u64 { std.sys.Clock.now() + if std.sys.Fs.exists(expired_flag) ?? false { CLAIM_TTL_NS } else { 0u64 } }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+priv fn daemon_ran(sock: str, cache_dir: str, idle_ms: i64) -> bool needs { std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    try {
+        serve_auto_idle_receipt_daemon(sock, cache_dir, std.time.millis(idle_ms))?
+        true
+    } catch { aether_exec.supervisor.SupervisorError { .. } => false }
+}
+
+priv fn wait_for_socket(sock: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for i in 0..200u64 {
+        if std.sys.Fs.exists(sock) ?? false { return true }
+        std.time.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn raw_reply(sock: str, line: str) -> str needs { std.sys.Unix, std.sys.Fs } {
+    try {
+        let stream: std.os.Fd = std.sys.Unix.connect(sock)?
+        defer std.sys.Fs.close_quiet(move stream)
+        std.sys.Fs.write_all(stream, std.bytes.of_str("$line\n"))?
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+        let _ = std.sys.Fs.read_some(stream, mut chunk)?
+        std.text.from_utf8_lossy(chunk.view_of()).trim().clone()
+    } catch { std.sys.IoError { .. } => "" }
+}
+
+test "receipt daemon releases a parked waiter after the claim ttl and then idles out" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "aesup-t")?
+        defer std.r#test.TempDir.close(move dir)?
+        let sock: str = dir.join("receipts.sock")?
+        let cache_dir: str = dir.join("cache")?
+        let key: str = receipt_cache_key("s2", ".", "verify", "e2")
+        let expired: str = dir.join("expired")?
+        let released: std.sync.Atomic<bool> = std.sync.Atomic<bool>.new(false)
+        let released_by_ttl: bool = false
+        let answered_miss: bool = false
+        let exited: bool = false
+        scope {
+            let daemon = fork { provide { SkewedClock(expired.clone()) } { daemon_ran(sock, cache_dir, 250) } }
+            assert wait_for_socket(sock)
+            let owner: ReceiptCacheClient = ReceiptCacheClient.new(cache_dir, .Some(sock.clone()))
+            assert owner.claim_or_lookup(key) is .None
+            let waiter = fork {
+                let parked: ReceiptCacheClient = ReceiptCacheClient.new(cache_dir, .Some(sock.clone()))
+                let missed: bool = parked.claim_or_lookup(key) is .None
+                released.store(true, .SeqCst)
+                missed
+            }
+            std.time.sleep(std.time.millis(100))
+            assert !released.load(.SeqCst)
+            let _ = try std.sys.write_text(expired, "")
+            for i in 0..200u64 {
+                if released.load(.SeqCst) { break }
+                std.time.sleep(std.time.millis(10))
+            }
+            released_by_ttl = released.load(.SeqCst)
+            if !released_by_ttl { owner.release(key) }
+            answered_miss = std.tasks.Task.join_ok(move waiter)
+            exited = std.tasks.Task.join_ok(move daemon)
+        }
+        assert released_by_ttl
+        assert answered_miss
+        assert exited
+    }
+}
+
+test "a second receipt daemon on the same socket fails and the first keeps serving" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "aesup-l")?
+        defer std.r#test.TempDir.close(move dir)?
+        let sock: str = dir.join("receipts.sock")?
+        let cache_dir: str = dir.join("cache")?
+        let second_ran: bool = true
+        let still_served: str = ""
+        let first_ran: bool = false
+        scope {
+            let first = fork { daemon_ran(sock, cache_dir, 1500) }
+            assert wait_for_socket(sock)
+            second_ran = daemon_ran(sock, cache_dir, 100)
+            still_served = raw_reply(sock, "{\"op\":\"release\",\"key\":\"ab\"}")
+            first_ran = std.tasks.Task.join_ok(move first)
+        }
+        assert !second_ran
+        assert still_served == "{\"status\":\"ok\"}"
+        assert first_ran
+        assert daemon_ran(sock, cache_dir, 100)
+    }
+}
+
+test "receipt daemon rejects the retired ping and lookup ops" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "aesup-o")?
+        defer std.r#test.TempDir.close(move dir)?
+        let sock: str = dir.join("receipts.sock")?
+        let cache_dir: str = dir.join("cache")?
+        let ping: str = ""
+        let lookup: str = ""
+        scope {
+            let daemon = fork { daemon_ran(sock, cache_dir, 250) }
+            assert wait_for_socket(sock)
+            ping = raw_reply(sock, "{\"op\":\"ping\"}")
+            lookup = raw_reply(sock, "{\"op\":\"lookup\",\"key\":\"ab\"}")
+            let _ = std.tasks.Task.join_ok(move daemon)
+        }
+        assert ping == "{\"status\":\"err\",\"message\":\"unknown variant `ping`\"}"
+        assert lookup == "{\"status\":\"err\",\"message\":\"unknown variant `lookup`\"}"
+    }
+}

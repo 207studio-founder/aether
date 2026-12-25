@@ -119,27 +119,24 @@ priv struct PendingTool {
 
 pub struct OpenAiChatStream {
     tools: Map<u64, PendingTool>,
-    done_emitted: bool,
+    stop: aether_wire.StopReason,
+    turn: aether_wire.TurnCompletion,
 }
 
 pub fn OpenAiChatStream.new() -> OpenAiChatStream {
-    OpenAiChatStream { tools: Map.new(), done_emitted: false }
+    OpenAiChatStream { tools: Map.new(), stop: .Other, turn: aether_wire.TurnCompletion.new() }
 }
 
 pub fn OpenAiChatStream.decode(mut s: OpenAiChatStream, frame: aether_wire.SseFrame) -> Vec<aether_wire.StreamEvent> needs { std.sys.Random } fails { aether_wire.WireError } {
     let events: Vec<aether_wire.StreamEvent> = []
     if frame.data.trim() == "[DONE]" {
-        flush_tools(mut s, mut events)
-        if !s.done_emitted {
-            s.done_emitted = true
-            events.push(.Done)
-        }
+        s.turn.finish(s.stop, s.tools.len(), mut events)?
         return events
     }
 
     let v = aether_wire.jv.parse(frame.data)?
-    if !aether_wire.jv.child(v, "error").is_null() && v.get_view("choices").is_none() {
-        fail aether_wire.WireError.ApiStatus { status: aether_wire.classify_sse_error_status(v), body: frame.data.clone() }
+    if !aether_wire.jv.child(v, "error").is_null() {
+        fail aether_wire.provider_error(v, frame.data)
     }
     let usage = aether_wire.jv.child(v, "usage")
     if !usage.is_null() {
@@ -162,10 +159,21 @@ pub fn OpenAiChatStream.decode(mut s: OpenAiChatStream, frame: aether_wire.SseFr
             accumulate_tool(mut s, tc)
         }
         if aether_wire.jv.text_at(choice, "finish_reason") is .Some(reason) && !reason.is_empty() {
-            flush_tools(mut s, mut events)
+            s.stop = stop_reason(reason)
+            if s.stop == .EndTurn || s.stop == .ToolUse { flush_tools(mut s, mut events)? }
         }
     }
     events
+}
+
+priv fn stop_reason(native: str) -> aether_wire.StopReason {
+    match native {
+        "stop" => .EndTurn,
+        "tool_calls" | "function_call" => .ToolUse,
+        "length" => .MaxTokens,
+        "content_filter" => .Filtered,
+        _ => .Other,
+    }
 }
 
 priv fn accumulate_tool(mut s: OpenAiChatStream, tc: std.json.Value) {
@@ -181,7 +189,7 @@ priv fn accumulate_tool(mut s: OpenAiChatStream, tc: std.json.Value) {
     s.tools.insert(idx, move entry)
 }
 
-priv fn flush_tools(mut s: OpenAiChatStream, mut events: Vec<aether_wire.StreamEvent>) needs { std.sys.Random } {
+priv fn flush_tools(mut s: OpenAiChatStream, mut events: Vec<aether_wire.StreamEvent>) needs { std.sys.Random } fails { aether_wire.WireError } {
     let order: Vec<u64> = []
     for idx in s.tools.keys_view() {
         order.push(idx)
@@ -195,15 +203,12 @@ priv fn flush_tools(mut s: OpenAiChatStream, mut events: Vec<aether_wire.StreamE
             } else {
                 t.id.clone()
             }
-            events.push(.ToolCall { call: aether_core.ToolCall { id, name: t.name.clone(), arguments: aether_wire.jv.parse_or_string(t.args) } })
+            let arguments = aether_wire.arguments_object(t.name, t.args)?
+            events.push(.ToolCall { call: aether_core.ToolCall { id, name: t.name.clone(), arguments } })
         }
     }
 }
 
-pub fn OpenAiChatStream.finish(mut s: OpenAiChatStream) -> Vec<aether_wire.StreamEvent> {
-    []
-}
-
 pub fn OpenAiChatStream.is_complete(s: OpenAiChatStream) -> bool {
-    s.done_emitted && s.tools.len() == 0
+    s.turn.is_done()
 }

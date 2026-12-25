@@ -4,12 +4,14 @@ const SNAPSHOT_MAX_BYTES: u64 = 536870912
 
 pub enum SnapshotError {
     Missing(str)
+    Untrusted(str)
     Io(std.sys.IoError)
 }
 
 pub fn SnapshotError.message(e: SnapshotError) -> str {
     match e {
         .Missing(label) => "missing snapshot: $label",
+        .Untrusted(path) => "refusing untrusted snapshot directory: $path",
         .Io(io) => "$io",
     }
 }
@@ -33,12 +35,11 @@ pub fn WorkspaceSnapshotter.new(session_id: str) -> WorkspaceSnapshotter needs {
     let seed = std.sys.Fs.temp_seed("aether-red-snap")
     let pid = seed.0
     let seq = seed.1
-    let tmp = std.sys.Env.var("TMPDIR") ?? ""
-    let base = if std.os.windows() { aether_exec.windows_temp_dir() } else if tmp.is_empty() { "/tmp" } else { tmp }
-    WorkspaceSnapshotter { root: std.path.join_in(std.path.host_flavor(), base, "aether-red-snap-$name-$pid-$seq"), snapshots: [] }
+    WorkspaceSnapshotter { root: std.path.join_in(std.path.host_flavor(), aether_exec.temp_root(), "aether-red-snap-$name-$pid-$seq"), snapshots: [] }
 }
 
-pub fn WorkspaceSnapshotter.capture(mut s: WorkspaceSnapshotter, workspace: str, label: str) -> bool needs { std.sys.Fs } fails { SnapshotError } {
+pub fn WorkspaceSnapshotter.capture(mut s: WorkspaceSnapshotter, workspace: str, label: str) -> bool needs { std.sys.Fs, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } fails { SnapshotError } {
+    if !aether_exec.private_dir(s.root) { fail SnapshotError.Untrusted(s.root.clone()) }
     try {
         let total: u64 = 0
         if !measure_tree(workspace, mut total, SNAPSHOT_MAX_BYTES)? { return false }
@@ -52,9 +53,10 @@ pub fn WorkspaceSnapshotter.capture(mut s: WorkspaceSnapshotter, workspace: str,
     true
 }
 
-pub fn WorkspaceSnapshotter.restore(s: WorkspaceSnapshotter, workspace: str, label: str) needs { std.sys.Fs } fails { SnapshotError } {
+pub fn WorkspaceSnapshotter.restore(s: WorkspaceSnapshotter, workspace: str, label: str) needs { std.sys.Fs, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } fails { SnapshotError } {
     let src = std.path.join_in(std.path.host_flavor(), s.root, label)
     if !(lstat_kind(src) is .Some(.Dir)) { fail SnapshotError.Missing(label.clone()) }
+    if !aether_exec.private_dir(s.root) { fail SnapshotError.Untrusted(s.root.clone()) }
     try {
         sync_restore(src, workspace, std.os.windows())?
     } catch {

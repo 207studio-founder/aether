@@ -83,7 +83,7 @@ priv fn open_blobs(dir: str) -> aether_core.BlobStore needs { std.sys.Fs } fails
     }
 }
 
-priv fn open_tree(dir: str, sid: str) -> aether_core.SessionTree needs { std.sys.Fs } fails { aether_mcp.mcp.McpServerError } {
+priv fn open_tree(dir: str, sid: str) -> (aether_core.SessionTree, aether_core.SessionWriteLock) needs { std.sys.Fs } fails { aether_mcp.mcp.McpServerError } {
     try {
         aether_core.SessionTree.open_or_create(dir, sid)?
     } catch {
@@ -119,6 +119,14 @@ priv fn load_hooks(workspace: str, trust: bool) -> aether_exec.hook_runner.HookR
     }
 }
 
+priv fn exec_settings(config: McpToolsConfig, move hooks: aether_exec.hook_runner.HookRunner, move blobs: aether_core.BlobStore) -> aether_exec.executor.ExecSettings needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } fails { aether_mcp.mcp.McpServerError } {
+    try {
+        aether_exec.executor.ExecSettings.new(config.workspace, config.sandbox_policy, config.sandbox, move hooks, move blobs, .Some(config.vault_dir.clone()))?
+    } catch {
+        err => fail tools_failure("$err"),
+    }
+}
+
 priv fn attempt_identity(sid: str) -> aether_core.AttemptIdentity needs { std.sys.Random } fails { aether_mcp.mcp.McpServerError } {
     try {
         aether_core.AttemptIdentity.new(sid, "mcp_1", "turn_1")?
@@ -127,7 +135,15 @@ priv fn attempt_identity(sid: str) -> aether_core.AttemptIdentity needs { std.sy
     }
 }
 
-pub fn run_mcp_tools(config: McpToolsConfig) -> str needs {
+priv fn remove_session_state(sessions_dir: str, sid: str, receipts_path: str) needs { std.sys.Fs } {
+    let journal = std.path.join_in(std.path.host_flavor(), sessions_dir, "$sid.jsonl")
+    let lock = std.path.join_in(std.path.host_flavor(), sessions_dir, "$sid.lock")
+    for path in [receipts_path.clone(), journal, lock] {
+        let _: Option<()> = try std.sys.Fs.remove(path)
+    }
+}
+
+pub fn run_mcp_tools(config: McpToolsConfig) needs {
     std.sys.Fs,
     std.sys.Env,
     std.sys.Clock,
@@ -143,16 +159,18 @@ pub fn run_mcp_tools(config: McpToolsConfig) -> str needs {
 } fails { aether_mcp.mcp.McpServerError } {
     std.sys.Stdio.eprintln("[aether] sandbox: ${config.capability}")
     let sid = new_session_id()?
+    let receipts_path = std.path.join_in(std.path.host_flavor(), config.state_dir, "$sid.receipts.jsonl")
+    defer remove_session_state(config.sessions_dir, sid, receipts_path)
     let blobs = open_blobs(config.blobs_dir)?
-    let tree = open_tree(config.sessions_dir, sid)?
-    let receipts = open_receipts(std.path.join_in(std.path.host_flavor(), config.state_dir, "$sid.receipts.jsonl"))?
+    let (tree, lock) = open_tree(config.sessions_dir, sid)?
+    defer aether_core.SessionWriteLock.release(move lock)
+    let receipts = open_receipts(receipts_path)?
     let ledger_path = config.ledger.clone() ?? non_empty_env(aether_exec.shell.AETHER_LEDGER_PATH_ENV) ?? aether_core.workspace_ledger_path(config.state_dir, config.workspace)
     let job_dir = non_empty_env(aether_exec.shell.AETHER_JOB_DIR_ENV) ?? std.path.join_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), config.state_dir, "jobs"), sid)
     let state = open_task_state(ledger_path, sid)?
     let hooks = load_hooks(config.workspace, config.trust_hooks)?
     let identity = attempt_identity(sid)?
-    let settings = aether_exec.executor.ExecSettings.new(config.workspace, config.sandbox_policy, config.sandbox, move hooks, move blobs)
-    settings.with_vault_dir(config.vault_dir)
+    let settings = exec_settings(config, move hooks, move blobs)?
     settings.with_operator_roots(config.read_roots, config.write_scratch)
     settings.with_exec_status_dir(config.exec_status_dir)
     settings.with_ledger_path(.Some(ledger_path.clone()))
@@ -193,7 +211,6 @@ pub fn run_mcp_tools(config: McpToolsConfig) -> str needs {
     if failure is .Some(message) {
         fail tools_failure(message)
     }
-    sid
 }
 
 priv fn wrap_failure(message: str) -> aether_mcp.mcp.WrapError {

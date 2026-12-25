@@ -1,6 +1,7 @@
 namespace aether_rpc;
 
 priv const APPROVAL_POLL_NS: u64 = 10000000
+priv const NEW_SESSION_GOAL: str = "rpc session"
 
 pub struct EngineError {
     pub message: str,
@@ -9,7 +10,7 @@ pub struct EngineError {
 pub struct SessionSpec {
     pub session_id: str,
     pub workspace: str,
-    pub goal: str,
+    pub goal: Option<str>,
     pub sandbox: aether_policy.SandboxConfig,
     pub sandbox_policy: aether_policy.SandboxPolicy,
     pub require_approval: bool,
@@ -17,6 +18,25 @@ pub struct SessionSpec {
     pub default_shell_timeout_s: Option<u64>,
     pub effort_mode: aether_agent.EffortMode,
     pub paths: AppPaths,
+}
+
+priv fn open_task_state(spec: SessionSpec) -> aether_core.TaskState
+    needs { std.sys.Fs }
+    fails { EngineError }
+{
+    let path: str = task_state_path(spec.paths, spec.session_id)
+    let known: bool = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail EngineError { message: "cannot inspect task state: $path" },
+    }
+    let goal: str = match spec.goal {
+        .Some(asked) => asked.clone(),
+        .None => if known { "" } else { NEW_SESSION_GOAL.clone() },
+    }
+    try {
+        aether_core.TaskState.update_locked(path, spec.session_id, goal, { mut loaded => loaded.clone() })?
+    } catch {
+        e => fail EngineError { message: e.message() },
+    }
 }
 
 pub struct TaskStateView {
@@ -35,7 +55,7 @@ pub struct TurnRequest {
     pub max_tokens: Option<u32>,
     pub shell_timeout_s: Option<u64>,
     pub restore_shell_timeout_s: Option<u64>,
-    pub reasoning_effort: Option<str>,
+    pub reasoning_effort: Option<aether_wire.ReasoningEffort>,
     pub service_tier: Option<str>,
     pub stream_idle_timeout_s: Option<Option<u64>>,
     pub system_prompt: Option<str>,

@@ -10,14 +10,15 @@ pub fn run_session(paths: aether_rpc.AppPaths, sub: SessionCmd) needs { std.sys.
     match sub {
         .List => list_sessions(paths)?,
         .Tree { session_id } => {
-            let tree: aether_core.SessionTree = try { aether_core.SessionTree.open_or_create(paths.sessions_dir, session_id)? } catch {
+            let tree: aether_core.SessionTree = try { aether_core.SessionTree.open_read_only(paths.sessions_dir, session_id)? } catch {
                 e => fail session_failure(e),
             }
             prompt_text(tree.render_tree())?
         }
         .Rewind { session_id, target, note } => {
             let head: str = try {
-                let tree: aether_core.SessionTree = aether_core.SessionTree.open_or_create(paths.sessions_dir, session_id)?
+                let (tree, lock) = aether_core.SessionTree.open_or_create(paths.sessions_dir, session_id)?
+                defer aether_core.SessionWriteLock.release(move lock)
                 tree.rewind(target, note)?
             } catch {
                 e => fail session_failure(e),
@@ -69,9 +70,9 @@ pub fn run_driver(sub: DriverCmd) needs { std.sys.Stdio } fails { CliError } {
     }
 }
 
-pub fn run_apply_patch(workspace: str, policy: SandboxPolicyArg) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+pub fn run_apply_patch(workspace: str, policy: aether_policy.SandboxPolicy) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
     let input: str = stdin_text(PATCH_STDIN_MAX_BYTES)?
-    let out: str = try { aether_exec.apply_patch_cli.run_apply_patch_stdin(workspace, policy.to_policy(), input)? } catch {
+    let out: str = try { aether_exec.apply_patch_cli.run_apply_patch_stdin(workspace, policy, input)? } catch {
         e => fail CliError { message: e.message.clone() },
     }
     print_line(out)?

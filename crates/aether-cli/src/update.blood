@@ -5,6 +5,37 @@ pub const UPDATE_BASE_URL_ENV: str = "AETHER_UPDATE_BASE_URL"
 pub const MANIFEST_FILENAME: str = "manifest.json"
 pub const GITHUB_API_BASE: str = "https://api.github.com"
 pub const UPDATE_MAX_DOWNLOAD_BYTES: u64 = 536_870_912
+pub const UNSTAMPED_GIT_HASH: str = "unknown"
+
+@derive(std.Eq, std.Show)
+pub enum UpdateSource {
+    Release,
+    Mirror { base: str },
+    Loopback { base: str },
+}
+
+pub fn UpdateSource.parse(configured: Option<str>) -> UpdateSource fails { CliError } {
+    let .Some(given) = configured else { return .Release }
+    let raw: str = given.trim().clone()
+    if raw.is_empty() { return .Release }
+    let message: str = "refusing insecure $UPDATE_BASE_URL_ENV: `$raw` (use https:// or http://127.0.0.1)"
+    let url: http.Url = try { http.parse_url(raw)? } catch {
+        http.BadUrl { .. } => fail refuse(message),
+    }
+    let end: u64 = raw.len()
+    while end > 0 && raw.byte(end - 1) == 47u8 {
+        end -= 1
+    }
+    let base: str = raw[0..end].clone()
+    if url.scheme == .Https { return .Mirror { base } }
+    if url.host != "127.0.0.1" { fail refuse(message) }
+    .Loopback { base }
+}
+
+pub fn UpdateSource.fetch_config(source: UpdateSource) -> http.ClientFetchConfig {
+    let loopback: bool = source is .Loopback { .. }
+    http.ClientFetchConfig { allow_http: loopback, allow_private_ips: loopback }
+}
 
 @derive(std.Eq, std.Show)
 pub struct UpdateArgs {
@@ -287,23 +318,15 @@ priv fn remote_commit_epoch(manifest: ReleaseManifest) -> u64 {
     parse_rfc3339_epoch(manifest.published_at) ?? 0
 }
 
-pub fn asset_base_url(repo: str, tag: str, base_override: Option<str>) -> str fails { CliError } {
-    if base_override is .Some(given) {
-        let raw: str = given.trim().clone()
-        if !raw.is_empty() {
-            if !(raw.starts_with("https://") || raw.starts_with("http://127.0.0.1")) {
-                fail refuse("refusing insecure $UPDATE_BASE_URL_ENV: `$raw` (use https:// or http://127.0.0.1)")
-            }
-            let end: u64 = raw.len()
-            while end > 0 && raw.byte(end - 1) == 47u8 {
-                end -= 1
-            }
-            return raw[0..end].clone()
+pub fn asset_base_url(repo: str, tag: str, source: UpdateSource) -> str fails { CliError } {
+    match source {
+        .Mirror(base) | .Loopback(base) => base.clone(),
+        .Release => {
+            validate_repo(repo)?
+            validate_tag(tag)?
+            "https://github.com/$repo/releases/download/$tag"
         }
     }
-    validate_repo(repo)?
-    validate_tag(tag)?
-    "https://github.com/$repo/releases/download/$tag"
 }
 
 priv fn select_manifest_target(manifest: ReleaseManifest, target: str) -> str fails { CliError } {
@@ -317,7 +340,7 @@ priv fn select_manifest_target(manifest: ReleaseManifest, target: str) -> str fa
     }
     available.sort()
     let listed: str = std.text.join(available, ", ")
-    fail refuse("no release binary for target `$target` in tag `${manifest.tag}` (available: $listed; install from source with `cargo install --git https://github.com/207studio-oss/aether aether-cli`)")
+    fail refuse("no release binary for target `$target` in tag `${manifest.tag}` (available: $listed; build from source with Blood 0.0.19: `git clone https://github.com/207studio-oss/aether && cd aether && blood pkg fetch && blood build aether_cli.main --release -o aether`)")
 }
 
 pub fn sha256_hex(bytes: [u8]) -> str {
@@ -546,7 +569,7 @@ pub struct UpdateContext {
     pub current_commit_epoch: u64,
     pub target: str,
     pub target_exe: str,
-    pub base_override: Option<str> = Option.None,
+    pub source: UpdateSource,
     pub github_api_base: str,
     pub smoke_verify: bool,
 }
@@ -574,7 +597,7 @@ pub fn run_update_impl(
             fail refuse("no stable (v*) release has been published yet for ${args.repo}; run `aether update --nightly` for rolling main builds")
         }
     }
-    let base: str = asset_base_url(args.repo, effective_tag, cx.base_override)?
+    let base: str = asset_base_url(args.repo, effective_tag, cx.source)?
 
     let manifest_url: str = "$base/$MANIFEST_FILENAME"
     let resp: http.ClientResponse = http_get(manifest_url, "*/*", "fetch manifest")?
@@ -598,8 +621,8 @@ pub fn run_update_impl(
     let .Some(order) = semver_cmp(manifest.version, cx.current_version) else {
         fail refuse("invalid release version: ${manifest.version}")
     }
-    let up_to_date: bool = order == .Equal && !cx.current_hash.is_empty() && cx.current_hash != "unknown"
-        && manifest.git_hash == cx.current_hash
+    let unstamped: bool = cx.current_hash.is_empty() || cx.current_hash == UNSTAMPED_GIT_HASH
+    let up_to_date: bool = order == .Equal && !unstamped && manifest.git_hash == cx.current_hash
     if up_to_date && (args.check || !args.force) {
         let r: UpdateReport = report()
         put_text(mut r, "status", "up_to_date")
@@ -611,23 +634,34 @@ pub fn run_update_impl(
         let remote_epoch: u64 = remote_commit_epoch(manifest)
         let is_downgrade: bool = order == .Less
             || (order == .Equal && remote_epoch > 0 && cx.current_commit_epoch > remote_epoch)
-        if is_downgrade {
+        let unordered: bool = order == .Equal && unstamped
+        if is_downgrade || unordered {
             let hint: str = if !args.stable && !args.nightly && args.tag.is_none() {
                 ". For rolling main builds, run `aether update --nightly`"
             } else {
                 ""
             }
+            let local: str = "${cx.current_version} (${cx.current_hash})"
+            let remote: str = "${manifest.version} (${manifest.git_hash})"
             if args.check {
                 let r: UpdateReport = report()
                 put_text(mut r, "status", "local_ahead")
-                put_flag(mut r, "downgrade", true)
+                put_flag(mut r, "downgrade", is_downgrade)
                 put_common(mut r, cx, manifest, resolved_target)
                 put_number(mut r, "current_commit_epoch", cx.current_commit_epoch)
                 put_number(mut r, "remote_commit_epoch", remote_epoch)
-                put_text(mut r, "message", "local build ${cx.current_version} (${cx.current_hash}) is newer than remote ${manifest.version} (${manifest.git_hash}); pass --force to downgrade$hint")
+                let message: str = if unordered {
+                    "local build $local is unstamped and cannot be ordered against remote $remote; pass --force to replace it$hint"
+                } else {
+                    "local build $local is newer than remote $remote; pass --force to downgrade$hint"
+                }
+                put_text(mut r, "message", message)
                 return r
             }
-            fail refuse("refusing to downgrade local build ${cx.current_version} (${cx.current_hash}) to older remote ${manifest.version} (${manifest.git_hash}); pass --force to override$hint")
+            if unordered {
+                fail refuse("refusing to replace unstamped local build $local with same-version remote $remote; pass --force to override$hint")
+            }
+            fail refuse("refusing to downgrade local build $local to older remote $remote; pass --force to override$hint")
         }
     }
 
@@ -741,7 +775,8 @@ pub fn update_summary(r: UpdateReport) -> str {
     "update status: $status"
 }
 
-pub fn run_update(args: UpdateArgs) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
+pub fn run_update(args: UpdateArgs) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
+    let source: UpdateSource = UpdateSource.parse(std.sys.Env.var(UPDATE_BASE_URL_ENV))?
     let current_exe: str = try {
         std.sys.Process.self_path()?
     } catch {
@@ -753,11 +788,13 @@ pub fn run_update(args: UpdateArgs) needs { http.Client, std.sys.Env, std.sys.Fs
         current_commit_epoch: AETHER_GIT_COMMIT_EPOCH,
         target: update_target_triple(),
         target_exe: current_exe,
-        base_override: std.sys.Env.var(UPDATE_BASE_URL_ENV),
+        source: source.clone(),
         github_api_base: GITHUB_API_BASE,
         smoke_verify: true,
     }
-    let result: UpdateReport = run_update_impl(args, cx)?
+    let result: UpdateReport = provide { http.DnsLookup } {
+        provide { http.ClientFetch(source.fetch_config()) } { run_update_impl(args, cx)? }
+    }
     let shown: str = if args.json { result.to_json_pretty() } else { update_summary(result) }
     print_line(shown)?
 }

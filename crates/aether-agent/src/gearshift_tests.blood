@@ -1,8 +1,8 @@
 namespace aether_agent
 
-priv fn check_effort(mut gs: GearshiftController, step: u64, last: Option<StepFeedback>, effort: str, reason: str) needs { std.test.Asserts } {
+priv fn check_effort(mut gs: GearshiftController, step: u64, last: Option<StepFeedback>, effort: aether_wire.ReasoningEffort, reason: str) needs { std.test.Asserts } {
     let got = gs.next_effort(step, last)
-    assert got.effort == .Some(effort.clone())
+    assert got.effort == .Some(effort)
     assert got.reason == reason
 }
 
@@ -11,22 +11,22 @@ priv fn clean() -> Option<StepFeedback> {
 }
 
 test "fixed mode always holds ceiling" {
-    let gs = GearshiftController.new(.Some("xhigh"), .Fixed)
-    check_effort(mut gs, 1, .None, "xhigh", "fixed")
-    check_effort(mut gs, 2, clean(), "xhigh", "fixed")
+    let gs = GearshiftController.new(.Some(.XHigh), .Fixed)
+    check_effort(mut gs, 1, .None, .XHigh, "fixed")
+    check_effort(mut gs, 2, clean(), .XHigh, "fixed")
 }
 
 test "adaptive cruises high with synthesis and audit pulses" {
-    let gs = GearshiftController.new(.Some("xhigh"), .Adaptive)
-    check_effort(mut gs, 1, .None, "medium", "init_orient")
-    check_effort(mut gs, 2, clean(), "medium", "early_orient")
-    check_effort(mut gs, 3, clean(), "xhigh", "synthesis_pivot")
-    for step in 4..=7 { check_effort(mut gs, step, clean(), "high", "cruise") }
-    check_effort(mut gs, 8, clean(), "xhigh", "periodic_audit")
-    check_effort(mut gs, 9, .Some(StepFeedback { prev_output_tokens: 900 }), "xhigh", "post_impl_audit")
-    check_effort(mut gs, 10, .Some(StepFeedback { has_error: true, is_test_failure: true }), "xhigh", "escalate_failure")
-    check_effort(mut gs, 11, clean(), "xhigh", "recovery_verify")
-    check_effort(mut gs, 12, clean(), "high", "cruise")
+    let gs = GearshiftController.new(.Some(.XHigh), .Adaptive)
+    check_effort(mut gs, 1, .None, .Medium, "init_orient")
+    check_effort(mut gs, 2, clean(), .Medium, "early_orient")
+    check_effort(mut gs, 3, clean(), .XHigh, "synthesis_pivot")
+    for step in 4..=7 { check_effort(mut gs, step, clean(), .High, "cruise") }
+    check_effort(mut gs, 8, clean(), .XHigh, "periodic_audit")
+    check_effort(mut gs, 9, .Some(StepFeedback { prev_output_tokens: 900 }), .XHigh, "post_impl_audit")
+    check_effort(mut gs, 10, .Some(StepFeedback { has_error: true, is_test_failure: true }), .XHigh, "escalate_failure")
+    check_effort(mut gs, 11, clean(), .XHigh, "recovery_verify")
+    check_effort(mut gs, 12, clean(), .High, "cruise")
     let counts = gs.counts_by_effort()
     assert counts.lookup("medium") == .Some(2)
     assert counts.lookup("high") == .Some(5)
@@ -38,12 +38,12 @@ test "step level cross provider routing switches between orient and escalate" {
     let base = ModelRoute.parse("openai:gpt-base")?
     let orient = ModelRoute.parse("google:gemini-fast:low")?
     let escalate = ModelRoute.parse("anthropic:claude-strong:high")?
-    let gs = GearshiftController.new(.Some("high"), .Adaptive).with_routes(move base, .Some(orient), .Some(escalate))
+    let gs = GearshiftController.new(.Some(.High), .Adaptive).with_routes(move base, .Some(orient), .Some(escalate))
 
     let r1 = gs.next_route(1, .None)
     assert r1.provider == "google"
     assert r1.model == "gemini-fast"
-    assert r1.effort == .Some("low")
+    assert r1.effort == .Some(.Low)
 
     let r2 = gs.next_route(2, clean())
     assert r2.provider == "google"
@@ -51,7 +51,7 @@ test "step level cross provider routing switches between orient and escalate" {
     let r3 = gs.next_route(3, clean())
     assert r3.provider == "anthropic"
     assert r3.model == "claude-strong"
-    assert r3.effort == .Some("high")
+    assert r3.effort == .Some(.High)
 
     let r4 = gs.next_route(4, .Some(StepFeedback { has_error: true, is_test_failure: true }))
     assert r4.provider == "anthropic"
@@ -60,4 +60,17 @@ test "step level cross provider routing switches between orient and escalate" {
     let counts = gs.counts_by_route()
     assert counts.lookup("google:gemini-fast") == .Some(2)
     assert counts.lookup("anthropic:claude-strong") == .Some(2)
+}
+
+test "only a parsing last segment is read as effort" {
+    let tagged = ModelRoute.parse("ollama:qwen2.5-coder:32b")?
+    assert tagged.model == "qwen2.5-coder:32b"
+    assert tagged.effort.is_none()
+    let both = ModelRoute.parse("ollama:qwen2.5-coder:32b:high")?
+    assert both.model == "qwen2.5-coder:32b"
+    assert both.effort == .Some(.High)
+    let plain = ModelRoute.parse("openai:gpt:")?
+    assert plain.model == "gpt"
+    assert plain.effort.is_none()
+    assert (try ModelRoute.parse("openai::high")).is_err()
 }

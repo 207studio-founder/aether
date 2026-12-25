@@ -1,7 +1,5 @@
 namespace aether_cli
 
-pub const EXEC_STATUS_DIR_ENV: str = "AETHER_EXEC_STATUS_DIR"
-
 @derive(std.Eq, std.Show)
 pub struct OperatorRoots {
     pub read_roots: Vec<str>,
@@ -49,7 +47,7 @@ pub fn capability_line(
 }
 
 pub fn exec_status_dir_from_env() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var(EXEC_STATUS_DIR_ENV) is .Some(dir) {
+    if std.sys.Env.var(aether_supervisor.EXEC_STATUS_DIR_ENV) is .Some(dir) {
         if std.path.is_abs_in(std.path.host_flavor(), dir) {
             try {
                 if std.sys.Fs.stat(std.sys.Fs.resolve(dir)?)?.kind is .Dir { return .Some(dir) }

@@ -4,7 +4,9 @@ test "session ops layer drives a real session tree" {
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("svc-session")?
         defer std.test.TempDir.close_quiet(move t)
-        let tree = std.sync.Shared.new_mutex(aether_core.SessionTree.open_or_create(t.path(), "s1")?)
+        let (opened, lock) = aether_core.SessionTree.open_or_create(t.path(), "s1")?
+        defer aether_core.SessionWriteLock.release(move lock)
+        let tree = std.sync.Shared.new_mutex(move opened)
         defer std.sync.Shared.release_mutex(move tree)
         provide { SessionOps.Tree(std.sync.Shared.share(tree)) } {
             let first = SessionOps.checkpoint("start")?

@@ -9,6 +9,10 @@ const GROUP_SWEEP_MS: u64 = 500
 const MAX_GROUP_PIDS: u64 = 4096
 const JOB_TRACK_POLL_NS: i64 = 250000000
 const LINGERING_STABILIZE_NS: i64 = 100000000
+const TERMINAL_EVENT_WAIT_MS: u64 = 3000
+const HELPER_EXIT_WAIT_MS: u64 = 2500
+const STDIO_EOF_VERIFY_WAIT_MS: u64 = 800
+const STATUS_TICK_NS: i64 = 1000000000
 
 pub shareable extern service ProcInfo {
     @target(os: "macos")
@@ -22,8 +26,6 @@ pub shareable extern service Posix {
     fn geteuid() -> u32 = "geteuid";
     @target(os: "linux", os: "macos")
     fn getppid() -> i32 = "getppid";
-    @target(os: "linux", os: "macos")
-    fn getdtablesize() -> i32 = "getdtablesize";
 }
 
 pub struct SupervisorError {
@@ -95,10 +97,6 @@ pub fn SupervisorLauncher.self_subcommand() -> SupervisorLauncher needs { std.sy
     } catch {
         std.sys.IoError { .. } => .Unavailable,
     }
-}
-
-pub fn SupervisorLauncher.helper_binary(path: str) -> SupervisorLauncher {
-    .HelperBinary(path.clone())
 }
 
 pub fn SupervisorLauncher.resolve_for_cli_binary() -> SupervisorLauncher needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, Posix, aether_exec.win32.Kernel32 } {
@@ -247,33 +245,6 @@ pub fn LineFramer.push(mut f: LineFramer, chunk: [u8]) -> Vec<str> fails { Super
     lines
 }
 
-pub struct SweepPlan {
-    pub limit: i32
-    pub extra_high: Vec<i32>
-}
-
-pub fn compute_fd_sweep_plan() -> SweepPlan needs { std.sys.Fs, Posix } {
-    if std.os.target() is .Windows { return SweepPlan { limit: 0, extra_high: [] } }
-    let soft = Posix.getdtablesize()
-    let floor: i32 = if soft > 0 { std.num.min(soft, 16384i32) } else { 1024 }
-    let highest: i32 = 0
-    let extra_high: Vec<i32> = []
-    let fd_dir = if std.os.target() is .MacOs { "/dev/fd" } else { "/proc/self/fd" }
-    try {
-        for entry in std.sys.Fs.list(fd_dir)? {
-            let n = std.num.parse_u64(entry.name) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
-            if n > 2147483647 { continue }
-            let fd = n.to_i64().to_i32()
-            if fd > highest { highest = fd }
-            if fd >= 65536 { extra_high.push(fd) }
-        }
-    } catch {
-        std.sys.IoError { .. } => {},
-    }
-    let limit = std.num.min(std.num.max(floor, if highest > 2147483583 { 2147483647 } else { highest + 64 }), 65536i32)
-    SweepPlan { limit, extra_high }
-}
-
 pub enum Polled {
     Event(SupervisorEvent)
     Pending
@@ -339,15 +310,22 @@ priv fn env_strings(env: Vec<Vec<str>>) -> Vec<str> {
 
 priv fn spawn_piped(program: str, argv: Vec<str>, move env: Vec<str>, cwd: str, pipe_stdin: bool, extra: Vec<aether_exec.spawn.FdMap>, mut p: SupervisedProcess) -> i32 needs { std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } fails { std.sys.IoError } {
     let out = aether_exec.spawn.open_pipe()?
+    errdefer aether_exec.spawn.close_fd(out.read)
+    defer aether_exec.spawn.close_fd(out.write)
     let err = aether_exec.spawn.open_pipe()?
+    errdefer aether_exec.spawn.close_fd(err.read)
+    defer aether_exec.spawn.close_fd(err.write)
     let child_in: i32 = 0 - 1
+    let parent_in: i32 = 0 - 1
     if pipe_stdin {
         let inp = aether_exec.spawn.open_pipe()?
         child_in = inp.read
-        p.stdin_fd = inp.write
+        parent_in = inp.write
     } else {
         child_in = aether_exec.spawn.null_fd(false)?
     }
+    defer aether_exec.spawn.close_fd(child_in)
+    errdefer aether_exec.spawn.close_fd(parent_in)
     let fds: Vec<aether_exec.spawn.FdMap> = [
         aether_exec.spawn.FdMap { parent: child_in, child: 0 },
         aether_exec.spawn.FdMap { parent: out.write, child: 1 },
@@ -357,17 +335,23 @@ priv fn spawn_piped(program: str, argv: Vec<str>, move env: Vec<str>, cwd: str, 
     let args: Vec<str> = []
     for a in argv { args.push(a.clone()) }
     let request = aether_exec.spawn.SpawnRequest { program: program.clone(), argv: move args, env: move env, cwd: cwd.clone(), fds: move fds, new_group: true }
-    defer aether_exec.spawn.close_fd(child_in)
-    defer aether_exec.spawn.close_fd(out.write)
-    defer aether_exec.spawn.close_fd(err.write)
-    errdefer aether_exec.spawn.close_fd(out.read)
-    errdefer aether_exec.spawn.close_fd(err.read)
     let pid = aether_exec.spawn.spawn(request)?
     set_fd_nonblocking(out.read)
     set_fd_nonblocking(err.read)
+    p.stdin_fd = parent_in
     p.stdout_fd = out.read
     p.stderr_fd = err.read
     pid
+}
+
+pub fn SupervisedProcess.adopt(pid: i32, timeout_ms: u64, cancel_grace_ms: u64, drain_grace_ms: u64) -> SupervisedProcess needs { std.sys.Clock } {
+    let p = blank_process(true)
+    p.pid = pid
+    p.started_ns = now_ns()
+    p.timeout_ms = timeout_ms
+    p.cancel_grace_ms = std.num.max(cancel_grace_ms, 100)
+    p.drain_grace_ms = std.num.max(drain_grace_ms, 50)
+    p
 }
 
 pub fn SupervisedProcess.spawn(launcher: SupervisorLauncher, move spec: SpawnSpec, pipe_stdin: bool) -> SupervisedProcess needs { std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Clock, ProcInfo, std.sys.Fs, std.sys.Env, aether_exec.win32.Kernel32 } fails { SupervisorError } {
@@ -555,6 +539,10 @@ priv fn apply_job(mut p: SupervisedProcess, cmd: ControlCmd) needs { std.sys.Clo
     }
 }
 
+priv fn timed_out(p: SupervisedProcess) -> bool needs { std.sys.Clock } {
+    p.timeout_ms > 0 && ((now_ns() - p.started_ns) / 1000000).to_u64() >= p.timeout_ms
+}
+
 priv fn step_job(mut p: SupervisedProcess) needs { std.sys.Clock, aether_exec.win32.Kernel32 } {
     if p.child_exited {
         if now_ns() >= p.drain_deadline_ns { cleanup_job(mut p) }
@@ -568,7 +556,7 @@ priv fn step_job(mut p: SupervisedProcess) needs { std.sys.Clock, aether_exec.wi
         p.events.push(.ChildExited)
         return
     }
-    if p.timeout_ms > 0 && now_ns() - p.started_ns >= p.timeout_ms.to_i64() * 1000000 {
+    if timed_out(p) {
         terminate_job(mut p, true)
         return
     }
@@ -605,25 +593,44 @@ priv fn start_inline(spec: SpawnSpec, pipe_stdin: bool) -> SupervisedProcess nee
 priv fn start_helper(program: str, argv: Vec<str>, move spec: SpawnSpec, pipe_stdin: bool) -> SupervisedProcess needs { std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Clock, ProcInfo, std.sys.Fs, std.sys.Env, aether_exec.win32.Kernel32 } fails { SupervisorError } {
     std.sys.Process.ignore_sigpipe()
     let p = blank_process(false)
+    p.timeout_ms = spec.timeout_ms
     try {
         let ctrl = aether_exec.spawn.open_pipe()?
+        p.ctrl_w = ctrl.write
+        defer aether_exec.spawn.close_fd(ctrl.read)
         let status = aether_exec.spawn.open_pipe()?
+        p.status_r = status.read
+        defer aether_exec.spawn.close_fd(status.write)
         let extra: Vec<aether_exec.spawn.FdMap> = [
             aether_exec.spawn.FdMap { parent: ctrl.read, child: CTRL_FD },
             aether_exec.spawn.FdMap { parent: status.write, child: STATUS_FD },
         ]
-        defer aether_exec.spawn.close_fd(ctrl.read)
-        defer aether_exec.spawn.close_fd(status.write)
-        p.ctrl_w = ctrl.write
-        p.status_r = status.read
         let env = aether_exec.spawn.env_entries([])
         p.pid = spawn_piped(program, argv, move env, "", pipe_stdin, extra, mut p)?
         set_fd_nonblocking(status.read)
     } catch {
-        std.sys.IoError { kind, path } => fail SupervisorError { reason: "spawn supervisor: ${std.sys.io(kind, std.text.from_utf8_lossy(path))}" },
+        std.sys.IoError { kind, path } => {
+            let at = std.text.from_utf8_lossy(path)
+            p.close()
+            fail SupervisorError { reason: "spawn supervisor: ${std.sys.io(kind, at)}" }
+        },
     }
+    let reason: str = try {
+        confirm_spawned(mut p, move spec)?
+    } catch {
+        SupervisorError { reason } => reason.clone(),
+    }
+    if !reason.is_empty() {
+        p.wait_helper_exit(500)
+        p.close()
+        fail SupervisorError { reason }
+    }
+    p
+}
+
+priv fn confirm_spawned(mut p: SupervisedProcess, move spec: SpawnSpec) -> str needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock, ProcInfo, std.sys.Fs, aether_exec.win32.Kernel32 } fails { SupervisorError } {
     p.send_cmd(ControlCmd.Spawn { spec: move spec })?
-    let reason = match p.next_event(5000)? {
+    match p.next_event(5000)? {
         .Event(event) => match event {
             .Spawned => "",
             .Unconfirmed { reason } => reason.clone(),
@@ -632,12 +639,6 @@ priv fn start_helper(program: str, argv: Vec<str>, move spec: SpawnSpec, pipe_st
         .Pending => "timed out waiting for supervisor Spawned event",
         .Closed => "supervisor exited before confirming spawn",
     }
-    if !reason.is_empty() {
-        p.wait_helper_exit(500)
-        p.close()
-        fail SupervisorError { reason }
-    }
-    p
 }
 
 priv fn write_all_fd(fd: i32, data: [u8]) -> bool needs { std.os.Libc, aether_exec.win32.Kernel32 } {
@@ -662,9 +663,9 @@ pub fn SupervisedProcess.close_ctrl(mut p: SupervisedProcess) needs { std.os.Lib
             if std.os.target() is .Windows {
                 let _ = terminate_tree_verified(mut p)
             } else if !p.reaped {
-                let _ = signal_group_once(mut p)
-                sweep_late_forks(p)
-                let _ = reap_with_grace(mut p, p.cancel_grace_ms)
+                let _ = p.signal_group()
+                p.sweep_late_forks()
+                let _ = p.reap_with_grace(p.cancel_grace_ms)
             }
             p.finished = true
         }
@@ -849,7 +850,7 @@ pub fn sweep_group(leader: i32) needs { ProcInfo, std.sys.ProcSys, std.sys.Clock
     }
 }
 
-priv fn sweep_late_forks(p: SupervisedProcess) needs { ProcInfo, std.sys.ProcSys, std.sys.Clock, std.sys.Fs } {
+pub fn SupervisedProcess.sweep_late_forks(p: SupervisedProcess) needs { ProcInfo, std.sys.ProcSys, std.sys.Clock, std.sys.Fs } {
     if p.pgid_signaled && !p.reaped { sweep_group(p.pid) }
 }
 
@@ -859,7 +860,7 @@ priv fn note_stragglers_once(mut p: SupervisedProcess) needs { ProcInfo, std.sys
     }
 }
 
-priv fn signal_group_once(mut p: SupervisedProcess) -> str needs { std.sys.ProcSys } {
+pub fn SupervisedProcess.signal_group(mut p: SupervisedProcess) -> str needs { std.sys.ProcSys } {
     if p.reaped || p.pgid_signaled { return "" }
     let code = kill_group(p.pid)
     if code == 0 || code == std.os.ESRCH {
@@ -892,13 +893,13 @@ priv fn kill_group(pgid: i32) -> i32 needs { std.sys.ProcSys } {
     }
 }
 
-priv struct ReapResult {
-    ok: bool
-    code: i32
-    reason: str
+pub struct ReapResult {
+    pub ok: bool
+    pub code: i32
+    pub reason: str
 }
 
-priv fn reap_with_grace(mut p: SupervisedProcess, grace_ms: u64) -> ReapResult needs { std.sys.ProcSys, std.sys.Clock } {
+pub fn SupervisedProcess.reap_with_grace(mut p: SupervisedProcess, grace_ms: u64) -> ReapResult needs { std.sys.ProcSys, std.sys.Clock } {
     if p.reaped {
         if p.pre_exit_code is .Some(code) {
             p.pre_exit_code = .None
@@ -920,10 +921,10 @@ priv fn reap_with_grace(mut p: SupervisedProcess, grace_ms: u64) -> ReapResult n
     }
 }
 
-priv fn terminate_child(mut p: SupervisedProcess, is_timeout: bool) needs { std.sys.ProcSys, std.sys.Clock, ProcInfo, std.sys.Fs } {
-    let signal_error = signal_group_once(mut p)
-    sweep_late_forks(p)
-    let reaped = reap_with_grace(mut p, p.cancel_grace_ms)
+pub fn SupervisedProcess.terminate(mut p: SupervisedProcess, is_timeout: bool) needs { std.sys.ProcSys, std.sys.Clock, ProcInfo, std.sys.Fs } {
+    let signal_error = p.signal_group()
+    p.sweep_late_forks()
+    let reaped = p.reap_with_grace(p.cancel_grace_ms)
     p.finished = true
     if !signal_error.is_empty() {
         p.events.push(.Unconfirmed { reason: signal_error })
@@ -949,11 +950,11 @@ priv fn push_reaped(mut p: SupervisedProcess, result: ReapResult) {
     p.finished = true
 }
 
-priv fn cleanup_and_reap(mut p: SupervisedProcess) needs { std.sys.ProcSys, std.sys.Clock, ProcInfo, std.sys.Fs } {
+pub fn SupervisedProcess.cleanup(mut p: SupervisedProcess) needs { std.sys.ProcSys, std.sys.Clock, ProcInfo, std.sys.Fs } {
     note_stragglers_once(mut p)
-    let signal_error = signal_group_once(mut p)
-    sweep_late_forks(p)
-    let reaped = reap_with_grace(mut p, p.cancel_grace_ms)
+    let signal_error = p.signal_group()
+    p.sweep_late_forks()
+    let reaped = p.reap_with_grace(p.cancel_grace_ms)
     if !signal_error.is_empty() {
         p.events.push(.Unconfirmed { reason: signal_error })
         p.finished = true
@@ -968,26 +969,26 @@ priv fn apply_inline(mut p: SupervisedProcess, cmd: ControlCmd) needs { std.sys.
         return
     }
     match cmd {
-        .Cancel => terminate_child(mut p, false),
+        .Cancel => p.terminate(false),
         .KillGroup => {
             note_stragglers_once(mut p)
-            let reason = signal_group_once(mut p)
-            sweep_late_forks(p)
+            let reason = p.signal_group()
+            p.sweep_late_forks()
             if !reason.is_empty() {
-                let _ = reap_with_grace(mut p, 50)
+                let _ = p.reap_with_grace(50)
                 p.events.push(.Unconfirmed { reason })
                 p.finished = true
             }
         },
-        .CleanupAndReap => cleanup_and_reap(mut p),
+        .CleanupAndReap => p.cleanup(),
         .Reap => {
-            let reaped = reap_with_grace(mut p, p.cancel_grace_ms)
+            let reaped = p.reap_with_grace(p.cancel_grace_ms)
             push_reaped(mut p, reaped)
         },
         .Spawn { .. } => {
-            let _ = signal_group_once(mut p)
-            sweep_late_forks(p)
-            let _ = reap_with_grace(mut p, p.cancel_grace_ms)
+            let _ = p.signal_group()
+            p.sweep_late_forks()
+            let _ = p.reap_with_grace(p.cancel_grace_ms)
             p.events.push(.Unconfirmed { reason: "unexpected duplicate Spawn command" })
             p.finished = true
         },
@@ -1001,8 +1002,8 @@ priv fn step_inline(mut p: SupervisedProcess) needs { std.sys.ProcSys, std.sys.C
         return
     }
     if !p.child_exited {
-        if p.timeout_ms > 0 && now_ns() - p.started_ns >= p.timeout_ms.to_i64() * 1000000 {
-            terminate_child(mut p, true)
+        if timed_out(p) {
+            p.terminate(true)
             return
         }
         try {
@@ -1018,6 +1019,278 @@ priv fn step_inline(mut p: SupervisedProcess) needs { std.sys.ProcSys, std.sys.C
             },
         }
     } else if now_ns() >= p.drain_deadline_ns {
-        cleanup_and_reap(mut p)
+        p.cleanup()
     }
+}
+
+pub enum Verdict {
+    Exited { code: i32, lingering: u32 }
+    TimedOut
+    Cancelled(aether_policy.CancelScope)
+    Unconfirmed(str)
+}
+
+pub fn SupervisedProcess.run_to_terminal(mut p: SupervisedProcess, input: [u8], mut out: aether_exec.shell.ShellCapture, mut err: aether_exec.shell.ShellCapture, mut status: Option<aether_exec.status.ExecStatusFile>) -> Verdict needs { aether_exec.shell.Effects } {
+    let sent: u64 = 0
+    let last_output_ms: u64 = 0
+    let next_tick = std.time.wall_ns()
+    loop {
+        if aether_exec.shell.Cancellation.requested() {
+            mark(mut status, .Reaping)
+            return cancel_run(mut p, mut out, mut err)
+        }
+        feed_input(mut p, input, mut sent)
+        let got_out = aether_exec.shell.pump_pipe(p.stdout_fd, mut out)
+        let got_err = aether_exec.shell.pump_pipe(p.stderr_fd, mut err)
+        if (got_out || got_err) && status.is_some() { last_output_ms = aether_exec.status.unix_ms_now() }
+        if status.is_some() && std.time.wall_ns() >= next_tick {
+            next_tick = std.time.wall_ns() + STATUS_TICK_NS
+            note_output(mut status, last_output_ms)
+        }
+        match next_step(mut p, 5) {
+            .Nothing => continue,
+            .Ended => return abandon(mut p, "supervisor exited prematurely without terminal status"),
+            .Broke(reason) => return abandon(mut p, reason),
+            .Got(event) => match event {
+                .Spawned => continue,
+                .ChildExited => {
+                    mark(mut status, .Draining)
+                    return drain_exited(mut p, mut out, mut err, mut status)
+                },
+                .Reaped { exit_code, pgid_signaled, lingering } => {
+                    mark(mut status, .Reaping)
+                    close_input(mut p)
+                    let eof = eof_after_drain(mut p, mut out, mut err)
+                    p.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+                    if !pgid_signaled { return .Unconfirmed("child reaped without pinned process-group cleanup signal") }
+                    if !eof { return .Unconfirmed("child reaped but stdio pipe remained open; escaped descendant suspected") }
+                    if aether_exec.shell.Cancellation.requested() { return .Cancelled(aether_policy.CancelScope.after_reap()) }
+                    return .Exited { code: exit_code, lingering }
+                },
+                .TimedOut { direct_child_reaped, pgid_signaled, .. } if direct_child_reaped && pgid_signaled => {
+                    close_input(mut p)
+                    let eof = eof_after_drain(mut p, mut out, mut err)
+                    p.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+                    if eof { return .TimedOut }
+                    return .Unconfirmed("command timed out after ${p.timeout_ms / 1000}s and stdio pipe remained open; escaped descendant suspected")
+                },
+                .Cancelled { direct_child_reaped, pgid_signaled, scope, .. } if direct_child_reaped && pgid_signaled => {
+                    close_input(mut p)
+                    return settle_cancel(mut p, mut out, mut err, scope, "stdio pipe remained open after cancellation; escaped descendant suspected")
+                },
+                .Unconfirmed { reason } => return abandon(mut p, reason),
+                _ => return abandon(mut p, "unexpected supervisor terminal state"),
+            },
+        }
+    }
+}
+
+priv fn mark(mut status: Option<aether_exec.status.ExecStatusFile>, phase: aether_exec.status.ExecPhase) needs { std.sys.Fs } {
+    if status is .Some(file) {
+        let updated = aether_exec.status.ExecStatusFile { path: file.path.clone(), record: file.record.clone() }
+        updated.mark_phase(phase)
+        status = .Some(move updated)
+    }
+}
+
+priv fn note_output(mut status: Option<aether_exec.status.ExecStatusFile>, unix_ms: u64) needs { std.sys.Fs } {
+    if status is .Some(file) {
+        let updated = aether_exec.status.ExecStatusFile { path: file.path.clone(), record: file.record.clone() }
+        updated.note_output_at(unix_ms)
+        status = .Some(move updated)
+    }
+}
+
+priv fn feed_input(mut p: SupervisedProcess, input: [u8], mut sent: u64) needs { std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+    if p.stdin_fd < 0 { return }
+    let done = sent >= input.len()
+    if !done {
+        try {
+            let n = aether_exec.spawn.write_fd(p.stdin_fd, input[sent..])?
+            if n > 0 { sent += n.to_u64() }
+            done = sent >= input.len()
+        } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN && code != std.os.EINTR { done = true }
+            },
+        }
+    }
+    if done { close_input(mut p) }
+}
+
+priv fn close_input(mut p: SupervisedProcess) needs { std.os.Libc, aether_exec.win32.Kernel32 } {
+    if p.stdin_fd >= 0 {
+        aether_exec.spawn.close_fd(p.stdin_fd)
+        p.stdin_fd = 0 - 1
+    }
+}
+
+priv enum Step {
+    Got(SupervisorEvent)
+    Nothing
+    Ended
+    Broke(str)
+}
+
+priv fn next_step(mut p: SupervisedProcess, wait_ms: u64) -> Step needs { aether_exec.shell.Effects } {
+    try {
+        match p.next_event(wait_ms)? {
+            .Event(ev) => .Got(ev),
+            .Pending => .Nothing,
+            .Closed => .Ended,
+        }
+    } catch {
+        SupervisorError { reason } => .Broke(reason.clone()),
+    }
+}
+
+priv struct Reaped {
+    code: i32
+    signaled: bool
+    lingering: u32
+    failure: str
+}
+
+priv fn reap_failed(reason: str) -> Reaped {
+    Reaped { code: 0, signaled: false, lingering: 0, failure: reason.clone() }
+}
+
+priv fn await_reaped(mut p: SupervisedProcess) -> Reaped needs { aether_exec.shell.Effects } {
+    let deadline = std.time.wall_ns() + TERMINAL_EVENT_WAIT_MS.to_i64() * 1000000
+    loop {
+        if std.time.wall_ns() >= deadline { return reap_failed("timed out waiting for supervisor Reaped event") }
+        match next_step(mut p, 50) {
+            .Got(event) => match event {
+                .Reaped { exit_code, pgid_signaled, lingering } => return Reaped { code: exit_code, signaled: pgid_signaled, lingering, failure: "" },
+                .ChildExited => continue,
+                .Spawned => continue,
+                .Unconfirmed { reason } => return reap_failed(reason),
+                _ => return reap_failed("unexpected supervisor event: ${std.json.encode(event)}"),
+            },
+            .Nothing => continue,
+            .Ended => return reap_failed("supervisor exited before confirming reap"),
+            .Broke(reason) => return reap_failed(reason),
+        }
+    }
+}
+
+priv fn send_error(mut p: SupervisedProcess, cmd: ControlCmd) -> str needs { aether_exec.shell.Effects } {
+    try {
+        p.send_cmd(cmd)?
+        ""
+    } catch {
+        SupervisorError { reason } => reason.clone(),
+    }
+}
+
+priv fn eof_after_drain(mut p: SupervisedProcess, mut out: aether_exec.shell.ShellCapture, mut err: aether_exec.shell.ShellCapture) -> bool needs { std.os.Libc, std.sys.Clock, aether_exec.win32.Kernel32 } {
+    aether_exec.shell.drain_pipes(p.stdout_fd, p.stderr_fd, mut out, mut err, STDIO_EOF_VERIFY_WAIT_MS)
+    out.eof && err.eof
+}
+
+priv fn abandon(mut p: SupervisedProcess, reason: str) -> Verdict needs { aether_exec.shell.Effects } {
+    p.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+    .Unconfirmed(reason.clone())
+}
+
+priv fn settle_cancel(mut p: SupervisedProcess, mut out: aether_exec.shell.ShellCapture, mut err: aether_exec.shell.ShellCapture, scope: aether_policy.CancelScope, leak: str) -> Verdict needs { aether_exec.shell.Effects } {
+    let eof = eof_after_drain(mut p, mut out, mut err)
+    p.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+    if eof { .Cancelled(scope) } else { .Unconfirmed(leak.clone()) }
+}
+
+priv fn cancel_run(mut p: SupervisedProcess, mut out: aether_exec.shell.ShellCapture, mut err: aether_exec.shell.ShellCapture) -> Verdict needs { aether_exec.shell.Effects } {
+    close_input(mut p)
+    let send_failure: str = try {
+        p.send_cancel_once()?
+        ""
+    } catch {
+        SupervisorError { reason } => reason.clone(),
+    }
+    let deadline = std.time.wall_ns() + TERMINAL_EVENT_WAIT_MS.to_i64() * 1000000
+    loop {
+        if std.time.wall_ns() >= deadline {
+            return abandon(mut p, if send_failure.is_empty() { "timed out waiting for supervisor cancellation confirmation" } else { send_failure })
+        }
+        let _ = aether_exec.shell.pump_pipe(p.stdout_fd, mut out)
+        let _ = aether_exec.shell.pump_pipe(p.stderr_fd, mut err)
+        match next_step(mut p, 20) {
+            .Got(event) => match event {
+                .ChildExited => continue,
+                .Spawned => continue,
+                .Cancelled { direct_child_reaped, pgid_signaled, scope, .. } if direct_child_reaped && pgid_signaled => {
+                    return settle_cancel(mut p, mut out, mut err, scope, "stdio pipe remained open after direct child exit; escaped descendant suspected")
+                },
+                .TimedOut { direct_child_reaped, pgid_signaled, scope, .. } if direct_child_reaped && pgid_signaled => {
+                    return settle_cancel(mut p, mut out, mut err, scope, "stdio pipe remained open after direct child exit; escaped descendant suspected")
+                },
+                .Reaped { pgid_signaled, .. } => {
+                    if pgid_signaled {
+                        return settle_cancel(mut p, mut out, mut err, aether_policy.CancelScope.after_reap(), "stdio pipe remained open after child reap; escaped descendant suspected")
+                    }
+                    return abandon(mut p, "child exited and reaped before pinned process-group cancel signal was applied")
+                },
+                .Unconfirmed { reason } => return abandon(mut p, reason),
+                _ => return abandon(mut p, "unexpected supervisor cancel event: ${std.json.encode(event)}"),
+            },
+            .Nothing => continue,
+            .Ended => return abandon(mut p, if send_failure.is_empty() { "supervisor exited before confirming cancellation" } else { send_failure }),
+            .Broke(reason) => return abandon(mut p, reason),
+        }
+    }
+}
+
+priv fn drain_exited(mut p: SupervisedProcess, mut out: aether_exec.shell.ShellCapture, mut err: aether_exec.shell.ShellCapture, mut status: Option<aether_exec.status.ExecStatusFile>) -> Verdict needs { aether_exec.shell.Effects } {
+    if aether_exec.shell.Cancellation.requested() {
+        mark(mut status, .Reaping)
+        return cancel_run(mut p, mut out, mut err)
+    }
+    aether_exec.shell.drain_pipes(p.stdout_fd, p.stderr_fd, mut out, mut err, 100)
+    let clean = !out.failed && !err.failed
+    let pre_reaped: Option<Reaped> = .None
+    if !out.settled() || !err.settled() {
+        mark(mut status, .Reaping)
+        let send_failure = send_error(mut p, .KillGroup)
+        if !send_failure.is_empty() {
+            let early = await_reaped(mut p)
+            if !early.failure.is_empty() {
+                return abandon(mut p, if early.failure.contains("before confirming reap") { send_failure } else { early.failure.clone() })
+            }
+            if !early.signaled { return abandon(mut p, "child reaped without pinned process-group cleanup signal") }
+            pre_reaped = .Some(move early)
+        }
+        aether_exec.shell.drain_pipes(p.stdout_fd, p.stderr_fd, mut out, mut err, 250)
+        if !out.eof || !err.eof { clean = false }
+    }
+    close_input(mut p)
+    if aether_exec.shell.Cancellation.requested() {
+        if pre_reaped is .Some(early) {
+            p.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+            if early.signaled && clean { return .Cancelled(aether_policy.CancelScope.after_reap()) }
+            return .Unconfirmed("child reaped during cancellation with incomplete process-group cleanup")
+        }
+        return cancel_run(mut p, mut out, mut err)
+    }
+    let exit_code: i32 = 0
+    let lingering: u32 = 0
+    if pre_reaped is .Some(early) {
+        p.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+        exit_code = early.code
+        lingering = early.lingering
+    } else {
+        mark(mut status, .Reaping)
+        let send_failure = send_error(mut p, .CleanupAndReap)
+        let reaped = await_reaped(mut p)
+        p.wait_helper_exit(HELPER_EXIT_WAIT_MS)
+        if !reaped.failure.is_empty() {
+            if !send_failure.is_empty() && reaped.failure.contains("before confirming reap") { return .Unconfirmed(send_failure) }
+            return .Unconfirmed(reaped.failure.clone())
+        }
+        if !reaped.signaled { return .Unconfirmed("child reaped without pinned process-group cleanup signal") }
+        exit_code = reaped.code
+        lingering = reaped.lingering
+    }
+    aether_exec.shell.drain_pipes(p.stdout_fd, p.stderr_fd, mut out, mut err, 50)
+    if !clean { return .Unconfirmed("direct child exited but stdio pipe remained open after process-group cleanup; escaped descendant suspected") }
+    .Exited { code: exit_code, lingering }
 }

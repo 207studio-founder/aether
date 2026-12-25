@@ -145,7 +145,7 @@ pub fn poll_device_token(spec: ProviderAuthSpec, device: DeviceCodeResponse, min
                     expires_in: body.expires_in,
                     token_type: body.token_type.clone(),
                     scope: body.scope.clone(),
-                })
+                })?
             }
         }
         let .Some(code) = body.error else {

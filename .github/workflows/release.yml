@@ -15,92 +15,25 @@ permissions:
 jobs:
   verify-version:
     runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.verify.outputs.version }}
     steps:
       - uses: actions/checkout@v7
-      - id: verify
-        shell: python
+      - name: Require the tag to name AETHER_VERSION
         run: |
-          import os, tomllib
-          with open("Cargo.toml", "rb") as cargo:
-              version = tomllib.load(cargo)["workspace"]["package"]["version"]
-          tag = os.environ["GITHUB_REF_NAME"]
-          if "-" in version.split("+", 1)[0]:
-              raise SystemExit(f"Stable releases require a non-prerelease version, got {version}")
-          if tag != f"v{version}":
-              raise SystemExit(f"Expected v{version}, got {tag}")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              print(f"version={version}", file=output)
-
-  build-release:
-    needs: verify-version
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: macos-latest
-            target: x86_64-apple-darwin
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: 207studio-oss/houston@v1
-        with:
-          targets: ${{ matrix.target }}
-          cache-key: aether-release-${{ matrix.target }}
-          cap: 3G
-          max-sessions: "1"
-          min-free-disk: "1G"
-          fast-linker: ${{ runner.os != 'macOS' && 'true' || 'false' }}
-          remote-url: ${{ vars.HSTN_REMOTE_URL }}
-          remote-token: ${{ secrets.HSTN_REMOTE_TOKEN }}
-          remote-write: "1"
-      - name: Build stripped release binary
-        run: hstn cargo build --release --locked --target ${{ matrix.target }} --target-dir target
-      - name: Package tarball
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          mkdir -p dist
-          cp target/${{ matrix.target }}/release/aether dist/aether
-          tar -czf aether-${{ matrix.target }}.tar.gz -C dist aether
-      - name: Package zip
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/aether.exe" "dist/aether.exe"
-          Compress-Archive -Path "dist/aether.exe" -DestinationPath "aether-${{ matrix.target }}.zip" -Force
-      - name: Stage archive and raw binary
-        shell: bash
-        run: |
-          mkdir -p release/raw release/archives
-          EXT=""
-          ARCHIVE=".tar.gz"
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            EXT=".exe"
-            ARCHIVE=".zip"
+          VERSION=$(sh .github/workflows/identity.sh version)
+          case "${VERSION%%+*}" in
+            *-*) echo "Stable releases require a non-prerelease version, got $VERSION" >&2; exit 1 ;;
+          esac
+          if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "Expected v$VERSION, got $GITHUB_REF_NAME" >&2
+            exit 1
           fi
-          cp "dist/aether$EXT" "release/raw/aether-${{ matrix.target }}$EXT"
-          cp "aether-${{ matrix.target }}$ARCHIVE" release/archives/
-      - name: Upload release artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-assets-${{ matrix.target }}
-          path: release/
-          if-no-files-found: error
-          retention-days: 3
+
+  build:
+    needs: verify-version
+    uses: ./.github/workflows/build.yml
 
   publish-release-manifest:
-    needs: [verify-version, build-release]
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -108,18 +41,27 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          pattern: release-assets-*
+          pattern: binary-*
           merge-multiple: true
-          path: dist
+          path: binaries
+      - name: Package archives
+        run: |
+          mkdir -p dist/raw dist/archives package
+          cp binaries/aether-aarch64-apple-darwin binaries/aether-x86_64-pc-windows-msvc.exe dist/raw/
+          cp binaries/aether-aarch64-apple-darwin package/aether
+          chmod +x package/aether
+          tar -czf dist/archives/aether-aarch64-apple-darwin.tar.gz -C package aether
+          cp binaries/aether-x86_64-pc-windows-msvc.exe package/aether.exe
+          zip -j dist/archives/aether-x86_64-pc-windows-msvc.zip package/aether.exe
       - name: Generate SHA256SUMS.txt and manifest.json
         env:
-          VERSION: ${{ needs.verify-version.outputs.version }}
+          VERSION: ${{ needs.build.outputs.version }}
+          GIT_HASH: ${{ needs.build.outputs.git_hash }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+          COMMIT_EPOCH: ${{ needs.build.outputs.commit_epoch }}
         run: |
           cd dist
           (cd raw && sha256sum aether-*) > SHA256SUMS.txt
-          GIT_HASH=$(git rev-parse --short=7 HEAD)
-          COMMIT=$(git rev-parse HEAD)
-          COMMIT_EPOCH=$(git show -s --format=%ct HEAD)
           PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           python3 - "$VERSION" "$GIT_HASH" "$COMMIT" "$COMMIT_EPOCH" "$PUBLISHED_AT" "$GITHUB_REF_NAME" <<'PY'
           import json, sys
@@ -134,11 +76,7 @@ jobs:
                   digest, name = parts
                   target = name.removeprefix("aether-").removesuffix(".exe")
                   assets[target] = {"name": name, "sha256": digest}
-          targets = {
-              "aarch64-apple-darwin", "x86_64-apple-darwin",
-              "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
-              "x86_64-pc-windows-msvc",
-          }
+          targets = {"aarch64-apple-darwin", "x86_64-pc-windows-msvc"}
           raw = set()
           archives = set()
           for target in targets:
@@ -191,8 +129,8 @@ jobs:
           files = [*dist.glob("archives/*"), *dist.glob("raw/*"),
                    dist / "SHA256SUMS.txt", dist / "manifest.json"]
           expected = {p.name for p in files}
-          if len(files) != 12 or len(expected) != 12 or not all(p.is_file() for p in files):
-              raise SystemExit("Expected 12 distinct release files")
+          if len(files) != 6 or len(expected) != 6 or not all(p.is_file() for p in files):
+              raise SystemExit("Expected 6 distinct release files")
 
           stale_ids = drafts()
           for old_id in stale_ids:

@@ -71,12 +71,22 @@ test "doctor reports probed host shell instead of path only lookup" {
     assert none.starts_with("[FAIL]") && none.contains("Git for Windows")
 }
 
+priv fn shim_of(arg0: str, env_policy: str) -> Option<Command> {
+    let parsed: Result<Option<Command>, CliError> = try multicall_command(arg0, [], "", env_policy)
+    match parsed {
+        .Ok(found) => found.clone(),
+        .Err(_) => {
+            assert false
+            .None
+        }
+    }
+}
+
 test "apply patch stem match is case insensitive and extension agnostic" {
     for name in ["apply_patch", "apply_patch.exe", "APPLY_PATCH.EXE", "/usr/bin/apply_patch"] {
-        let shim: Option<Command> = multicall_command(name, [], "", "")
-        assert shim == .Some(Command.ApplyPatch { workspace: ".", sandbox_policy: .WorkspaceWrite })
+        assert shim_of(name, "") == .Some(Command.ApplyPatch { workspace: ".", sandbox_policy: .WorkspaceWrite })
     }
-    assert multicall_command("aether.exe", [], "", "") == .None
+    assert shim_of("aether.exe", "") == .None
 }
 
 test "cli parses minimal functional defaults and unlimited flags" {
@@ -84,8 +94,8 @@ test "cli parses minimal functional defaults and unlimited flags" {
     assert defaults.max_turns == .None
     assert defaults.max_tokens == .None
     assert defaults.sh_timeout == .None
-    assert defaults.stream_idle_timeout == .Some(300u64)
-    assert defaults.connect_timeout == .Some(15u64)
+    assert defaults.stream_idle_timeout == .Some(std.time.seconds(300))
+    assert defaults.connect_timeout == .Some(std.time.seconds(15))
 
     let custom: RunArgs = run_of([
         "run", "hello", "--max-turns", "unlimited", "--max-tokens", "250000", "--sh-timeout", "7200",
@@ -93,14 +103,14 @@ test "cli parses minimal functional defaults and unlimited flags" {
     ])
     assert custom.max_turns == .None
     assert custom.max_tokens == .Some(250_000u64)
-    assert custom.sh_timeout == .Some(7200u64)
+    assert custom.sh_timeout == .Some(std.time.seconds(7200))
     assert custom.stream_idle_timeout == .None
     assert custom.connect_timeout == .None
 
     assert stop_of(["run", "hello", "--max-tokens", "-1"]).code == 2
     assert parse_of(["serve", "--max-rpc-line-bytes", "0"]).is_some()
     assert mcp_of(["mcp-tools"]).sh_timeout == .None
-    assert mcp_of(["mcp-tools", "--sh-timeout", "7200"]).sh_timeout == .Some(7200u64)
+    assert mcp_of(["mcp-tools", "--sh-timeout", "7200"]).sh_timeout == .Some(std.time.seconds(7200))
     assert stop_of(["wrap-claude", "hello", "--unsafe-skip-permissions"]).code == 2
 }
 
@@ -117,17 +127,18 @@ test "sandbox arg names round trip through value enum" {
     assert names == ["auto", "strict", "none"]
 }
 
-test "sandbox policy arg names round trip through value enum" {
-    let variants: Vec<SandboxPolicyArg> = SandboxPolicyArg.value_variants()
-    assert variants.len() == 3
-    let names: Vec<str> = []
-    for variant in variants {
-        let name: str = variant.cli_name()
-        assert !name.is_empty()
-        assert SandboxPolicyArg.from_name(name) == .Some(variant)
-        names.push(name)
+test "sandbox policy flags take every wire spelling and reject the rest" {
+    for (name, policy) in [
+        ("read-only", aether_policy.SandboxPolicy.ReadOnly),
+        ("read_only", .ReadOnly),
+        ("workspace-write", .WorkspaceWrite),
+        ("workspace_write", .WorkspaceWrite),
+        ("full-access", .FullAccess),
+        ("full_access", .FullAccess),
+    ] {
+        assert run_of(["run", "x", "--sandbox-policy", name.clone()]).sandbox_policy == policy
     }
-    assert names == ["read-only", "workspace-write", "full-access"]
+    assert stop_of(["run", "x", "--sandbox-policy", "readonly"]).code == 2
 }
 
 test "operator root flags parse on run mcp tools and wrap claude" {
@@ -163,14 +174,14 @@ test "operator root flags parse on run mcp tools and wrap claude" {
 
 test "every sandbox name is accepted by mcp tools and wrap claude" {
     for sandbox in SandboxArg.value_variants() {
-        for policy in SandboxPolicyArg.value_variants() {
+        for policy in ["read_only", "workspace_write", "full_access"] {
             for sub in ["mcp-tools", "wrap-claude"] {
                 let argv: Vec<str> = [sub.clone()]
                 if sub == "wrap-claude" { argv.push("hello") }
                 argv.push("--sandbox")
                 argv.push(sandbox.cli_name())
                 argv.push("--sandbox-policy")
-                argv.push(policy.cli_name())
+                argv.push(policy.clone())
                 assert parse_of(argv).is_some()
             }
         }
@@ -184,7 +195,7 @@ test "auth add key parses" {
 
 test "wrap claude parses new options and passthrough" {
     let plain: WrapClaudeArgs = wrap_of(["wrap-claude", "hello"])
-    assert plain.sh_timeout == 0
+    assert plain.sh_timeout == .None
     assert plain.events == .None
     assert plain.resume == .None
     assert plain.claude_args.is_empty()
@@ -194,7 +205,7 @@ test "wrap claude parses new options and passthrough" {
         "--json", "--", "--max-budget-usd", "5", "--dangerously-skip-permissions",
     ])
     assert full.prompt == .Some("do the thing")
-    assert full.sh_timeout == 120
+    assert full.sh_timeout == .Some(std.time.seconds(120))
     assert full.events == .Some("/tmp/aether-events.jsonl")
     assert full.resume == .Some("abc-123")
     assert full.claude_args == ["--max-budget-usd", "5", "--dangerously-skip-permissions"]
@@ -284,42 +295,6 @@ test "wrap claude events help documents delta filtering" {
     assert found
 }
 
-test "cleanup mcp session state removes only the per run files" {
-    provide { std.sys.Host } {
-        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-mcp")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let paths: aether_rpc.AppPaths = aether_rpc.AppPaths.from_roots(std.path.join(dir.path(), "cfg"), std.path.join(dir.path(), "data"))
-        std.sys.Fs.make_dir_all(paths.state_dir)?
-        std.sys.Fs.make_dir_all(paths.sessions_dir)?
-        let sid: str = "mcp-abc123def456"
-        let other: str = "mcp-0000keep0000"
-        for name in [sid.clone(), other.clone()] {
-            std.sys.write_text(std.path.join(paths.state_dir, "$name.receipts.jsonl"), "r")?
-            std.sys.write_text(std.path.join(paths.state_dir, "$name.task.json"), "t")?
-            std.sys.write_text(std.path.join(paths.sessions_dir, "$name.jsonl"), "s")?
-        }
-        let nested: str = std.path.join(std.path.join(paths.sessions_dir, sid), "nested")
-        std.sys.Fs.make_dir_all(nested)?
-        std.sys.write_text(std.path.join(nested, "x"), "x")?
-        std.sys.write_text(std.path.join(paths.state_dir, "regular.task.json"), "keep")?
-        std.sys.write_text(std.path.join(paths.sessions_dir, "regular.jsonl"), "keep")?
-
-        cleanup_mcp_session_state(paths, sid)
-        assert !std.sys.Fs.exists(std.path.join(paths.state_dir, "$sid.receipts.jsonl"))?
-        assert !std.sys.Fs.exists(std.path.join(paths.state_dir, "$sid.task.json"))?
-        assert !std.sys.Fs.exists(std.path.join(paths.sessions_dir, "$sid.jsonl"))?
-        assert !std.sys.Fs.exists(std.path.join(paths.sessions_dir, sid))?
-        assert std.sys.Fs.exists(std.path.join(paths.state_dir, "$other.receipts.jsonl"))?
-        assert std.sys.Fs.exists(std.path.join(paths.state_dir, "$other.task.json"))?
-        assert std.sys.Fs.exists(std.path.join(paths.sessions_dir, "$other.jsonl"))?
-
-        cleanup_mcp_session_state(paths, "regular")
-        assert std.sys.Fs.exists(std.path.join(paths.state_dir, "regular.task.json"))?
-        assert std.sys.Fs.exists(std.path.join(paths.sessions_dir, "regular.jsonl"))?
-        cleanup_mcp_session_state(paths, sid)
-    }
-}
-
 test "format expiry status explains auto refresh for expired oauth" {
     assert format_expiry_status(.None, .ApiKey) == "none"
     assert format_expiry_status(.Some(42i64), .OAuthPkce) == "42s"
@@ -329,7 +304,7 @@ test "format expiry status explains auto refresh for expired oauth" {
 }
 
 test "version and inspect prompt text" {
-    assert stop_of(["--version"]) == CliStop { output: "aether 0.1.0 (unknown)", code: 0 }
+    assert stop_of(["--version"]) == CliStop { output: "aether $AETHER_VERSION ($AETHER_GIT_HASH)", code: 0 }
     let (prompt, tools, total) = aether_core.turn_zero_overhead_tokens()
     assert total == prompt + tools
     assert prompt <= 145
@@ -343,30 +318,54 @@ priv fn cli_output(args: Vec<str>) -> (u8, str, str) needs { CliHost, std.sys.St
     (code, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
 }
 
+priv fn manifest_server(listener: std.os.Fd, body: str, requests: u64) needs { std.sys.Net } {
+    try {
+        for _ in 0..requests {
+            let conn: std.os.Fd = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move conn)
+            let got: std.bytes.Bytes = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv(conn, mut got)?
+            let reply: str = "HTTP/1.1 200 OK\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n$body"
+            std.sys.Net.send(conn, std.bytes.of_str(reply).view_of())?
+        }
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+}
+
 test "pinned downgrade check exits zero but install fails before download" {
     provide { std.sys.Host } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
         provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.Posix, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, http.Client.Stub(.empty()) } {
-            std.sys.Env.Test.set("AETHER_UPDATE_BASE_URL", "http://127.0.0.1:9")
+            std.sys.Env.Test.set("AETHER_UPDATE_BASE_URL", "http://127.0.0.1:$port/")
             let target: str = update_target_triple()
             let sha: str = "0000000000000000000000000000000000000000000000000000000000000000"
             let manifest: str = "{\"tag\":\"pinned\",\"version\":\"0.0.0\",\"git_hash\":\"older\",\"assets\":{\"$target\":{\"name\":\"aether-test\",\"sha256\":\"$sha\"}}}"
-            http.ClientStubCtrl.on_get("/manifest.json", 200, manifest)
-            for extra in [1u64, 2, 0] {
-                let args: Vec<str> = ["update", "--tag", "pinned", "--json"]
-                if extra >= 1 { args.push("--check") }
-                if extra == 2 { args.push("--force") }
-                let (code, out, err) = cli_output(args)?
-                if extra == 0 {
-                    assert code != 0
-                    assert err.contains("refusing to downgrade")
-                } else {
-                    assert code == 0
-                    let result: std.json.Value = std.json.Value.parse(out)?
-                    assert result.get("status")? == std.json.Value.Str { value: "local_ahead" }
-                    assert result.get("downgrade")? == std.json.Value.Bool { value: true }
+            let outcomes: Vec<(u8, str, str)> = []
+            scope {
+                let server = fork { manifest_server(listener, manifest, 3) }
+                for extra in [1u64, 2, 0] {
+                    let args: Vec<str> = ["update", "--tag", "pinned", "--json"]
+                    if extra >= 1 { args.push("--check") }
+                    if extra == 2 { args.push("--force") }
+                    let ran: Result<(u8, str, str), std.Malformed> = try cli_output(args)
+                    if ran is .Ok(outcome) { outcomes.push(outcome.clone()) }
                 }
+                std.tasks.Task.join_ok(move server)
             }
-            assert http.ClientStubCtrl.request_count() == 3
+            assert outcomes.len() == 3
+            for i in 0..2u64 {
+                let (code, out, _) = outcomes[i].clone()
+                assert code == 0
+                let result: std.json.Value = std.json.Value.parse(out)?
+                assert result.get("status")? == std.json.Value.Str { value: "local_ahead" }
+                assert result.get("downgrade")? == std.json.Value.Bool { value: true }
+            }
+            let (code, _, err) = outcomes[2].clone()
+            assert code != 0
+            assert err.contains("refusing to downgrade")
         }
     }
 }
@@ -377,27 +376,22 @@ test "explicit tag conflicts with channel flags" {
     }
 }
 
-test "default and stable resolve repo before using asset override" {
+test "an insecure update source fails every channel and a bad repo is refused" {
     provide { std.sys.Host } {
         provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.Posix, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, http.Client.Stub(.empty()) } {
-            std.sys.Env.Test.set("AETHER_UPDATE_BASE_URL", "invalid")
-            let cases: Vec<(Vec<str>, str)> = [
-                ([], "invalid --repo"),
-                (["--stable"], "invalid --repo"),
-                (["--nightly"], "refusing insecure AETHER_UPDATE_BASE_URL"),
-                (["--tag", "nightly"], "refusing insecure AETHER_UPDATE_BASE_URL"),
-            ]
-            for case in cases {
-                let (flags, expected) = case
-                let args: Vec<str> = ["update", "--repo", "invalid", "--check"]
-                for flag in flags {
-                    args.push(flag.clone())
+            for (base, expected) in [("invalid", "refusing insecure AETHER_UPDATE_BASE_URL"), ("", "invalid --repo")] {
+                std.sys.Env.Test.set("AETHER_UPDATE_BASE_URL", base)
+                let channels: Vec<Vec<str>> = [[], ["--stable"]]
+                for flags in channels {
+                    let args: Vec<str> = ["update", "--repo", "invalid", "--check"]
+                    for flag in flags {
+                        args.push(flag.clone())
+                    }
+                    let (code, _, err) = cli_output(args)?
+                    assert code != 0
+                    assert err.contains(expected)
                 }
-                let (code, _, err) = cli_output(args)?
-                assert code != 0
-                assert err.contains(expected)
             }
-            assert http.ClientStubCtrl.request_count() == 0
         }
     }
 }
@@ -412,7 +406,7 @@ test "run without accounts fails loudly and local commands work" {
             assert run_code == 1
             assert run_err.contains("error: ") && run_err.contains("no healthy account available")
 
-            let paths: aether_rpc.AppPaths = aether_rpc.AppPaths.resolve()
+            let paths: aether_rpc.AppPaths = aether_rpc.AppPaths.resolve()?
             std.sys.Fs.make_dir_all(paths.sessions_dir)?
             std.sys.write_text(std.path.join(paths.sessions_dir, "s-abc.jsonl"), "")?
             std.sys.write_text(std.path.join(paths.sessions_dir, "other.txt"), "")?
@@ -426,7 +420,106 @@ test "run without accounts fails loudly and local commands work" {
             assert report_text.contains("No provider accounts connected")
 
             let (version_code, version_out, _) = cli_output(["--version"])?
-            assert version_code == 0 && version_out == "aether 0.1.0 (unknown)\n"
+            assert version_code == 0 && version_out == "aether $AETHER_VERSION ($AETHER_GIT_HASH)\n"
+        }
+    }
+}
+
+test "removed and out of range flags are usage errors" {
+    assert stop_of(["run", "x", "--no-contract-gate"]).code == 2
+    let cases: Vec<Vec<str>> = [
+        ["run", "x", "--stream-idle-timeout"],
+        ["run", "x", "--connect-timeout"],
+        ["run", "x", "--sh-timeout"],
+        ["run", "x", "--exec-detach-after"],
+        ["serve", "--stream-idle-timeout"],
+        ["serve", "--connect-timeout"],
+        ["serve", "--sh-timeout"],
+        ["mcp-tools", "--sh-timeout"],
+        ["mcp-tools", "--exec-detach-after"],
+        ["wrap-claude", "x", "--sh-timeout"],
+        ["wrap-claude", "x", "--exec-detach-after"],
+        ["receipt-service", "--idle-timeout"],
+    ]
+    for case in cases {
+        for (value, ok) in [("31536000", true), ("31536001", false), ("10000000000", false)] {
+            let args: Vec<str> = case.clone()
+            args.push(value.clone())
+            let stop: CliStop = stop_of(args)
+            assert stop.code == (if ok { 99u8 } else { 2u8 })
+        }
+    }
+    assert stop_of(["run", "x", "--reasoning-effort", "enormous"]).code == 2
+}
+
+test "policy names from the environment are parsed once and unknown names fail" {
+    assert shim_of("apply_patch", "read-only") == .Some(Command.ApplyPatch { workspace: ".", sandbox_policy: .ReadOnly })
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.Posix, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, http.Client.Stub(.empty()) } {
+            std.sys.Env.Test.set("AETHER_SANDBOX_POLICY", "readonlyish")
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_cli("apply_patch", []) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("AETHER_SANDBOX_POLICY")
+        }
+    }
+}
+
+test "an unusable data root fails only the commands that need it" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.Posix, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, http.Client.Stub(.empty()) } {
+            std.sys.Env.Test.set("AETHER_HOME", "relative/home")
+            let (list_code, _, list_err) = cli_output(["session", "list"])?
+            assert list_code == 1
+            assert list_err.contains("no absolute data root")
+            let (prompt_code, shown, _) = cli_output(["inspect-prompt"])?
+            assert prompt_code == 0 && shown.contains("Turn-0")
+        }
+    }
+}
+
+test "lookalike loopback update hosts are refused before any request" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.Posix, aether_exec.supervisor.ProcInfo, aether_exec.win32.Kernel32, http.Client.Stub(.empty()) } {
+            for base in [
+                "http://127.0.0.1.evil.example",
+                "http://127.0.0.1@evil.example",
+                "http://127.0.0.1:80@evil.example",
+                "http://localhost.evil.example",
+            ] {
+                std.sys.Env.Test.set("AETHER_UPDATE_BASE_URL", base)
+                let (code, _, err) = cli_output(["update", "--nightly", "--check"])?
+                assert code == 1
+                assert err.contains("refusing insecure AETHER_UPDATE_BASE_URL")
+            }
+        }
+    }
+}
+
+priv fn shell(script: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    cmd.args.push("-c")
+    cmd.args.push(script.clone())
+    for arg in args { cmd.args.push(arg.clone()) }
+    std.sys.Process.run_status(cmd)?
+}
+
+test "the pipeline stamps build identity and rejects a binary that does not report it" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-stamp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let identity: str = std.path.join(dir.path(), "identity.blood")
+        let stamped: std.sys.Output = shell(r#"IDENTITY_FILE="$0" GITHUB_OUTPUT= sh .github/workflows/identity.sh stamp"#, [identity.clone()])?
+        assert stamped.status == std.sys.Exit.Code { code: 0 }
+        let hash: str = shell("git rev-parse --short=7 HEAD", [])?.stdout.trim().clone()
+        let epoch: str = shell("git show -s --format=%ct HEAD", [])?.stdout.trim().clone()
+        assert std.sys.Fs.read_text(identity)?
+            == "namespace aether_cli\n\npub const AETHER_GIT_HASH: str = \"$hash\"\npub const AETHER_GIT_COMMIT_EPOCH: u64 = $epoch\n"
+
+        let binary: str = std.path.join(dir.path(), "aether")
+        for (shown, ok) in [("aether $AETHER_VERSION ($hash)", true), ("aether $AETHER_VERSION (unknown)", false)] {
+            std.sys.write_text(binary, "#!/bin/sh\necho '$shown'\n")?
+            let marked: std.sys.Output = shell(r#"chmod +x "$0" && sh .github/workflows/identity.sh verify "$0""#, [binary.clone()])?
+            assert (marked.status == std.sys.Exit.Code { code: 0 }) == ok
         }
     }
 }

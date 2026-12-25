@@ -54,6 +54,40 @@ pub fn unlink_quiet(path: str) needs { std.sys.Fs } {
     }
 }
 
+pub bundle PrivateTemp = {
+    std.sys.Fs,
+    std.sys.Env,
+    std.os.Libc,
+    aether_exec.supervisor.Posix,
+    aether_exec.win32.Kernel32,
+}
+
+pub fn temp_root() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows { return windows_temp_dir() }
+    let dir = std.sys.Env.var("TMPDIR") ?? ""
+    if dir.is_empty() { "/tmp" } else { dir }
+}
+
+pub fn private_dir(path: str) -> bool needs { std.sys.Fs, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
+    try {
+        std.sys.Fs.create_dir_mode(path, 448)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .Exists) { return false }
+        },
+    }
+    try {
+        if !(std.sys.Fs.lstat(path)?.kind is .Dir) || !aether_exec.supervisor.owned_by_current_user(path) { return false }
+        if std.os.target() is .Windows { return true }
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 448)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 pub fn windows_temp_dir() -> str needs { std.sys.Env } {
     for name in ["TEMP", "TMP"] {
         let dir = std.sys.Env.var(name) ?? ""

@@ -10,7 +10,6 @@ pub const NOTE_USAGE: str = "Usage: note [--ledger PATH] <subcommand> ...
   note show
   note merge --out <path> [--capsule-tokens N] [--events <name>=<path>]... [name=]<ledger>..."
 
-priv const LEDGER_PATH_ENV: str = "AETHER_LEDGER_PATH"
 
 pub fn is_note_shim_name(arg0: str) -> bool {
     is_shim_name(arg0, "note")
@@ -63,11 +62,14 @@ priv fn split_flags(args: Vec<str>, from: u64, first: str, second: str) -> Words
 
 priv fn resolve_ledger_path(explicit: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { CliError } {
     if explicit is .Some(p) { return p.clone() }
-    let from_env: str = std.sys.Env.var(LEDGER_PATH_ENV) ?? ""
+    let from_env: str = std.sys.Env.var(aether_exec.shell.AETHER_LEDGER_PATH_ENV) ?? ""
     if !from_env.is_empty() { return from_env }
     let workspace: str = workspace_from_env() ?? ""
     if workspace.is_empty() { cli_fail("cannot resolve workspace for ledger")? }
-    aether_core.workspace_ledger_path(AppPaths.resolve().state_dir, workspace)
+    let paths: AppPaths = try { AppPaths.resolve()? } catch {
+        PathsError { message } => fail CliError { message },
+    }
+    aether_core.workspace_ledger_path(paths.state_dir, workspace)
 }
 
 priv fn open_ledger(path: str) -> aether_core.TaskState needs { std.sys.Fs } fails { CliError } {

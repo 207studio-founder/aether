@@ -39,20 +39,6 @@ priv fn parent_of(path: str) -> str {
     std.path.parent_in(std.path.host_flavor(), path) ?? "."
 }
 
-priv fn write_replace(path: str, text: str) needs { std.sys.Fs } fails { aether_exec.supervisor.SupervisorError } {
-    try {
-        let parent: str = parent_of(path)
-        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
-        std.sys.Fs.write_durable(path, std.bytes.of_str(text), std.os.SyncMode.Stable)?
-    } catch {
-        std.sys.IoError { kind, .. } => fail aether_exec.supervisor.SupervisorError { reason: io_text(kind) }
-    }
-}
-
-priv fn pretty(compact: str) -> str {
-    try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact.clone() }
-}
-
 priv fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } {
     try { .Some(std.sys.Fs.read_text(path)?) } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => .None

@@ -203,3 +203,75 @@ test "critic specs need both halves" {
         assert parsed.is_err()
     }
 }
+
+priv fn lock_is_free(sessions_dir: str, sid: str) -> bool needs { std.sys.Fs } {
+    try {
+        let lock: aether_core.SessionWriteLock = aether_core.SessionWriteLock.acquire(sessions_dir, sid)?
+        aether_core.SessionWriteLock.release(move lock)
+        true
+    } catch {
+        e => false,
+    }
+}
+
+test "run stores own the session writer lock until they close" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-lock")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths: aether_rpc.AppPaths = aether_rpc.AppPaths.from_roots(std.path.join(dir.path(), "config"), std.path.join(dir.path(), "data"))
+        std.sys.Fs.make_dir_all(paths.state_dir)?
+        let stores: RunStores = RunStores.open(paths, "s-run", std.path.join(paths.state_dir, "ledger.json"), "goal")?
+        assert !lock_is_free(paths.sessions_dir, "s-run")
+        RunStores.close(move stores)
+        assert lock_is_free(paths.sessions_dir, "s-run")
+    }
+}
+
+test "a held session refuses run and rewind while tree still reads it" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-busy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home: str = std.sys.Fs.resolve(dir.path())?
+        let paths: aether_rpc.AppPaths = mock_paths(home, 9u16)?
+        provide { E2eHost } {
+            provide { http.Client.Reactor(provider_client_config()) } {
+                run_auth(paths, .AddKey { provider: "mock", key: .Some("sk-mock-e2e-key"), key_stdin: false, label: "e2e" })?
+                let (tree, lock) = aether_core.SessionTree.open_or_create(paths.sessions_dir, "s-held")?
+                defer aether_core.SessionWriteLock.release(move lock)
+                let base: str = tree.append_message(aether_core.Message.user_text("kept"))?
+
+                let ran: Result<(), CliError> = try run_agent(paths, mock_run_args(home, ["--session", "s-held"]), .InProcess)
+                let run_failure: str = if ran is .Err(e) { e.message.clone() } else { "" }
+                assert run_failure.contains("locked by another writer")
+
+                let rewound: Result<(), CliError> = try run_session(paths, .Rewind { session_id: "s-held", target: base.clone(), note: "n" })
+                let rewind_failure: str = if rewound is .Err(e) { e.message.clone() } else { "" }
+                assert rewind_failure.contains("locked by another writer")
+
+                std.sys.Stdio.Capture.clear_stdout()
+                run_session(paths, .Tree { session_id: "s-held" })?
+                assert std.sys.Stdio.Capture.stdout_text()?.contains(base)
+            }
+        }
+    }
+}
+
+test "connect timeout bounds the provider dial separately from the stream idle timeout" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-dial")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home: str = std.sys.Fs.resolve(dir.path())?
+        let paths: aether_rpc.AppPaths = mock_paths(home, 9u16)?
+        provide { E2eHost } {
+            provide { http.Client.Stub(.empty()) } {
+                run_auth(paths, .AddKey { provider: "mock", key: .Some("sk-mock-e2e-key"), key_stdin: false, label: "e2e" })?
+                http.ClientStubCtrl.on_post("/v1/chat/completions", 400, "{\"error\":{\"message\":\"stop here\"}}")
+                let ran: Result<(), CliError> = try run_agent(paths, mock_run_args(home, ["--connect-timeout", "7", "--stream-idle-timeout", "90"]), .InProcess)
+                assert ran.is_err()
+                let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+                assert sent[0].timeout.connect_ms == 7_000
+                assert sent[0].timeout.idle_ms == 90_000
+            }
+        }
+    }
+}

@@ -129,7 +129,7 @@ test "restore unlinks file symlink instead of writing through it" {
 }
 
 test "restore replaces symlink shadowing a snapshot directory through the public api" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.Host } {
         let t = std.test.TempDir.with_prefix("snap")?
         defer std.test.TempDir.close_quiet(move t)
         let root = t.path()

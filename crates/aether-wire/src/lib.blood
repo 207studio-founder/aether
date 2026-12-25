@@ -9,9 +9,47 @@ pub struct CompletionRequest {
     pub cache_anchor_index: Option<u64> = .None,
     pub cache_breakpoint_index: Option<u64> = .None,
     pub max_tokens: Option<u32> = .None,
-    pub reasoning_effort: Option<str> = .None,
+    pub reasoning_effort: Option<ReasoningEffort> = .None,
     pub prompt_cache_key: Option<str> = .None,
     pub service_tier: Option<str> = .None,
+}
+
+@derive(Copy, Eq)
+pub enum ReasoningEffort {
+    None
+    Minimal
+    Low
+    Medium
+    High
+    XHigh
+}
+
+pub fn ReasoningEffort.parse(raw: str) -> Option<ReasoningEffort> {
+    let name = std.text.ascii_lower_str(raw.trim())
+    for effort in [ReasoningEffort.None, .Minimal, .Low, .Medium, .High, .XHigh] {
+        if effort.wire_name() == name { return .Some(effort) }
+    }
+    .None
+}
+
+pub fn ReasoningEffort.wire_name(effort: ReasoningEffort) -> str {
+    match effort {
+        .None => "none",
+        .Minimal => "minimal",
+        .Low => "low",
+        .Medium => "medium",
+        .High => "high",
+        .XHigh => "xhigh",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum StopReason {
+    EndTurn
+    ToolUse
+    MaxTokens
+    Filtered
+    Other
 }
 
 @derive(Eq)
@@ -20,7 +58,7 @@ pub enum StreamEvent {
     Reasoning { reasoning: aether_core.ReasoningBlock }
     ToolCall { call: aether_core.ToolCall }
     Usage { usage: aether_core.Usage }
-    Done
+    Done { reason: StopReason }
 }
 
 pub shareable service AccountPool {
@@ -30,7 +68,7 @@ pub shareable service AccountPool {
     fn min_cooldown_remaining_for_billing(provider: str, policy: aether_auth.BillingPolicy) -> Option<std.time.Duration>;
     fn acquire_with_billing(provider: str, policy: aether_auth.BillingPolicy) -> aether_auth.AcquiredAuth fails { aether_auth.AuthError };
     fn force_refresh(provider: str, account_id: str) -> aether_auth.AcquiredAuth fails { aether_auth.AuthError };
-    fn report_rate_limit(account_id: str, retry_after: std.time.Duration);
+    fn report_rate_limit(account_id: str, retry_after: std.time.Duration) fails { aether_auth.AuthError };
 }
 
 pub layer AccountPool.Vault(move pool: std.sync.Shared<aether_auth.AccountPool>): AccountPool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } {
@@ -61,8 +99,9 @@ pub layer AccountPool.Vault(move pool: std.sync.Shared<aether_auth.AccountPool>)
         outcome?
     }
 
-    fn report_rate_limit(account_id: str, retry_after: std.time.Duration) {
-        std.sync.Shared.with(pool, { p => p.report_rate_limit(account_id, retry_after) })
+    fn report_rate_limit(account_id: str, retry_after: std.time.Duration) fails { aether_auth.AuthError } {
+        let outcome: Result<(), aether_auth.AuthError> = std.sync.Shared.with(pool, { p => try p.report_rate_limit(account_id, retry_after) })
+        outcome?
     }
 }
 

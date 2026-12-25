@@ -54,9 +54,13 @@ priv fn job_is_running(job_dir: str, job_id: str) -> bool needs { std.sys.Fs, st
 priv fn watch_detaching(move flags: std.sync.Shared<std.sync.Mutex<CancelSet>>, id: str, job_dir: str, cmd: str, since_ms: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
     defer std.sync.Shared.release_mutex(move flags)
     let done = "done:$id"
-    while !std.sync.Shared.with_mutex(flags, { mut set => set_has(mut set, done) }) {
+    loop {
+        let finished = std.sync.Shared.with_mutex(flags, { mut set => set_has(mut set, done) })
         if std.sync.Shared.with_mutex(flags, { mut set => set_has(mut set, id) }) {
             kill_detached_jobs(job_dir, cmd, since_ms)
+        }
+        if finished {
+            break
         }
         std.time.sleep(std.time.millis(50))
     }
@@ -88,8 +92,8 @@ pub layer ToolHost.Live(move executor: std.sync.Shared<std.sync.Mutex<aether_exe
 } {
     defer aether_agent.live.release_executor(move executor)
     let flags: std.sync.Shared<std.sync.Mutex<CancelSet>> = std.sync.Shared.new_mutex<CancelSet>(CancelSet {})
-    fn execute(call: aether_core.ToolCall) -> aether_core.ToolResult {
-        let detaching = aether_mcp.detach_requested(call.arguments)
+    fn execute(call: aether_core.ToolCall) -> aether_exec.executor.ExecOutcome {
+        let detaching = std.sync.Shared.with_mutex(executor, { mut e => e.detach_after_for(call) }).is_some()
         let cmd = aether_mcp.str_member(call.arguments, "cmd") ?? ""
         let since_ms = aether_exec.status.unix_ms_now()
         let result = scope {
@@ -110,6 +114,9 @@ pub layer ToolHost.Live(move executor: std.sync.Shared<std.sync.Mutex<aether_exe
         std.sync.Shared.with_mutex(flags, { mut set => set_remove(mut set, "done:${call.id}") })
         std.sync.Shared.with_mutex(flags, { mut set => set_remove(mut set, call.id) })
         result
+    }
+    fn detach_after(call: aether_core.ToolCall) -> Option<u64> {
+        std.sync.Shared.with_mutex(executor, { mut e => e.detach_after_for(call) })
     }
     fn read_only() -> bool {
         sandbox_policy == .ReadOnly
@@ -134,18 +141,34 @@ pub layer ToolHost.Live(move executor: std.sync.Shared<std.sync.Mutex<aether_exe
     }
 }
 
+priv fn cooldown_failure(detail: str) -> aether_mcp.mcp.WrapError {
+    aether_mcp.mcp.WrapError { message: "claude account cooldowns: $detail" }
+}
+
 pub layer ClaudeAccounts.Live(move pool: std.sync.Shared<std.sync.Mutex<aether_agent.substrate.ClaudeAccountPool>>): ClaudeAccounts needs { std.sys.Fs, std.sys.Clock } {
     fn len() -> u64 {
         std.sync.Shared.with_mutex(pool, { mut p => p.len() })
     }
-    fn pick_next() -> Option<str> {
-        std.sync.Shared.with_mutex(pool, { mut p => p.pick_next() })
+    fn pick_next() -> Option<str> fails { aether_mcp.mcp.WrapError } {
+        try {
+            std.sync.Shared.with_mutex(pool, { mut p => p.pick_next()? })
+        } catch {
+            e => fail cooldown_failure(e.message()),
+        }
     }
-    fn pick_next_healthy() -> Option<str> {
-        std.sync.Shared.with_mutex(pool, { mut p => p.pick_next_healthy() })
+    fn pick_next_healthy() -> Option<str> fails { aether_mcp.mcp.WrapError } {
+        try {
+            std.sync.Shared.with_mutex(pool, { mut p => p.pick_next_healthy()? })
+        } catch {
+            e => fail cooldown_failure(e.message()),
+        }
     }
-    fn report_failure(dir: str, failure: aether_agent.substrate.ClaudeAccountFailure) {
-        std.sync.Shared.with_mutex(pool, { mut p => p.report_failure(dir, failure) })
+    fn report_failure(dir: str, failure: aether_agent.substrate.ClaudeAccountFailure) fails { aether_mcp.mcp.WrapError } {
+        try {
+            std.sync.Shared.with_mutex(pool, { mut p => p.report_failure(dir, failure)? })
+        } catch {
+            e => fail cooldown_failure(e.message()),
+        }
     }
 }
 

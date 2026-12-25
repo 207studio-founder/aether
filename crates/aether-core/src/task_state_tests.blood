@@ -8,24 +8,18 @@ priv fn minimal_state() -> TaskState {
 }
 
 test "minimal capsule renders in at most 63 tokens" {
-    let capsule: str = minimal_state().render_default_capsule()
+    let capsule: str = minimal_state().render_handoff_capsule(2000)
     assert capsule.contains("goal: Ship role profiles and session fork")
     assert capsule.contains("next_action: Run cargo test")
     assert estimate_tokens(capsule) <= 63
-    let bare: str = TaskState.new("t-1", "fix bug").render_default_capsule()
+    let bare: str = TaskState.new("t-1", "fix bug").render_handoff_capsule(2000)
     assert estimate_tokens(bare) <= 63
-}
-
-test "default capsule budget is 2000 tokens and matches explicit budget" {
-    let state: TaskState = minimal_state()
-    assert DEFAULT_CAPSULE_TOKENS == 2000
-    assert state.render_default_capsule() == state.render_handoff_capsule(2000)
 }
 
 test "capsule budget truncates oversized state" {
     let state: TaskState = minimal_state()
     for i in 0..30 {
-        state.record_decision("decision number $i with a fairly long explanation attached")
+        state.decisions.push("decision number $i with a fairly long explanation attached")
     }
     let full: str = state.render_handoff_capsule(2000)
     let tight: str = state.render_handoff_capsule(63)

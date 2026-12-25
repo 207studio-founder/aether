@@ -5,11 +5,11 @@ pub fn run_mcp_tools(paths: aether_rpc.AppPaths, args: McpToolsArgs) needs { Exe
     let config = aether_mcp.McpToolsConfig {
         workspace: args.workspace.clone(),
         sandbox: args.sandbox.to_config(),
-        sandbox_policy: args.sandbox_policy.to_policy(),
-        capability: capability_line(args.sandbox_policy.to_policy(), args.sandbox.to_config(), roots.read_roots, roots.write_scratch),
+        sandbox_policy: args.sandbox_policy,
+        capability: capability_line(args.sandbox_policy, args.sandbox.to_config(), roots.read_roots, roots.write_scratch),
         trust_hooks: args.trust_hooks,
-        sh_timeout: args.sh_timeout ?? 0,
-        exec_detach_after: args.exec_detach_after ?? 0,
+        sh_timeout: whole_seconds(args.sh_timeout) ?? 0,
+        exec_detach_after: whole_seconds(args.exec_detach_after) ?? 0,
         read_roots: roots.read_roots.clone(),
         write_scratch: roots.write_scratch.clone(),
         vault_dir: paths.vault_dir.clone(),
@@ -19,10 +19,9 @@ pub fn run_mcp_tools(paths: aether_rpc.AppPaths, args: McpToolsArgs) needs { Exe
         ledger: args.ledger.clone(),
         exec_status_dir: exec_status_dir_from_env(),
     }
-    let sid: str = try { aether_mcp.run_mcp_tools(config)? } catch {
+    try { aether_mcp.run_mcp_tools(config)? } catch {
         e => fail CliError { message: e.message.clone() },
     }
-    cleanup_mcp_session_state(paths, sid)
 }
 
 priv fn wrap_config(paths: aether_rpc.AppPaths, args: WrapClaudeArgs, roots: OperatorRoots, ledger: str, prompt: str) -> aether_mcp.WrapClaudeConfig needs { std.sys.Fs, std.sys.Process } {
@@ -32,12 +31,12 @@ priv fn wrap_config(paths: aether_rpc.AppPaths, args: WrapClaudeArgs, roots: Ope
         effort: args.effort.clone(),
         workspace: args.workspace.clone(),
         sandbox_name: args.sandbox.cli_name(),
-        sandbox_policy_name: args.sandbox_policy.cli_name(),
-        capability: capability_line(args.sandbox_policy.to_policy(), args.sandbox.to_config(), roots.read_roots, roots.write_scratch),
+        sandbox_policy_name: args.sandbox_policy.wire_name(),
+        capability: capability_line(args.sandbox_policy, args.sandbox.to_config(), roots.read_roots, roots.write_scratch),
         operator_args: operator_root_args(roots.read_roots, roots.write_scratch),
         json_output: args.json,
-        sh_timeout: args.sh_timeout,
-        exec_detach_after: args.exec_detach_after,
+        sh_timeout: whole_seconds(args.sh_timeout) ?? 0,
+        exec_detach_after: whole_seconds(args.exec_detach_after) ?? 0,
         events_path: args.events.clone(),
         resume: args.resume.clone(),
         claude_args: args.claude_args.clone(),
@@ -69,7 +68,7 @@ pub fn run_wrap_claude(paths: aether_rpc.AppPaths, args: WrapClaudeArgs) needs {
     defer std.sync.Shared.release_mutex(move shared)
     let attempt: str = new_identity(run_id, "hook_1")?.attempt_id.clone()
     let tools = aether_exec.executor.ToolExecutor.new(move settings, attempt)
-    if args.sh_timeout > 0 { tools.set_default_shell_timeout(.Some(args.sh_timeout)) }
+    if args.sh_timeout is .Some(_) { tools.set_default_shell_timeout(whole_seconds(args.sh_timeout)) }
     let executor = std.sync.Shared.new_mutex<aether_exec.executor.ToolExecutor>(move tools)
     defer aether_agent.live.release_executor(move executor)
     provide { aether_exec.services.Seatbelt.Live, aether_exec.shell.Cancellation.Never } {
@@ -81,10 +80,10 @@ pub fn run_wrap_claude(paths: aether_rpc.AppPaths, args: WrapClaudeArgs) needs {
     }
 }
 
-pub fn run_receipt_service(paths: aether_rpc.AppPaths, socket: Option<str>, cache_dir: Option<str>, idle_timeout: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Poll, std.sys.Process } fails { CliError } {
+pub fn run_receipt_service(paths: aether_rpc.AppPaths, socket: Option<str>, cache_dir: Option<str>, idle_timeout: std.time.Duration) needs { std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Poll, std.sys.Process } fails { CliError } {
     let cache: str = cache_dir.clone() ?? std.path.join_in(std.path.host_flavor(), paths.state_dir, "receipt-cache")
     let path: str = socket.clone() ?? std.path.join_in(std.path.host_flavor(), paths.state_dir, "receipt-service.sock")
-    try { aether_supervisor.serve_auto_idle_receipt_daemon(path, cache, std.time.seconds(std.num.max(idle_timeout, 1u64).to_i64()))? } catch {
+    try { aether_supervisor.serve_auto_idle_receipt_daemon(path, cache, idle_timeout)? } catch {
         e => fail CliError { message: e.reason.clone() },
     }
 }
@@ -100,9 +99,8 @@ priv fn serve_effort_mode(given: Option<EffortModeArg>) -> aether_agent.EffortMo
     if std.text.ascii_lower_str(raw.trim()) == "fixed" { .Fixed } else { .Adaptive }
 }
 
-pub fn wire_client(idle_timeout: Option<u64>) -> aether_wire.WireClient {
-    let idle: Option<std.time.Duration> = if idle_timeout is .Some(secs) { .Some(std.time.seconds(secs.to_i64())) } else { .None }
-    aether_wire.WireClient.with_timeouts(aether_wire.WireTimeouts { stream_idle_timeout: idle })
+pub fn wire_client(idle: Option<std.time.Duration>, connect: Option<std.time.Duration>) -> aether_wire.WireClient {
+    aether_wire.WireClient.with_timeouts(aether_wire.WireTimeouts { stream_idle_timeout: idle, connect_timeout: connect })
 }
 
 pub fn run_serve(paths: aether_rpc.AppPaths, args: ServeArgs) needs { RunHost, std.sys.Poll } fails { CliError } {
@@ -114,14 +112,14 @@ pub fn run_serve(paths: aether_rpc.AppPaths, args: ServeArgs) needs { RunHost, s
         limits: aether_rpc.RpcLimits {
             default_max_turns: args.max_turns,
             default_max_tokens: limit_u32(args.max_tokens),
-            default_shell_timeout_s: args.sh_timeout,
+            default_shell_timeout_s: whole_seconds(args.sh_timeout),
             max_rpc_line_bytes: args.max_rpc_line_bytes,
             effort_mode: serve_effort_mode(args.effort_mode),
             cleanup_on_eof: args.cleanup_on_eof,
         },
     }
     let pool: std.sync.Shared<aether_auth.AccountPool> = std.sync.Shared.new(open_account_pool(paths, load_provider_specs(paths)?)?)
-    try { aether_rpc.run_rpc_stdio_live(config, move pool, wire_client(args.stream_idle_timeout))? } catch {
+    try { aether_rpc.run_rpc_stdio_live(config, move pool, wire_client(args.stream_idle_timeout, args.connect_timeout))? } catch {
         e => fail CliError { message: e.message.clone() },
     }
 }

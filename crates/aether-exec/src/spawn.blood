@@ -42,19 +42,32 @@ pub fn open_pipe() -> Pipe needs { std.os.Libc, std.sys.ProcSys, aether_exec.win
     let pair = std.sys.PipePair { read: 0, write: 0 }
     try {
         let _ = std.sys.ProcSys.pipe(mut pair)?
-        let read = lift(pair.read)?
-        let write = lift(pair.write)?
-        Pipe { read, write }
     } catch {
         std.os.Errno { code } => fail errno_io(code, "pipe"),
     }
+    let read: i32 = try {
+        lift(pair.read)?
+    } catch {
+        std.os.Errno { code } => {
+            close_fd(pair.write)
+            fail errno_io(code, "pipe")
+        },
+    }
+    errdefer close_fd(read)
+    let write: i32 = try {
+        lift(pair.write)?
+    } catch {
+        std.os.Errno { code } => fail errno_io(code, "pipe"),
+    }
+    Pipe { read, write }
 }
 
 priv fn lift(fd: i32) -> i32 needs { std.os.Libc, aether_exec.win32.Kernel32 } fails { std.os.Errno } {
     if std.os.target() is .Windows { return fd }
+    defer close_fd(fd)
     let high = std.os.Libc.fcntl(fd, F_DUPFD, FD_FLOOR)?
+    errdefer close_fd(high)
     let _ = std.os.Libc.fcntl(high, F_SETFD, FD_CLOEXEC)?
-    close_fd(fd)
     high
 }
 
@@ -179,7 +192,14 @@ pub fn signal_group(pgid: i32, sig: i32) -> bool needs { std.sys.ProcSys } {
 }
 
 pub fn decode_wait_status(status: i32) -> i32 {
-    if (status & 127) == 0 { (status >> 8) & 255 } else { 0 - (status & 127) }
+    let signal = status & 127
+    if signal == 0 {
+        (status >> 8) & 255
+    } else if signal != 127 {
+        128 + signal
+    } else {
+        0 - 1
+    }
 }
 
 pub fn try_reap(pid: i32) -> Option<i32> needs { std.sys.ProcSys } {

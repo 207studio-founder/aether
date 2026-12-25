@@ -68,10 +68,19 @@ priv fn run_shell(state: std.sync.Shared<std.sync.Mutex<HostState>>, root: str, 
     tool_result(call, "[exit=$code, 0ms]\n$text", code != 0)
 }
 
-priv fn fake_detach(root: str, call: aether_core.ToolCall) -> aether_core.ToolResult needs { std.sys.Fs } {
+priv fn fake_detach_after(server_default: Option<u64>, call: aether_core.ToolCall) -> Option<u64> {
+    if call.arguments.get_view("detach_after_s").is_none() {
+        return server_default
+    }
+    let .Some(secs) = aether_mcp.u64_member(call.arguments, "detach_after_s") else { return .None }
+    if secs == 0 { .None } else { .Some(secs) }
+}
+
+priv fn fake_detach(root: str, call: aether_core.ToolCall) -> aether_exec.executor.ExecOutcome needs { std.sys.Fs } {
     let _: Option<()> = try std.sys.write_text(std.path.join(root, "job-j1"), "running")
     let record = aether_exec.job_client.AsyncJobRecord { id: "j1", cmd: "writer", cwd: root.clone(), state: .Running, started_unix_ms: 0, log_path: "" }
-    tool_result(call, aether_exec.job_client.format_job_ticket(record, 1), false)
+    let result = tool_result(call, aether_exec.job_client.format_job_ticket(record, 1), false)
+    aether_exec.executor.ExecOutcome { result, detached_job: .Some("j1") }
 }
 
 pub struct PacedStep {
@@ -177,17 +186,21 @@ pub layer std.sys.Stdio.Paced: std.sys.Stdio, McpOutput, PacedProbe needs { std.
     }
 }
 
-priv layer aether_mcp.ToolHost.Shell(move root: str, read_only_policy: bool): aether_mcp.ToolHost needs { std.sys.Process, std.sys.Fs } {
+priv layer aether_mcp.ToolHost.Shell(move root: str, read_only_policy: bool, server_detach: Option<u64>): aether_mcp.ToolHost needs { std.sys.Process, std.sys.Fs } {
     let state: std.sync.Shared<std.sync.Mutex<HostState>> = std.sync.Shared.new_mutex<HostState>(HostState {})
-    fn execute(call: aether_core.ToolCall) -> aether_core.ToolResult {
-        if aether_mcp.detach_requested(call.arguments) {
+    fn execute(call: aether_core.ToolCall) -> aether_exec.executor.ExecOutcome {
+        if fake_detach_after(server_detach, call).is_some() {
             return fake_detach(root, call)
         }
-        try {
+        let result = try {
             run_shell(state, root, call)?
         } catch {
             err => tool_result(call, "spawn failed: $err", true),
         }
+        aether_exec.executor.ExecOutcome { result }
+    }
+    fn detach_after(call: aether_core.ToolCall) -> Option<u64> {
+        fake_detach_after(server_detach, call)
     }
     fn read_only() -> bool {
         read_only_policy
@@ -253,21 +266,47 @@ priv fn call_line(id: u64, name: str, cmd: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":${aether_core.encode_str(name)},\"arguments\":{\"cmd\":${aether_core.encode_str(cmd)}}}}"
 }
 
-priv fn serve_lines(input: Vec<str>) needs { McpOutput, aether_mcp.ToolHost, std.tasks.Tasks } {
+priv fn reply_count(input: Vec<str>) -> u64 {
+    let count: u64 = 0
+    for line in input {
+        if !line.trim().is_empty() && !line.contains("\"method\":\"notifications/") {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn hang_up_after(events: std.sync.Channel<ServerEvent>, replies: u64) needs { McpCapture, std.sys.Clock } {
+    for _ in 0..6000 {
+        if McpCapture.lines().len() >= replies {
+            break
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    let _ = events.send(ServerEvent.Hangup { error: .None })
+}
+
+priv fn serve_lines(input: Vec<str>) needs { McpOutput, McpCapture, aether_mcp.ToolHost, std.tasks.Tasks, std.sys.Clock } {
     let events: std.sync.Channel<ServerEvent> = std.sync.Channel.new(0)
     for line in input {
         let _ = events.send(ServerEvent.Line { text: line.clone() })
     }
-    let _ = events.send(ServerEvent.Eof { error: .None })
-    let served: Option<()> = try serve_mcp(events)
+    let replies = reply_count(input)
+    let ok: bool = false
+    scope {
+        let closer = fork { hang_up_after(events, replies) }
+        let served: Option<()> = try serve_mcp(events)
+        ok = served.is_some()
+        std.tasks.Task.join_ok(move closer)
+    }
     std.sync.Channel.close(events)
     let _ = std.sync.Channel.into_vec(move events)
-    assert served.is_some()
+    assert ok
 }
 
-priv fn run_server(root: str, read_only: bool, input: Vec<str>) -> Vec<std.json.Value> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+priv fn run_server(root: str, read_only: bool, input: Vec<str>) -> Vec<std.json.Value> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
     let replies: Vec<std.json.Value> = []
-    provide { aether_mcp.ToolHost.Shell(root.clone(), read_only), McpOutput.Buffer } {
+    provide { aether_mcp.ToolHost.Shell(root.clone(), read_only, .None), McpOutput.Buffer } {
         serve_lines(input)
         for line in McpCapture.lines() {
             replies.push(std.json.Value.parse(line) ?? std.json.Value.Null)
@@ -431,7 +470,7 @@ priv fn feed_then_cancel(events: std.sync.Channel<ServerEvent>) needs { std.sys.
     let _ = events.send(ServerEvent.Line { text: call_line(30, "exec", "sleep 60 && echo NEVER_PRINTED") })
     std.sys.Clock.sleep(std.time.millis(500))
     let _ = events.send(ServerEvent.Line { text: "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":30}}" })
-    let _ = events.send(ServerEvent.Eof { error: .None })
+    let _ = events.send(ServerEvent.Hangup { error: .None })
 }
 
 priv fn serve_with_cancel() needs { McpOutput, aether_mcp.ToolHost, std.tasks.Tasks, std.sys.Clock } {
@@ -452,7 +491,7 @@ test "cancelled_notification_cancels_inflight_call" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let root = temp_root("cancel")
         let started = std.sys.Clock.now()
-        provide { aether_mcp.ToolHost.Shell(root.clone(), false), McpOutput.Buffer } {
+        provide { aether_mcp.ToolHost.Shell(root.clone(), false, .None), McpOutput.Buffer } {
             serve_with_cancel()
             let written = McpCapture.lines()
             assert written.len() == 1
@@ -468,7 +507,7 @@ test "cancelled_notification_cancels_inflight_call" {
 
 test "mutating_call_classification" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide { aether_mcp.ToolHost.Shell("/tmp", false) } {
+        provide { aether_mcp.ToolHost.Shell("/tmp", false, .None) } {
             let hi = std.json.Value.parse(r#"{"cmd":"echo hi"}"#) ?? std.json.Value.Null
             let touch = std.json.Value.parse(r#"{"cmd":"touch x"}"#) ?? std.json.Value.Null
             let empty = std.json.Value.parse("{}") ?? std.json.Value.Null
@@ -630,7 +669,7 @@ test "mcp_tools_collapses_one_of_two_identical_successful_reads" {
 test "public_server_entry_reads_stdin_and_writes_framed_replies_to_stdout" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let root = temp_root("stdin")
-        provide { std.sys.Stdio.Capture, aether_mcp.ToolHost.Shell(root.clone(), false), McpOutput.Stdio } {
+        provide { std.sys.Stdio.Capture, aether_mcp.ToolHost.Shell(root.clone(), false, .None), McpOutput.Stdio } {
             std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
             run_mcp_tools_server()?
             let written = std.sys.Stdio.Capture.stdout_text() ?? ""
@@ -687,7 +726,7 @@ test "mcp_tools_collapses_an_interleaved_repeat_and_keeps_the_log_path" {
         steps.push(PacedStep { after_replies: 1, text: "${call_line(2, "exec", "cat b.txt")}\n" })
         steps.push(PacedStep { after_replies: 2, text: "${call_line(3, "exec", "cat a.txt")}\n" })
         steps.push(PacedStep { after_replies: 3 })
-        let replies = run_paced(root, move steps)?
+        let replies = run_paced(root, .None, move steps)?
         assert output_text(by_id(replies, 2)).contains("bbbb")
         let stub = output_text(by_id(replies, 3))
         assert stub.starts_with("[unchanged: ")
@@ -696,13 +735,13 @@ test "mcp_tools_collapses_an_interleaved_repeat_and_keeps_the_log_path" {
     }
 }
 
-priv fn run_paced(root: str, move steps: Vec<PacedStep>) -> Vec<std.json.Value> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { McpServerError } {
+priv fn run_paced(root: str, server_detach: Option<u64>, move steps: Vec<PacedStep>) -> Vec<std.json.Value> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { McpServerError } {
     let replies: Vec<std.json.Value> = []
     provide { std.sys.Stdio.Paced } {
         for step in steps {
             PacedProbe.plan(step)
         }
-        provide { aether_mcp.ToolHost.Shell(root.clone(), false) } {
+        provide { aether_mcp.ToolHost.Shell(root.clone(), false, server_detach) } {
             run_mcp_tools_server()?
         }
         for line in PacedProbe.written().lines() {
@@ -761,7 +800,7 @@ test "stdin_eof_behind_an_endless_writer_kills_its_group_and_drains_the_queue" {
         steps.push(PacedStep { text: writer_and_readers() })
         steps.push(PacedStep { after_file: .Some(pid_file.clone()) })
         let started = std.sys.Clock.now()
-        let replies = run_paced(root, move steps)?
+        let replies = run_paced(root, .None, move steps)?
         assert std.sys.Clock.now() - started < 40000000000
         assert each_answered_once(replies)
         assert is_error(by_id(replies, 1))
@@ -782,7 +821,7 @@ test "cancelling_an_endless_writer_releases_the_six_queued_readers" {
         steps.push(PacedStep { text: writer_and_readers() })
         steps.push(PacedStep { after_file: .Some(pid_file.clone()), text: "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n" })
         steps.push(PacedStep { after_replies: 7 })
-        let replies = run_paced(root, move steps)?
+        let replies = run_paced(root, .None, move steps)?
         assert each_answered_once(replies)
         assert reply_id(replies[0]) == 1
         assert is_error(replies[0])
@@ -807,7 +846,7 @@ test "detached_writer_holds_the_barrier_until_its_job_exits" {
         steps.push(PacedStep { text: "${detach_line(1, "touch slow")}\n${call_line(2, "exec", "echo READ")}\n${call_line(3, "exec", "touch late")}\n${call_line(4, "exec", "bg status j1")}\n" })
         steps.push(PacedStep { after_replies: 4, remove: .Some(std.path.join(root, "job-j1")), text: "${call_line(5, "exec", "echo AFTER")}\n" })
         steps.push(PacedStep { after_replies: 5 })
-        let replies = run_paced(root, move steps)?
+        let replies = run_paced(root, .None, move steps)?
         assert replies.len() == 5
         assert output_text(by_id(replies, 1)).starts_with("[async job=j1 state=running ")
         for id in 2..=3 {
@@ -840,12 +879,74 @@ priv fn json_of(text: str) -> std.json.Value {
     std.json.Value.parse(text) ?? std.json.Value.Null
 }
 
-test "exec_schema_offers_detach_and_only_positive_values_request_it" {
+test "server_default_detach_holds_the_barrier_without_a_per_call_argument" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("default-detach")
+        let steps: Vec<PacedStep> = []
+        steps.push(PacedStep { text: "${call_line(1, "exec", "touch slow")}\n${call_line(2, "exec", "touch late")}\n" })
+        steps.push(PacedStep { after_replies: 2 })
+        let replies = run_paced(root, .Some(1), move steps)?
+        assert replies.len() == 2
+        assert output_text(by_id(replies, 1)).starts_with("[async job=j1 state=running ")
+        assert is_error(by_id(replies, 2))
+        assert output_text(by_id(replies, 2)).starts_with("not started: blocked by j1")
+        assert !std.sys.Fs.exists(std.path.join(root, "late"))?
+        drop_root(root)
+    }
+}
+
+test "hangup_kills_the_job_a_server_default_detach_started" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("detach-hangup")
+        provide { aether_mcp.ToolHost.Shell(root.clone(), false, .Some(1)), McpOutput.Buffer } {
+            let events: std.sync.Channel<ServerEvent> = std.sync.Channel.new(0)
+            let _ = events.send(ServerEvent.Line { text: call_line(1, "exec", "touch slow") })
+            let _ = events.send(ServerEvent.Hangup { error: .None })
+            let served: Option<()> = try serve_mcp(events)
+            std.sync.Channel.close(events)
+            let _ = std.sync.Channel.into_vec(move events)
+            assert served.is_some()
+            let written = McpCapture.lines()
+            assert written.len() == 1
+            let reply = json_of(written[0])
+            assert is_error(reply)
+            assert output_text(reply).contains("job j1 killed")
+        }
+        assert !std.sys.Fs.exists(std.path.join(root, "job-j1"))?
+        drop_root(root)
+    }
+}
+
+priv layer McpOutput.Broken: McpOutput {
+    fn write_line(line: str) fails { McpWriteError } {
+        fail McpWriteError { detail: "pipe closed" }
+    }
+}
+
+test "broken_output_pipe_kills_the_job_a_detaching_call_started" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("detach-pipe")
+        let failure = ""
+        provide { aether_mcp.ToolHost.Shell(root.clone(), false, .Some(1)), McpOutput.Broken } {
+            let events: std.sync.Channel<ServerEvent> = std.sync.Channel.new(0)
+            let _ = events.send(ServerEvent.Line { text: call_line(1, "exec", "touch slow") })
+            let _ = events.send(ServerEvent.Line { text: "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}" })
+            try {
+                serve_mcp(events)?
+            } catch {
+                McpServerError { message } => failure = message.clone(),
+            }
+            std.sync.Channel.close(events)
+            let _ = std.sync.Channel.into_vec(move events)
+        }
+        assert failure == "pipe closed"
+        assert !std.sys.Fs.exists(std.path.join(root, "job-j1"))?
+        drop_root(root)
+    }
+}
+
+test "exec_schema_offers_detach_and_job_control_is_recognised" {
     assert tools_list_result(false).contains("\"detach_after_s\":{\"minimum\":0,\"type\":\"integer\"}")
-    assert aether_mcp.detach_requested(json_of(r#"{"detach_after_s":5}"#))
-    assert aether_mcp.detach_requested(json_of(r#"{"detach_after_s":"5"}"#))
-    assert !aether_mcp.detach_requested(json_of(r#"{"detach_after_s":0}"#))
-    assert !aether_mcp.detach_requested(json_of(r#"{"cmd":"ls"}"#))
     assert is_job_control("bg wait j1 --timeout 5")
     assert !is_job_control("bg start make")
     assert !is_job_control("bg status j1; touch x")
@@ -857,5 +958,5 @@ test "job_control_runs_the_bg_tool_on_path_instead_of_the_shell_builtin" {
     assert aether_mcp.str_member(rewritten, "cmd") == .Some("env bg wait j1")
     assert aether_mcp.str_member(rewritten, "cwd") == .Some("sub")
     assert aether_mcp.u64_member(rewritten, "timeout_s") == .Some(9)
-    assert !aether_mcp.detach_requested(rewritten)
+    assert aether_mcp.u64_member(rewritten, "detach_after_s") == .Some(0)
 }

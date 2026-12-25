@@ -7,7 +7,7 @@ pub enum SandboxError {
 impl std.Show for SandboxError {
     fn show(x: Self, mut s: str) {
         match x {
-            SandboxError.UnsafePath(p) => s.push("unsafe workspace path for SBPL profile: $p"),
+            SandboxError.UnsafePath(p) => s.push("unsafe path for SBPL profile: $p"),
         }
     }
 }
@@ -38,22 +38,6 @@ pub fn sanitize_sbpl_path(path: str) -> str fails { SandboxError } {
     path.clone()
 }
 
-pub fn build_macos_sbpl(workspace: str, policy: SandboxPolicy) -> str needs { std.sys.Fs } fails { SandboxError } {
-    build_macos_sbpl_with_extras(workspace, policy, .None, .None, [], .None, [])?
-}
-
-pub fn build_macos_sbpl_with_vault(workspace: str, policy: SandboxPolicy, vault_dir: Option<str>) -> str needs { std.sys.Fs } fails { SandboxError } {
-    build_macos_sbpl_with_extras(workspace, policy, vault_dir, .None, [], .None, [])?
-}
-
-priv fn build_macos_sbpl_scoped(workspace: str, policy: SandboxPolicy, vault_dir: Option<str>, scratch: Option<str>) -> str needs { std.sys.Fs } fails { SandboxError } {
-    build_macos_sbpl_with_extras(workspace, policy, vault_dir, scratch, [], .None, [])?
-}
-
-priv fn build_macos_sbpl_operator(workspace: str, policy: SandboxPolicy, vault_dir: Option<str>, scratch: Option<str>, read_roots: [str], write_scratch: Option<str>) -> str needs { std.sys.Fs } fails { SandboxError } {
-    build_macos_sbpl_with_extras(workspace, policy, vault_dir, scratch, read_roots, write_scratch, [])?
-}
-
 pub fn readonly_scratch_is_isolated(workspace: str, vault_dir: Option<str>, scratch: str) -> bool needs { std.sys.Fs } {
     if !scratch.starts_with("/") || !is_sbpl_safe(scratch) {
         return false
@@ -67,108 +51,98 @@ pub fn readonly_scratch_is_isolated(workspace: str, vault_dir: Option<str>, scra
         return false
     }
     if vault_dir is .Some(vault) {
-        if paths_overlap(scratch, vault) || paths_overlap(scratch, canonical_or_self(vault)) {
-            return false
+        let forms = try { vault_forms(vault)? } catch { std.sys.IoError { .. } => return false }
+        for form in forms {
+            if paths_overlap(scratch, form) {
+                return false
+            }
         }
     }
     true
 }
 
-priv fn push_deny(mut profile: str, verb: str, filter: str, path: str) {
-    profile.push("(deny $verb ($filter \"$path\"))\n")
+priv fn sbpl_filter(kind: str, path: str) -> str fails { SandboxError } {
+    let safe = sanitize_sbpl_path(path)?
+    "($kind \"$safe\")"
 }
 
-priv fn push_vault_denies(mut profile: str, path: str) {
-    if is_sbpl_safe(path) {
-        push_deny(mut profile, "file-read*", "subpath", path)
-        push_deny(mut profile, "file-write*", "subpath", path)
-    }
+priv fn push_deny(mut profile: str, verb: str, kind: str, path: str) fails { SandboxError } {
+    let filter = sbpl_filter(kind, path)?
+    profile.push("(deny $verb $filter)\n")
 }
 
-priv fn push_control_denies(mut profile: str, base: str) {
-    let aether = child_path(base, ".aether")
-    if is_sbpl_safe(aether) {
-        push_deny(mut profile, "file-write*", "subpath", aether)
+priv fn push_control_denies(mut profile: str, base: str) fails { SandboxError } {
+    push_deny(mut profile, "file-write*", "subpath", child_path(base, ".aether"))?
+    push_deny(mut profile, "file-write*", "subpath", child_path(child_path(base, ".git"), "hooks"))?
+    push_deny(mut profile, "file-write*", "literal", child_path(child_path(base, ".git"), "config"))?
+}
+
+priv fn push_vault_denies(mut profile: str, vault: str) needs { std.sys.Fs } fails { SandboxError } {
+    let forms = try { vault_forms(vault)? } catch { std.sys.IoError { .. } => fail SandboxError.UnsafePath(vault.clone()) }
+    for form in forms {
+        for ancestor in ancestor_paths(form) {
+            push_deny(mut profile, "file-write-unlink", "literal", ancestor)?
+        }
     }
-    let hooks = child_path(child_path(base, ".git"), "hooks")
-    if is_sbpl_safe(hooks) {
-        push_deny(mut profile, "file-write*", "subpath", hooks)
-    }
-    let config = child_path(child_path(base, ".git"), "config")
-    if is_sbpl_safe(config) {
-        push_deny(mut profile, "file-write*", "literal", config)
+    for form in forms {
+        push_deny(mut profile, "file-read*", "subpath", form)?
+        push_deny(mut profile, "file-write*", "subpath", form)?
     }
 }
 
 pub fn build_macos_sbpl_with_extras(
-    workspace: str,
-    policy: SandboxPolicy,
-    vault_dir: Option<str>,
+    gate: PolicyGate,
     scratch: Option<str>,
-    read_roots: [str],
-    write_scratch: Option<str>,
     extra_write_dirs: [str],
 ) -> str needs { std.sys.Fs } fails { SandboxError } {
-    let ws = sanitize_sbpl_path(workspace)?
-    let ws_canon_path = canonical_or_self(workspace)
-    let ws_canon = sanitize_sbpl_path(ws_canon_path)?
+    let workspace = PolicyGate.workspace(gate)
+    let vault_dir = PolicyGate.vault_dir(gate)
     let operator_allow: str = ""
-    if write_scratch is .Some(dir) {
-        let safe = sanitize_sbpl_path(dir)?
-        operator_allow.push(" (subpath \"$safe\")")
+    if PolicyGate.write_scratch(gate) is .Some(dir) {
+        let filter = sbpl_filter("subpath", dir)?
+        operator_allow.push(" $filter")
     }
     for extra in extra_write_dirs {
         let real = canonical_or_self(extra)
-        if readonly_scratch_is_isolated(workspace, vault_dir, real) && is_sbpl_safe(real) {
-            operator_allow.push(" (subpath \"$real\")")
+        if readonly_scratch_is_isolated(workspace, vault_dir, real) {
+            let filter = sbpl_filter("subpath", real)?
+            operator_allow.push(" $filter")
         }
-    }
-    let read_root_denies: str = ""
-    for root in read_roots {
-        let safe = sanitize_sbpl_path(root)?
-        push_deny(mut read_root_denies, "file-write*", "subpath", safe)
     }
     let profile: str = "(version 1)\n(allow default)\n"
-    if vault_dir is .Some(vault) {
-        push_vault_denies(mut profile, vault)
-        let real = canonical_or_self(vault)
-        if !same_path(real, vault) {
-            push_vault_denies(mut profile, real)
-        }
-    }
-    match policy {
+    match PolicyGate.policy(gate) {
         SandboxPolicy.FullAccess => {
             profile.push("(allow process-exec (with no-sandbox) (literal \"/bin/ps\"))\n")
         },
         SandboxPolicy.ReadOnly => {
             let allow: str = "(literal \"/dev/null\")"
-            let pin: str = ""
+            let pin: Option<str> = .None
             if scratch is .Some(dir) {
                 if readonly_scratch_is_isolated(workspace, vault_dir, dir) {
-                    pin = sanitize_sbpl_path(dir)?
-                    allow.push(" (subpath \"$pin\")")
+                    let filter = sbpl_filter("subpath", dir)?
+                    allow.push(" $filter")
+                    pin = .Some(dir.clone())
                 }
             }
             allow.push(operator_allow)
             profile.push("(deny file-write*)\n(allow file-write* $allow)\n")
-            if !pin.is_empty() {
-                push_deny(mut profile, "file-write*", "literal", pin)
+            if pin is .Some(dir) {
+                push_deny(mut profile, "file-write*", "literal", dir)?
             }
         },
         SandboxPolicy.WorkspaceWrite => {
-            let allow: str = "(subpath \"$ws\")"
-            if ws_canon != ws {
-                allow.push(" (subpath \"$ws_canon\")")
-            }
+            let allow = sbpl_filter("subpath", workspace)?
             allow.push(operator_allow)
             profile.push("(deny file-write*)\n(allow file-write* $allow (subpath \"/tmp\") (subpath \"/private/tmp\") (literal \"/dev/null\"))\n")
-            push_control_denies(mut profile, workspace)
-            if !same_path(ws_canon_path, workspace) {
-                push_control_denies(mut profile, ws_canon_path)
-            }
+            push_control_denies(mut profile, workspace)?
         },
     }
-    profile.push(read_root_denies)
+    for root in PolicyGate.read_roots(gate) {
+        push_deny(mut profile, "file-write*", "subpath", root)?
+    }
+    if vault_dir is .Some(vault) {
+        push_vault_denies(mut profile, vault)?
+    }
     profile
 }
 

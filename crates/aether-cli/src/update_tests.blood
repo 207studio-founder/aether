@@ -40,6 +40,17 @@ priv fn zeros() -> str {
     "0000000000000000000000000000000000000000000000000000000000000000"
 }
 
+priv fn source_of(base: Option<str>) -> UpdateSource {
+    let parsed: Result<UpdateSource, CliError> = try UpdateSource.parse(base)
+    match parsed {
+        .Ok(source) => source.clone(),
+        .Err(_) => {
+            assert false
+            .Release
+        }
+    }
+}
+
 priv fn context(version: str, hash: str, epoch: u64, target: str, exe: str, base: Option<str>, api: str) -> UpdateContext {
     UpdateContext {
         current_version: version.clone(),
@@ -47,7 +58,7 @@ priv fn context(version: str, hash: str, epoch: u64, target: str, exe: str, base
         current_commit_epoch: epoch,
         target: target.clone(),
         target_exe: exe.clone(),
-        base_override: base.clone(),
+        source: source_of(base),
         github_api_base: api.clone(),
         smoke_verify: false,
     }
@@ -109,7 +120,7 @@ priv fn accepts_asset(name: str) -> bool {
 }
 
 priv fn accepts_base(base: str) -> bool {
-    let _ = asset_base_url("o/r", "nightly", .Some(base.clone())) catch { CliError { .. } => return false }
+    let _ = UpdateSource.parse(.Some(base.clone())) catch { CliError { .. } => return false }
     true
 }
 
@@ -126,6 +137,12 @@ test "validators reject traversal and insecure urls" {
     assert !accepts_base("http://evil.example")
     assert accepts_base("https://mirror.example/rel/")
     assert accepts_base("http://127.0.0.1:8080")
+    assert !accepts_base("http://127.0.0.1.evil.example")
+    assert !accepts_base("http://127.0.0.1@evil.example")
+    assert source_of(.Some("http://127.0.0.1:8080//")) == .Loopback { base: "http://127.0.0.1:8080" }
+    assert source_of(.Some("http://127.0.0.1:8080")).fetch_config() == http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    assert source_of(.Some("https://mirror.example/rel/")).fetch_config() == http.ClientFetchConfig {}
+    assert source_of(.Some("  ")) == .Release
 }
 
 test "update skips download when already current and supports check" {
@@ -451,5 +468,36 @@ test "smoke verification runs the staged binary before installing it" {
             }
             assert std.sys.Fs.list(dir.path())?.len() == 1
         }
+    }
+}
+
+test "a target without a release binary points at the Blood source build" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        mock_release(manifest_for("nightly", "0.2.0", "newer", "", LINUX, LINUX_ASSET, zeros()), LINUX_ASSET, "x", .None)
+        let err: str = update_error(UpdateArgs { nightly: true }, context("0.1.0", "old", 0, "riscv64-unknown-linux-gnu", "/nonexistent", .Some(BASE), GITHUB_API_BASE))
+        assert err.contains("blood build aether_cli.main --release")
+        assert !err.contains("cargo")
+    }
+}
+
+test "an unstamped build keeps a same version release out unless forced" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-up")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let exe: str = seed_exe(dir, "source-build")?
+        let digest: str = sha256_hex(bytes_of("released-binary"))
+        mock_release(manifest_for("nightly", "0.1.0", "abc1234", "\"commit_epoch\":1000000,", LINUX, LINUX_ASSET, digest), LINUX_ASSET, "released-binary", .None)
+        let cx: UpdateContext = linux_context("0.1.0", "unknown", 0, exe)
+
+        let checked: UpdateReport = must_update(UpdateArgs { nightly: true, check: true }, cx)
+        assert checked.text("status") == "local_ahead"
+        assert checked.text("message").contains("--force")
+        assert update_error(UpdateArgs { nightly: true }, cx).contains("--force")
+        assert asset_hits(LINUX_ASSET) == 0
+        assert file_text(exe)? == "source-build"
+
+        let forced: UpdateReport = must_update(UpdateArgs { nightly: true, force: true }, cx)
+        assert forced.text("status") == "updated"
+        assert file_text(exe)? == "released-binary"
     }
 }

@@ -10,3 +10,29 @@ test "message json matches the serde shape and sorts argument keys" {
 test "value encoding keeps the last duplicate key" {
     assert encode_value(parse_value("{\"b\":1,\"a\":2,\"b\":3}")?) == "{\"a\":2,\"b\":3}"
 }
+
+test "empty text never becomes a text block" {
+    let media: Vec<(str, str)> = []
+    media.push(("image/png", "AAAA"))
+    let message: Message = Message.user_with_media("", media)
+    assert message.blocks.len() == 1
+    assert message.blocks[0] is .Media { .. }
+    assert Message.user_text("").blocks.is_empty()
+    assert Message.assistant_text("").blocks.is_empty()
+}
+
+test "tool call signature round trips and only a present signature changes hashes" {
+    let unsigned: str = "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"exec\",\"arguments\":{\"cmd\":\"ls\"}}]}"
+    let signed: str = "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"exec\",\"arguments\":{\"cmd\":\"ls\"},\"signature\":\"sig\"}]}"
+    let plain: Message = Message.from_json(unsigned)?
+    let carried: Message = Message.from_json(signed)?
+    assert plain.to_json() == unsigned
+    assert carried.to_json() == signed
+    assert carried.blocks[0] is .ToolUse { call } && call.signature == .Some("sig")
+    let node: [u8; 32] = prefix_hash_of([0u8; 32], NodeKind.Message(plain.clone()))
+    let wire: [u8; 32] = hash_emitted_message([0u8; 32], plain)
+    assert std.enc.hex_32(node) == "d57b8bd9b4eb273527c549be83eca830f844f07ddd0753b7e7b9da569ce51fde"
+    assert std.enc.hex_32(wire) == "2af54dae3fbf415277d27c64f955d822044dfd8de59958b409c76fc2e3288942"
+    assert prefix_hash_of([0u8; 32], NodeKind.Message(carried.clone())) != node
+    assert hash_emitted_message([0u8; 32], carried) != wire
+}

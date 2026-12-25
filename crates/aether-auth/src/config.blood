@@ -55,6 +55,25 @@ pub enum WireKind {
     GoogleGenAi,
 }
 
+priv const DYNAMIC_CLIENT_ID: str = "dynamic_agent_client"
+
+@derive(Copy, Eq, Show)
+pub enum OAuthFlow {
+    StandardPkce,
+    OpenRouterKey,
+    DynamicClient,
+}
+
+priv fn oauth_flow_for(id: str, client_id: Option<str>) -> OAuthFlow {
+    if id == "openrouter" {
+        .OpenRouterKey
+    } else if client_id == .Some(DYNAMIC_CLIENT_ID) {
+        .DynamicClient
+    } else {
+        .StandardPkce
+    }
+}
+
 pub struct ProviderAuthSpec {
     pub id: str,
     pub wire: WireKind,
@@ -64,6 +83,7 @@ pub struct ProviderAuthSpec {
     pub token_url: Option<str>,
     pub device_url: Option<str>,
     pub client_id: Option<str>,
+    pub oauth_flow: OAuthFlow,
     pub scopes: Vec<str>,
     pub extra_params: Map<str, str>,
     pub header_name: str,
@@ -81,6 +101,7 @@ priv fn bearer_spec(id: str, wire: WireKind, base_url: str, default_model: str) 
         token_url: .None,
         device_url: .None,
         client_id: .None,
+        oauth_flow: oauth_flow_for(id, .None),
         scopes: [],
         extra_params: Map.new(),
         header_name: "authorization",
@@ -89,12 +110,17 @@ priv fn bearer_spec(id: str, wire: WireKind, base_url: str, default_model: str) 
     }
 }
 
+pub fn ProviderAuthSpec.with_client_id(move spec: ProviderAuthSpec, client_id: Option<str>) -> ProviderAuthSpec {
+    spec.oauth_flow = oauth_flow_for(spec.id, client_id)
+    spec.client_id = client_id.clone()
+    spec
+}
+
 pub fn ProviderAuthSpec.builtin_registry() -> Map<str, ProviderAuthSpec> {
     let map: Map<str, ProviderAuthSpec> = Map.new()
-    let openai = bearer_spec("openai", .OpenAiResponses, "https://api.openai.com/v1", "gpt-6.1-terra")
+    let openai = bearer_spec("openai", .OpenAiResponses, "https://api.openai.com/v1", "gpt-6.1-terra").with_client_id(.Some(DYNAMIC_CLIENT_ID))
     openai.auth_url = .Some("https://auth.openai.com/api/accounts/authorize")
     openai.token_url = .Some("https://auth.openai.com/api/accounts/oauth/token")
-    openai.client_id = .Some("dynamic_agent_client")
     openai.scopes = ["openid", "profile", "email", "offline_access", "resource.invoke", "chatgpt.tokens.use.direct"]
     openai.extra_params.insert("resource", "https://api.openai.com/v1")
     map.insert("openai", move openai)
@@ -125,7 +151,7 @@ pub fn ProviderAuthSpec.builtin_registry() -> Map<str, ProviderAuthSpec> {
 pub fn ProviderAuthSpec.load_with_overrides(path: Option<str>) -> Map<str, ProviderAuthSpec> needs { std.sys.Fs } fails { AuthError } {
     let map = ProviderAuthSpec.builtin_registry()
     let .Some(p) = path else { return map }
-    let present = std.sys.Fs.exists(p) ?? false
+    let present = path_present(p)?
     if !present {
         return map
     }
@@ -199,8 +225,8 @@ priv fn wire_from_name(name: str) -> WireKind fails { AuthError } {
 
 priv fn spec_from_toml(id: str, table: toml.Value) -> ProviderAuthSpec fails { AuthError } {
     let .Table(_) = table else { fail .Toml { message: "invalid type for provider `$id`: expected a table" } }
-    let _declared = toml_required_str(table, "id")?
     let wire_name = toml_required_str(table, "wire")?
+    let client_id = toml_optional_str(table, "client_id")?
     ProviderAuthSpec {
         id: id.clone(),
         wire: wire_from_name(wire_name)?,
@@ -209,7 +235,8 @@ priv fn spec_from_toml(id: str, table: toml.Value) -> ProviderAuthSpec fails { A
         auth_url: toml_optional_str(table, "auth_url")?,
         token_url: toml_optional_str(table, "token_url")?,
         device_url: toml_optional_str(table, "device_url")?,
-        client_id: toml_optional_str(table, "client_id")?,
+        oauth_flow: oauth_flow_for(id, client_id),
+        client_id,
         scopes: toml_str_list(table, "scopes")?,
         extra_params: toml_str_map(table, "extra_params")?,
         header_name: toml_required_str(table, "header_name")?,

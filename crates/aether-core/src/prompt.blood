@@ -2,8 +2,6 @@ namespace aether_core
 
 pub const SYSTEM_PROMPT: str = "You are Aether, an autonomous engineering and systems agent. Act directly with minimal preamble.\n\nTool:\n- exec(cmd, cwd?, timeout_s?): Run workspace shell commands. `apply_patch` (diffs), `note` (ledger), and `bg` (async jobs) are on PATH. Large outputs fold to a preview with an overflow log path; inspect that path via `exec`.\n\nRules:\n- Batch independent read-only `exec` calls in parallel when helpful.\n- Detach long commands via `bg start`; verify deliverables before finishing."
 
-pub const EXTERNAL_MCP_HINT: str = "\nExternal tools: run mcp list <words>."
-
 priv fn host_label() -> str {
     match std.os.target() {
         .MacOs => "macOS (BSD)",
@@ -93,14 +91,6 @@ priv fn char_count(s: str) -> u64 {
         n += 1
     }
     n
-}
-
-pub fn system_prompt_with_external_hint(base: str, external_mcp_hint: bool) -> str {
-    if external_mcp_hint {
-        "$base$EXTERNAL_MCP_HINT"
-    } else {
-        base.clone()
-    }
 }
 
 pub fn turn_zero_overhead_tokens() -> (u64, u64, u64) {

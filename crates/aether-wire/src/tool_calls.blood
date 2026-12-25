@@ -1,0 +1,56 @@
+namespace aether_wire
+
+pub struct RawCall {
+    pub id: str,
+    pub name: str,
+    pub arguments: str,
+}
+
+pub struct TurnCompletion {
+    unproven: Vec<RawCall>,
+    done: bool,
+}
+
+pub fn TurnCompletion.new() -> TurnCompletion {
+    TurnCompletion { unproven: [], done: false }
+}
+
+pub fn TurnCompletion.is_done(t: TurnCompletion) -> bool {
+    t.done
+}
+
+pub fn TurnCompletion.seal(mut t: TurnCompletion, move call: RawCall, mut events: Vec<StreamEvent>) {
+    match parse_object(call.arguments) {
+        .Some(arguments) => events.push(.ToolCall { call: aether_core.ToolCall { id: call.id.clone(), name: call.name.clone(), arguments: arguments.clone() } }),
+        .None => t.unproven.push(move call),
+    }
+}
+
+pub fn TurnCompletion.prove(mut t: TurnCompletion, mut events: Vec<StreamEvent>) fails { WireError } {
+    for call in t.unproven {
+        let arguments = arguments_object(call.name, call.arguments)?
+        events.push(.ToolCall { call: aether_core.ToolCall { id: call.id.clone(), name: call.name.clone(), arguments } })
+    }
+    t.unproven.clear()
+}
+
+pub fn TurnCompletion.finish(mut t: TurnCompletion, reason: StopReason, open_calls: u64, mut events: Vec<StreamEvent>) fails { WireError } {
+    if t.done { return }
+    if reason != .MaxTokens {
+        if open_calls > 0 { fail WireError.StreamClosed }
+        t.prove(mut events)?
+    }
+    t.done = true
+    events.push(.Done { reason })
+}
+
+pub fn arguments_object(name: str, raw: str) -> std.json.Value fails { WireError } {
+    if raw.trim().is_empty() { return aether_wire.jv.object([]) }
+    let .Some(arguments) = parse_object(raw) else { fail WireError.MalformedToolCall { name: name.clone() } }
+    arguments
+}
+
+priv fn parse_object(raw: str) -> Option<std.json.Value> {
+    let .Ok(value) = try std.json.Value.parse(raw) else { return .None }
+    if value.is_object() { .Some(value.clone()) } else { .None }
+}

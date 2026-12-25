@@ -1,0 +1,205 @@
+namespace aether_wire
+
+priv const TEST_REFUSED: str = r#"{"error":{"message":"bad credential"}}"#
+
+priv fn test_record(id: str, method: aether_auth.AuthMethod, access: str, refresh: Option<str>, base: str) -> aether_auth.AccountRecord {
+    let refresh_token: Option<aether_auth.SecretText> = match refresh {
+        .Some(value) => .Some(aether_auth.SecretText.new(value)),
+        .None => .None,
+    }
+    aether_auth.AccountRecord {
+        id: id.clone(),
+        provider: "openai",
+        label: id.clone(),
+        method,
+        token: .Some(aether_auth.TokenSet {
+            access_token: aether_auth.SecretText.new(access),
+            refresh_token,
+            expires_at_epoch_s: .None,
+            token_type: .None,
+            scope: .None,
+        }),
+        external_cmd: .None,
+        model_override: .None,
+        oauth_client_id: .Some("client"),
+        oauth_token_url: .Some("$base/token"),
+    }
+}
+
+priv fn test_registry(base: str) -> Map<str, aether_auth.ProviderAuthSpec> fails { WireError } {
+    let registry = aether_auth.ProviderAuthSpec.builtin_registry()
+    let spec = test_wire_spec(.OpenAiChat)?
+    spec.base_url = base.clone()
+    registry.insert("openai", spec)
+    registry
+}
+
+priv fn test_token(access: str) -> TestReply {
+    test_http("200 OK", "Content-Type: application/json\r\n", "{\"access_token\":\"$access\",\"expires_in\":3600,\"token_type\":\"Bearer\"}")
+}
+
+priv fn test_bearers(seen: [TestSeen]) -> Vec<str> {
+    let bearers: Vec<str> = []
+    for s in seen {
+        let bearer: str = "-"
+        for line in s.request.lines() {
+            if std.text.ascii_lower_str(line).starts_with("authorization: bearer ") { bearer = line[22..line.len()].trim().clone() }
+        }
+        bearers.push(bearer)
+    }
+    bearers
+}
+
+priv fn test_vault_runs(records: [aether_auth.AccountRecord], listener: std.os.Fd, replies: [TestReply], times: u64) -> (Vec<TestRun>, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks, http.HostLookup, std.sys.TlsRoots } fails { std.sys.IoError, aether_auth.AuthError, WireError } {
+    let temp = std.r#test.TempDir.with_prefix("aether-wire-recovery")?
+    let dir = temp.path()
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let vault = aether_auth.CredentialVault.new(dir)
+    for record in records { vault.upsert_account(record)? }
+    let base = test_base(listener)?
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let registry = test_registry(base)?
+    let pool = std.sync.Shared.new(aether_auth.AccountPool.load(vault, registry)?)
+    defer release_account_pool(move pool)
+    let runs: Vec<TestRun> = []
+    let bearers: Vec<str> = []
+    scope {
+        let srv = fork { test_serve(listener, replies, stop) }
+        provide { http.Client.Reactor(test_local_config()), AccountPool.Vault(std.sync.Shared.share(pool)) } {
+            for _ in 0..times { runs.push(test_collect(WireClient.new(), test_req(.None))) }
+        }
+        stop.store(true, std.sync.Ordering.SeqCst)
+        let seen = std.tasks.Task.join_ok(move srv)
+        bearers = test_bearers(seen)
+    }
+    (runs, bearers)
+}
+
+test "two_stale_oauth_accounts_each_retry_with_their_refreshed_credential" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.LiteralLookup } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = test_base(listener)?
+        let records: Vec<aether_auth.AccountRecord> = [
+            test_record("a", .OAuthPkce, "stale-a", .Some("r-a"), base),
+            test_record("b", .OAuthPkce, "stale-b", .Some("r-b"), base),
+        ]
+        let refused = test_http("401 Unauthorized", "", TEST_REFUSED)
+        let replies: Vec<TestReply> = [refused.clone(), test_token("fresh-a"), test_sse(TEST_CHAT_OK), refused.clone(), test_token("fresh-b"), test_sse(TEST_CHAT_OK)]
+        let out = test_vault_runs(records, listener, replies, 2)?
+        for run in out.0 {
+            assert run.error.is_none()
+            assert test_joined_text(run.events) == "ok"
+        }
+        let expected: Vec<str> = ["stale-a", "-", "fresh-a", "stale-b", "-", "fresh-b"]
+        assert out.1 == expected
+    }
+}
+
+test "revoked_api_key_is_quarantined_and_a_healthy_key_serves" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.LiteralLookup } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = test_base(listener)?
+        let records: Vec<aether_auth.AccountRecord> = [
+            test_record("a", .ApiKey, "revoked", .None, base),
+            test_record("b", .ApiKey, "healthy", .None, base),
+        ]
+        let replies: Vec<TestReply> = [test_http("401 Unauthorized", "", TEST_REFUSED), test_sse(TEST_CHAT_OK)]
+        let out = test_vault_runs(records, listener, replies, 2)?
+        for run in out.0 { assert run.error.is_none() }
+        let expected: Vec<str> = ["revoked", "healthy", "healthy"]
+        assert out.1 == expected
+    }
+}
+
+test "every_key_revoked_surfaces_the_401_instead_of_a_rate_limit" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.LiteralLookup } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = test_base(listener)?
+        let records: Vec<aether_auth.AccountRecord> = [
+            test_record("a", .ApiKey, "revoked-a", .None, base),
+            test_record("b", .ApiKey, "revoked-b", .None, base),
+        ]
+        let replies: Vec<TestReply> = [test_http("401 Unauthorized", "", TEST_REFUSED)]
+        let out = test_vault_runs(records, listener, replies, 1)?
+        assert out.0[0].error is .Some(WireError.ApiStatus { status: 401, .. })
+        let expected: Vec<str> = ["revoked-a", "revoked-b"]
+        assert out.1 == expected
+    }
+}
+
+priv fn test_cooling(move pool: TestPool, req: CompletionRequest, wire: aether_auth.WireKind, listener: std.os.Fd) -> (TestRun, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.HostLookup, std.sys.TlsRoots } fails { std.sys.IoError } {
+    let base = test_base(listener)?
+    let replies: Vec<TestReply> = [test_sse(TEST_CHAT_OK)]
+    let state: std.sync.Mutex<TestPool> = std.sync.Mutex.new(move pool)
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let run = TestRun {}
+    let requests: u64 = 0
+    scope {
+        let srv = fork { test_serve(listener, replies, stop) }
+        provide { TestAccounts(wire, base, move state), http.Client.Reactor(test_local_config()) } {
+            run = test_collect(WireClient.new(), req)
+        }
+        stop.store(true, std.sync.Ordering.SeqCst)
+        let seen = std.tasks.Task.join_ok(move srv)
+        requests = seen.len()
+    }
+    (run, requests)
+}
+
+priv fn test_cooled_pool(wait: std.time.Duration) -> TestPool needs { std.sys.Clock } {
+    let pool = test_pool(["a1"])
+    pool.accounts[0].cooldown_until_ns = std.sys.Clock.now() + wait.ns.to_u64()
+    pool
+}
+
+test "cooling_pool_waits_within_the_cap_and_is_never_an_auth_failure" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, TestNet } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let short = test_cooling(test_cooled_pool(std.time.millis(120)), test_req(.None), .OpenAiChat, listener)?
+        assert short.0.error.is_none()
+        assert short.1 == 1
+
+        let long = test_cooling(test_cooled_pool(std.time.seconds(3600)), test_req(.None), .OpenAiChat, listener)?
+        assert long.0.error == .Some(WireError.RateLimited)
+        assert long.1 == 0
+    }
+}
+
+test "unsupported_options_fail_before_any_request_is_sent" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, TestNet } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let messages: Vec<aether_core.Message> = [aether_core.Message.user_text("hi")]
+        let req = CompletionRequest { model: "m", system_prompt: "s", messages, reasoning_effort: .Some(.High) }
+        let out = test_cooling(test_pool(["a1"]), req, .AnthropicMessages, listener)?
+        assert out.0.error is .Some(WireError.UnsupportedOption { .. })
+        assert out.0.before_stream
+        assert out.1 == 0
+    }
+}
+
+test "a_cooldown_that_cannot_be_recorded_is_surfaced" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, TestNet } {
+        let listener = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = test_base(listener)?
+        let replies: Vec<TestReply> = [test_http("429 Too Many Requests", "", "{}")]
+        let pool = test_pool(["a1", "a2"])
+        pool.broken_cooldowns = true
+        let state: std.sync.Mutex<TestPool> = std.sync.Mutex.new(move pool)
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { test_serve(listener, replies, stop) }
+            provide { TestAccounts(.OpenAiChat, base, move state), http.Client.Reactor(test_local_config()) } {
+                let run = test_collect(WireClient.new(), test_req(.None))
+                assert run.error is .Some(WireError.Auth { source: aether_auth.AuthError.Io { .. } })
+            }
+            stop.store(true, std.sync.Ordering.SeqCst)
+            let _ = std.tasks.Task.join_ok(move srv)
+        }
+    }
+}

@@ -1,0 +1,112 @@
+name: Build
+
+on:
+  workflow_call:
+    outputs:
+      version:
+        value: ${{ jobs.macos-build-and-ir.outputs.version }}
+      git_hash:
+        value: ${{ jobs.macos-build-and-ir.outputs.git_hash }}
+      commit:
+        value: ${{ jobs.macos-build-and-ir.outputs.commit }}
+      commit_epoch:
+        value: ${{ jobs.macos-build-and-ir.outputs.commit_epoch }}
+
+jobs:
+  macos-build-and-ir:
+    runs-on: macos-latest
+    outputs:
+      version: ${{ steps.identity.outputs.version }}
+      git_hash: ${{ steps.identity.outputs.git_hash }}
+      commit: ${{ steps.identity.outputs.commit }}
+      commit_epoch: ${{ steps.identity.outputs.commit_epoch }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.19
+          rm -f install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Verify zero-comment Blood discipline
+        run: |
+          if grep -rnE '(^|[[:space:]])//|/\*' crates/ \
+            | grep -vE '(https?://|blob://|"://"|127\.0\.0\.1|\\\\\?\\)' \
+            | grep -vE '"[^"]*(//|/\*)[^"]*"'; then
+            echo "Found disallowed Blood comments"
+            exit 1
+          fi
+      - name: Check and test workspace
+        run: |
+          blood --version
+          blood pkg fetch
+          blood check
+          blood test
+      - name: Stamp build identity
+        id: identity
+        run: sh .github/workflows/identity.sh stamp
+      - name: Build macOS binary and verify
+        run: |
+          mkdir -p dist
+          blood build aether_cli.main --release -o dist/aether-aarch64-apple-darwin
+          sh .github/workflows/identity.sh verify ./dist/aether-aarch64-apple-darwin
+          ./dist/aether-aarch64-apple-darwin inspect-prompt
+          ./dist/aether-aarch64-apple-darwin bench
+          ./dist/aether-aarch64-apple-darwin doctor
+      - name: Emit Windows x64 LLVM IR
+        run: |
+          blood build aether_cli.main --emit ir --target x86_64-pc-windows-msvc -o dist-win-ir
+      - name: Upload Windows IR artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: win-ir
+          path: dist-win-ir/
+          if-no-files-found: error
+          retention-days: 1
+      - name: Upload macOS binary
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v7
+        with:
+          name: binary-macos
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+
+  windows-link-and-test:
+    needs: [macos-build-and-ir]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: win-ir
+          path: win-ir
+      - name: Link native Windows x64 binary
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          cmd /c "`"$vcvars`" >nul 2>&1 && set" | ForEach-Object {
+            if ($_ -match "^([^=]+)=(.*)$") { [System.Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process") }
+          }
+          powershell -NoProfile -ExecutionPolicy Bypass -File win-ir\bootstrap.ps1
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item win-ir\blood0.exe dist\aether-x86_64-pc-windows-msvc.exe
+      - name: Verify native Windows binary
+        shell: pwsh
+        env:
+          EXPECTED: aether ${{ needs.macos-build-and-ir.outputs.version }} (${{ needs.macos-build-and-ir.outputs.git_hash }})
+        run: |
+          $actual = .\dist\aether-x86_64-pc-windows-msvc.exe --version
+          if ($actual -ne $env:EXPECTED) { throw "binary reports '$actual', expected '$env:EXPECTED'" }
+          .\dist\aether-x86_64-pc-windows-msvc.exe inspect-prompt
+          .\dist\aether-x86_64-pc-windows-msvc.exe doctor
+          .\dist\aether-x86_64-pc-windows-msvc.exe bench
+      - name: Upload Windows binary
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v7
+        with:
+          name: binary-windows
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3

@@ -40,38 +40,11 @@ pub fn SandboxArg.to_config(arg: SandboxArg) -> aether_policy.SandboxConfig {
     }
 }
 
-@derive(std.Eq, std.Show, Copy)
-pub enum SandboxPolicyArg {
-    ReadOnly,
-    WorkspaceWrite,
-    FullAccess,
-}
+pub const MAX_TIMEOUT_SECS: u64 = 31_536_000
 
-pub fn SandboxPolicyArg.cli_name(arg: SandboxPolicyArg) -> str {
-    match arg {
-        .ReadOnly => "read-only",
-        .WorkspaceWrite => "workspace-write",
-        .FullAccess => "full-access",
-    }
-}
-
-pub fn SandboxPolicyArg.value_variants() -> Vec<SandboxPolicyArg> {
-    [SandboxPolicyArg.ReadOnly, SandboxPolicyArg.WorkspaceWrite, SandboxPolicyArg.FullAccess]
-}
-
-pub fn SandboxPolicyArg.from_name(name: str) -> Option<SandboxPolicyArg> {
-    for variant in SandboxPolicyArg.value_variants() {
-        if variant.cli_name() == name { return .Some(variant) }
-    }
-    .None
-}
-
-pub fn SandboxPolicyArg.to_policy(arg: SandboxPolicyArg) -> aether_policy.SandboxPolicy {
-    match arg {
-        .ReadOnly => .ReadOnly,
-        .WorkspaceWrite => .WorkspaceWrite,
-        .FullAccess => .FullAccess,
-    }
+pub fn whole_seconds(limit: Option<std.time.Duration>) -> Option<u64> {
+    let .Some(bound) = limit else { return .None }
+    .Some((bound.ns / 1_000_000_000).to_u64())
 }
 
 @derive(std.Eq, std.Show, Copy)
@@ -87,7 +60,7 @@ pub fn EffortModeArg.as_str(arg: EffortModeArg) -> str {
     }
 }
 
-@derive(std.Eq, std.Show)
+@derive(std.Eq)
 pub struct RunArgs {
     pub prompt: Option<str>,
     pub provider: str,
@@ -97,16 +70,15 @@ pub struct RunArgs {
     pub max_turns: Option<u64>,
     pub json: bool,
     pub sandbox: SandboxArg,
-    pub sandbox_policy: SandboxPolicyArg,
+    pub sandbox_policy: aether_policy.SandboxPolicy,
     pub trust_hooks: bool,
     pub max_tokens: Option<u64>,
-    pub sh_timeout: Option<u64>,
-    pub stream_idle_timeout: Option<u64>,
-    pub connect_timeout: Option<u64>,
-    pub reasoning_effort: Option<str>,
+    pub sh_timeout: Option<std.time.Duration>,
+    pub stream_idle_timeout: Option<std.time.Duration>,
+    pub connect_timeout: Option<std.time.Duration>,
+    pub reasoning_effort: Option<aether_wire.ReasoningEffort>,
     pub service_tier: Option<str>,
     pub effort_mode: EffortModeArg,
-    pub no_contract_gate: bool,
     pub done_check: Vec<str>,
     pub done_check_file: Option<str>,
     pub done_check_max_retries: u64,
@@ -116,7 +88,7 @@ pub struct RunArgs {
     pub read_root: Vec<str>,
     pub write_scratch: Option<str>,
     pub ledger: Option<str>,
-    pub exec_detach_after: Option<u64>,
+    pub exec_detach_after: Option<std.time.Duration>,
     pub receipt_cache: bool,
     pub events: Option<str>,
     pub route_orient: Option<str>,
@@ -130,9 +102,9 @@ pub struct ServeArgs {
     pub trust_hooks: bool,
     pub max_turns: Option<u64>,
     pub max_tokens: Option<u64>,
-    pub sh_timeout: Option<u64>,
-    pub stream_idle_timeout: Option<u64>,
-    pub connect_timeout: Option<u64>,
+    pub sh_timeout: Option<std.time.Duration>,
+    pub stream_idle_timeout: Option<std.time.Duration>,
+    pub connect_timeout: Option<std.time.Duration>,
     pub max_rpc_line_bytes: Option<u64>,
     pub effort_mode: Option<EffortModeArg>,
     pub cleanup_on_eof: bool,
@@ -142,13 +114,13 @@ pub struct ServeArgs {
 pub struct McpToolsArgs {
     pub workspace: str,
     pub sandbox: SandboxArg,
-    pub sandbox_policy: SandboxPolicyArg,
+    pub sandbox_policy: aether_policy.SandboxPolicy,
     pub trust_hooks: bool,
-    pub sh_timeout: Option<u64>,
+    pub sh_timeout: Option<std.time.Duration>,
     pub read_root: Vec<str>,
     pub write_scratch: Option<str>,
     pub ledger: Option<str>,
-    pub exec_detach_after: Option<u64>,
+    pub exec_detach_after: Option<std.time.Duration>,
 }
 
 @derive(std.Eq, std.Show)
@@ -158,9 +130,9 @@ pub struct WrapClaudeArgs {
     pub effort: str,
     pub workspace: str,
     pub sandbox: SandboxArg,
-    pub sandbox_policy: SandboxPolicyArg,
+    pub sandbox_policy: aether_policy.SandboxPolicy,
     pub json: bool,
-    pub sh_timeout: u64,
+    pub sh_timeout: Option<std.time.Duration>,
     pub events: Option<str>,
     pub resume: Option<str>,
     pub read_root: Vec<str>,
@@ -171,7 +143,7 @@ pub struct WrapClaudeArgs {
     pub done_check: Vec<str>,
     pub done_check_file: Option<str>,
     pub done_check_max_retries: u64,
-    pub exec_detach_after: u64,
+    pub exec_detach_after: Option<std.time.Duration>,
     pub receipt_cache: bool,
     pub substrate_events: Option<str>,
     pub claude_account_dir: Vec<str>,
@@ -224,13 +196,13 @@ pub enum DriverCmd {
     Inspect { id: str },
 }
 
-@derive(std.Eq, std.Show)
+@derive(std.Eq)
 pub enum Command {
     Run { args: RunArgs },
-    ApplyPatch { workspace: str, sandbox_policy: SandboxPolicyArg },
+    ApplyPatch { workspace: str, sandbox_policy: aether_policy.SandboxPolicy },
     Note { args: Vec<str> },
     Bg { args: Vec<str> },
-    ReceiptService { socket: Option<str>, cache_dir: Option<str>, idle_timeout: u64 },
+    ReceiptService { socket: Option<str>, cache_dir: Option<str>, idle_timeout: std.time.Duration },
     Auth { sub: AuthCmd },
     Session { sub: SessionCmd },
     Driver { sub: DriverCmd },
@@ -303,7 +275,7 @@ priv fn run_opts() -> Vec<Opt> {
         value("sandbox", "auto", ""), value("sandbox-policy", "workspace-write", ""), switch("trust-hooks", ""),
         value("max-tokens", "0", ""), value("sh-timeout", "0", ""), value("stream-idle-timeout", "300", ""),
         value("connect-timeout", "15", ""), value("reasoning-effort", "", ""), value("service-tier", "", ""),
-        value("effort-mode", "adaptive", ""), Opt { name: "no-contract-gate", kind: .Switch, hidden: true },
+        value("effort-mode", "adaptive", ""),
         many("done-check", DONE_CHECK_HELP), value("done-check-file", "", DONE_CHECK_FILE_HELP),
         value("done-check-max-retries", "6", RETRIES_HELP), switch("no-cow-rollback", ""), value("critic", "", ""),
         many("attach", ""), many("read-root", READ_ROOT_HELP), value("write-scratch", "", SCRATCH_HELP),
@@ -630,13 +602,13 @@ pub fn parse_optional_u64_limit(raw: str) -> Option<u64> fails { CliError } {
     if number == 0 { .None } else { .Some(number) }
 }
 
-priv fn limit(p: Parsed, name: str, ceiling: u64, type_name: str) -> Option<u64> fails { CliStop } {
+priv fn limit(p: Parsed, name: str, ceiling: u64, bound: str) -> Option<u64> fails { CliStop } {
     let raw: str = p.text(name)
     let parsed: Result<Option<u64>, CliError> = try parse_optional_u64_limit(raw)
     match parsed {
         .Ok(found) => {
             if found is .Some(number) {
-                if number > ceiling { fail bad_value(name, raw, "invalid limit '$raw': value exceeds $type_name::MAX") }
+                if number > ceiling { fail bad_value(name, raw, "invalid limit '$raw': value exceeds $bound") }
             }
             found
         }
@@ -645,11 +617,17 @@ priv fn limit(p: Parsed, name: str, ceiling: u64, type_name: str) -> Option<u64>
 }
 
 priv fn limit64(p: Parsed, name: str) -> Option<u64> fails { CliStop } {
-    limit(p, name, std.u64.MAX, "u64")?
+    limit(p, name, std.u64.MAX, "u64::MAX")?
 }
 
 priv fn limit32(p: Parsed, name: str) -> Option<u64> fails { CliStop } {
-    limit(p, name, 4_294_967_295, "u32")?
+    limit(p, name, 4_294_967_295, "u32::MAX")?
+}
+
+priv fn timeout(p: Parsed, name: str) -> Option<std.time.Duration> fails { CliStop } {
+    let found: Option<u64> = limit(p, name, MAX_TIMEOUT_SECS, "$MAX_TIMEOUT_SECS seconds")?
+    let .Some(secs) = found else { return .None }
+    .Some(std.time.seconds(secs.to_i64()))
 }
 
 priv fn number(p: Parsed, name: str, fallback: u64) -> u64 fails { CliStop } {
@@ -668,12 +646,26 @@ priv fn sandbox_of(p: Parsed) -> SandboxArg fails { CliStop } {
     found
 }
 
-priv fn policy_of(p: Parsed) -> SandboxPolicyArg fails { CliStop } {
+priv fn policy_of(p: Parsed) -> aether_policy.SandboxPolicy fails { CliStop } {
     let raw: str = p.text("sandbox-policy")
-    let .Some(found) = SandboxPolicyArg.from_name(raw) else {
+    let .Some(found) = aether_policy.SandboxPolicy.from_wire_name(raw) else {
         fail bad_choice("sandbox-policy", raw, "read-only, workspace-write, full-access")
     }
     found
+}
+
+priv fn daemon_idle_of(p: Parsed) -> std.time.Duration fails { CliStop } {
+    let secs: u64 = number(p, "idle-timeout", aether_supervisor.DEFAULT_DAEMON_IDLE_SECS)?
+    if secs > MAX_TIMEOUT_SECS { fail bad_value("idle-timeout", "$secs", "value exceeds $MAX_TIMEOUT_SECS seconds") }
+    std.time.seconds(std.num.max(secs, 1u64).to_i64())
+}
+
+priv fn reasoning_of(p: Parsed) -> Option<aether_wire.ReasoningEffort> fails { CliStop } {
+    let .Some(raw) = p.opt("reasoning-effort") else { return .None }
+    let .Some(found) = aether_wire.ReasoningEffort.parse(raw) else {
+        fail bad_choice("reasoning-effort", raw, "none, minimal, low, medium, high, xhigh")
+    }
+    .Some(found)
 }
 
 priv fn effort_of(raw: str) -> EffortModeArg fails { CliStop } {
@@ -695,13 +687,12 @@ priv fn run_args(p: Parsed) -> RunArgs fails { CliStop } {
         sandbox_policy: policy_of(p)?,
         trust_hooks: p.on("trust-hooks"),
         max_tokens: limit32(p, "max-tokens")?,
-        sh_timeout: limit64(p, "sh-timeout")?,
-        stream_idle_timeout: limit64(p, "stream-idle-timeout")?,
-        connect_timeout: limit64(p, "connect-timeout")?,
-        reasoning_effort: p.opt("reasoning-effort"),
+        sh_timeout: timeout(p, "sh-timeout")?,
+        stream_idle_timeout: timeout(p, "stream-idle-timeout")?,
+        connect_timeout: timeout(p, "connect-timeout")?,
+        reasoning_effort: reasoning_of(p)?,
         service_tier: p.opt("service-tier"),
         effort_mode: effort_of(p.text("effort-mode"))?,
-        no_contract_gate: p.on("no-contract-gate"),
         done_check: p.many("done-check"),
         done_check_file: p.opt("done-check-file"),
         done_check_max_retries: number(p, "done-check-max-retries", 6)?,
@@ -711,7 +702,7 @@ priv fn run_args(p: Parsed) -> RunArgs fails { CliStop } {
         read_root: p.many("read-root"),
         write_scratch: p.opt("write-scratch"),
         ledger: p.opt("ledger"),
-        exec_detach_after: limit64(p, "exec-detach-after")?,
+        exec_detach_after: timeout(p, "exec-detach-after")?,
         receipt_cache: p.on("receipt-cache"),
         events: p.opt("events"),
         route_orient: p.opt("route-orient"),
@@ -728,9 +719,9 @@ priv fn serve_args(p: Parsed) -> ServeArgs fails { CliStop } {
         trust_hooks: p.on("trust-hooks"),
         max_turns: limit64(p, "max-turns")?,
         max_tokens: limit32(p, "max-tokens")?,
-        sh_timeout: limit64(p, "sh-timeout")?,
-        stream_idle_timeout: limit64(p, "stream-idle-timeout")?,
-        connect_timeout: limit64(p, "connect-timeout")?,
+        sh_timeout: timeout(p, "sh-timeout")?,
+        stream_idle_timeout: timeout(p, "stream-idle-timeout")?,
+        connect_timeout: timeout(p, "connect-timeout")?,
         max_rpc_line_bytes: limit64(p, "max-rpc-line-bytes")?,
         effort_mode: effort,
         cleanup_on_eof: p.on("cleanup-on-eof"),
@@ -743,11 +734,11 @@ priv fn mcp_tools_args(p: Parsed) -> McpToolsArgs fails { CliStop } {
         sandbox: sandbox_of(p)?,
         sandbox_policy: policy_of(p)?,
         trust_hooks: p.on("trust-hooks"),
-        sh_timeout: limit64(p, "sh-timeout")?,
+        sh_timeout: timeout(p, "sh-timeout")?,
         read_root: p.many("read-root"),
         write_scratch: p.opt("write-scratch"),
         ledger: p.opt("ledger"),
-        exec_detach_after: limit64(p, "exec-detach-after")?,
+        exec_detach_after: timeout(p, "exec-detach-after")?,
     }
 }
 
@@ -760,7 +751,7 @@ priv fn wrap_claude_args(p: Parsed) -> WrapClaudeArgs fails { CliStop } {
         sandbox: sandbox_of(p)?,
         sandbox_policy: policy_of(p)?,
         json: p.on("json"),
-        sh_timeout: number(p, "sh-timeout", 0)?,
+        sh_timeout: timeout(p, "sh-timeout")?,
         events: p.opt("events"),
         resume: p.opt("resume"),
         read_root: p.many("read-root"),
@@ -771,7 +762,7 @@ priv fn wrap_claude_args(p: Parsed) -> WrapClaudeArgs fails { CliStop } {
         done_check: p.many("done-check"),
         done_check_file: p.opt("done-check-file"),
         done_check_max_retries: number(p, "done-check-max-retries", 6)?,
-        exec_detach_after: number(p, "exec-detach-after", 0)?,
+        exec_detach_after: timeout(p, "exec-detach-after")?,
         receipt_cache: p.on("receipt-cache"),
         substrate_events: p.opt("substrate-events"),
         claude_account_dir: p.many("claude-account-dir"),
@@ -836,7 +827,7 @@ pub fn parse_cli(argv: Vec<str>) -> Command fails { CliStop } {
         "receipt-service" => .ReceiptService {
             socket: p.opt("socket"),
             cache_dir: p.opt("cache-dir"),
-            idle_timeout: number(p, "idle-timeout", DEFAULT_DAEMON_IDLE_SECS)?,
+            idle_timeout: daemon_idle_of(p)?,
         },
         "auth login" => .Auth {
             sub: AuthCmd.Login {

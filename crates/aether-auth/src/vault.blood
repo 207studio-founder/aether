@@ -52,6 +52,7 @@ pub struct AccountRecord {
     pub external_cmd: Option<str>,
     pub model_override: Option<str>,
     pub oauth_client_id: Option<str>,
+    pub oauth_token_url: Option<str>,
 }
 
 @derive(std.Json)
@@ -73,6 +74,7 @@ priv struct AccountWire {
     external_cmd: Option<str>,
     model_override: Option<str>,
     oauth_client_id: Option<str>,
+    oauth_token_url: Option<str>,
 }
 
 @derive(std.Json)
@@ -97,10 +99,6 @@ priv const OWNER_ONLY_MODE: u32 = 384
 
 pub fn CredentialVault.new(dir: str) -> CredentialVault {
     CredentialVault { root: dir.clone() }
-}
-
-pub fn CredentialVault.dir(v: CredentialVault) -> str {
-    v.root.clone()
 }
 
 priv fn vault_file(v: CredentialVault, name: str) -> str {
@@ -300,6 +298,7 @@ priv fn record_to_wire(r: AccountRecord) -> AccountWire {
         external_cmd: r.external_cmd.clone(),
         model_override: r.model_override.clone(),
         oauth_client_id: r.oauth_client_id.clone(),
+        oauth_token_url: r.oauth_token_url.clone(),
     }
 }
 
@@ -345,6 +344,7 @@ priv fn record_from_wire(w: AccountWire) -> AccountRecord {
         external_cmd: w.external_cmd.clone(),
         model_override: w.model_override.clone(),
         oauth_client_id: w.oauth_client_id.clone(),
+        oauth_token_url: w.oauth_token_url.clone(),
     }
 }
 

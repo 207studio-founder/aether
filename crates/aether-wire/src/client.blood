@@ -5,14 +5,20 @@ priv const DEFAULT_STREAM_IDLE_SECS: i64 = 300
 priv const MAX_ERROR_BODY_BYTES: u64 = 65_536
 priv const MAX_RESPONSE_BYTES: u64 = 268_435_456
 priv const STREAM_READ_BYTES: u64 = 16_384
+priv const DEFAULT_CONNECT_SECS: i64 = 30
+priv const AUTH_QUARANTINE_SECS: i64 = 900
 
 @derive(Copy, Eq)
 pub struct WireTimeouts {
     pub stream_idle_timeout: Option<std.time.Duration>,
+    pub connect_timeout: Option<std.time.Duration>,
 }
 
 pub fn WireTimeouts.default() -> WireTimeouts {
-    WireTimeouts { stream_idle_timeout: .Some(std.time.seconds(DEFAULT_STREAM_IDLE_SECS)) }
+    WireTimeouts {
+        stream_idle_timeout: .Some(std.time.seconds(DEFAULT_STREAM_IDLE_SECS)),
+        connect_timeout: .Some(std.time.seconds(DEFAULT_CONNECT_SECS)),
+    }
 }
 
 @derive(Copy)
@@ -44,35 +50,6 @@ pub fn WireClient.min_cooldown_remaining_for_billing(c: WireClient, provider: st
     AccountPool.min_cooldown_remaining_for_billing(provider, billing)
 }
 
-pub fn WireClient.stream_completion(
-    c: WireClient,
-    provider: str,
-    req: CompletionRequest,
-    on_event: StreamEvent -> bool,
-) -> Result<(), WireError> needs { http.Client, AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { WireError } {
-    WireClient.stream_completion_with_billing(c, provider, req, aether_auth.BillingPolicy.StrictIsolated, .None, on_event)?
-}
-
-pub fn WireClient.stream_completion_with_billing(
-    c: WireClient,
-    provider: str,
-    req: CompletionRequest,
-    billing: aether_auth.BillingPolicy,
-    stream_idle_override: Option<Option<std.time.Duration>>,
-    on_event: StreamEvent -> bool,
-) -> Result<(), WireError> needs { http.Client, AccountPool, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { WireError } {
-    let stream = c.open_stream(provider, req, billing, stream_idle_override)?
-    defer EventStream.close(move stream)
-    try {
-        while stream.next()? is .Some(event) {
-            if !on_event(event) { break }
-        }
-        Result.Ok(())
-    } catch {
-        error => Result.Err(move error),
-    }
-}
-
 pub linear struct EventStream {
     priv handle: http.BodyHandle,
     priv sse: SseDecoder,
@@ -85,8 +62,6 @@ pub linear struct EventStream {
     priv idle: Option<std.time.Duration>,
 }
 
-pub fn EventStream.account_id(s: EventStream) -> str { s.account_id.clone() }
-
 pub fn EventStream.close(move s: EventStream) needs { http.Client } {
     let EventStream { handle, sse: _, decoder: _, ready: _, ended: _, failure: _, account_id: _, acct_count: _, idle: _ } = move s
     http.Client.close_body_quiet(move handle)
@@ -98,8 +73,11 @@ pub fn EventStream.next(mut s: EventStream) -> Option<StreamEvent> needs { http.
     } catch {
         error => {
             s.ended = true
-            record_stream_account_cooldown(s.account_id, s.acct_count, error)
-            s.failure = .Some(move error)
+            let recorded: Result<(), WireError> = try record_stream_account_cooldown(s.account_id, s.acct_count, error)
+            s.failure = .Some(match recorded {
+                .Ok(_) => error.clone(),
+                .Err(broken) => broken.clone(),
+            })
         },
     }
     if s.ready.pop_front() is .Some(event) { return .Some(event.clone()) }
@@ -148,20 +126,24 @@ pub fn WireClient.open_stream(
         .Some(over) => over,
         .None => c.timeouts.stream_idle_timeout,
     }
-    let (endpoint, body) = build_endpoint_and_body(spec, req)
+    let limits = WireTimeouts { stream_idle_timeout: idle, connect_timeout: c.timeouts.connect_timeout }
+    let (endpoint, body) = build_endpoint_and_body(spec, req)?
     let encoded = body.encode()
 
-    let refreshed_401 = false
-    let rate_limited = false
-    for attempt in 0..max_attempts {
+    let attempt: u64 = 0
+    let replay: Option<aether_auth.AcquiredAuth> = .None
+    while attempt < max_attempts || replay.is_some() {
         check_cancelled()?
-        let auth: aether_auth.AcquiredAuth = try {
-            AccountPool.acquire_with_billing(provider, billing)?
-        } catch {
-            source => fail WireError.Auth { source: move source },
+        let replayed = replay.is_some()
+        let auth: aether_auth.AcquiredAuth = match std.mem.replace(mut replay, .None) {
+            .Some(refreshed) => refreshed.clone(),
+            .None => acquire_credential(provider, billing)?,
         }
-        let has_retry = attempt + 1 < max_attempts
-        let request = build_request(endpoint, encoded, spec, req, auth, idle)?
+        if !replayed { attempt += 1 }
+        let has_retry = attempt < max_attempts
+        let backoff = backoff_delay(attempt - 1)
+        let account_id = auth.account_id.clone()
+        let request = build_request(endpoint, encoded, spec, req, auth, limits)?
         let sent: Result<http.OpenedResponse, http.ClientError> = try {
             Result.Ok(http.Client.open(request)?)
         } catch {
@@ -172,7 +154,7 @@ pub fn WireClient.open_stream(
             .Err(error) => {
                 if transport_failure(error, idle) is .Some(terminal) { fail terminal }
                 if has_retry {
-                    sleep_or_cancel(backoff_delay(attempt))?
+                    sleep_or_cancel(backoff)?
                     continue
                 }
                 fail WireError.Http { detail: describe_client_error(error) }
@@ -187,31 +169,32 @@ pub fn WireClient.open_stream(
                 ready: std.VecDeque.new(),
                 ended: false,
                 failure: .None,
-                account_id: auth.account_id.clone(),
+                account_id,
                 acct_count,
                 idle,
             }
         }
         defer http.Client.close_body_quiet(move handle)
 
-        if status == 401 && !refreshed_401 {
-            refreshed_401 = true
-            let refreshed = try AccountPool.force_refresh(provider, auth.account_id)
-            check_cancelled()?
-            if refreshed.is_ok() { continue }
+        if status == 401 {
+            if !replayed {
+                let refreshed = try AccountPool.force_refresh(provider, account_id)
+                check_cancelled()?
+                if refreshed is .Ok(fresh) {
+                    replay = .Some(fresh.clone())
+                    continue
+                }
+            }
+            if acct_count > 1 {
+                quarantine(account_id, std.time.seconds(AUTH_QUARANTINE_SECS))?
+                if has_retry && AccountPool.healthy_account_count_for_billing(provider, billing) > 0 { continue }
+            }
         }
         if status == 429 {
-            rate_limited = true
             let header_wait = retry_after_from_headers(headers)
             if acct_count > 1 {
-                AccountPool.report_rate_limit(auth.account_id, header_wait ?? std.time.seconds(60))
-                if has_retry {
-                    if AccountPool.healthy_account_count_for_billing(provider, billing) > 0 { continue }
-                    if cooldown_wait(provider, billing) is .Some(wait) {
-                        sleep_or_cancel(wait)?
-                        continue
-                    }
-                }
+                quarantine(account_id, header_wait ?? std.time.seconds(60))?
+                if has_retry { continue }
             } else if has_retry {
                 sleep_or_cancel(capped_wait(header_wait ?? std.time.seconds(2)))?
                 continue
@@ -221,33 +204,52 @@ pub fn WireClient.open_stream(
         if is_transient_status(status) && has_retry {
             let header_wait = retry_after_from_headers(headers)
             if acct_count > 1 && (status == 503 || status == 529) {
-                AccountPool.report_rate_limit(auth.account_id, header_wait ?? std.time.seconds(15))
-                if AccountPool.healthy_account_count_for_billing(provider, billing) > 0 { continue }
-                if cooldown_wait(provider, billing) is .Some(wait) {
-                    sleep_or_cancel(wait)?
-                    continue
-                }
+                quarantine(account_id, header_wait ?? std.time.seconds(15))?
             } else {
                 let wait: std.time.Duration = match header_wait {
                     .Some(hinted) => capped_wait(hinted),
-                    .None => backoff_delay(attempt),
+                    .None => backoff,
                 }
                 sleep_or_cancel(wait)?
-                continue
             }
+            continue
         }
         let text = read_error_body(mut handle, idle)?
         fail WireError.ApiStatus { status, body: text }
     }
-    if rate_limited { fail WireError.RateLimited }
     fail WireError.StreamClosed
 }
 
-pub fn build_endpoint_and_body(spec: aether_auth.ProviderAuthSpec, req: CompletionRequest) -> (str, std.json.Value) {
+priv fn acquire_credential(provider: str, billing: aether_auth.BillingPolicy) -> aether_auth.AcquiredAuth needs { AccountPool, std.tasks.Tasks } fails { WireError } {
+    let budget = std.time.seconds(MAX_RETRY_WAIT_SECS).ns
+    loop {
+        let outcome: Result<aether_auth.AcquiredAuth, aether_auth.AuthError> = try AccountPool.acquire_with_billing(provider, billing)
+        match outcome {
+            .Ok(auth) => return auth.clone(),
+            .Err(.CoolingDown { remaining }) => {
+                if remaining.ns > budget { fail WireError.RateLimited }
+                let wait = std.time.Duration { ns: remaining.ns + std.time.millis(50).ns }
+                budget -= wait.ns
+                sleep_or_cancel(wait)?
+            },
+            .Err(source) => fail WireError.Auth { source: source.clone() },
+        }
+    }
+}
+
+priv fn quarantine(account_id: str, wait: std.time.Duration) needs { AccountPool } fails { WireError } {
+    try {
+        AccountPool.report_rate_limit(account_id, wait)?
+    } catch {
+        source => fail WireError.Auth { source: move source },
+    }
+}
+
+pub fn build_endpoint_and_body(spec: aether_auth.ProviderAuthSpec, req: CompletionRequest) -> (str, std.json.Value) fails { WireError } {
     let end = spec.base_url.len()
     while end > 0 && spec.base_url.byte(end - 1) == '/' { end -= 1 }
     let base = spec.base_url[0..end]
-    match spec.wire {
+    let (endpoint, body) = match spec.wire {
         .OpenAiChat => ("$base/chat/completions", aether_wire.openai_chat.build_body(req)),
         .OpenAiResponses => ("$base/responses", aether_wire.openai_responses.build_body(req)),
         .AnthropicMessages => ("$base/messages", aether_wire.anthropic.build_body(req)),
@@ -256,6 +258,28 @@ pub fn build_endpoint_and_body(spec: aether_auth.ProviderAuthSpec, req: Completi
             ("$base/models/$model:streamGenerateContent?alt=sse", aether_wire.google.build_body(req))
         },
     }
+    (endpoint, apply_options(spec.wire, req, body)?)
+}
+
+priv fn apply_options(wire: aether_auth.WireKind, req: CompletionRequest, body: std.json.Value) -> std.json.Value fails { WireError } {
+    let out = body.clone()
+    if req.reasoning_effort is .Some(effort) {
+        let name = aether_wire.jv.string(effort.wire_name())
+        let (key, value) = match wire {
+            .OpenAiChat => ("reasoning_effort", name),
+            .OpenAiResponses => ("reasoning", aether_wire.jv.object([("effort", name)])),
+            .AnthropicMessages | .GoogleGenAi => fail WireError.UnsupportedOption { option: "reasoning_effort" },
+        }
+        out = aether_wire.jv.with_member(out, key, value)
+    }
+    if req.service_tier is .Some(tier) {
+        let key: str = match wire {
+            .OpenAiChat | .OpenAiResponses => "service_tier",
+            .AnthropicMessages | .GoogleGenAi => fail WireError.UnsupportedOption { option: "service_tier" },
+        }
+        out = aether_wire.jv.with_member(out, key, aether_wire.jv.string(tier))
+    }
+    out
 }
 
 priv fn percent_encode_model(model: str) -> str {
@@ -284,13 +308,10 @@ priv fn build_request(
     spec: aether_auth.ProviderAuthSpec,
     req: CompletionRequest,
     auth: aether_auth.AcquiredAuth,
-    idle: Option<std.time.Duration>,
+    limits: WireTimeouts,
 ) -> http.ClientRequest fails { WireError } {
-    let phase_ms: u64 = match idle {
-        .Some(limit) => if limit.ns > 0 { (limit.ns.to_u64() + 999_999) / 1_000_000 } else { 1 },
-        .None => 0,
-    }
-    let timeout = http.ClientTimeout { connect_ms: phase_ms, headers_ms: phase_ms, total_ms: 0, idle_ms: phase_ms }
+    let phase_ms = timeout_ms(limits.stream_idle_timeout)
+    let timeout = http.ClientTimeout { connect_ms: timeout_ms(limits.connect_timeout), headers_ms: phase_ms, total_ms: 0, idle_ms: phase_ms }
     try {
         let request = http.ClientRequest.post(endpoint)
             .with_timeout(timeout)
@@ -314,6 +335,13 @@ priv fn build_request(
         request
     } catch {
         _ => fail WireError.Http { detail: "invalid request header" },
+    }
+}
+
+priv fn timeout_ms(limit: Option<std.time.Duration>) -> u64 {
+    match limit {
+        .Some(bound) => if bound.ns > 0 { (bound.ns.to_u64() + 999_999) / 1_000_000 } else { 1 },
+        .None => 0,
     }
 }
 
@@ -341,6 +369,7 @@ priv fn idle_seconds(idle: Option<std.time.Duration>) -> u64 {
 priv fn transport_failure(error: http.ClientError, idle: Option<std.time.Duration>) -> Option<WireError> {
     match error {
         .Request { kind: .Cancelled, .. } => .Some(WireError.Cancelled),
+        .Request { kind: .Timeout { phase: .Connect }, .. } => .None,
         .Request { kind: .Timeout { .. }, .. } => .Some(WireError.StreamIdleTimeout { seconds: idle_seconds(idle) }),
         _ => .None,
     }
@@ -364,12 +393,6 @@ priv fn retry_after_from_headers(headers: http.ClientHeaders) -> Option<std.time
 priv fn capped_wait(wait: std.time.Duration) -> std.time.Duration {
     let cap = std.time.seconds(MAX_RETRY_WAIT_SECS)
     if wait.ns < cap.ns { wait } else { cap }
-}
-
-priv fn cooldown_wait(provider: str, billing: aether_auth.BillingPolicy) -> Option<std.time.Duration> needs { AccountPool } {
-    let .Some(wait) = AccountPool.min_cooldown_remaining_for_billing(provider, billing) else { return .None }
-    if wait.ns > std.time.seconds(MAX_RETRY_WAIT_SECS).ns { return .None }
-    .Some(std.time.Duration { ns: wait.ns + std.time.millis(50).ns })
 }
 
 priv fn is_transient_status(status: u16) -> bool {
@@ -452,12 +475,12 @@ priv fn decoder_complete(d: ProtocolDecoder) -> bool {
     }
 }
 
-priv fn record_stream_account_cooldown(account_id: str, acct_count: u64, error: WireError) needs { AccountPool } {
+priv fn record_stream_account_cooldown(account_id: str, acct_count: u64, error: WireError) needs { AccountPool } fails { WireError } {
     if acct_count <= 1 || !error.is_account_overload_or_rate_limit() { return }
     let fallback: std.time.Duration = match error {
         .RateLimited => std.time.seconds(60),
         .ApiStatus { status, .. } => if status == 429 { std.time.seconds(60) } else { std.time.seconds(15) },
         _ => std.time.seconds(15),
     }
-    AccountPool.report_rate_limit(account_id, error.retry_after() ?? fallback)
+    quarantine(account_id, error.retry_after() ?? fallback)?
 }

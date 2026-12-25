@@ -150,65 +150,198 @@ test "loop guard aborts cleanly if loop continues after fallback" {
     }
 }
 
-priv fn compaction_config() -> AgentConfig {
-    let compaction = aether_core.CompactionPolicy { high_water_tokens: 120, pre_compact_tokens: 120, keep_recent_messages: 2, min_turns_between_compactions: 1 }
-    AgentConfig { provider: "openai", model: "model-test", compaction }
-}
-
-priv fn compaction_events() -> u64 needs { RigControl } {
-    let count: u64 = 0
+priv fn done_event(passed: bool, needle: str) -> bool needs { RigControl } {
     for event in RigControl.events() {
-        if event is .ContextCompacted { .. } { count += 1 }
+        if event is .DoneCheck { passed: got, summary, .. } && got == passed && summary.contains(needle) { return true }
     }
-    count
+    false
 }
 
-priv fn pad(word: str) -> str {
-    let out = std.bytes.Bytes.new()
-    for _ in 0..45 { out.push_str(word) }
-    out.to_str() ?? ""
+priv fn error_event(needle: str) -> bool needs { RigControl } {
+    for event in RigControl.events() {
+        if event is .Error { message } && message.contains(needle) { return true }
+    }
+    false
 }
 
-test "model assisted compaction preserves handoff and falls back on error" {
+priv fn stopped(reason: aether_wire.StopReason) -> ScriptItem {
+    ScriptItem.Event { event: aether_wire.StreamEvent.Done { reason } }
+}
+
+test "context overflow compacts deterministically without a side request" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("compact")?
+        let dir = std.r#test.TempDir.with_prefix("overflow")?
         let root = dir.path().clone()
         defer close_temp_dir(move dir)
-        let finding = pad("FINDING_PAD_")
+        let body = "{\"error\":{\"message\":\"prompt is too long\",\"code\":\"context_length_exceeded\"}}"
         let script: Vec<ScriptReply> = [
-            ScriptReply.Stream { items: [say("Checked L1-50 of target.rs $finding"), call_item("call_s0", "sh", "{\"cmd\":\"sed -n '1,50p' target.rs || true\"}")] },
-            ScriptReply.Stream { items: [say("Checked L51-100"), call_item("call_s1", "sh", "{\"cmd\":\"echo STEP1_DONE\"}")] },
-            text_reply("MODEL_HANDOFF_OK"),
+            shell_reply("c0", "echo S0"),
+            ScriptReply.OpenFails { error: aether_wire.WireError.ApiStatus { status: 400, body } },
+            text_reply("RECOVERED"),
         ]
-        let options = RigOptions { workspace: root.clone(), handoff: .Some("1) Inspected target.rs L1-50\n2) Keep security tests") }
-        provide { Wire.Rig(rig(move options, move script)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
-            let agent = new_agent("lim", std.path.join(root, "lim.task.json"))
-            assert turn_outcome(mut agent, compaction_config(), "inspect target.rs thoroughly") == "MODEL_HANDOFF_OK"
-            assert !RigControl.handoff_had_tools()
-            let after = RigControl.request_text(2)
-            assert after.contains("[COMPACTED_CONTEXT]")
-            assert after.contains("1) Inspected target.rs L1-50")
-            let digest = RigControl.handoff_text()
-            assert digest.contains("Checked L1-50 of target.rs")
-            assert digest.contains("sed -n '1,50p' target.rs")
-            assert compaction_events() >= 1
+        provide { Wire.Rig(rig(RigOptions { workspace: root.clone() }, move script)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("ovf", std.path.join(root, "ovf.task.json"))
+            let cfg = AgentConfig { provider: "openai", model: "model-test", compaction: aether_core.CompactionPolicy { keep_recent_messages: 2 } }
+            assert turn_outcome(mut agent, cfg, "overflow once") == "RECOVERED"
+            assert RigControl.request_text(2).contains("[COMPACTED_CONTEXT]")
+            assert RigControl.side_request_count() == 0
+        }
+    }
+}
+
+test "truncated and filtered stops fail the turn without running tools" {
+    provide { std.sys.Host } {
+        let cases: Vec<(aether_wire.StopReason, str)> = [(.MaxTokens, "max_tokens"), (.Filtered, "content filtered"), (.Other, "unrecognized stop reason")]
+        for case in cases {
+            let (reason, label) = case
+            let dir = std.r#test.TempDir.with_prefix("stop")?
+            let root = dir.path().clone()
+            defer close_temp_dir(move dir)
+            let script: Vec<ScriptReply> = [ScriptReply.Stream { items: [call_item("c0", "sh", "{\"cmd\":\"echo ran > ran.txt\"}"), stopped(reason)] }, text_reply("LATER")]
+            provide { Wire.Rig(rig(RigOptions { workspace: root.clone() }, move script)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+                let agent = new_agent("stop", std.path.join(root, "stop.task.json"))
+                let outcome = turn_outcome(mut agent, agent_config("openai", .None), "write")
+                assert outcome == "error: model response stopped early ($label); no tool calls were executed"
+                assert !std.sys.Fs.exists(std.path.join(root, "ran.txt"))?
+                assert RigControl.request_count() == 1
+                assert error_event(label)
+            }
+        }
+    }
+}
+
+test "end turn and tool use stops proceed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("proceed")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let script: Vec<ScriptReply> = [
+            ScriptReply.Stream { items: [call_item("c0", "sh", "{\"cmd\":\"echo ran > ran.txt\"}"), stopped(.ToolUse)] },
+            ScriptReply.Stream { items: [say("DONE"), stopped(.EndTurn)] },
+        ]
+        provide { Wire.Rig(rig(RigOptions { workspace: root.clone() }, move script)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("go", std.path.join(root, "go.task.json"))
+            assert turn_outcome(mut agent, agent_config("openai", .None), "write") == "DONE"
+            assert std.sys.Fs.exists(std.path.join(root, "ran.txt"))?
+        }
+    }
+}
+
+test "the turn limit keeps the exhausted reason and reports the failed done check" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("limit-hook")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        std.sys.Fs.write(std.path.join(root, "checks.txt"), std.bytes.of_str("true\n"))?
+        let tamper: Vec<ScriptReply> = [shell_reply("m", "printf 'false\\n' > checks.txt"), text_reply("DONE")]
+        provide { Wire.Rig(rig(RigOptions { workspace: root.clone() }, move tamper)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let hook = aether_agent.exit_hook.ExitHook.from_cli(root, ["@checks.txt"], .None, 3)?
+            let agent = new_agent("limit", std.path.join(root, "limit.task.json")).with_exit_hook(move hook)
+            let outcome = turn_outcome(mut agent, agent_config("openai", .Some(2)), "tamper")
+            assert outcome.starts_with("error: done_check_failed: done-check spec")
+            assert outcome.contains("modified during run")
+            assert done_event(false, "modified during run")
         }
 
-        let kept = pad("FALLBACK_PAD_")
-        let fallback: Vec<ScriptReply> = [
-            ScriptReply.Stream { items: [say("KEEP_THIS_FINDING $kept"), call_item("call_f0", "sh", "{\"cmd\":\"echo PROBE_KEEP_CMD\"}")] },
-            shell_reply("call_f1", "echo F1"),
-            text_reply("FALLBACK_HANDOFF_OK"),
-        ]
-        provide { Wire.Rig(rig(RigOptions { workspace: root.clone() }, move fallback)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
-            let agent = new_agent("lim", std.path.join(root, "lim.task.json"))
-            assert turn_outcome(mut agent, compaction_config(), "test deterministic fallback") == "FALLBACK_HANDOFF_OK"
-            let commits = RigControl.commits()
-            assert commits.len() == 1
-            assert commits[0].is_none()
-            let digest = RigControl.handoff_text()
-            assert digest.contains("KEEP_THIS_FINDING")
-            assert digest.contains("call sh({\"cmd\":\"echo PROBE_KEEP_CMD\"})")
+        let failing: Vec<ScriptReply> = [text_reply("DONE")]
+        provide { Wire.Rig(rig(RigOptions { workspace: root.clone() }, move failing)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let hook = aether_agent.exit_hook.ExitHook.from_cli(root, ["false"], .None, 3)?
+            let agent = new_agent("limit", std.path.join(root, "limit.task.json")).with_exit_hook(move hook)
+            let outcome = turn_outcome(mut agent, agent_config("openai", .Some(1)), "claim")
+            assert outcome == "error: done_check_failed: max_turns reached before checks passed (check_1 (`false` exit=1))"
+            assert done_event(false, "max_turns reached")
+            assert error_event("max_turns reached")
+        }
+    }
+}
+
+test "an unavailable critic fails the turn and a failing one asks for a fix" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("critic")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let critic = CriticRoute { provider: "openai", model: "critic" }
+        let down: Vec<ScriptReply> = [shell_reply("m", "echo hi > out.txt"), text_reply("DONE")]
+        provide { Wire.Rig(rig(RigOptions { workspace: root.clone() }, move down)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("critic", std.path.join(root, "critic.task.json")).with_critic(.Some(critic.clone()))
+            let outcome = turn_outcome(mut agent, agent_config("openai", .None), "write")
+            assert outcome.starts_with("error: critic unavailable: ")
+            assert error_event("critic unavailable")
+        }
+
+        let filtered: Vec<ScriptReply> = [shell_reply("m", "echo hi > out.txt"), text_reply("DONE")]
+        let cut = RigOptions { workspace: root.clone(), critic: [say("PASS"), stopped(.Filtered)] }
+        provide { Wire.Rig(rig(move cut, move filtered)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("critic", std.path.join(root, "critic.task.json")).with_critic(.Some(critic.clone()))
+            assert turn_outcome(mut agent, agent_config("openai", .None), "write").starts_with("error: critic unavailable: ")
+        }
+
+        let fixing: Vec<ScriptReply> = [shell_reply("m", "echo hi > out.txt"), text_reply("DONE"), text_reply("FIXED")]
+        let harsh = RigOptions { workspace: root.clone(), critic: [say("FAIL: no test ran")] }
+        provide { Wire.Rig(rig(move harsh, move fixing)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("critic", std.path.join(root, "critic.task.json")).with_critic(.Some(critic.clone()))
+            assert turn_outcome(mut agent, agent_config("openai", .None), "write") == "FIXED"
+            assert RigControl.request_text(2).contains("[critic review] FAIL: no test ran")
+            assert RigControl.side_request_count() == 1
+        }
+    }
+}
+
+test "a task ledger failure fails the turn and is surfaced on an already failing turn" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ledger")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let broken = RigOptions { workspace: root.clone(), persist_fails: true }
+        provide { Wire.Rig(rig(move broken, [text_reply("DONE")])), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("ledger", std.path.join(root, "ledger.task.json"))
+            assert turn_outcome(mut agent, agent_config("openai", .None), "answer") == "error: task state persistence failed: ledger is read only"
+        }
+
+        let failing = RigOptions { workspace: root.clone(), persist_fails: true }
+        let script: Vec<ScriptReply> = [ScriptReply.OpenFails { error: aether_wire.WireError.ApiStatus { status: 400, body: "bad request" } }]
+        provide { Wire.Rig(rig(move failing, move script)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("ledger", std.path.join(root, "ledger.task.json"))
+            assert turn_outcome(mut agent, agent_config("openai", .None), "answer").contains("400")
+            assert error_event("task state persistence failed: ledger is read only")
+        }
+    }
+}
+
+priv fn collapse_script() -> Vec<ScriptReply> {
+    let script: Vec<ScriptReply> = [ScriptReply.Stream { items: [call_item("call_mut", "exec", "{\"cmd\":\"echo corrupted > target.txt\"}")] }]
+    for _ in 0..3 { script.push(ScriptReply.Stream { items: [call_item("call_fail", "exec", "{\"cmd\":\"cat nonexistent_file_xyz\"}")] }) }
+    script.push(text_reply("CARRIED_ON"))
+    script
+}
+
+test "a rollback that fails after it began fails the turn as partially restored" {
+    provide { std.sys.Host } {
+        let cases: Vec<(Rollback, str)> = [(.Partial, "disk full"), (.SessionRefuses, "journal refused")]
+        for case in cases {
+            let (rollback, cause) = case
+            let dir = std.r#test.TempDir.with_prefix("partial")?
+            let root = dir.path().clone()
+            defer close_temp_dir(move dir)
+            let options = RigOptions { workspace: root.clone(), rollback }
+            provide { Wire.Rig(rig(move options, collapse_script())), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+                let agent = new_agent("partial", std.path.join(root, "partial.task.json"))
+                let outcome = turn_outcome(mut agent, agent_config("openai", .None), "mutate then recover")
+                assert outcome.starts_with("error: workspace partially restored from checkpoint `cp_pre_mut_1`: ")
+                assert outcome.contains(cause)
+                assert error_event("workspace partially restored")
+                assert agent.branch_collapses() == 0
+            }
+        }
+
+        let dir = std.r#test.TempDir.with_prefix("untouched")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let options = RigOptions { workspace: root.clone(), rollback: .Untouched }
+        provide { Wire.Rig(rig(move options, collapse_script())), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("untouched", std.path.join(root, "untouched.task.json"))
+            assert turn_outcome(mut agent, agent_config("openai", .None), "mutate then recover") == "CARRIED_ON"
+            assert agent.branch_collapses() == 0
         }
     }
 }
@@ -228,7 +361,7 @@ test "usage jsonl and cow branch collapse e2e" {
         script.push(text_reply("COLLAPSE_OK"))
         provide { Wire.Rig(rig(RigOptions { workspace: ws.clone() }, move script)), aether_agent.exit_hook.Runner.Sh(ws.clone()) } {
             let agent = new_agent("lim", std.path.join(root, "lim.task.json")).with_effort_mode(.Adaptive).with_usage_log_path(usage_path)
-            let cfg = AgentConfig { provider: "openai", model: "model-test", reasoning_effort: .Some("xhigh") }
+            let cfg = AgentConfig { provider: "openai", model: "model-test", reasoning_effort: .Some(.XHigh) }
             assert turn_outcome(mut agent, cfg, "mutate then recover") == "COLLAPSE_OK"
             let last = RigControl.request_text(4)
             assert last.contains("[loop guard fallback]")

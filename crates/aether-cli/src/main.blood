@@ -1,10 +1,7 @@
 namespace aether_cli
 
 pub const AETHER_VERSION: str = "0.1.0"
-pub const AETHER_GIT_HASH: str = "unknown"
-pub const AETHER_GIT_COMMIT_EPOCH: u64 = 0
 pub const RUN_HEARTBEAT_SECS: u64 = 15
-pub const DEFAULT_DAEMON_IDLE_SECS: u64 = 60
 pub const SUPERVISOR_SUBCOMMAND: str = "__supervise-exec"
 pub const BG_RUNNER_SUBCOMMAND: str = "__aether_bg_runner"
 pub const POSITIONAL_PROMPT_WARNING: str = "[aether wrap-claude] warning: a positional prompt is visible to other users in process lists; pipe it via stdin instead (echo \"...\" | aether wrap-claude)"
@@ -52,21 +49,6 @@ pub fn format_expiry_status(expires_in_s: Option<i64>, method: aether_auth.AuthM
         return "expired (${ago}s ago, auto-refresh on next use)"
     }
     "expired (${ago}s ago)"
-}
-
-pub fn cleanup_mcp_session_state(paths: aether_rpc.AppPaths, sid: str) needs { std.sys.Fs } {
-    if !sid.starts_with("mcp-") { return }
-    discard_file(std.path.join_in(std.path.host_flavor(), paths.state_dir, "$sid.receipts.jsonl"))
-    discard_file(std.path.join_in(std.path.host_flavor(), paths.state_dir, "$sid.task.json"))
-    discard_file(std.path.join_in(std.path.host_flavor(), paths.sessions_dir, "$sid.jsonl"))
-    for root in [paths.state_dir.clone(), paths.sessions_dir.clone()] {
-        let dir: str = std.path.join_in(std.path.host_flavor(), root, sid)
-        try {
-            if std.sys.Fs.stat(dir)?.kind is .Dir { std.sys.Fs.remove_tree(dir)? }
-        } catch {
-            std.sys.IoError { .. } => continue,
-        }
-    }
 }
 
 pub fn is_positional_prompt(arg: Option<str>) -> bool {
@@ -125,7 +107,7 @@ priv fn program_stem(arg0: str) -> str {
     std.text.ascii_lower_str(base[0..keep].clone())
 }
 
-pub fn multicall_command(arg0: str, args: Vec<str>, env_workspace: str, env_policy: str) -> Option<Command> {
+pub fn multicall_command(arg0: str, args: Vec<str>, env_workspace: str, env_policy: str) -> Option<Command> fails { CliError } {
     if !args.is_empty() && args[0] == SUPERVISOR_SUBCOMMAND {
         return .Some(Command.Supervisor { args: rest_from(args, 1) })
     }
@@ -136,18 +118,19 @@ pub fn multicall_command(arg0: str, args: Vec<str>, env_workspace: str, env_poli
     }
     let stem: str = program_stem(arg0)
     if stem == "apply_patch" {
-        let sandbox_policy: SandboxPolicyArg = match env_policy {
-            "read_only" => SandboxPolicyArg.ReadOnly,
-            "full_access" => SandboxPolicyArg.FullAccess,
-            _ => SandboxPolicyArg.WorkspaceWrite,
-        }
+        let sandbox_policy: aether_policy.SandboxPolicy = if env_policy.is_empty() { .WorkspaceWrite } else { env_sandbox_policy(env_policy)? }
         let workspace: str = if env_workspace.is_empty() { "." } else { env_workspace.clone() }
         return .Some(Command.ApplyPatch { workspace, sandbox_policy })
     }
-    if stem == "note" { return .Some(Command.Note { args: rest_from(args, 0) }) }
-    if stem == "bg" { return .Some(Command.Bg { args: rest_from(args, 0) }) }
     if stem == "mcp" { return .Some(Command.Mcp { args: rest_from(args, 0) }) }
     .None
+}
+
+priv fn env_sandbox_policy(name: str) -> aether_policy.SandboxPolicy fails { CliError } {
+    let .Some(found) = aether_policy.SandboxPolicy.from_wire_name(name) else {
+        fail CliError { message: "invalid AETHER_SANDBOX_POLICY: $name" }
+    }
+    found
 }
 
 pub fn inspect_prompt_text() -> str {
@@ -268,36 +251,43 @@ priv fn self_exe() -> str needs { std.sys.Process } fails { CliError } {
 
 pub bundle CliHost = {
     RunHost,
+    std.sys.Dns,
     std.sys.Poll,
     std.sys.Signals,
+    std.sys.TlsRoots,
 }
 
 priv fn print_nonempty(text: str) needs { std.sys.Stdio } fails { CliError } {
     if !text.is_empty() { print_line(text)? }
 }
 
+priv fn app_paths() -> aether_rpc.AppPaths needs { std.sys.Env } fails { CliError } {
+    try { aether_rpc.AppPaths.resolve()? } catch {
+        e => fail CliError { message: e.message.clone() },
+    }
+}
+
 pub fn dispatch(command: Command) -> u8 needs { CliHost } fails { CliError } {
-    let paths: aether_rpc.AppPaths = aether_rpc.AppPaths.resolve()
     match command {
         .InspectPrompt => print_line(inspect_prompt_text())?,
         .Bench { json } => run_bench_suite(self_exe()?, aether_exec.supervisor.SupervisorLauncher.resolve_for_cli_binary(), json)?,
         .Update { args } => run_update(args)?,
-        .Doctor => run_doctor(paths)?,
-        .Setup => run_setup(paths)?,
-        .Auth { sub } => run_auth(paths, sub)?,
-        .Session { sub } => run_session(paths, sub)?,
+        .Doctor => run_doctor(app_paths()?)?,
+        .Setup => run_setup(app_paths()?)?,
+        .Auth { sub } => run_auth(app_paths()?, sub)?,
+        .Session { sub } => run_session(app_paths()?, sub)?,
         .Driver { sub } => run_driver(sub)?,
         .ApplyPatch { workspace, sandbox_policy } => run_apply_patch(workspace, sandbox_policy)?,
         .Note { args } => print_nonempty(run_note(args)?)?,
         .Bg { args } => print_nonempty(run_bg(args)?)?,
-        .ReceiptService { socket, cache_dir, idle_timeout } => run_receipt_service(paths, socket, cache_dir, idle_timeout)?,
+        .ReceiptService { socket, cache_dir, idle_timeout } => run_receipt_service(app_paths()?, socket, cache_dir, idle_timeout)?,
         .Mcp { args } => return run_mcp(args),
-        .McpTools { args } => run_mcp_tools(paths, args)?,
-        .WrapClaude { args } => run_wrap_claude(paths, args)?,
-        .Serve { args } => run_serve(paths, args)?,
-        .Run { args } => run_agent(paths, args, aether_exec.supervisor.SupervisorLauncher.resolve_for_cli_binary())?,
+        .McpTools { args } => run_mcp_tools(app_paths()?, args)?,
+        .WrapClaude { args } => run_wrap_claude(app_paths()?, args)?,
+        .Serve { args } => run_serve(app_paths()?, args)?,
+        .Run { args } => run_agent(app_paths()?, args, aether_exec.supervisor.SupervisorLauncher.resolve_for_cli_binary())?,
         .Supervisor { .. } => return aether_supervisor.run_supervisor_main(),
-        .BgRunner { job_dir, job_id } => return aether_supervisor.run_bg_runner_main(job_dir, job_id),
+        .BgRunner { job_dir, job_id } => return provide { aether_exec.services.Seatbelt.Live } { aether_supervisor.run_bg_runner_main(job_dir, job_id) },
     }
     0
 }
@@ -309,29 +299,37 @@ pub fn run_cli(
     let env_workspace: str = std.sys.Env.var("AETHER_WORKSPACE") ?? ""
     let env_policy: str = std.sys.Env.var("AETHER_SANDBOX_POLICY") ?? ""
     let command: Command = Command.InspectPrompt
-    if multicall_command(arg0, args, env_workspace, env_policy) is .Some(shim) {
-        command = shim.clone()
-    } else {
-        let argv: Vec<str> = ["aether"]
-        for a in args {
-            argv.push(a.clone())
+    let shim: Result<Option<Command>, CliError> = try multicall_command(arg0, args, env_workspace, env_policy)
+    match shim {
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1
         }
-        let parsed: Result<Command, CliStop> = try parse_cli(argv)
-        match parsed {
-            .Ok(found) => {
-                command = found.clone()
+        .Ok(.Some(found)) => {
+            command = found.clone()
+        }
+        .Ok(.None) => {
+            let argv: Vec<str> = ["aether"]
+            for a in args {
+                argv.push(a.clone())
             }
-            .Err(stop) => {
-                if stop.code == 0 {
-                    try {
-                        print_line(stop.output)?
-                    } catch {
-                        CliError { .. } => return 1,
-                    }
-                } else {
-                    std.sys.Stdio.eprintln(stop.output)
+            let parsed: Result<Command, CliStop> = try parse_cli(argv)
+            match parsed {
+                .Ok(found) => {
+                    command = found.clone()
                 }
-                return stop.code
+                .Err(stop) => {
+                    if stop.code == 0 {
+                        try {
+                            print_line(stop.output)?
+                        } catch {
+                            CliError { .. } => return 1,
+                        }
+                    } else {
+                        std.sys.Stdio.eprintln(stop.output)
+                    }
+                    return stop.code
+                }
             }
         }
     }
@@ -343,12 +341,6 @@ pub fn run_cli(
             1
         }
     }
-}
-
-priv fn update_fetch_config() -> http.ClientFetchConfig needs { std.sys.Env } {
-    let base: str = std.sys.Env.var(UPDATE_BASE_URL_ENV) ?? ""
-    let loopback: bool = base.trim().starts_with("http://127.0.0.1")
-    http.ClientFetchConfig { allow_http: loopback, allow_private_ips: loopback }
 }
 
 priv const HTTP_IDLE_TIMEOUT_ENV: str = "AETHER_HTTP_IDLE_TIMEOUT_MS"
@@ -391,11 +383,7 @@ pub fn main() -> u8 {
             aether_exec.supervisor.ProcInfo,
             http.DnsLookup,
         } {
-            if std.sys.Env.arg(0) == .Some("update") {
-                provide { http.ClientFetch(update_fetch_config()) } { run_process() }
-            } else {
-                provide { http.Client.Reactor(provider_client_config()) } { run_process() }
-            }
+            provide { http.Client.Reactor(provider_client_config()) } { run_process() }
         }
     }
 }

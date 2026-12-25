@@ -48,15 +48,14 @@ test "timeout returns folded partial stdout and stderr" {
     provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off, Cancellation.Never, std.sys.Host } {
         let t = std.test.TempDir.with_prefix("sh")?
         defer std.test.TempDir.close_quiet(move t)
-        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
-        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite, .None)?
         let session = ShellSession.in_process()
         defer session.close()
 
         let text = ""
         let partial_ok = false
         try {
-            let _ = run_shell_with_options("echo PARTIAL_TIMEOUT_OK; sleep 5", gate, .Some(1), .None, blobs, mut session)?
+            let _ = run_shell_with_options("echo PARTIAL_TIMEOUT_OK; sleep 5", gate, .Some(1), .None, mut session)?
         } catch {
             e => {
                 text = e.message()
@@ -71,7 +70,7 @@ test "timeout returns folded partial stdout and stderr" {
 
         let both = ""
         try {
-            let _ = run_shell_with_options("echo OUT_PARTIAL; echo ERR_PARTIAL >&2; sleep 5", gate, .Some(1), .None, blobs, mut session)?
+            let _ = run_shell_with_options("echo OUT_PARTIAL; echo ERR_PARTIAL >&2; sleep 5", gate, .Some(1), .None, mut session)?
         } catch {
             e => both = e.message(),
         }
@@ -80,7 +79,7 @@ test "timeout returns folded partial stdout and stderr" {
         let silent = ""
         let silent_secs: u64 = 0
         try {
-            let _ = run_shell_with_options("sleep 5", gate, .Some(1), .None, blobs, mut session)?
+            let _ = run_shell_with_options("sleep 5", gate, .Some(1), .None, mut session)?
         } catch {
             e => {
                 silent = e.message()
@@ -96,13 +95,12 @@ test "timeout kills the whole child tree with no survivors" {
     provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off, Cancellation.Never, std.sys.Host } {
         let t = std.test.TempDir.with_prefix("sh")?
         defer std.test.TempDir.close_quiet(move t)
-        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
-        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite, .None)?
         let session = ShellSession.in_process()
         defer session.close()
         let timed_out = false
         try {
-            let _ = run_shell("sleep 30 & echo $$! > pids; sh -c 'sleep 30 & echo $$! >> pids; echo $$$$ >> pids; wait' & wait", gate, 1, .None, blobs, mut session)?
+            let _ = run_shell("sleep 30 & echo $$! > pids; sh -c 'sleep 30 & echo $$! >> pids; echo $$$$ >> pids; wait' & wait", gate, 1, .None, mut session)?
         } catch {
             e => timed_out = e is .TimedOut(_) || e is .TimedOutWithPartial { .. },
         }
@@ -118,14 +116,13 @@ test "cancellation kills the whole child tree with no survivors" {
         let t = std.test.TempDir.with_prefix("sh")?
         defer std.test.TempDir.close_quiet(move t)
         CancelControl.watch(std.path.join(t.path(), "ready"))
-        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
-        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite, .None)?
         let session = ShellSession.in_process()
         defer session.close()
         let text = ""
         let tree = false
         try {
-            let _ = run_shell("sleep 30 & echo $$! > pids; sleep 30 & echo $$! >> pids; : > ready; wait", gate, 20, .None, blobs, mut session)?
+            let _ = run_shell("sleep 30 & echo $$! > pids; sleep 30 & echo $$! >> pids; : > ready; wait", gate, 20, .None, mut session)?
         } catch {
             e => {
                 text = e.message()
@@ -140,7 +137,7 @@ test "cancellation kills the whole child tree with no survivors" {
 
         let refused = ""
         try {
-            let _ = run_shell("echo never", gate, 5, .None, blobs, mut session)?
+            let _ = run_shell("echo never", gate, 5, .None, mut session)?
         } catch {
             e => refused = e.message(),
         }
@@ -152,11 +149,10 @@ test "background children are reaped and reported after a foreground exit" {
     provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off, Cancellation.Never, std.sys.Host } {
         let t = std.test.TempDir.with_prefix("sh")?
         defer std.test.TempDir.close_quiet(move t)
-        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
-        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite, .None)?
         let session = ShellSession.in_process()
         defer session.close()
-        let out = run_shell("sleep 30 & echo $$! > pids; echo done; exit 3", gate, 20, .None, blobs, mut session)?
+        let out = run_shell("sleep 30 & echo $$! > pids; echo done; exit 3", gate, 20, .None, mut session)?
         assert out.exit_code == 3
         assert out.output.starts_with("[exit=3, ")
         assert out.output.contains("done")
@@ -212,17 +208,16 @@ test "env passthrough is opt in and trims names" {
             std.sys.Env.TestControl.set("AETHER_PT_HIDDEN", "hidden-leak")
             let t = std.test.TempDir.with_prefix("sh")?
             defer std.test.TempDir.close_quiet(move t)
-            let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
-            let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+            let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite, .None)?
             let session = ShellSession.in_process()
             defer session.close()
             let probe = "echo \"A=$$AETHER_PT_ALPHA B=$$AETHER_PT_BETA H=$$AETHER_PT_HIDDEN\""
 
-            let off = run_shell(probe, gate, 10, .None, blobs, mut session)?
+            let off = run_shell(probe, gate, 10, .None, mut session)?
             assert off.output.trim() == "A= B= H="
 
             std.sys.Env.TestControl.set("AETHER_ENV_PASSTHROUGH", " AETHER_PT_ALPHA , ,AETHER_PT_BETA,AETHER_PT_MISSING,")
-            let on = run_shell(probe, gate, 10, .None, blobs, mut session)?
+            let on = run_shell(probe, gate, 10, .None, mut session)?
             assert on.output.trim() == "A=alpha-ok B=beta-ok H="
             assert !on.output.contains("hidden-leak")
     }
@@ -295,27 +290,24 @@ test "session tmp refuses missing base and the session singleton is stable and r
     }
 }
 
-priv fn outcome_with(stderr: str, exit_code: i32, ro_seatbelt: bool, reaped_background: u32) -> ShellOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, aether_core.BlobError } {
-    let t = std.test.TempDir.with_prefix("out")?
-    defer std.test.TempDir.close_quiet(move t)
-    let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+priv fn outcome_with(stderr: str, exit_code: i32, ro_seatbelt: bool, reaped_background: u32) -> ShellOutcome needs { aether_exec.PrivateTemp, std.sys.Clock } {
     let none = std.bytes.Bytes.new()
     let err = std.bytes.Bytes.new()
     err.push_str(stderr)
-    format_shell_outcome("cat <<EOF", none.view_of(), false, err.view_of(), false, exit_code, reaped_background, ro_seatbelt, blobs, std.time.wall_ns())
+    format_shell_outcome("cat <<EOF", none.view_of(), false, err.view_of(), false, exit_code, reaped_background, ro_seatbelt, std.time.wall_ns())
 }
 
 test "heredoc hint is appended once only for readonly seatbelt heredoc failures" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.sys.Host } {
         let failure = "sh: cannot create temp file for here document: Operation not permitted"
-        let hinted = outcome_with(failure, 1, true, 0)?
+        let hinted = outcome_with(failure, 1, true, 0)
         assert hinted.output.split(HEREDOC_HINT).clone().len() == 2
         assert hinted.output.ends_with(HEREDOC_HINT)
         assert HEREDOC_HINT == "[hint: macOS /bin/sh heredocs ignore TMPDIR; use zsh -fc '...' or printf ... | cmd]"
-        assert !outcome_with(failure, 1, false, 0)?.output.contains("[hint:")
-        assert !outcome_with("sh: other failure", 1, true, 0)?.output.contains("[hint:")
-        assert !outcome_with("", 0, true, 0)?.output.contains("[hint:")
-        let with_reap = outcome_with(failure, 1, true, 2)?
+        assert !outcome_with(failure, 1, false, 0).output.contains("[hint:")
+        assert !outcome_with("sh: other failure", 1, true, 0).output.contains("[hint:")
+        assert !outcome_with("", 0, true, 0).output.contains("[hint:")
+        let with_reap = outcome_with(failure, 1, true, 2)
         let hint_at = with_reap.output.find(HEREDOC_HINT)?
         let reap_at = with_reap.output.find("[reaped:")?
         assert hint_at < reap_at
@@ -757,12 +749,11 @@ test "strict seatbelt fails closed when seatbelt is unavailable" {
     provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off, Cancellation.Never, std.sys.Host } {
         let t = std.test.TempDir.with_prefix("sh")?
         defer std.test.TempDir.close_quiet(move t)
-        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
-        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite, .None)?
         let session = ShellSession.in_process()
         let unavailable = false
         try {
-            let _ = run_shell_with_options("echo hi", gate, .Some(5), .MacOsSeatbelt, blobs, mut session)?
+            let _ = run_shell_with_options("echo hi", gate, .Some(5), .MacOsSeatbelt, mut session)?
         } catch {
             e => unavailable = e is .SandboxUnavailable,
         }
@@ -803,22 +794,50 @@ test "live seatbelt blocks writes under read only and outside the workspace" {
         if !aether_exec.services.Seatbelt.available() { return }
         let t = std.test.TempDir.with_prefix("sb")?
         defer std.test.TempDir.close_quiet(move t)
-        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
         let ws = std.path.join(t.path(), "ws")
         std.sys.Fs.make_dir_all(ws)?
         let outside = std.path.join(t.path(), "outside.txt")
         let session = ShellSession.in_process()
         defer session.close()
 
-        let read_only = aether_policy.PolicyGate.new(ws, .ReadOnly)
-        let denied = run_shell("echo hi > inside.txt; echo done", read_only, 20, .MacOsSeatbelt, blobs, mut session)?
+        let read_only = aether_policy.PolicyGate.new(ws, .ReadOnly, .None)?
+        let denied = run_shell("echo hi > inside.txt; echo done", read_only, 20, .MacOsSeatbelt, mut session)?
         assert denied.output.contains("done")
         assert !std.sys.Fs.exists(std.path.join(ws, "inside.txt"))?
 
-        let writable = aether_policy.PolicyGate.new(ws, .WorkspaceWrite)
-        let mixed = run_shell("echo hi > inside.txt; echo hi > '$outside'; echo done", writable, 20, .MacOsSeatbelt, blobs, mut session)?
+        let writable = aether_policy.PolicyGate.new(ws, .WorkspaceWrite, .None)?
+        let mixed = run_shell("echo hi > inside.txt; echo hi > '$outside'; echo done", writable, 20, .MacOsSeatbelt, mut session)?
         assert mixed.output.contains("done")
         assert std.sys.Fs.exists(std.path.join(ws, "inside.txt"))?
         assert !std.sys.Fs.exists(outside)?
+    }
+}
+
+test "an unsandboxed launch plan exports the vault directory to the shim" {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("plan")?
+        defer std.test.TempDir.close_quiet(move t)
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite, .Some(std.path.join(t.path(), "vault")))?
+        let session = ShellSession.in_process()
+        defer session.close()
+        let plan = LaunchPlan.build(ShellRequest.new("true", .Some(5), .None, .InProcess), gate, mut session)?
+        let exported: Vec<str> = []
+        for entry in plan.spec.env {
+            if entry[0] == AETHER_VAULT_DIR_ENV { exported.push(entry[1].clone()) }
+        }
+        assert exported == [gate.vault_dir() ?? ""]
+    }
+}
+
+test "an unbounded caller timeout never traps or fires early" {
+    provide { std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off, Cancellation.Never, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("big-timeout")?
+        defer std.test.TempDir.close_quiet(move t)
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite, .None)?
+        let session = ShellSession.in_process()
+        defer session.close()
+        let out = run_shell("sleep 0.1; echo done", gate, std.u64.MAX, .None, mut session)?
+        assert out.exit_code == 0
+        assert out.output.contains("done")
     }
 }

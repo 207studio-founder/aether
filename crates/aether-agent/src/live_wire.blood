@@ -21,7 +21,6 @@ struct WireJob {
 
 struct StreamSlot {
     queue: std.VecDeque<WireMessage>
-    ended: bool
 }
 
 pub struct WireHub {
@@ -43,16 +42,15 @@ priv fn pause(ms: u64) needs { std.sys.Clock } {
     std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
 }
 
-priv fn push(mut h: WireHub, id: u64, move message: WireMessage, ends: bool) {
+priv fn push(mut h: WireHub, id: u64, move message: WireMessage) {
     let .Some(slot) = h.streams.remove(id) else { return }
     let next = slot
     next.queue.push_back(move message)
-    next.ended = next.ended || ends
     h.streams.insert(id, move next)
 }
 
-priv fn publish(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, id: u64, move message: WireMessage, ends: bool) {
-    std.sync.Shared.with_mutex(hub, { mut h => push(mut h, id, message.clone(), ends) })
+priv fn publish(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, id: u64, move message: WireMessage) {
+    std.sync.Shared.with_mutex(hub, { mut h => push(mut h, id, message.clone()) })
 }
 
 priv fn take_job(mut h: WireHub) -> (Option<WireJob>, bool) {
@@ -69,13 +67,13 @@ priv fn pump_stream(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, client: aethe
     try {
         let stream = client.open_stream(job.provider, job.request, job.billing, job.idle)?
         defer aether_wire.EventStream.close(move stream)
-        publish(hub, job.id, .Opened, false)
+        publish(hub, job.id, .Opened)
         while stream.next()? is .Some(event) {
-            publish(hub, job.id, .Event { event: event.clone() }, false)
+            publish(hub, job.id, .Event { event: event.clone() })
         }
-        publish(hub, job.id, .End, true)
+        publish(hub, job.id, .End)
     } catch {
-        error => publish(hub, job.id, .Failed { error: error.clone() }, true),
+        error => publish(hub, job.id, .Failed { error: error.clone() }),
     }
 }
 
@@ -118,7 +116,7 @@ priv fn spawn_workers(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, client: aet
 priv fn enqueue(mut h: WireHub, provider: str, move request: aether_wire.CompletionRequest, billing: aether_auth.BillingPolicy, idle: Option<Option<std.time.Duration>>) -> u64 {
     let id = h.next_id
     h.next_id += 1
-    h.streams.insert(id, StreamSlot { queue: std.VecDeque.new(), ended: false })
+    h.streams.insert(id, StreamSlot { queue: std.VecDeque.new() })
     h.jobs.push_back(WireJob { id, provider: provider.clone(), request, billing, idle })
     id
 }
@@ -152,11 +150,6 @@ priv fn await_message(hub: std.sync.Shared<std.sync.Mutex<WireHub>>, id: u64) ->
         pause(POLL_MS)
         continue(waiting)
     }
-}
-
-priv fn stream_ended(mut h: WireHub, id: u64) -> bool {
-    let .Some(slot) = h.streams.get_view(id) else { return true }
-    slot.ended
 }
 
 priv fn idle_duration(idle: Option<Option<u64>>) -> Option<Option<std.time.Duration>> {
@@ -200,9 +193,6 @@ pub layer Wire.Live(move hub: std.sync.Shared<std.sync.Mutex<WireHub>>, client: 
                 .None
             }
         }
-    }
-    fn finished(stream: u64) -> bool {
-        std.sync.Shared.with_mutex(hub, { mut h => stream_ended(mut h, stream) })
     }
     fn close(stream: u64) {
         forget(hub, stream)

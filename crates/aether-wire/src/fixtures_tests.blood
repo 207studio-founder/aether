@@ -69,3 +69,15 @@ priv fn test_usage(input: u64, output: u64, read: u64, write: u64) -> StreamEven
 priv fn test_text(text: str) -> StreamEvent {
     .TextDelta { text: text.clone() }
 }
+
+priv fn test_wire_spec(wire: aether_auth.WireKind) -> aether_auth.ProviderAuthSpec fails { WireError } {
+    let registry = aether_auth.ProviderAuthSpec.builtin_registry()
+    let .Some(spec) = registry.lookup("openai") else { fail WireError.Http { detail: "openai spec is not built in" } }
+    spec.wire = wire
+    spec
+}
+
+priv fn test_wire_body(wire: aether_auth.WireKind, req: CompletionRequest) -> std.json.Value fails { WireError } {
+    let (_, body) = build_endpoint_and_body(test_wire_spec(wire)?, req)?
+    body
+}

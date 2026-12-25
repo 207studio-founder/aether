@@ -16,6 +16,7 @@ priv fn test_key_record(id: str, key: str) -> aether_auth.AccountRecord {
         external_cmd: .None,
         model_override: .None,
         oauth_client_id: .None,
+        oauth_token_url: .None,
     }
 }
 
@@ -34,7 +35,7 @@ test "vault_account_pool_layer_acquires_and_fails_over_after_rate_limit" {
             assert client.account_count_for_billing("anthropic", .StrictIsolated) == 2
             let first = AccountPool.acquire_with_billing("anthropic", .StrictIsolated)?
             assert first.header_name == "x-api-key"
-            AccountPool.report_rate_limit(first.account_id, std.time.seconds(120))
+            AccountPool.report_rate_limit(first.account_id, std.time.seconds(120))?
             assert client.healthy_account_count_for_billing("anthropic", .StrictIsolated) == 1
             for _ in 0..3 {
                 let next = AccountPool.acquire_with_billing("anthropic", .StrictIsolated)?

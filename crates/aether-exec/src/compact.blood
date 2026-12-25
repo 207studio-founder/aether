@@ -29,11 +29,12 @@ priv fn shell_safe_path_text(path: str, windows: bool) -> str {
     if windows { path.replace("\\", "/") } else { path.clone() }
 }
 
-priv fn overflow_handle(raw: [u8]) -> str needs { std.sys.Fs, std.sys.Env } {
-    match write_overflow_log(raw) {
+priv fn overflow_handle(raw: [u8], capped: bool) -> str needs { aether_exec.PrivateTemp } {
+    let path = match write_overflow_log(raw) {
         .Some(p) => shell_safe_path_text(p, std.os.windows()),
         .None => "unavailable",
     }
+    if capped { "partial output at $path" } else { path }
 }
 
 priv fn heavy_spill_threshold() -> u64 needs { std.sys.Env } {
@@ -95,42 +96,38 @@ priv fn is_exact_audit_command(cmd: str) -> bool {
     false
 }
 
-pub fn compact_shell_output(cmd: str, raw: [u8], exit_code: i32, blobs: aether_core.BlobStore) -> str needs { std.sys.Fs, std.sys.Env } {
+pub fn compact_shell_output(cmd: str, raw: [u8], exit_code: i32, capped: bool = false) -> str needs { aether_exec.PrivateTemp } {
     let trimmed = cmd.trim()
     if raw.len() > heavy_spill_threshold() {
         let piped = trimmed.contains("|")
         if !piped && (trimmed.contains("cargo test") || trimmed.contains("cargo check") || trimmed.contains("cargo build")) {
             let text = std.text.from_utf8_lossy(raw)
-            let handle = overflow_handle(raw)
+            let handle = overflow_handle(raw, capped)
             return compact_cargo_text(text, raw.len(), exit_code, handle)
         }
         if is_unpiped_git_diff(trimmed) {
             let text = std.text.from_utf8_lossy(raw)
-            let handle = overflow_handle(raw)
+            let handle = overflow_handle(raw, capped)
             return compact_git_diff_text(text, raw.len(), handle)
         }
         if !piped && (trimmed.starts_with("rg ") || trimmed.contains(" rg ")) {
             let text = std.text.from_utf8_lossy(raw)
-            let handle = overflow_handle(raw)
+            let handle = overflow_handle(raw, capped)
             return compact_rg_text(text, raw.len(), handle)
         }
     }
-    fold_output_with_mode(raw, is_exact_audit_command(trimmed))
+    fold_output_with_limits(raw, is_exact_audit_command(trimmed), fold_char_limit(), fold_line_limit(), capped)
 }
 
-pub fn fold_output_lossless(raw: [u8], blobs: aether_core.BlobStore) -> str needs { std.sys.Fs, std.sys.Env } {
-    fold_output_with_mode(raw, false)
-}
-
-priv fn fold_output_with_mode(raw: [u8], preserve_similar_lines: bool) -> str needs { std.sys.Fs, std.sys.Env } {
-    fold_output_with_limits(raw, preserve_similar_lines, fold_char_limit(), fold_line_limit())
+pub fn fold_output_lossless(raw: [u8]) -> str needs { aether_exec.PrivateTemp } {
+    fold_output_with_limits(raw, false, fold_char_limit(), fold_line_limit(), false)
 }
 
 priv fn split_newlines_keep(text: str) -> Vec<str> {
     text.split("\n")
 }
 
-priv fn fold_output_with_limits(raw: [u8], preserve_similar_lines: bool, char_limit: u64, line_limit: u64) -> str needs { std.sys.Fs, std.sys.Env } {
+priv fn fold_output_with_limits(raw: [u8], preserve_similar_lines: bool, char_limit: u64, line_limit: u64, capped: bool) -> str needs { aether_exec.PrivateTemp } {
     let raw_text = std.text.from_utf8_lossy(raw)
     let cleaned = normalize_terminal_frames(raw_text)
     let lines = cleaned.lines()
@@ -139,11 +136,12 @@ priv fn fold_output_with_limits(raw: [u8], preserve_similar_lines: bool, char_li
     let folded_lines: Vec<str> = if preserve_similar_lines { lines.clone() } else { fold_repetitive_runs(lines) }
     let did_inline_fold = !preserve_similar_lines && folded_lines.len() < lines.len()
     let folded_text = std.text.join(folded_lines, "\n")
+    let source = if capped { "partial output" } else { "full output" }
 
     if folded_text.len() <= char_limit && folded_lines.len() <= line_limit {
-        if did_inline_fold {
-            let path_note = overflow_handle(raw)
-            return "[folded: raw ${raw.len()}B/${lines.len()} lines -> full output at $path_note]\n$folded_text"
+        if did_inline_fold || capped {
+            let path_note = overflow_handle(raw, false)
+            return "[folded: raw ${raw.len()}B/${lines.len()} lines -> $source at $path_note]\n$folded_text"
         }
         return folded_text
     }
@@ -166,43 +164,30 @@ priv fn fold_output_with_limits(raw: [u8], preserve_similar_lines: bool, char_li
 
     let preview = render_selection(folded_lines, sorted, std.u64.MAX)
     if preview.len() > char_limit {
-        preview = fit_selection_to_budget(folded_lines, sorted, head_end, tail_start, char_limit)
+        preview = fit_selection_to_budget(folded_lines, sorted, head_end, tail_start, char_limit, source)
     }
     let path_note = match overflow_path {
         .Some(p) => shell_safe_path_text(p, std.os.windows()),
         .None => "unavailable",
     }
-    "[folded: raw ${raw.len()}B/${lines.len()} lines -> full output at $path_note]\n$preview"
+    "[folded: raw ${raw.len()}B/${lines.len()} lines -> $source at $path_note]\n$preview"
 }
 
-priv fn temp_root() -> str needs { std.sys.Env } {
-    if std.os.target() is .Windows { return aether_exec.windows_temp_dir() }
-    let dir = std.sys.Env.var("TMPDIR") ?? ""
-    if dir.is_empty() { "/tmp" } else { dir }
+priv fn write_overflow_log(raw: [u8]) -> Option<str> needs { aether_exec.PrivateTemp } {
+    write_overflow_log_in(aether_exec.temp_root(), raw)
 }
 
-priv fn write_overflow_log(raw: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+priv fn write_overflow_log_in(base: str, raw: [u8]) -> Option<str> needs { std.sys.Fs, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } {
+    let dir = std.path.join_in(std.path.host_flavor(), base, "aether-out")
+    if !aether_exec.private_dir(dir) { return .None }
     let hash = aether_exec.blake3_hex(raw)
-    let dir = std.path.join_in(std.path.host_flavor(), temp_root(), "aether-out")
     try {
-        std.sys.Fs.make_dir_all(dir)?
-        restrict_dir(dir)
         let target = std.path.join_in(std.path.host_flavor(), dir, "${hash[0..12]}.log")
         if std.sys.Fs.exists(target)? { return .Some(target) }
         std.sys.Fs.write_durable(target, raw, .Stable)?
         .Some(target)
     } catch {
         std.sys.IoError { .. } => .None,
-    }
-}
-
-priv fn restrict_dir(dir: str) needs { std.sys.Fs } {
-    try {
-        let fd = std.sys.Fs.open(dir, .Read)?
-        defer std.sys.Fs.close_quiet(move fd)
-        std.sys.set_file_mode(fd, 448)?
-    } catch {
-        std.sys.IoError { .. } => {},
     }
 }
 
@@ -336,72 +321,94 @@ priv fn gap_cost(left: Option<u64>, right: Option<u64>) -> u64 {
     if b > a + 1 { omitted_marker(b - a - 1).len() + 1 } else { 0 }
 }
 
-priv fn try_keep(mut kept: Vec<bool>, mut used: u64, idx: u64, cost: u64, limit: u64) -> bool {
-    let prev: Option<u64> = .None
-    let back = idx
-    while back > 0 {
-        back -= 1
-        if kept[back] {
-            prev = .Some(back)
-            break
-        }
-    }
-    let next: Option<u64> = .None
-    for i in idx + 1..kept.len() {
-        if kept[i] {
-            next = .Some(i)
-            break
-        }
-    }
-    let added = used + cost + gap_cost(prev, .Some(idx)) + gap_cost(.Some(idx), next)
-    let removed = gap_cost(prev, next)
-    let total = if added > removed { added - removed } else { 0 }
-    if total > limit { return false }
-    used = total
-    kept[idx] = true
-    true
+priv struct KeptNeighbours {
+    before: Vec<Option<u64>>
+    after: Vec<Option<u64>>
 }
 
-priv fn fit_selection_to_budget(lines: Vec<str>, selected: Vec<u64>, head_end: u64, tail_start: u64, char_limit: u64) -> str {
+priv fn KeptNeighbours.of(kept: Vec<bool>) -> KeptNeighbours {
+    let before: Vec<Option<u64>> = []
+    let after: Vec<Option<u64>> = []
+    let seen: Option<u64> = .None
+    for i in 0..kept.len() {
+        before.push(seen)
+        after.push(.None)
+        if kept[i] { seen = .Some(i) }
+    }
+    seen = .None
+    let at = kept.len()
+    while at > 0 {
+        at -= 1
+        after[at] = seen
+        if kept[at] { seen = .Some(at) }
+    }
+    KeptNeighbours { before, after }
+}
+
+priv fn keep_pass(lines: Vec<str>, order: Vec<u64>, line_cap: u64, limit: u64, stop_when_full: bool, mut kept: Vec<bool>, mut used: u64) -> u64 {
+    let around = KeptNeighbours.of(kept)
+    let added: Option<u64> = .None
+    let rejected: u64 = 0
+    for idx in order {
+        let prev = around.before[idx]
+        let next = around.after[idx]
+        if added is .Some(last) {
+            if last < idx && (prev.is_none() || (prev ?? 0) < last) { prev = .Some(last) }
+            if last > idx && (next.is_none() || (next ?? 0) > last) { next = .Some(last) }
+        }
+        let cost = cap_line(lines[idx], line_cap).len() + 1
+        let grown = used + cost + gap_cost(prev, .Some(idx)) + gap_cost(.Some(idx), next)
+        let closed = gap_cost(prev, next)
+        let total = if grown > closed { grown - closed } else { 0 }
+        if total > limit {
+            rejected += 1
+            if stop_when_full { break }
+            continue
+        }
+        used = total
+        kept[idx] = true
+        added = .Some(idx)
+    }
+    rejected
+}
+
+priv fn fit_selection_to_budget(lines: Vec<str>, selected: Vec<u64>, head_end: u64, tail_start: u64, char_limit: u64, source: str) -> str {
     let line_cap = std.num.max(char_limit / LINE_CAP_DIVISOR, 1)
     let anchors: Vec<u64> = []
-    let rest: Vec<u64> = []
+    let head: Vec<u64> = []
+    let middle: Vec<u64> = []
+    let tail_ascending: Vec<u64> = []
     for idx in selected {
-        if is_diagnostic_anchor(lines[idx]) { anchors.push(idx) } else { rest.push(idx) }
+        if is_diagnostic_anchor(lines[idx]) {
+            anchors.push(idx)
+        } else if idx >= tail_start {
+            tail_ascending.push(idx)
+        } else if idx < head_end {
+            head.push(idx)
+        } else {
+            middle.push(idx)
+        }
+    }
+    let tail: Vec<u64> = []
+    let t = tail_ascending.len()
+    while t > 0 {
+        t -= 1
+        tail.push(tail_ascending[t])
     }
     let kept: Vec<bool> = []
     for _ in 0..lines.len() { kept.push(false) }
     let used: u64 = 0
-    let elided: u64 = 0
-    for idx in anchors {
-        let cost = cap_line(lines[idx], line_cap).len() + 1
-        if !try_keep(mut kept, mut used, idx, cost, char_limit) { elided += 1 }
-    }
-    let r = rest.len()
-    while r > 0 {
-        r -= 1
-        let idx = rest[r]
-        if idx < tail_start { continue }
-        let cost = cap_line(lines[idx], line_cap).len() + 1
-        if !try_keep(mut kept, mut used, idx, cost, char_limit) { break }
-    }
-    for idx in rest {
-        if idx >= head_end { continue }
-        let cost = cap_line(lines[idx], line_cap).len() + 1
-        if !try_keep(mut kept, mut used, idx, cost, char_limit) { break }
-    }
-    for idx in rest {
-        if idx < head_end || idx >= tail_start { continue }
-        let cost = cap_line(lines[idx], line_cap).len() + 1
-        let _ = try_keep(mut kept, mut used, idx, cost, char_limit)
-    }
+    let elided = keep_pass(lines, anchors, line_cap, char_limit, false, mut kept, mut used)
+    let _ = keep_pass(lines, tail, line_cap, char_limit, true, mut kept, mut used)
+    let _ = keep_pass(lines, head, line_cap, char_limit, true, mut kept, mut used)
+    let _ = keep_pass(lines, middle, line_cap, char_limit, false, mut kept, mut used)
     let order: Vec<u64> = []
     for i in 0..kept.len() {
         if kept[i] { order.push(i) }
     }
     let out = render_selection(lines, order, line_cap)
     if elided > 0 {
-        out.push("\n  [... $elided more diagnostic lines exceed the $char_limit-char budget; read them in the full output ...]")
+        out.push("\n  [... $elided more diagnostic lines exceed the $char_limit-char budget; read them in the $source ...]")
     }
     out
 }
@@ -755,21 +762,27 @@ pub fn overflow_path_in_header(output: str) -> Option<str> {
         let rest = lines[i][at + 3..].clone()
         if !rest.ends_with("]") { continue }
         let tail = rest[0..rest.len() - 1].clone()
-        let path = if tail.starts_with("full output at ") { tail[15..].clone() } else { tail }
+        let path: str = if tail.starts_with("full output at ") {
+            tail["full output at ".len()..].clone()
+        } else if tail.starts_with("partial output at ") {
+            tail["partial output at ".len()..].clone()
+        } else {
+            tail
+        }
         if path == "unavailable" { continue }
         return .Some(path)
     }
     .None
 }
 
-pub fn output_log_path(output: str) -> str needs { std.sys.Fs, std.sys.Env } {
+pub fn output_log_path(output: str) -> str needs { aether_exec.PrivateTemp } {
     match overflow_path_in_header(output) {
         .Some(path) => path,
-        .None => overflow_handle(output),
+        .None => overflow_handle(output, false),
     }
 }
 
-pub fn diet_tool_output(cmd: str, output: str) -> str needs { std.sys.Fs, std.sys.Env } {
+pub fn diet_tool_output(cmd: str, output: str) -> str needs { aether_exec.PrivateTemp } {
     if leads_with_file_reader(cmd) { return output.clone() }
     let lines = output.lines()
     let dieted: Vec<str> = []
@@ -777,7 +790,7 @@ pub fn diet_tool_output(cmd: str, output: str) -> str needs { std.sys.Fs, std.sy
     if folded == 0 { return output.clone() }
     if overflow_path_in_header(output).is_none() {
         let at: u64 = if lines.len() > 0 && lines[0].starts_with("[exit=") { 1 } else { 0 }
-        let note = "[folded: $folded build/test progress lines -> full output at ${overflow_handle(output)}]"
+        let note = "[folded: $folded build/test progress lines -> full output at ${overflow_handle(output, false)}]"
         let with_note: Vec<str> = []
         for i in 0..at { with_note.push(dieted[i].clone()) }
         with_note.push(note)

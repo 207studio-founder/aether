@@ -50,7 +50,7 @@ test "capability line reports enforcement and operator roots" {
 test "app paths follow aether home" {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("AETHER_HOME", "/h")
-        let paths: aether_rpc.AppPaths = aether_rpc.AppPaths.resolve()
+        let paths: aether_rpc.AppPaths = aether_rpc.AppPaths.resolve()?
         assert paths.providers_toml == "/h/config/providers.toml"
         assert paths.vault_dir == "/h/data/vault"
         assert paths.state_dir == "/h/data/state"

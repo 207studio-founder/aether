@@ -1,6 +1,30 @@
 namespace aether_supervisor
 
 priv const JOB_SIGTERM: i32 = 15
+priv const JOB_SIGKILL: i32 = 9
+
+pub bundle RunnerEffects = {
+    aether_exec.shell.LaunchEffects,
+    std.sys.Clock,
+    std.sys.ProcSys,
+    std.sys.Random,
+    std.sys.Signals,
+    aether_exec.supervisor.ProcInfo,
+}
+
+priv const POLL_READABLE: i16 = 1
+
+priv layer JobCancellation(watch_fd: i32): aether_exec.shell.Cancellation needs { std.os.Libc } {
+    fn requested() -> bool {
+        if std.os.target() is .Windows {
+            false
+        } else {
+            try { std.os.Libc.poll(mut std.os.poll_batch(watch_fd, POLL_READABLE), std.ffi.CNfds.from_u64(1), 0)? > 0 } catch {
+                std.os.Errno { code } => code != std.os.EINTR,
+            }
+        }
+    }
+}
 
 priv fn save_quietly(job_dir: str, record: aether_exec.job_client.AsyncJobRecord) needs { std.sys.Fs } {
     try { aether_exec.job_client.save_job_record(job_dir, record.id, record)? } catch {
@@ -24,96 +48,43 @@ priv fn elapsed_since(started: u64) -> u64 needs { std.sys.Clock } {
     (std.sys.Clock.now() - started) / 1000000u64
 }
 
-priv fn spawn_job_shell(job_dir: str, spec: aether_exec.job_client.AsyncJobSpec, log_fd: i32) -> i32
-    needs { std.sys.ProcSys, std.sys.Env }
-    fails { aether_exec.supervisor.SupervisorError }
+priv fn run_job_tree(launch: aether_exec.supervisor.SpawnSpec, log: str) -> aether_exec.supervisor.Verdict
+    needs { std.sys.Clock, aether_exec.win32.Kernel32 }
+    fails { aether_exec.shell.ShellError }
 {
-    if std.os.target() is .Windows { fail aether_exec.supervisor.SupervisorError { reason: "POSIX process groups are unavailable on Windows" } }
-    let actions: std.sys.SpawnActions = std.sys.SpawnActions { words: [0; 12] }
-    let attrs: std.sys.SpawnAttrs = std.sys.SpawnAttrs { words: [0; 48] }
-    let pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0i32 }
-    if std.sys.ProcSys.actions_init(mut actions) != 0i32 { fail aether_exec.supervisor.SupervisorError { reason: "spawn actions init failed" } }
-    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
-    if std.sys.ProcSys.attrs_init(mut attrs) != 0i32 { fail aether_exec.supervisor.SupervisorError { reason: "spawn attributes init failed" } }
-    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
-    let defaults: std.sys.SigSet = std.sys.SigSet { words: [0; 16] }
-    defaults.words[0] = 1u64 << 12u64
-    let prepared: bool = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETSIGDEF) == 0i32
-        && std.sys.ProcSys.attrs_sigdefault(mut attrs, mut defaults) == 0i32
-    if !prepared { fail aether_exec.supervisor.SupervisorError { reason: "spawn attributes setup failed" } }
-    let workspace: str = aether_exec.shell.native_path_string(spec.workspace)
-    let jobs: str = aether_exec.shell.native_path_string(job_dir)
-    let overrides: Vec<str> = ["AETHER_WORKSPACE=$workspace", "${aether_exec.shell.AETHER_JOB_DIR_ENV}=$jobs"]
-    if spec.ledger_path is .Some(ledger) {
-        let path: str = aether_exec.shell.native_path_string(ledger)
-        overrides.push("${aether_exec.shell.AETHER_LEDGER_PATH_ENV}=$path")
-    }
-    let envp: Vec<str> = aether_exec.spawn.env_entries(overrides)
-    let argv: Vec<str> = ["/bin/sh", "-c", spec.cmd.clone()]
-    let code: i32 = try {
-        let _ = std.sys.ProcSys.actions_open(mut actions, 0i32, "/dev/null", 0i32, 0u16)
-        let _ = std.sys.ProcSys.actions_dup(mut actions, log_fd, 1i32)
-        let _ = std.sys.ProcSys.actions_dup(mut actions, log_fd, 2i32)
-        let _ = std.sys.ProcSys.actions_dir(mut actions, spec.cwd)?
-        std.sys.ProcSys.spawn_attrs(mut pid, "/bin/sh", .Some(actions), .Some(attrs), argv, envp)?
-    } catch {
-        std.os.Errno { code } => code
-    }
-    if code != 0i32 { fail aether_exec.supervisor.SupervisorError { reason: os_error_text(code) } }
-    pid.value
-}
-
-priv fn run_job_tree(job_dir: str, spec: aether_exec.job_client.AsyncJobSpec, log: str, started: u64) -> JobExit
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, aether_exec.win32.Kernel32 }
-    fails { aether_exec.supervisor.SupervisorError }
-{
-    let workspace: str = aether_exec.shell.native_path_string(spec.workspace)
-    let jobs: str = aether_exec.shell.native_path_string(job_dir)
-    let overrides: Vec<str> = ["AETHER_WORKSPACE=$workspace", "${aether_exec.shell.AETHER_JOB_DIR_ENV}=$jobs"]
-    if spec.ledger_path is .Some(ledger) {
-        let path: str = aether_exec.shell.native_path_string(ledger)
-        overrides.push("${aether_exec.shell.AETHER_LEDGER_PATH_ENV}=$path")
-    }
-    let path_var: str = aether_exec.shell.demote_windows_apps_path_entries(std.sys.Env.var("PATH") ?? "", ";")
-    if !path_var.is_empty() { overrides.push("PATH=$path_var") }
-    let invocation: aether_exec.shell.ShellInvocation = try { aether_exec.shell.shell_invocation(spec.cmd, .Some(spec.sandbox_policy))? } catch {
-        e => fail aether_exec.supervisor.SupervisorError { reason: e.message() },
-    }
+    let env: Vec<str> = []
+    for entry in launch.env { env.push("${entry[0]}=${entry[1]}") }
     let identity: str = aether_exec.win32.host_identity()
-    overrides.push("${aether_exec.win32.AETHER_HOST_PROCESS_ENV}=$identity")
-    for entry in invocation.env { overrides.push("${entry[0]}=${entry[1]}") }
+    env.push("${aether_exec.win32.AETHER_HOST_PROCESS_ENV}=$identity")
+    let started: u64 = std.sys.Clock.now()
     let tree: aether_exec.win32.JobTree = try {
         let input: i32 = aether_exec.win32.open_nul(false)?
         defer aether_exec.win32.close_fd(input)
         let output: i32 = aether_exec.win32.create_log(log)?
         defer aether_exec.win32.close_fd(output)
         aether_exec.win32.JobTree.adopt(aether_exec.win32.launch(aether_exec.win32.Launch {
-            program: invocation.program.clone(),
-            command_line: aether_exec.supervisor.job_command_line(invocation.program, invocation.args),
-            env: aether_exec.spawn.env_entries(overrides),
-            cwd: aether_exec.shell.native_path_string(spec.cwd),
+            program: launch.program.clone(),
+            command_line: aether_exec.supervisor.job_command_line(launch.program, launch.args),
+            env: move env,
+            cwd: launch.cwd.clone(),
             stdin: input,
             stdout: output,
             stderr: output,
         })?)
     } catch {
-        std.sys.IoError { kind, .. } => {
-            let why: str = io_text(kind)
-            fail aether_exec.supervisor.SupervisorError { reason: why }
-        },
+        std.sys.IoError { kind, .. } => fail aether_exec.shell.ShellError.Io(io_text(kind)),
     }
     defer tree.release()
-    let limit: u64 = spec.timeout_s ?? 0u64
     let next_track: u64 = std.sys.Clock.now() + 250000000u64
     loop {
         if aether_exec.win32.exit_code(tree.process, 40) is .Some(code) {
             let _ = tree.terminate_all()
-            return JobExit { code, timed_out: false }
+            return .Exited { code, lingering: 0 }
         }
-        if limit > 0 && (std.sys.Clock.now() - started) / 1000000000u64 >= limit {
+        if launch.timeout_ms > 0 && (std.sys.Clock.now() - started) / 1000000u64 >= launch.timeout_ms {
             let _ = tree.terminate_all()
             let _ = aether_exec.win32.exit_code(tree.process, 1500)
-            return JobExit { code: 124i32, timed_out: true }
+            return .TimedOut
         }
         if std.sys.Clock.now() >= next_track {
             let _ = tree.refresh()
@@ -122,66 +93,84 @@ priv fn run_job_tree(job_dir: str, spec: aether_exec.job_client.AsyncJobSpec, lo
     }
 }
 
-priv fn run_job_group(job_dir: str, spec: aether_exec.job_client.AsyncJobSpec, log_raw: i32, started: u64) -> JobExit
-    needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Clock, aether_exec.win32.Kernel32 }
-    fails { aether_exec.supervisor.SupervisorError }
+priv fn supervise_job(launch: aether_exec.supervisor.SpawnSpec, log_raw: i32, watch_fd: i32) -> aether_exec.supervisor.Verdict
+    needs { RunnerEffects }
+    fails { aether_exec.shell.ShellError }
 {
-    let spawned: Result<i32, aether_exec.supervisor.SupervisorError> = try spawn_job_shell(job_dir, spec, log_raw)
-    aether_exec.spawn.close_fd(log_raw)
-    match spawned {
-        .Ok(pid) => await_job(pid, spec.timeout_s, started),
-        .Err(e) => fail aether_exec.supervisor.SupervisorError { reason: e.reason.clone() },
+    let pid: i32 = try {
+        let input: i32 = aether_exec.spawn.null_fd(false)?
+        defer aether_exec.spawn.close_fd(input)
+        spawn_supervised(launch, [input, log_raw, log_raw])?
+    } catch {
+        std.sys.IoError { kind, .. } => fail aether_exec.shell.ShellError.Io(io_text(kind)),
+        aether_exec.supervisor.SupervisorError { reason } => fail aether_exec.shell.ShellError.Io(reason.clone()),
     }
+    let child: aether_exec.supervisor.SupervisedProcess = aether_exec.supervisor.SupervisedProcess.adopt(pid, launch.timeout_ms, launch.cancel_grace_ms, launch.drain_grace_ms)
+    defer child.close()
+    let status: Option<aether_exec.status.ExecStatusFile> = .None
+    let out: aether_exec.shell.ShellCapture = aether_exec.shell.ShellCapture.new()
+    let err: aether_exec.shell.ShellCapture = aether_exec.shell.ShellCapture.new()
+    provide { JobCancellation(watch_fd) } {
+        child.run_to_terminal([], mut out, mut err, mut status)
+    }
+}
+
+priv fn run_job_group(launch: aether_exec.supervisor.SpawnSpec, log_raw: i32) -> aether_exec.supervisor.Verdict
+    needs { RunnerEffects }
+    fails { aether_exec.shell.ShellError }
+{
+    let signals: std.sys.SignalWatcher = try { std.sys.Signals.open([.Term])? } catch {
+        std.sys.IoError { kind, .. } => fail aether_exec.shell.ShellError.Io(io_text(kind)),
+    }
+    let watch_fd: Option<i32> = if std.sys.Signals.poll_fd(signals) is .Some(fd) { .Some(fd.raw_fd()) } else { .None }
+    let ran: Result<aether_exec.supervisor.Verdict, aether_exec.shell.ShellError> = if watch_fd is .Some(fd) {
+        try supervise_job(launch, log_raw, fd)
+    } else {
+        .Err(aether_exec.shell.ShellError.Io("signal watcher has no pollable descriptor"))
+    }
+    let _ = try std.sys.SignalWatcher.close(move signals)
+    match move ran {
+        .Ok(verdict) => verdict,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn run_planned_job(job_dir: str, spec: aether_exec.job_client.AsyncJobSpec, log: str) -> aether_exec.supervisor.Verdict
+    needs { RunnerEffects }
+    fails { aether_exec.shell.ShellError }
+{
+    let gate: aether_policy.PolicyGate = try { spec.gate()? } catch { e => fail aether_exec.shell.ShellError.Io("$e") }
+    let session: aether_exec.shell.ShellSession = aether_exec.shell.ShellSession.in_process()
+    defer session.close()
+    let plan: aether_exec.shell.LaunchPlan = aether_exec.shell.LaunchPlan.build(spec.shell_request(job_dir, .InProcess), gate, mut session)?
+    let log_fd: std.os.Fd = try { std.sys.Fs.open(log, std.sys.OpenHow.ReadWriteCreateTrunc)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let why: str = io_text(kind)
+            fail aether_exec.shell.ShellError.Io("failed to open job log: $why")
+        }
+    }
+    if std.os.target() is .Windows {
+        std.sys.Fs.close_quiet(move log_fd)
+        return run_job_tree(plan.spec, log)?
+    }
+    let log_raw: i32 = std.os.into_raw(move log_fd)
+    defer aether_exec.spawn.close_fd(log_raw)
+    run_job_group(plan.spec, log_raw)?
 }
 
 priv struct JobExit {
+    state: aether_exec.job_client.AsyncJobState,
     code: i32,
-    timed_out: bool,
+    notice: Option<str>,
 }
 
-priv fn await_job(pid: i32, timeout_s: Option<u64>, started: u64) -> JobExit needs { std.sys.ProcSys, std.sys.Clock } {
-    if std.os.target() is .Windows { return JobExit { code: 0i32 - 1i32, timed_out: false } }
-    let limit: u64 = timeout_s ?? 0u64
-    let status: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 }
-    loop {
-        match wait_nohang(pid, mut status) {
-            .Ok(got) => if got == pid {
-                let raw: i32 = status.value
-                let code: i32 = if (raw & 0x7fi32) == 0i32 { (raw >> 8i32) & 0xffi32 } else { 0i32 - 1i32 }
-                return JobExit { code, timed_out: false }
-            },
-            .Err(_) => return JobExit { code: 0i32 - 1i32, timed_out: false },
-        }
-        if limit > 0 && (std.sys.Clock.now() - started) / 1000000000u64 >= limit {
-            let _ = kill_errno(pid, SIGKILL)
-            let _ = try { std.sys.ProcSys.wait(pid, mut status, 0i32)? } catch { std.os.Errno { .. } => 0i32 }
-            return JobExit { code: 124i32, timed_out: true }
-        }
-        std.time.sleep(std.time.millis(40))
+priv fn job_exit(verdict: aether_exec.supervisor.Verdict, limit_s: u64) -> JobExit {
+    match verdict {
+        .Exited { code, .. } => JobExit { state: if code == 0i32 { aether_exec.job_client.AsyncJobState.Done } else { aether_exec.job_client.AsyncJobState.Failed }, code, notice: .None },
+        .TimedOut => JobExit { state: .Failed, code: 124i32, notice: .Some("[timed out after ${limit_s}s]") },
+        .Cancelled(_) => JobExit { state: .Killed, code: 137i32, notice: .None },
+        .Unconfirmed(reason) => JobExit { state: .Failed, code: 0i32 - 1i32, notice: .Some("[teardown unconfirmed: $reason]") },
     }
-}
-
-priv fn tail_chars(text: str, max_chars: u64) -> str {
-    let count: u64 = 0
-    for c in text.chars() { count += 1 }
-    if count <= max_chars { return text.clone() }
-    let at: u64 = aether_exec.char_end(text, count - max_chars)
-    let kept: str = text[at..text.len()].clone()
-    "...$kept"
-}
-
-priv fn open_blobs(dir: str) -> Option<aether_core.BlobStore> needs { std.sys.Fs } {
-    let opened: Result<aether_core.BlobStore, aether_core.BlobError> = try aether_core.BlobStore.new(dir)
-    opened.ok()
-}
-
-priv fn fold_log(job_dir: str, spec: aether_exec.job_client.AsyncJobSpec, raw: [u8], exit_code: i32) -> str needs { std.sys.Fs, std.sys.Env } {
-    let store: Option<aether_core.BlobStore> = if spec.blobs_dir is .Some(dir) { open_blobs(dir) } else { .None }
-    if store is .Some(found) { return aether_exec.compact.compact_shell_output(spec.cmd, raw, exit_code, found) }
-    if open_blobs(std.path.join_in(std.path.host_flavor(), job_dir, "blobs")) is .Some(found) {
-        return aether_exec.compact.compact_shell_output(spec.cmd, raw, exit_code, found)
-    }
-    tail_chars(std.text.from_utf8_lossy(raw), 4000)
 }
 
 priv fn record_outcome(ledger: str, spec: aether_exec.job_client.AsyncJobSpec, exit_code: i32, elapsed_ms: u64, output_hash: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
@@ -201,7 +190,7 @@ priv fn record_outcome(ledger: str, spec: aether_exec.job_client.AsyncJobSpec, e
 }
 
 pub fn run_bg_runner_main(job_dir: str, job_id: str) -> u8
-    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, aether_exec.win32.Kernel32 }
+    needs { RunnerEffects }
 {
     try { aether_exec.job_client.validate_job_id(job_id)? } catch { aether_exec.job_client.JobError { .. } => return 2 }
     let .Some(raw) = read_optional(aether_exec.job_client.spec_path(job_dir, job_id)) else { return 1 }
@@ -223,44 +212,29 @@ pub fn run_bg_runner_main(job_dir: str, job_id: str) -> u8
     }
     save_quietly(job_dir, rec)
 
-    let gate: aether_policy.PolicyGate = aether_policy.PolicyGate.new(spec.workspace, spec.sandbox_policy)
-    try { gate.check_shell(spec.cmd)? } catch {
-        e => return finish_early(job_dir, mut rec, 126i32, .Some(elapsed_since(started)), "policy denied: $e")
-    }
-
-    let log_fd: std.os.Fd = try { std.sys.Fs.open(log, std.sys.OpenHow.ReadWriteCreateTrunc)? } catch {
-        std.sys.IoError { kind, .. } => {
-            let why: str = io_text(kind)
-            return finish_early(job_dir, mut rec, 1i32, .None, "failed to open job log: $why")
-        }
-    }
-    let ran: Result<JobExit, aether_exec.supervisor.SupervisorError> = if std.os.target() is .Windows {
-        std.sys.Fs.close_quiet(move log_fd)
-        try run_job_tree(job_dir, spec, log, started)
-    } else {
-        let log_raw: i32 = std.os.into_raw(move log_fd)
-        try run_job_group(job_dir, spec, log_raw, started)
-    }
+    let ran: Result<aether_exec.supervisor.Verdict, aether_exec.shell.ShellError> = try run_planned_job(job_dir, spec, log)
     let exit: JobExit = match move ran {
-        .Ok(found) => found,
-        .Err(e) => return finish_early(job_dir, mut rec, 127i32, .Some(elapsed_since(started)), "spawn failed: ${e.reason}"),
+        .Ok(verdict) => job_exit(verdict, spec.timeout_s ?? 0u64),
+        .Err(e) => {
+            let (code, summary) = match e {
+                .Policy(denied) => (126i32, "policy denied: $denied"),
+                .SandboxUnavailable => (126i32, e.message()),
+                _ => (127i32, "spawn failed: ${e.message()}"),
+            }
+            return finish_early(job_dir, mut rec, code, .Some(elapsed_since(started)), summary)
+        },
     }
     let elapsed_ms: u64 = elapsed_since(started)
     let bytes: Vec<u8> = try { std.sys.Fs.read(log)? } catch { std.sys.IoError { .. } => [] }
     let output_hash: str = aether_exec.blake3_hex(bytes)
-    let folded: str = fold_log(job_dir, spec, bytes, exit.code)
-    let summary: str = if exit.timed_out {
-        let limit: u64 = spec.timeout_s ?? 0u64
-        "[timed out after ${limit}s]\n$folded"
-    } else {
-        folded
-    }
+    let folded: str = aether_exec.compact.compact_shell_output(spec.cmd, bytes, exit.code)
+    let summary: str = if exit.notice is .Some(notice) { "$notice\n$folded" } else { folded }
     let current: Result<aether_exec.job_client.AsyncJobRecord, aether_exec.job_client.JobError> = try aether_exec.job_client.load_job_raw(job_dir, job_id)
     if current is .Ok(found) {
         if found.state == .Killed { return 137 }
     }
 
-    rec.state = if exit.code == 0i32 { aether_exec.job_client.AsyncJobState.Done } else { aether_exec.job_client.AsyncJobState.Failed }
+    rec.state = exit.state
     rec.exit_code = .Some(exit.code)
     rec.elapsed_ms = .Some(elapsed_ms)
     rec.finished_unix_ms = .Some(aether_exec.status.unix_ms_now())
@@ -302,11 +276,11 @@ pub fn kill_job(job_dir: str, job_id: str) -> aether_exec.job_client.AsyncJobRec
             fail aether_exec.job_client.JobError { message: "job `$job_id` still has live processes after termination" }
         }
     } else if rec.pgid is .Some(pgid) && pgid > 1i32 {
-        let _ = kill_errno(0i32 - pgid, JOB_SIGTERM)
+        let _ = aether_exec.spawn.signal_group(pgid, JOB_SIGTERM)
         std.time.sleep(std.time.millis(120))
-        let _ = kill_errno(0i32 - pgid, SIGKILL)
+        let _ = aether_exec.spawn.signal_group(pgid, JOB_SIGKILL)
     } else if rec.pid is .Some(pid) && pid.to_u64() <= std.i32.MAX.to_u64() {
-        let _ = kill_errno(pid.to_u64().to_i32(), SIGKILL)
+        let _ = try std.sys.Process.kill(pid.to_u64(), JOB_SIGKILL)
     }
     rec.state = .Killed
     rec.exit_code = .Some(137i32)

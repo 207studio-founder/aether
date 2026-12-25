@@ -110,6 +110,12 @@ priv fn scripted_turn(
         if prompt == "hang" { return failed(aether_agent.TURN_CANCELLED_ERR) }
         return failed("turn cancellation unconfirmed: process group still alive")
     }
+    if prompt == "stuck" {
+        let _a: bool = emit_agent_event(events, sid, aether_agent.AgentEvent.TextDelta { delta: "stuck" })
+        if !wait_until_cancelled(cancel, steer) { return completed("never cancelled", 1) }
+        let _b = steer.recv_timeout(4000000000)
+        return failed(aether_agent.TURN_CANCELLED_ERR)
+    }
     if prompt == "do it" {
         let _a: bool = emit_agent_event(events, sid, aether_agent.AgentEvent.ToolStart {
             name: "patch",
@@ -231,7 +237,9 @@ priv layer FakeEngine(): Engine, TurnHost, FakeProbe needs { std.sys.Fs } {
 
     fn open_session(spec: SessionSpec) fails { EngineError } {
         let policy: str = aether_policy.SandboxPolicy.wire_name(spec.sandbox_policy)
-        fake_note(state, "open ${spec.session_id} policy=$policy approval=${spec.require_approval} goal=${spec.goal}")
+        let goal: str = text_or_none(spec.goal)
+        fake_note(state, "open ${spec.session_id} policy=$policy approval=${spec.require_approval} goal=$goal")
+        let _state: aether_core.TaskState = open_task_state(spec)?
         try {
             std.sys.Fs.make_dir_all(spec.paths.sessions_dir)?
             std.sys.write_text(std.path.join(spec.paths.sessions_dir, "${spec.session_id}.jsonl"), "")?
@@ -270,7 +278,10 @@ priv layer FakeEngine(): Engine, TurnHost, FakeProbe needs { std.sys.Fs } {
             .None => "none",
         }
         let shell: str = limit_or_none(request.shell_timeout_s)
-        let effort: str = text_or_none(request.reasoning_effort)
+        let effort: str = match request.reasoning_effort {
+            .Some(e) => e.wire_name(),
+            .None => "none",
+        }
         let system: str = text_or_none(request.system_prompt)
         let billing: str = billing_name(request.billing_policy)
         fake_note(state, "turn prompt=${request.prompt} model=${request.model} effort=$effort system=$system max_turns=$turns max_tokens=$tokens shell=$shell billing=$billing threshold=${request.compaction_threshold_tokens}")
@@ -382,6 +393,271 @@ priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
 priv fn release_pipes(move events: std.sync.Channel<ServerEvent>, move lines: std.sync.Channel<str>) {
     std.sync.Channel.release(move events)
     std.sync.Channel.release(move lines)
+}
+
+priv fn archived_count(base: str, name: str) -> u64 needs { std.sys.Fs } {
+    let root: str = std.path.join(base, "archived")
+    let found: u64 = 0
+    try {
+        for run in std.sys.Fs.list(root)? {
+            if file_exists(std.path.join(std.path.join(root, run.name), name)) { found += 1 }
+        }
+    } catch {
+        std.sys.IoError { .. } => return 0,
+    }
+    found
+}
+
+priv fn create_then_eof(config_dir: str, sid: str) -> bool
+    needs { Engine, TurnHost, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+{
+    let limits: RpcLimits = RpcLimits.default()
+    limits.cleanup_on_eof = true
+    let config: ServerConfig = test_config(config_dir, move limits)
+    let events: std.sync.Channel<ServerEvent> = new_server_events()
+    let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+    let served: bool = false
+    let created: bool = false
+    scope {
+        let client = fork {
+            defer std.sync.Channel.close(events)
+            send_request(events, 1, "session/create", "{\"session_id\":\"$sid\"}")
+            let reply: str = next_line(lines)
+            let _sent: bool = send_server_event(events, ServerEvent.Eof)
+            json_at(reply, "result.session_id") == quoted(sid)
+        }
+        served = run_test_server(config, events, lines)
+        created = std.tasks.Task.join_ok(move client)
+    }
+    release_pipes(move events, move lines)
+    served && created
+}
+
+test "rpc_wrong_typed_and_unknown_params_are_rejected_never_defaulted" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-types-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config: ServerConfig = test_config(dir.path(), RpcLimits.default())
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                let rejected: Vec<(str, str)> = [
+                    ("session/create", "{\"session_id\":\"s-x\",\"require_approval\":\"true\"}"),
+                    ("session/create", "{\"session_id\":\"s-x\",\"sandbox_policy\":{}}"),
+                    ("session/create", "{\"session_id\":\"s-x\",\"sandbox_policy\":\"readonly\"}"),
+                    ("session/create", "[\"s-x\"]"),
+                    ("turn/cancel", "{\"session_id\":7}"),
+                    ("turn/run", "{\"session_id\":\"s-x\",\"prompt\":\"hi\",\"compaction_threshold_tokens\":\"9\"}"),
+                    ("turn/run", "{\"session_id\":\"s-x\",\"prompt\":\"hi\",\"effort\":\"extreme\"}"),
+                    ("turn/run", "{\"session_id\":\"s-x\",\"prompt\":\"  \"}"),
+                    ("turn/run", "{\"session_id\":\"s-x\"}"),
+                ]
+                let id: u64 = 0
+                for (method, params) in rejected {
+                    id += 1
+                    send_request(events, id, method, params)
+                    assert json_at(next_line(lines), "error.code") == "-32602"
+                }
+                send_request(events, 20, "session/create", "{\"session_id\":\"s-null\",\"sandbox_policy\":null,\"require_approval\":null}")
+                let created: str = next_line(lines)
+                assert json_at(created, "result.sandbox_policy") == quoted("workspace_write")
+                assert json_at(created, "result.require_approval") == "false"
+                true
+            }
+            assert run_test_server(config, events, lines)
+            assert std.tasks.Task.join_ok(move client)
+        }
+        let journal: Vec<str> = FakeProbe.journal()
+        assert journal_count(journal, "open ") == 1
+        assert journal_count(journal, "turn ") == 0
+        release_pipes(move events, move lines)
+    }
+}
+
+test "rpc_turn_run_rejects_security_params_that_differ_from_the_session" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-match-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config: ServerConfig = test_config(dir.path(), RpcLimits.default())
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 1, "session/create", "{\"session_id\":\"s-m\",\"sandbox_policy\":\"read_only\",\"require_approval\":true}")
+                assert json_at(next_line(lines), "result.session_id") == quoted("s-m")
+                send_request(events, 2, "turn/run", "{\"session_id\":\"s-m\",\"prompt\":\"ping\",\"sandbox_policy\":\"full_access\"}")
+                assert json_at(next_line(lines), "error.code") == "-32602"
+                send_request(events, 3, "turn/run", "{\"session_id\":\"s-m\",\"prompt\":\"ping\",\"require_approval\":false}")
+                assert json_at(next_line(lines), "error.code") == "-32602"
+                send_request(events, 4, "turn/run", "{\"session_id\":\"s-m\",\"prompt\":\"ping\",\"sandbox_policy\":\"read-only\",\"require_approval\":true}")
+                assert json_at(next_reply(lines, 4), "result.success") == "true"
+                true
+            }
+            assert run_test_server(config, events, lines)
+            assert std.tasks.Task.join_ok(move client)
+        }
+        assert journal_count(FakeProbe.journal(), "turn ") == 1
+        release_pipes(move events, move lines)
+    }
+}
+
+test "rpc_session_create_is_refused_while_that_session_has_an_active_turn" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-busy-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config: ServerConfig = test_config(dir.path(), RpcLimits.default())
+        let events: std.sync.Channel<ServerEvent> = new_server_events()
+        let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let client = fork {
+                defer std.sync.Channel.close(events)
+                send_request(events, 1, "turn/run", "{\"session_id\":\"s-busy\",\"prompt\":\"hang\"}")
+                assert json_at(next_line(lines), "method") == quoted("turn/delta")
+                send_request(events, 2, "session/create", "{\"session_id\":\"s-busy\"}")
+                assert json_at(next_line(lines), "error.code") == "-32003"
+                send_request(events, 3, "turn/cancel", "{}")
+                assert json_at(next_reply(lines, 3), "result.cancelled") == "true"
+                true
+            }
+            assert run_test_server(config, events, lines)
+            assert std.tasks.Task.join_ok(move client)
+        }
+        assert journal_count(FakeProbe.journal(), "open ") == 1
+        release_pipes(move events, move lines)
+    }
+}
+
+test "rpc_cleanup_on_eof_keeps_every_run_and_leaves_resumed_sessions" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-runs-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths: AppPaths = test_config(dir.path(), RpcLimits.default()).paths
+        assert create_then_eof(dir.path(), "twice")
+        assert create_then_eof(dir.path(), "twice")
+        assert archived_count(paths.state_dir, "twice.task.json") == 2
+        assert archived_count(paths.sessions_dir, "twice.jsonl") == 2
+        std.sys.Fs.make_dir_all(paths.sessions_dir)?
+        let durable: str = std.path.join(paths.sessions_dir, "durable.jsonl")
+        std.sys.write_text(durable, "")?
+        assert create_then_eof(dir.path(), "durable")
+        assert file_exists(durable)
+        assert file_exists(std.path.join(paths.state_dir, "durable.task.json"))
+        assert archived_count(paths.sessions_dir, "durable.jsonl") == 0
+    }
+}
+
+test "rpc_cleanup_on_eof_surfaces_an_archive_failure" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-archive-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths: AppPaths = test_config(dir.path(), RpcLimits.default()).paths
+        std.sys.Fs.make_dir_all(paths.sessions_dir)?
+        std.sys.write_text(std.path.join(paths.sessions_dir, "archived"), "not a directory")?
+        assert !create_then_eof(dir.path(), "blocked")
+        assert file_exists(std.path.join(paths.sessions_dir, "blocked.jsonl"))
+    }
+}
+
+test "rpc_reopening_a_session_without_a_goal_keeps_the_latest_instruction" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-goal-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config: ServerConfig = test_config(dir.path(), RpcLimits.default())
+        for run in 0..2u64 {
+            let events: std.sync.Channel<ServerEvent> = new_server_events()
+            let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+            let served: ServerConfig = test_config(dir.path(), RpcLimits.default())
+            scope {
+                let client = fork {
+                    defer std.sync.Channel.close(events)
+                    if run == 0 {
+                        send_request(events, 1, "turn/run", "{\"session_id\":\"s-goal\",\"prompt\":\"continue\"}")
+                        assert json_at(next_reply(lines, 1), "result.success") == "true"
+                        send_request(events, 2, "session/create", "{\"session_id\":\"s-fresh\"}")
+                    } else {
+                        send_request(events, 2, "session/create", "{\"session_id\":\"s-goal\"}")
+                    }
+                    assert json_at(next_reply(lines, 2), "id") == "2"
+                    true
+                }
+                assert run_test_server(served, events, lines)
+                assert std.tasks.Task.join_ok(move client)
+            }
+            release_pipes(move events, move lines)
+        }
+        let resumed: str = std.sys.Fs.read_text(std.path.join(config.paths.state_dir, "s-goal.task.json"))?
+        assert json_at(resumed, "latest_instruction") == quoted("continue")
+        let fresh: str = std.sys.Fs.read_text(std.path.join(config.paths.state_dir, "s-fresh.task.json"))?
+        assert json_at(fresh, "goal") == quoted("rpc session")
+    }
+}
+
+test "rpc_eof_and_shutdown_report_the_outcome_of_the_interrupted_turn" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-interrupt-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for shutdown in [false, true] {
+            let config: ServerConfig = test_config(dir.path(), RpcLimits.default())
+            let events: std.sync.Channel<ServerEvent> = new_server_events()
+            let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+            scope {
+                let client = fork {
+                    defer std.sync.Channel.close(events)
+                    send_request(events, 1, "turn/run", "{\"session_id\":\"s-int\",\"prompt\":\"hang\"}")
+                    assert json_at(next_line(lines), "method") == quoted("turn/delta")
+                    if shutdown {
+                        send_request(events, 2, "shutdown", "{}")
+                    } else {
+                        assert send_server_event(events, ServerEvent.Eof)
+                    }
+                    let outcome: str = next_line(lines)
+                    assert json_at(outcome, "method") == quoted("turn/outcome")
+                    assert json_at(outcome, "params.stop_reason") == quoted("cancelled")
+                    assert json_at(next_line(lines), "error.code") == "-32004"
+                    if shutdown { assert json_at(next_line(lines), "result.ok") == "true" }
+                    true
+                }
+                assert run_test_server(config, events, lines)
+                assert std.tasks.Task.join_ok(move client)
+            }
+            release_pipes(move events, move lines)
+        }
+    }
+}
+
+test "rpc_eof_and_shutdown_answer_a_turn_that_never_confirms_termination" {
+    provide { std.tasks.PoolTasks, std.sys.Host, FakeEngine() } {
+        let dir = std.r#test.TempDir.with_prefix("rpc-stuck-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for shutdown in [false, true] {
+            let config: ServerConfig = test_config(dir.path(), RpcLimits.default())
+            let events: std.sync.Channel<ServerEvent> = new_server_events()
+            let lines: std.sync.Channel<str> = std.sync.Channel.new(0)
+            scope {
+                let client = fork {
+                    defer std.sync.Channel.close(events)
+                    send_request(events, 1, "turn/run", "{\"session_id\":\"s-stuck\",\"prompt\":\"stuck\"}")
+                    assert json_at(next_line(lines), "method") == quoted("turn/delta")
+                    if shutdown {
+                        send_request(events, 2, "shutdown", "{}")
+                    } else {
+                        assert send_server_event(events, ServerEvent.Eof)
+                    }
+                    let pending: str = next_line(lines)
+                    assert json_at(pending, "id") == "1"
+                    assert json_at(pending, "error.code") == "-32005"
+                    if shutdown { assert json_at(next_line(lines), "error.code") == "-32005" }
+                    true
+                }
+                assert run_test_server(config, events, lines)
+                assert std.tasks.Task.join_ok(move client)
+            }
+            release_pipes(move events, move lines)
+        }
+    }
 }
 
 test "rpc_serve_handles_initialize_session_and_turn_over_piped_stdio" {
@@ -951,7 +1227,7 @@ test "rpc_cleanup_on_eof_archives_sessions_and_emits_turn_outcome_and_metrics" {
             assert std.tasks.Task.join_ok(move client)
         }
         assert !file_exists(tree)
-        assert file_exists(std.path.join(config.paths.sessions_dir, "archived/eof-s1.jsonl"))
+        assert archived_count(config.paths.sessions_dir, "eof-s1.jsonl") == 1
         assert journal_has(FakeProbe.journal(), "close_sessions")
         release_pipes(move events, move lines)
     }
@@ -982,7 +1258,7 @@ test "rpc_cleanup_on_eof_archives_zero_turn_session_task_state" {
             assert std.tasks.Task.join_ok(move client)
         }
         assert !file_exists(state)
-        assert file_exists(std.path.join(config.paths.state_dir, "archived/zero-turn-1.task.json"))
+        assert archived_count(config.paths.state_dir, "zero-turn-1.task.json") == 1
         release_pipes(move events, move lines)
     }
 }

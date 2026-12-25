@@ -19,6 +19,6 @@ test "openai_chat_stream_assembles_tool_calls_and_usage" {
         assert all.contains(test_text("Hi "))
         assert all.contains(test_tool_call("c1", "sh", r#"{"cmd":"ls"}"#))
         assert all.contains(test_usage(20, 20, 80, 0))
-        assert all.contains(StreamEvent.Done)
+        assert all.contains(StreamEvent.Done { reason: .ToolUse })
     }
 }

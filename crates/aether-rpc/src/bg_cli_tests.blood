@@ -36,7 +36,7 @@ test "bg_cli_parses_subcommands_and_reports_usage" {
 }
 
 test "bg_cli_runs_a_job_through_the_real_runner_and_formats_it" {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Off } {
         let t = std.r#test.TempDir.with_prefix("bg-run-")?
         defer std.r#test.TempDir.close_quiet(move t)
         let dir: str = std.path.join(t.path(), "jobs")
@@ -60,6 +60,46 @@ test "bg_cli_runs_a_job_through_the_real_runner_and_formats_it" {
         assert bg(["tail", id.clone(), "3"], dir, "/usr/bin/true").contains("BG_OK")
         assert bg(["status"], dir, "/usr/bin/true") == "$id state=done"
         assert bg(["list"], dir, "/usr/bin/true") == "$id  done    exit=0  printf 'BG_OK\\n'"
+    }
+}
+
+test "bg_cli_passes_flags_after_the_command_to_the_command" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+        let t = std.r#test.TempDir.with_prefix("bg-pass-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = std.path.join(t.path(), "jobs")
+
+        let flagged: str = bg(["start", "--", "mytool", "--job-dir", "/x"], dir, "/usr/bin/true")
+        assert flagged.contains("cmd=`mytool --job-dir /x`")
+        let bare: str = bg(["start", "pytest", "--timeout", "60", "--cwd", "d", "--", "tests/"], dir, "/usr/bin/true")
+        assert bare.contains("cmd=`pytest --timeout 60 --cwd d -- tests/`")
+        let spec: str = std.sys.Fs.read_text(aether_exec.job_client.spec_path(dir, ticket_id(bare)))?
+        assert !spec.contains("\"timeout_s\": 60")
+    }
+}
+
+test "bg_cli_takes_launch_inputs_from_the_environment" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, aether_exec.win32.Kernel32 } {
+        let t = std.r#test.TempDir.with_prefix("bg-env-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir: str = std.path.join(t.path(), "jobs")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("AETHER_SANDBOX_POLICY", "read-only")
+            std.sys.Env.Test.set("AETHER_VAULT_DIR", "/secrets/vault")
+            let started: str = bg(["start", "true"], dir, "/usr/bin/true")
+            let spec: str = std.sys.Fs.read_text(aether_exec.job_client.spec_path(dir, ticket_id(started)))?
+            assert spec.contains("\"sandbox_policy\": \"read_only\"")
+            assert spec.contains("\"vault_dir\": \"/secrets/vault\"")
+
+            std.sys.Env.Test.set("AETHER_SANDBOX_POLICY", "readonly")
+            assert bg(["start", "true"], dir, "/usr/bin/true") == "error: invalid AETHER_SANDBOX_POLICY: readonly"
+
+            std.sys.Env.Test.set("HOME", "relative")
+            std.sys.Env.Test.set("AETHER_HOME", "")
+            std.sys.Env.Test.set("AETHER_JOB_DIR", "")
+            let listed: Result<str, CliError> = try run_bg_cli_with_runner(["list"], .None, "/usr/bin/true")
+            assert listed.is_err()
+        }
     }
 }
 

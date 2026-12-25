@@ -21,7 +21,7 @@ pub struct DoneCheck {
 pub struct ExitReceipt {
     pub check_id: str
     pub cmd: str
-    pub state_hash: str
+    pub state: WorkspaceState
     pub exit_code: i32
     pub elapsed_ms: u64
     pub output_hash: str
@@ -35,8 +35,21 @@ pub struct FailedCheck {
     pub delta: str
 }
 
+@derive(std.Eq)
+pub enum WorkspaceState {
+    Complete { hash: str }
+    Incomplete { reason: str }
+}
+
+pub fn WorkspaceState.label(s: WorkspaceState) -> str {
+    match s {
+        .Complete { hash } => hash.clone(),
+        .Incomplete { .. } => "incomplete",
+    }
+}
+
 pub enum ExitHookOutcome {
-    Pass { receipts: Vec<ExitReceipt>, state_hash: str }
+    Pass { receipts: Vec<ExitReceipt>, state: WorkspaceState }
     Retry { feedback: str, attempt: u64, max_retries: u64, failed: Vec<FailedCheck> }
     Exhausted { reason: str, failed: Vec<FailedCheck> }
 }
@@ -74,19 +87,21 @@ pub fn ExitHook.disabled() -> ExitHook {
 }
 
 pub fn ExitHook.from_cli(workspace: str, inline_checks: Vec<str>, spec_file: Option<str>, max_retries: u64) -> ExitHook needs { std.sys.Fs } fails { HookError } {
-    let checks: Vec<DoneCheck> = []
+    let entries: Vec<SpecEntry> = []
     let fingerprints: Vec<SpecFingerprint> = []
-    if spec_file is .Some(path) { load_spec_file(workspace, path, mut checks, mut fingerprints)? }
+    if spec_file is .Some(path) {
+        for entry in load_spec_file(workspace, path, mut fingerprints)? { entries.push(entry.clone()) }
+    }
     for raw in inline_checks {
         let trimmed = raw.trim()
         if trimmed.is_empty() { continue }
         if trimmed.starts_with("@") {
-            load_spec_file(workspace, trimmed[1..trimmed.len()].trim(), mut checks, mut fingerprints)?
+            for entry in load_spec_file(workspace, trimmed[1..trimmed.len()].trim(), mut fingerprints)? { entries.push(entry.clone()) }
         } else {
-            push_line_check(mut checks, trimmed)
+            entries.push(line_entry(trimmed))
         }
     }
-    build_hook(checks, fingerprints, max_retries)
+    build_hook(admit_checks(entries)?, fingerprints, max_retries)
 }
 
 pub fn ExitHook.with_receipt_cache(move h: ExitHook, enabled: bool) -> ExitHook {
@@ -96,10 +111,6 @@ pub fn ExitHook.with_receipt_cache(move h: ExitHook, enabled: bool) -> ExitHook 
 
 pub fn ExitHook.is_enabled(h: ExitHook) -> bool {
     !h.checks.is_empty()
-}
-
-pub fn ExitHook.checks(h: ExitHook) -> Vec<DoneCheck> {
-    h.checks.clone()
 }
 
 pub fn ExitHook.intercepts(h: ExitHook) -> u64 {
@@ -130,32 +141,41 @@ priv fn text_digest(text: str) -> str {
     hex_digest(bytes.view_of())
 }
 
+struct PendingRecord {
+    record: aether_core.CheckRecord
+    cwd: Option<str>
+}
+
 pub fn ExitHook.evaluate(mut h: ExitHook, workspace: str) -> ExitHookOutcome needs { Runner, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if h.checks.is_empty() {
-        return .Pass { receipts: [], state_hash: "" }
+        return .Pass { receipts: [], state: .Incomplete { reason: "no done checks configured" } }
     }
     try { h.verify_spec_integrity()? } catch {
         HookError { message } => return .Exhausted { reason: message.clone(), failed: [] },
     }
 
-    let state_hash = workspace_state_hash(workspace)
+    let state = workspace_state(workspace)
     let passed: Vec<ExitReceipt> = []
     let failed: Vec<FailedCheck> = []
+    let records: Vec<PendingRecord> = []
 
     for check in h.checks {
-        let key = "${check.id}\x00$state_hash"
-        if h.receipts.get_view(key) is .Some(existing) && existing.exit_code == 0 {
-            record_result(check, state_hash, 0, .Some(existing.output_hash.clone()), .None)
-            passed.push(existing.to_owned())
+        let cwd_rel = if check.cwd is .Some(dir) { dir.clone() } else { "." }
+        let key: Option<str> = match state {
+            .Complete { hash } => .Some(aether_supervisor.receipt_cache_key(hash, cwd_rel, check.cmd, "default")),
+            .Incomplete { .. } => .None,
+        }
+        if key is .Some(found) && h.receipts.get_view(found) is .Some(existing) {
+            let receipt = existing.to_owned()
+            receipt.check_id = check.id.clone()
+            records.push(pending(check, state, 0, .Some(receipt.output_hash.clone()), .None))
+            passed.push(receipt)
             continue
         }
-
-        let cwd_rel = if check.cwd is .Some(dir) { dir.clone() } else { "." }
-        let cache_key = aether_supervisor.receipt_cache_key(state_hash, cwd_rel, check.cmd, "default")
-        if h.receipt_cache && Runner.claim_receipt(cache_key) is .Some(hit) && hit.exit_code == 0 {
-            let receipt = ExitReceipt { check_id: check.id.clone(), cmd: check.cmd.clone(), state_hash: state_hash.clone(), exit_code: 0, elapsed_ms: 0, output_hash: hit.output_hash.clone() }
-            h.receipts.insert(key, receipt.clone())
-            record_result(check, state_hash, 0, .Some(hit.output_hash.clone()), .None)
+        if key is .Some(found) && h.receipt_cache && Runner.claim_receipt(found) is .Some(hit) && hit.exit_code == 0 {
+            let receipt = ExitReceipt { check_id: check.id.clone(), cmd: check.cmd.clone(), state: state.clone(), exit_code: 0, elapsed_ms: 0, output_hash: hit.output_hash.clone() }
+            h.receipts.insert(found.clone(), receipt.clone())
+            records.push(pending(check, state, 0, .Some(hit.output_hash.clone()), .None))
             passed.push(receipt)
             continue
         }
@@ -163,41 +183,52 @@ pub fn ExitHook.evaluate(mut h: ExitHook, workspace: str) -> ExitHookOutcome nee
         let cwd: Option<str> = if check.cwd is .Some(dir) { .Some(std.path.join_in(std.path.host_flavor(), workspace, dir)) } else { .None }
         let timeout: Option<u64> = if check.timeout_s is .Some(secs) { .Some(secs) } else { Runner.default_shell_timeout_s() }
         let ran = try Runner.run_shell(check.cmd, cwd, timeout)
+        let before = state.clone()
+        state = workspace_state(workspace)
+        let stored = false
         let exit_code: i32 = -1
         let output: str = ""
         let elapsed_ms: Option<u64> = .None
         match ran {
             .Ok(res) => {
-                if res.exit_code == 0 {
-                    let output_hash = text_digest(res.output)
-                    let receipt = ExitReceipt { check_id: check.id.clone(), cmd: check.cmd.clone(), state_hash: state_hash.clone(), exit_code: 0, elapsed_ms: res.elapsed_ms, output_hash: output_hash.clone() }
-                    h.last_failure_output.remove(check.id)
-                    h.receipts.insert(key, receipt.clone())
-                    passed.push(receipt)
-                    if h.receipt_cache {
-                        Runner.store_receipt(aether_supervisor.CachedReceipt { key: cache_key, state_hash: state_hash.clone(), cmd: check.cmd.clone(), exit_code: 0, elapsed_ms: res.elapsed_ms, output_hash: output_hash.clone(), folded_output: tail_text(res.output, 1500), created_unix_ms: (std.sys.Clock.wall().ns / 1000000).to_u64() })
-                    }
-                    record_result(check, state_hash, 0, .Some(output_hash), .Some(res.elapsed_ms))
-                    continue
-                }
-                elapsed_ms = .Some(res.elapsed_ms)
                 exit_code = res.exit_code
                 output = res.output.clone()
+                elapsed_ms = .Some(res.elapsed_ms)
             }
             .Err(err) => {
                 let message = err.message()
                 output = "supervisor exec error: $message"
             }
         }
-        if h.receipt_cache { Runner.release_receipt(cache_key) }
-        record_result(check, state_hash, exit_code, .Some(text_digest(output)), elapsed_ms)
-        let delta = if h.last_failure_output.get_view(check.id) is .Some(prev) { compact_failure_delta(output, .Some("$prev")) } else { compact_failure_delta(output, .None) }
-        h.last_failure_output.insert(check.id.clone(), output)
-        failed.push(FailedCheck { check_id: check.id.clone(), cmd: check.cmd.clone(), exit_code, delta })
+        let output_hash = text_digest(output)
+        records.push(pending(check, before, exit_code, .Some(output_hash.clone()), elapsed_ms))
+        if exit_code == 0 && before == state {
+            let receipt = ExitReceipt { check_id: check.id.clone(), cmd: check.cmd.clone(), state: before.clone(), exit_code: 0, elapsed_ms: elapsed_ms ?? 0, output_hash: output_hash.clone() }
+            h.last_failure_output.remove(check.id)
+            if key is .Some(found) {
+                h.receipts.insert(found.clone(), receipt.clone())
+                if h.receipt_cache {
+                    Runner.store_receipt(aether_supervisor.CachedReceipt { key: found.clone(), state_hash: before.label(), cmd: check.cmd.clone(), exit_code: 0, elapsed_ms: elapsed_ms ?? 0, output_hash: output_hash.clone(), folded_output: tail_text(output, 1500), created_unix_ms: (std.sys.Clock.wall().ns / 1000000).to_u64() })
+                    stored = true
+                }
+            }
+            passed.push(receipt)
+        } else if exit_code == 0 {
+            failed.push(unsettled(check.id, check.cmd))
+        } else {
+            let delta = if h.last_failure_output.get_view(check.id) is .Some(prev) { compact_failure_delta(output, .Some("$prev")) } else { compact_failure_delta(output, .None) }
+            h.last_failure_output.insert(check.id.clone(), output.clone())
+            failed.push(FailedCheck { check_id: check.id.clone(), cmd: check.cmd.clone(), exit_code, delta })
+        }
+        if key is .Some(found) && h.receipt_cache && !stored { Runner.release_receipt(found) }
     }
 
+    for entry in records { Runner.record_check(entry.record, entry.cwd) }
+    for receipt in passed {
+        if receipt.state != state { failed.push(unsettled(receipt.check_id, receipt.cmd)) }
+    }
     if failed.is_empty() {
-        return .Pass { receipts: passed, state_hash }
+        return .Pass { receipts: passed, state }
     }
 
     h.intercepts += 1
@@ -206,32 +237,51 @@ pub fn ExitHook.evaluate(mut h: ExitHook, workspace: str) -> ExitHookOutcome nee
         let attempts = h.intercepts
         return .Exhausted { reason: "done-check still failing after $attempts attempts: $summary", failed }
     }
-    let feedback = format_retry_feedback(failed, h.intercepts, h.max_retries, state_hash)
+    let feedback = format_retry_feedback(failed, h.intercepts, h.max_retries, state.label())
     .Retry { feedback, attempt: h.intercepts, max_retries: h.max_retries, failed }
 }
 
-priv fn record_result(check: DoneCheck, state_hash: str, exit_code: i32, output_hash: Option<str>, elapsed_ms: Option<u64>) needs { Runner } {
-    Runner.record_check(aether_core.CheckRecord {
-        id: check.id.clone(),
-        cmd: check.cmd.clone(),
-        exit_code,
-        state_hash: state_hash.clone(),
-        output_hash: output_hash.clone(),
-        cached: elapsed_ms.is_none() && exit_code == 0,
-        elapsed_ms,
-    }, check.cwd)
+priv fn pending(check: DoneCheck, state: WorkspaceState, exit_code: i32, output_hash: Option<str>, elapsed_ms: Option<u64>) -> PendingRecord {
+    PendingRecord {
+        record: aether_core.CheckRecord {
+            id: check.id.clone(),
+            cmd: check.cmd.clone(),
+            exit_code,
+            state_hash: state.label(),
+            output_hash: output_hash.clone(),
+            cached: elapsed_ms.is_none() && exit_code == 0,
+            elapsed_ms,
+        },
+        cwd: check.cwd.clone(),
+    }
+}
+
+priv fn unsettled(check_id: str, cmd: str) -> FailedCheck {
+    FailedCheck { check_id: check_id.clone(), cmd: cmd.clone(), exit_code: 0, delta: "the check exited 0 but the workspace changed during or after it, so it has not passed against the current state" }
 }
 
 priv fn short_hash(hash: str) -> str {
     if hash.len() > 12 { hash[0..12].clone() } else { hash.clone() }
 }
 
-priv fn push_line_check(mut checks: Vec<DoneCheck>, cmd: str) {
-    let index = checks.len() + 1
-    checks.push(DoneCheck { id: "check_$index", cmd: cmd.clone(), cwd: .None, timeout_s: .None })
+priv fn line_entry(cmd: str) -> SpecEntry {
+    SpecEntry { id: "", cmd: cmd.clone(), cwd: .None, timeout_s: .None }
 }
 
-priv fn load_spec_file(workspace: str, raw_path: str, mut checks: Vec<DoneCheck>, mut fingerprints: Vec<SpecFingerprint>) needs { std.sys.Fs } fails { HookError } {
+priv fn admit_checks(entries: Vec<SpecEntry>) -> Vec<DoneCheck> fails { HookError } {
+    let checks: Vec<DoneCheck> = []
+    let ids: Set<str> = Set.new()
+    for entry in entries {
+        let index = checks.len() + 1
+        let id = if entry.id.is_empty() { "check_$index" } else { entry.id.clone() }
+        if ids.contains(id) { fail HookError { message: "duplicate done-check id `$id`" } }
+        ids.insert(id.clone())
+        checks.push(DoneCheck { id, cmd: entry.cmd.clone(), cwd: entry.cwd.clone(), timeout_s: entry.timeout_s })
+    }
+    checks
+}
+
+priv fn load_spec_file(workspace: str, raw_path: str, mut fingerprints: Vec<SpecFingerprint>) -> Vec<SpecEntry> needs { std.sys.Fs } fails { HookError } {
     let resolved = std.path.join_in(std.path.host_flavor(), workspace, raw_path)
     let canonical = try { std.sys.Fs.resolve(resolved)? } catch {
         std.sys.IoError { kind, .. } => fail HookError { message: "done-check file `$resolved` not found: $kind" },
@@ -247,29 +297,28 @@ priv fn load_spec_file(workspace: str, raw_path: str, mut checks: Vec<DoneCheck>
     let trimmed = text.trim()
     if trimmed.is_empty() { fail HookError { message: "done-check file `$canonical` is empty" } }
 
+    let entries: Vec<SpecEntry> = []
     if trimmed.starts_with("[") || trimmed.starts_with("{") {
         let parsed = try { std.json.Value.parse(trimmed)? } catch {
             std.json.Bad { .. } => fail HookError { message: "invalid JSON done-check spec `$canonical`: malformed JSON" },
         }
-        let .Some(entries) = spec_entries(parsed) else {
+        let .Some(listed) = spec_entries(parsed) else {
             fail HookError { message: "invalid JSON done-check spec `$canonical`: data did not match any variant of untagged enum DoneCheckFileSchema" }
         }
-        for entry in entries {
+        for entry in listed {
             let cmd = entry.cmd.trim()
             if cmd.is_empty() { continue }
-            let given = entry.id.trim()
-            let index = checks.len() + 1
-            let id = if given.is_empty() { "check_$index" } else { given }
-            checks.push(DoneCheck { id, cmd, cwd: entry.cwd.clone(), timeout_s: entry.timeout_s })
+            entries.push(SpecEntry { id: entry.id.trim(), cmd, cwd: entry.cwd.clone(), timeout_s: entry.timeout_s })
         }
     } else {
         for line in trimmed.lines() {
             let l = line.trim()
             if l.is_empty() || l.starts_with("#") { continue }
-            push_line_check(mut checks, l)
+            entries.push(line_entry(l))
         }
     }
-    if checks.is_empty() { fail HookError { message: "done-check file `$canonical` contained no executable checks" } }
+    if entries.is_empty() { fail HookError { message: "done-check file `$canonical` contained no executable checks" } }
+    entries
 }
 
 struct SpecEntry {
@@ -316,60 +365,96 @@ priv fn entry_list(list: std.json.Value) -> Option<Vec<SpecEntry>> {
     .Some(out)
 }
 
-pub fn workspace_state_hash(workspace: str) -> str needs { std.sys.Fs, std.sys.Process } {
-    if git_workspace_state_hash(workspace) is .Some(hash) { return hash.clone() }
-    walk_workspace_state_hash(workspace)
+priv struct Opaque {
+    reason: str
 }
 
-priv fn git_output(workspace: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+struct GitLayout {
+    root: str
+    prefix: str
+}
+
+struct GitOutput {
+    stdout: str
+    stderr: str
+}
+
+pub fn workspace_state(workspace: str) -> WorkspaceState needs { std.sys.Fs, std.sys.Process } {
+    try { .Complete { hash: complete_state_hash(workspace)? } } catch {
+        Opaque { reason } => .Incomplete { reason: reason.clone() },
+    }
+}
+
+priv fn complete_state_hash(workspace: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Opaque } {
+    if git_layout(workspace) is .Some(layout) { return git_state_hash(workspace, layout)? }
+    walk_state_hash(workspace)?
+}
+
+priv fn git_output(workspace: str, args: Vec<str>) -> Option<GitOutput> needs { std.sys.Process } {
     let cmd = std.sys.command("git")
     cmd.args.push("-C")
     cmd.args.push(workspace.clone())
     cmd.args.push("--no-optional-locks")
     for arg in args { cmd.args.push(arg.clone()) }
     let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .None }
-    if out.status is .Code { code } && code == 0 { return .Some(out.stdout.clone()) }
+    if out.status is .Code { code } && code == 0 { return .Some(GitOutput { stdout: out.stdout.clone(), stderr: out.stderr.clone() }) }
     .None
 }
 
-priv fn git_workspace_state_hash(workspace: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
-    if git_output(workspace, ["rev-parse", "--is-inside-work-tree"]).is_none() { return .None }
-    let hasher = std.hash.Blake3.new()
-    hash_text(mut hasher, "git-state-v1")
-    hash_nul(mut hasher)
-    if git_output(workspace, ["rev-parse", "HEAD"]) is .Some(head) { hash_text(mut hasher, head) }
-    hash_nul(mut hasher)
-    let .Some(status) = git_output(workspace, ["status", "--porcelain", "-uall", "-z"]) else { return .None }
-    hash_text(mut hasher, status)
-    hash_nul(mut hasher)
+priv fn git_layout(workspace: str) -> Option<GitLayout> needs { std.sys.Process } {
+    let .Some(out) = git_output(workspace, ["rev-parse", "--show-toplevel", "--show-prefix"]) else { return .None }
+    let lines = out.stdout.split("\n")
+    if lines.len() < 2 || lines[0].is_empty() { return .None }
+    .Some(GitLayout { root: lines[0].clone(), prefix: lines[1].clone() })
+}
 
-    let entries = status.split("\x00")
+priv fn harness_path(rel: str) -> bool {
+    rel == ".aether" || rel.starts_with(".aether/") || rel.contains("/.aether/")
+}
+
+priv fn git_state_hash(workspace: str, layout: GitLayout) -> str needs { std.sys.Fs, std.sys.Process } fails { Opaque } {
+    let hasher = std.hash.Blake3.new()
+    hash_text(mut hasher, "git-state-v2")
+    hash_nul(mut hasher)
+    hash_text(mut hasher, layout.prefix)
+    hash_nul(mut hasher)
+    if git_output(workspace, ["rev-parse", "HEAD"]) is .Some(head) { hash_text(mut hasher, head.stdout) }
+    hash_nul(mut hasher)
+    let .Some(status) = git_output(workspace, ["status", "--porcelain", "-uall", "-z"]) else { fail Opaque { reason: "git status failed" } }
+    let warning = status.stderr.trim()
+    if !warning.is_empty() { fail Opaque { reason: "git status warned: $warning" } }
+
     let dirty: Vec<str> = []
     let skip = false
-    for entry in entries {
+    for entry in status.stdout.split("\x00") {
         if skip {
             skip = false
             continue
         }
         if entry.len() < 4 { continue }
         let x = entry.byte(0)
-        if x == 82 || x == 67 { skip = true }
-        let rel = entry[3..entry.len()].clone()
-        if !rel.starts_with(".aether/") && rel != ".aether" && !dirty.contains(rel) { dirty.push(rel) }
+        let y = entry.byte(1)
+        skip = x == 'R' || x == 'C' || y == 'R' || y == 'C'
+        if !harness_path(entry[3..entry.len()].clone()) { dirty.push(entry.clone()) }
     }
     dirty.sort()
-    for rel in dirty { hash_file_entry(mut hasher, rel, std.path.join_in(std.path.host_flavor(), workspace, rel)) }
-    .Some(std.enc.hex_32(hasher.finish()))
+    for entry in dirty {
+        let rel = entry[3..entry.len()].clone()
+        let deleted = entry.byte(0) == 'D' || entry.byte(1) == 'D'
+        hash_text(mut hasher, entry[0..2].clone())
+        hash_file_entry(mut hasher, rel, std.path.join_in(std.path.host_flavor(), layout.root, rel), deleted)?
+    }
+    std.enc.hex_32(hasher.finish())
 }
 
-priv fn walk_workspace_state_hash(workspace: str) -> str needs { std.sys.Fs } {
+priv fn walk_state_hash(workspace: str) -> str needs { std.sys.Fs } fails { Opaque } {
     let hasher = std.hash.Blake3.new()
-    hash_text(mut hasher, "fs-state-v1")
+    hash_text(mut hasher, "fs-state-v2")
     hash_nul(mut hasher)
     let entries: Vec<str> = []
-    collect_files(workspace, "", mut entries, 0)
+    collect_files(workspace, "", mut entries, 0)?
     entries.sort()
-    for rel in entries { hash_file_entry(mut hasher, rel, std.path.join_in(std.path.host_flavor(), workspace, rel)) }
+    for rel in entries { hash_file_entry(mut hasher, rel, std.path.join_in(std.path.host_flavor(), workspace, rel), false)? }
     std.enc.hex_32(hasher.finish())
 }
 
@@ -377,17 +462,20 @@ priv fn skipped_dir(name: str) -> bool {
     name == ".git" || name == ".aether" || name == "target" || name == "node_modules" || name == ".venv" || name == "__pycache__"
 }
 
-priv fn collect_files(root: str, prefix: str, mut out: Vec<str>, depth: u64) needs { std.sys.Fs } {
-    if depth > MAX_WALK_DEPTH || out.len() >= MAX_WALK_FILES { return }
+priv fn collect_files(root: str, prefix: str, mut out: Vec<str>, depth: u64) needs { std.sys.Fs } fails { Opaque } {
+    if depth > MAX_WALK_DEPTH { fail Opaque { reason: "directory nesting exceeds the walk depth at `$prefix`" } }
     let dir = if prefix.is_empty() { root.clone() } else { std.path.join_in(std.path.host_flavor(), root, prefix) }
-    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, .. } => fail Opaque { reason: "unreadable directory `$dir`: $kind" },
+    }
     for entry in entries {
         if skipped_dir(entry.name) { continue }
         let name = entry.name.clone()
         let rel = if prefix.is_empty() { name } else { "$prefix/$name" }
         if entry.kind == .Dir {
-            collect_files(root, rel, mut out, depth + 1)
-        } else if entry.kind == .File {
+            collect_files(root, rel, mut out, depth + 1)?
+        } else {
+            if out.len() >= MAX_WALK_FILES { fail Opaque { reason: "workspace exceeds the walk file cap" } }
             out.push(rel)
         }
     }
@@ -403,41 +491,49 @@ priv fn hash_nul(mut hasher: std.hash.Blake3) {
     hasher.update(bytes.view_of())
 }
 
-priv fn hash_tag(mut hasher: std.hash.Blake3, tag: str) {
-    hash_text(mut hasher, tag)
-}
-
-priv fn hash_file_entry(mut hasher: std.hash.Blake3, rel: str, full: str) needs { std.sys.Fs } {
+priv fn hash_file_entry(mut hasher: std.hash.Blake3, rel: str, full: str, may_be_absent: bool) needs { std.sys.Fs } fails { Opaque } {
     hash_text(mut hasher, rel)
     hash_nul(mut hasher)
-    try {
-        let meta = std.sys.Fs.stat(full)?
-        if meta.kind == .File {
-            hash_tag(mut hasher, "F")
-            let size = std.bytes.Bytes.new()
-            size.push_u64_le(meta.len)
-            hasher.update(size.view_of())
-            if meta.len <= MAX_INLINE_HASH_BYTES {
-                let bytes = std.sys.Fs.read(full)?
-                let inner = std.hash.blake3(bytes.view_of())
-                let raw: Vec<u8> = []
-                for i in 0..32 { raw.push(inner[i]) }
-                hasher.update(raw.view_of())
-            } else {
-                let stamp = std.bytes.Bytes.new()
-                stamp.push_u64_le(meta.modified.ns.to_u64())
-                stamp.push_u64_le(0)
-                hasher.update(stamp.view_of())
-            }
-        } else if meta.kind == .Dir {
-            hash_tag(mut hasher, "D")
-        } else {
-            hash_tag(mut hasher, "M")
+    let found: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(full)?) } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(may_be_absent && kind == .NotFound) { fail unreadable(rel, "$kind") }
+            .None
         }
-    } catch {
-        std.sys.IoError { .. } => hash_tag(mut hasher, "M"),
+    }
+    if found is .Some(meta) {
+        if meta.kind == .Dir { fail Opaque { reason: "submodule or nested repository at `$rel`" } }
+        try {
+            if meta.kind == .Symlink {
+                hash_text(mut hasher, "L")
+                hash_text(mut hasher, std.sys.Fs.read_link(full)?)
+            } else {
+                hash_text(mut hasher, "F")
+                let size = std.bytes.Bytes.new()
+                size.push_u64_le(meta.len)
+                hasher.update(size.view_of())
+                if meta.len <= MAX_INLINE_HASH_BYTES {
+                    let bytes = std.sys.Fs.read(full)?
+                    let inner = std.hash.blake3(bytes.view_of())
+                    let raw: Vec<u8> = []
+                    for i in 0..32 { raw.push(inner[i]) }
+                    hasher.update(raw.view_of())
+                } else {
+                    let stamp = std.bytes.Bytes.new()
+                    stamp.push_u64_le(meta.modified.ns.to_u64())
+                    hasher.update(stamp.view_of())
+                }
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => fail unreadable(rel, "$kind"),
+        }
+    } else {
+        hash_text(mut hasher, "X")
     }
     hash_nul(mut hasher)
+}
+
+priv fn unreadable(rel: str, detail: str) -> Opaque {
+    Opaque { reason: "cannot read `$rel`: $detail" }
 }
 
 priv fn compact_failure_delta(current: str, previous: Option<str>) -> str {

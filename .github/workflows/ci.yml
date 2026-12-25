@@ -11,95 +11,11 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  macos-build-and-ir:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Blood
-        run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh --version 0.0.19
-          rm -f install.sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - name: Verify zero-comment Blood discipline
-        run: |
-          if grep -rnE '(^|[[:space:]])//|/\*' crates/ \
-            | grep -vE '(https?://|blob://|"://"|127\.0\.0\.1|\\\\\?\\)' \
-            | grep -vE '"[^"]*(//|/\*)[^"]*"'; then
-            echo "Found disallowed Blood comments"
-            exit 1
-          fi
-      - name: Check and test workspace
-        run: |
-          blood --version
-          blood pkg fetch
-          blood check
-          blood test
-      - name: Build macOS binary and verify
-        run: |
-          mkdir -p dist-nightly
-          blood build aether_cli.main --release -o dist-nightly/aether-aarch64-apple-darwin
-          ./dist-nightly/aether-aarch64-apple-darwin --version
-          ./dist-nightly/aether-aarch64-apple-darwin inspect-prompt
-          ./dist-nightly/aether-aarch64-apple-darwin bench
-          ./dist-nightly/aether-aarch64-apple-darwin doctor
-      - name: Emit Windows x64 LLVM IR
-        run: |
-          blood build aether_cli.main --emit ir --target x86_64-pc-windows-msvc -o dist-win-ir
-      - name: Upload Windows IR artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: win-ir
-          path: dist-win-ir/
-          if-no-files-found: error
-          retention-days: 1
-      - name: Upload macOS nightly binary
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@v7
-        with:
-          name: nightly-macos
-          path: dist-nightly/
-          if-no-files-found: error
-          retention-days: 3
-
-  windows-link-and-test:
-    needs: [macos-build-and-ir]
-    runs-on: windows-latest
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: win-ir
-          path: win-ir
-      - name: Link native Windows x64 binary
-        shell: pwsh
-        run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
-          cmd /c "`"$vcvars`" >nul 2>&1 && set" | ForEach-Object {
-            if ($_ -match "^([^=]+)=(.*)$") { [System.Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process") }
-          }
-          powershell -NoProfile -ExecutionPolicy Bypass -File win-ir\bootstrap.ps1
-          New-Item -ItemType Directory -Force -Path dist-nightly | Out-Null
-          Copy-Item win-ir\blood0.exe dist-nightly\aether-x86_64-pc-windows-msvc.exe
-      - name: Verify native Windows binary
-        shell: pwsh
-        run: |
-          .\dist-nightly\aether-x86_64-pc-windows-msvc.exe --version
-          .\dist-nightly\aether-x86_64-pc-windows-msvc.exe inspect-prompt
-          .\dist-nightly\aether-x86_64-pc-windows-msvc.exe doctor
-          .\dist-nightly\aether-x86_64-pc-windows-msvc.exe bench
-      - name: Upload Windows nightly binary
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@v7
-        with:
-          name: nightly-windows
-          path: dist-nightly/
-          if-no-files-found: error
-          retention-days: 3
+  build:
+    uses: ./.github/workflows/build.yml
 
   publish-nightly:
-    needs: [macos-build-and-ir, windows-link-and-test]
+    needs: build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -108,17 +24,18 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          pattern: nightly-*
+          pattern: binary-*
           merge-multiple: true
           path: dist
       - name: Generate SHA256SUMS.txt and manifest.json
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          GIT_HASH: ${{ needs.build.outputs.git_hash }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+          COMMIT_EPOCH: ${{ needs.build.outputs.commit_epoch }}
         run: |
           cd dist
           sha256sum aether-* > SHA256SUMS.txt
-          VERSION="0.1.0"
-          GIT_HASH=$(git rev-parse --short=7 HEAD)
-          COMMIT=$(git rev-parse HEAD)
-          COMMIT_EPOCH=$(git show -s --format=%ct HEAD)
           PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           python3 - "$VERSION" "$GIT_HASH" "$COMMIT" "$COMMIT_EPOCH" "$PUBLISHED_AT" <<'PY'
           import json, sys

@@ -65,26 +65,6 @@ pub fn encode_value(v: std.json.Value) -> str {
     w.finish()
 }
 
-pub fn value_object(keys: Vec<str>, values: Vec<std.json.Value>) -> std.json.Value
-    requires keys.len() == values.len()
-{
-    let k: str = "{"
-    for i in 0..keys.len() {
-        if i > 0 { k.push(",") }
-        k.push(encode_str(keys[i]))
-        k.push(":")
-        k.push(encode_value(values[i]))
-    }
-    k.push("}")
-    try { std.json.Value.parse(k)? } catch {
-        std.json.Bad { .. } => std.json.Value.Null
-    }
-}
-
-pub fn value_str(s: str) -> std.json.Value { .Str { value: s.clone() } }
-
-pub fn value_u64(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
-
 pub fn encode_str(s: str) -> str {
     let w: std.json.Writer = std.json.Writer.new()
     w.str(s)

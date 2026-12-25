@@ -21,7 +21,7 @@ Aether (`aether`) is a Rust execution harness engineered specifically for autono
 | `aether update` | Check (`--check`) or atomically self-update from SHA-256 verified GitHub releases (`--stable` by default / `--nightly` / `--tag TAG`) |
 | `aether bench` | Run reproducible host microbenchmarks (startup, idle RSS, Turn-0 estimate, DAG throughput, compaction) |
 | `aether inspect-prompt` | Inspect exact system prompt and tool schema token budget |
-| `aether session` / `driver` / `apply-patch` | Session DAG inspection, external driver probing, and deterministic patch application |
+| `aether session` / `driver` / `apply-patch` | Session DAG inspection, built-in driver manifest listing, and deterministic patch application |
 
 ---
 
@@ -62,7 +62,12 @@ echo "Implement feature X and make all tests pass" | aether run \
 | `--attach <PATH>` | none | Attach image or video (Skydive `mpdecimate` temporal delta grid for OpenAI/Anthropic, native `video/mp4` for Google) |
 | `--ledger <PATH>` | run-scoped | Explicit path for persistent working ledger JSON |
 | `--stream-idle-timeout <SEC>` | `300` | Mid-stream SSE stall timeout |
+| `--connect-timeout <SEC>` | `15` | Provider connection timeout |
+| `--sh-timeout <SEC>` | `0` | Default shell command timeout |
+| `--exec-detach-after <SEC>` | `0` | Detach a long-running command into a background job |
 | `--json` | off | Emit single final JSON summary object on stdout |
+
+Timeout flags take whole seconds up to `31536000` (one year). `0` or `unlimited` removes the bound, and a larger value is a usage error (exit `2`).
 
 ### Mid-Stream Outage Recovery (`311bfa9+`)
 - When a provider emits `HTTP 503`, `429`, `529`, or drops an SSE stream mid-response before any tool call has started (`tool_calls.is_empty()`), Aether discards the uncommitted partial text, honors `retry-after` / `retry-after-ms` (up to `600s`), fails over immediately when another healthy vault account exists, and retries only that turn without killing a multi-turn swarm run.

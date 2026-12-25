@@ -19,13 +19,11 @@ priv const SERVER_VERSION: str = "0.1.0"
 priv const MCP_PROTOCOL: str = "2024-11-05"
 priv const REPEAT_COLLAPSE_MIN_BYTES: u64 = 512
 priv const REPEAT_MEMORY_CALLS: u64 = 16
-priv const TICKET_PREFIX: str = "[async job="
 
 pub enum ServerEvent {
     Line { text: str },
-    Eof { error: Option<str> },
     Hangup { error: Option<str> },
-    Done { key: str, output: str, is_error: bool },
+    Done { key: str, outcome: aether_exec.executor.ExecOutcome },
 }
 
 pub struct McpWriteError {
@@ -116,15 +114,11 @@ priv fn is_shell_tool(name: str) -> bool {
     name == "exec" || name == "sh"
 }
 
-priv fn command_of(arguments: std.json.Value) -> Option<str> {
-    aether_mcp.str_member(arguments, "cmd")
-}
-
 priv fn is_mutating_call(tool_name: str, arguments: std.json.Value) -> bool needs { aether_mcp.ToolHost } {
     if !is_shell_tool(tool_name) {
         return true
     }
-    match command_of(arguments) {
+    match aether_mcp.str_member(arguments, "cmd") {
         .Some(cmd) => aether_mcp.ToolHost.is_mutating(cmd),
         .None => true,
     }
@@ -164,22 +158,6 @@ priv fn job_control_arguments(decoded: std.json.Value, cmd: str) -> str {
     out
 }
 
-priv fn running_ticket(output: str) -> Option<str> {
-    if !output.starts_with(TICKET_PREFIX) {
-        return .None
-    }
-    let rest = output[TICKET_PREFIX.len()..output.len()].clone()
-    let end: u64 = try {
-        rest.find(" ")?
-    } catch {
-        NotFound { .. } => return .None,
-    }
-    if !rest[end..rest.len()].starts_with(" state=running ") {
-        return .None
-    }
-    .Some(rest[0..end].clone())
-}
-
 priv struct Job {
     key: str,
     id: str,
@@ -216,10 +194,20 @@ priv struct Dispatch {
 priv fn run_job(events: std.sync.Channel<ServerEvent>, jobs: std.sync.Channel<Dispatch>) needs { aether_mcp.ToolHost } {
     let received: Option<Dispatch> = try jobs.recv()
     let .Some(job) = move received else { return }
-    let parsed = std.json.Value.parse(job.arguments) ?? std.json.Value.Null
-    let call = aether_core.ToolCall { id: job.id.clone(), name: job.name.clone(), arguments: move parsed }
-    let outcome = aether_mcp.ToolHost.execute(call)
-    let _ = events.send(ServerEvent.Done { key: job.key.clone(), output: outcome.output.clone(), is_error: outcome.is_error })
+    let outcome = aether_mcp.ToolHost.execute(tool_call(job.id, job.name, job.arguments))
+    let _ = events.send(ServerEvent.Done { key: job.key.clone(), outcome: move outcome })
+}
+
+priv fn tool_call(id: str, name: str, arguments: str) -> aether_core.ToolCall {
+    let parsed = std.json.Value.parse(arguments) ?? std.json.Value.Null
+    aether_core.ToolCall { id: id.clone(), name: name.clone(), arguments: move parsed }
+}
+
+priv fn cancel_running(mut server: Server) needs { aether_mcp.ToolHost } {
+    for job in mut server.running {
+        job.cancelled = true
+        aether_mcp.ToolHost.cancel(call_id(job))
+    }
 }
 
 priv fn emit_line(mut server: Server, line: str) needs { McpOutput, aether_mcp.ToolHost } {
@@ -232,9 +220,7 @@ priv fn emit_line(mut server: Server, line: str) needs { McpOutput, aether_mcp.T
         McpWriteError { detail } => {
             server.broken = .Some(detail.clone())
             server.queue.clear()
-            for job in server.running {
-                aether_mcp.ToolHost.cancel(call_id(job))
-            }
+            cancel_running(mut server)
         },
     }
 }
@@ -284,10 +270,7 @@ priv fn handle_cancel(mut server: Server, key: str) needs { McpOutput, aether_mc
 
 priv fn hang_up(mut server: Server) needs { McpOutput, aether_mcp.ToolHost } {
     server.eof = true
-    for i in 0..server.running.len() {
-        server.running[i].cancelled = true
-        aether_mcp.ToolHost.cancel(call_id(server.running[i]))
-    }
+    cancel_running(mut server)
     while !server.queue.is_empty() {
         let taken = try server.queue.remove(0)
         if taken is .Ok(job) {
@@ -361,11 +344,11 @@ priv fn handle_line(mut server: Server, line: str) needs { McpOutput, aether_mcp
     }
     let decoded = std.json.Value.parse(arguments) ?? std.json.Value.Null
     let mutating = is_mutating_call(tool_name, decoded)
-    let cmd = command_of(decoded) ?? ""
+    let cmd = aether_mcp.str_member(decoded, "cmd") ?? ""
     let sig = aether_agent.call_signature(tool_name, decoded)
     let control = is_shell_tool(tool_name) && is_job_control(cmd)
-    let detach = mutating && !control && aether_mcp.detach_requested(decoded)
     let arguments = if control { job_control_arguments(decoded, cmd) } else { arguments }
+    let detach = aether_mcp.ToolHost.detach_after(tool_call("mcp_$id", tool_name, arguments)).is_some()
     server.queue.push(Job {
         key: id.clone(),
         id,
@@ -379,17 +362,18 @@ priv fn handle_line(mut server: Server, line: str) needs { McpOutput, aether_mcp
     })
 }
 
-priv fn handle_done(mut server: Server, key: str, output: str, is_error: bool) needs { McpOutput, aether_mcp.ToolHost } {
+priv fn handle_done(mut server: Server, key: str, outcome: aether_exec.executor.ExecOutcome) needs { McpOutput, aether_mcp.ToolHost } {
     let .Some(at) = index_of(server.running, key) else { return }
     let taken = try server.running.remove(at)
     let .Ok(job) = move taken else { return }
-    let shown = output.clone()
+    let is_error = outcome.result.is_error
+    let shown = outcome.result.output.clone()
     let failed = is_error || (job.detach && job.cancelled)
-    if job.detach && running_ticket(output) is .Some(ticket) {
+    if outcome.detached_job is .Some(ticket) {
         if job.cancelled {
             aether_mcp.ToolHost.job_kill(ticket)
             shown = "tool execution cancelled; background job $ticket killed"
-        } else {
+        } else if job.mutating {
             server.barrier = .Some(ticket.clone())
         }
     }
@@ -446,7 +430,7 @@ priv fn server_loop(events: std.sync.Channel<ServerEvent>) -> Server needs { Mcp
             let event = try {
                 events.recv()?
             } catch {
-                std.sync.ChannelClosed => ServerEvent.Eof { error: .None },
+                std.sync.ChannelClosed => ServerEvent.Hangup { error: .None },
             }
             match move event {
                 .Line { text } => {
@@ -454,15 +438,11 @@ priv fn server_loop(events: std.sync.Channel<ServerEvent>) -> Server needs { Mcp
                         handle_line(mut server, text)
                     }
                 },
-                .Eof { error } => {
-                    server.eof = true
-                    server.read_error = move error
-                },
                 .Hangup { error } => {
                     hang_up(mut server)
                     server.read_error = move error
                 },
-                .Done { key, output, is_error } => handle_done(mut server, key, output, is_error),
+                .Done { key, outcome } => handle_done(mut server, key, outcome),
             }
         }
         std.Vec.drain_with(move tasks, { move t => std.tasks.Task.join_ok(move t) })
@@ -625,7 +605,6 @@ priv fn build_wrap_claude_args(
     session_mode: WrapClaudeSessionMode,
     passthrough: Vec<str>,
 ) -> Vec<str> {
-    let filtered = filter_claude_passthrough(passthrough)
     let args = owned_strs(["-p", "--model"])
     args.push(model.clone())
     args.push("--effort")
@@ -641,7 +620,7 @@ priv fn build_wrap_claude_args(
         .PersistNew => {},
         .Ephemeral => {
             let present: bool = false
-            for a in filtered {
+            for a in passthrough {
                 if a == "--no-session-persistence" {
                     present = true
                 }
@@ -662,7 +641,7 @@ priv fn build_wrap_claude_args(
     for item in ["--output-format", "stream-json", "--verbose", "--include-partial-messages"] {
         args.push(item.clone())
     }
-    for item in filtered {
+    for item in passthrough {
         args.push(item.clone())
     }
     args
@@ -743,14 +722,6 @@ priv struct UsageTally {
 priv fn field(value: std.json.Value, key: str) -> std.json.Value {
     let .Some(found) = value.get_view(key) else { return .Null }
     found.to_owned()
-}
-
-priv fn text_field(value: std.json.Value, key: str) -> Option<str> {
-    aether_mcp.str_member(value, key)
-}
-
-priv fn kind_of(value: std.json.Value, key: str) -> str {
-    aether_mcp.str_member(value, key) ?? ""
 }
 
 priv fn usage_from(usage: std.json.Value) -> UsageTally {
@@ -892,16 +863,12 @@ priv fn tail_chars(text: str, max: u64) -> str {
     "...$kept"
 }
 
-priv fn collapse_whitespace(text: str) -> str {
-    std.text.join(std.text.split_whitespace(text), " ")
-}
-
 priv fn capsule_command(raw: str) -> str {
-    truncate_chars(collapse_whitespace(aether_core.redact_secrets(raw)), CAPSULE_CMD_MAX)
+    truncate_chars(aether_mcp.collapse_whitespace(aether_core.redact_secrets(raw)), CAPSULE_CMD_MAX)
 }
 
 priv fn one_line_command(cmd: str) -> str {
-    truncate_chars(collapse_whitespace(aether_core.redact_secrets(cmd)), CMD_DISPLAY_MAX)
+    truncate_chars(aether_mcp.collapse_whitespace(aether_core.redact_secrets(cmd)), CMD_DISPLAY_MAX)
 }
 
 priv fn edited_paths(cmd: str) -> Vec<str> {
@@ -1146,18 +1113,18 @@ priv fn observe_stream_event(mut progress: StreamProgress, event: std.json.Value
         return out
     }
     let inner = field(event, "event")
-    let kind = kind_of(inner, "type")
+    let kind = aether_mcp.str_member(inner, "type") ?? ""
     if kind == "message_start" {
         progress.stop_reason = .None
         let message = field(inner, "message")
         let tally = usage_from(field(message, "usage"))
-        let id = text_field(message, "id") ?? "stream-anon-${progress.per_message.len()}"
+        let id = aether_mcp.str_member(message, "id") ?? "stream-anon-${progress.per_message.len()}"
         let _ = merge_message(mut progress, id, tally)
         let merged = message_tally(progress, .Some(id.clone()), tally)
         progress.active_message = .Some(move id)
         note_context(mut progress, merged)
     } else if kind == "message_delta" {
-        if text_field(field(inner, "delta"), "stop_reason") is .Some(reason) {
+        if aether_mcp.str_member(field(inner, "delta"), "stop_reason") is .Some(reason) {
             progress.stop_reason = .Some(reason.clone())
         }
         let .Some(active) = progress.active_message else { return out }
@@ -1169,7 +1136,7 @@ priv fn observe_stream_event(mut progress: StreamProgress, event: std.json.Value
         out.push(wrap_progress_line(turns(progress), totals(progress), progress.latest_ctx, wall_s, true))
     } else if kind == "content_block_start" {
         let block = field(inner, "content_block")
-        if kind_of(block, "type") == "tool_use" && text_field(block, "id") is .Some(id) {
+        if aether_mcp.str_member(block, "type") == .Some("tool_use") && aether_mcp.str_member(block, "id") is .Some(id) {
             let _ = progress.announced_tools.insert(id.clone())
         }
     }
@@ -1177,11 +1144,11 @@ priv fn observe_stream_event(mut progress: StreamProgress, event: std.json.Value
 }
 
 priv fn track_tool_use(mut progress: StreamProgress, block: std.json.Value) needs { std.sys.Clock } {
-    if kind_of(block, "type") != "tool_use" {
+    if aether_mcp.str_member(block, "type") != .Some("tool_use") {
         return
     }
-    let .Some(id) = text_field(block, "id") else { return }
-    let cmd = text_field(field(block, "input"), "cmd")
+    let .Some(id) = aether_mcp.str_member(block, "id") else { return }
+    let cmd = aether_mcp.str_member(field(block, "input"), "cmd")
     let seen = running_index(progress, id).is_some()
     if cmd is .Some(raw) {
         if !seen {
@@ -1196,7 +1163,7 @@ priv fn track_tool_use(mut progress: StreamProgress, block: std.json.Value) need
             .Some(raw) => aether_policy.is_mutating_shell_cmd(raw),
             .None => false,
         }
-        let label = cmd ?? (text_field(block, "name") ?? "exec")
+        let label = cmd ?? (aether_mcp.str_member(block, "name") ?? "exec")
         progress.running.push(RunningCall { id: id.clone(), shown: one_line_command(label), started_ns: std.sys.Clock.now(), mutating })
     }
 }
@@ -1208,10 +1175,10 @@ priv fn observe_assistant(mut progress: StreamProgress, event: std.json.Value, w
     }
     let message = field(event, "message")
     let tally = usage_from(field(message, "usage"))
-    let message_id = text_field(message, "id")
+    let message_id = aether_mcp.str_member(message, "id")
     for block in content_blocks(event) {
         track_tool_use(mut progress, block)
-        if kind_of(block, "type") == "text" && text_field(block, "text") is .Some(text) {
+        if aether_mcp.str_member(block, "type") == .Some("text") && aether_mcp.str_member(block, "text") is .Some(text) {
             note_text(mut progress.notes, text)
         }
     }
@@ -1239,11 +1206,11 @@ priv fn observe_user(mut progress: StreamProgress, event: std.json.Value) -> Vec
     let saw_result: bool = false
     let any_error: bool = false
     for block in content_blocks(event) {
-        if kind_of(block, "type") != "tool_result" {
+        if aether_mcp.str_member(block, "type") != .Some("tool_result") {
             continue
         }
         saw_result = true
-        let tool_use_id = text_field(block, "tool_use_id")
+        let tool_use_id = aether_mcp.str_member(block, "tool_use_id")
         let cmd: Option<str> = .None
         if tool_use_id is .Some(id) {
             let _ = progress.running_keys.shift_remove(id)
@@ -1284,9 +1251,9 @@ priv fn observe(mut progress: StreamProgress, line: str, wall_s: f64) -> Vec<str
     progress.at_tool_boundary = false
     let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
     let .Some(event) = parsed else { return [] }
-    let kind = kind_of(event, "type")
+    let kind = aether_mcp.str_member(event, "type") ?? ""
     if kind == "system" {
-        if kind_of(event, "subtype") == "init" {
+        if aether_mcp.str_member(event, "subtype") == .Some("init") {
             check_mcp_init(event)?
         }
         return []
@@ -1466,7 +1433,7 @@ priv fn failure_reason(result: Option<std.json.Value>, stderr: str) -> str {
     }
     let text = failure_text(result, stderr)
     let joined = if meta.is_empty() { text } else { "${std.text.join(meta, " ")}: $text" }
-    truncate_chars(collapse_whitespace(aether_core.redact_secrets(joined)), FAILURE_REASON_MAX)
+    truncate_chars(aether_mcp.collapse_whitespace(aether_core.redact_secrets(joined)), FAILURE_REASON_MAX)
 }
 
 priv struct ClaudeRun {
@@ -1475,6 +1442,7 @@ priv struct ClaudeRun {
     stderr: str,
     wall_s: f64,
     baton_ctx: Option<u64>,
+    abort: Option<str>,
 }
 
 priv struct WrapReport {
@@ -1604,7 +1572,7 @@ priv fn should_tee_event(line: str) -> bool {
     }
     let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
     let .Some(event) = parsed else { return true }
-    !(kind_of(event, "type") == "stream_event" && kind_of(field(event, "event"), "type") == "content_block_delta")
+    !(aether_mcp.str_member(event, "type") == .Some("stream_event") && aether_mcp.str_member(field(event, "event"), "type") == .Some("content_block_delta"))
 }
 
 priv fn append_event(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -1906,9 +1874,6 @@ priv fn supervise(watcher: std.sys.SignalWatcher, call: ClaudeCall, mut blockers
     } else {
         child.abort()
     }
-    if failure is .Some(message) {
-        fail WrapError { message: message.clone() }
-    }
     let Pump { progress, .. } = move pump
     ClaudeRun {
         progress,
@@ -1916,6 +1881,7 @@ priv fn supervise(watcher: std.sys.SignalWatcher, call: ClaudeCall, mut blockers
         stderr: errors.into_str_lossy(),
         wall_s: seconds_since(started),
         baton_ctx,
+        abort: move failure,
     }
 }
 
@@ -2021,24 +1987,34 @@ priv fn baton_trigger(run: ClaudeRun, max: Option<u64>, used: u64) -> Option<Bat
     .None
 }
 
+priv struct Evidence {
+    workspace: aether_agent.exit_hook.WorkspaceState,
+    record: str,
+}
+
 priv struct StallGuard {
-    last_fingerprint: Option<str> = .None,
+    last: Option<Evidence> = .None,
     consecutive_unchanged: u64 = 0,
 }
 
-priv fn stall_seed(mut guard: StallGuard, fingerprint: str) {
-    guard.last_fingerprint = .Some(fingerprint.clone())
+priv fn stall_seed(mut guard: StallGuard, move evidence: Evidence) {
+    guard.last = .Some(move evidence)
     guard.consecutive_unchanged = 0
 }
 
-priv fn stall_observe(mut guard: StallGuard, fingerprint: str) -> Option<str> {
-    if (guard.last_fingerprint ?? "") == fingerprint {
+priv fn unchanged_since(last: Option<Evidence>, now: Evidence) -> bool {
+    let .Some(before) = last else { return false }
+    before.workspace is .Complete { .. } && before.workspace == now.workspace && before.record == now.record
+}
+
+priv fn stall_observe(mut guard: StallGuard, move evidence: Evidence) -> Option<str> {
+    if unchanged_since(guard.last, evidence) {
         guard.consecutive_unchanged += 1
         if guard.consecutive_unchanged >= 2 {
             return .Some("wrap_claude_stalled: ${guard.consecutive_unchanged} consecutive handoffs produced zero workspace or ledger changes")
         }
     } else {
-        stall_seed(mut guard, fingerprint)
+        stall_seed(mut guard, move evidence)
     }
     .None
 }
@@ -2099,14 +2075,8 @@ priv fn hash_ledger(mut hasher: std.hash.Blake3, state: std.json.Value) {
     }
 }
 
-priv fn progress_fingerprint(workspace: str, ledger_path: Option<str>, edited: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } {
+priv fn progress_evidence(workspace: str, ledger_path: Option<str>, edited: Vec<str>) -> Evidence needs { std.sys.Process, std.sys.Fs } {
     let hasher = std.hash.Blake3.new()
-    if git_output(workspace, owned_strs(["status", "--porcelain"])) is .Some(status) {
-        hash_tagged(mut hasher, "S", status)
-    }
-    if git_output(workspace, owned_strs(["diff", "--stat"])) is .Some(diff) {
-        hash_tagged(mut hasher, "D", diff)
-    }
     if ledger_path is .Some(path) {
         let raw: Option<str> = try std.sys.Fs.read_text(path)
         if raw is .Some(text) {
@@ -2119,7 +2089,7 @@ priv fn progress_fingerprint(workspace: str, ledger_path: Option<str>, edited: V
     for path in edited {
         hash_tagged(mut hasher, "E", path)
     }
-    aether_exec.hex_encode(hasher.finish())
+    Evidence { workspace: aether_agent.exit_hook.workspace_state(workspace), record: aether_exec.hex_encode(hasher.finish()) }
 }
 
 priv fn baton_tag(ordinal: u64, max: Option<u64>) -> str {
@@ -2342,12 +2312,30 @@ priv fn emit_status(state: aether_agent.substrate.ProgramState, reason: Option<a
     })
 }
 
+priv enum SessionVerdict {
+    Ok,
+    Reported { message: str },
+    Aborted { message: str },
+}
+
+priv struct SessionOutcome {
+    verdict: SessionVerdict,
+    totals: SessionTotals = SessionTotals {},
+    turns: u64 = 0,
+    final_text: Option<str> = .None,
+}
+
+priv fn aborted(move outcome: SessionOutcome, message: str) -> SessionOutcome {
+    outcome.verdict = SessionVerdict.Aborted { message: message.clone() }
+    outcome
+}
+
 priv fn supervise_sessions(
     claude_bin: str,
     opts: WrapClaudeOptions,
     launch: Launch,
     user_disabled: bool,
-) -> Option<str> needs {
+) -> SessionOutcome needs {
     WrapOutput,
     aether_mcp.Substrate,
     aether_mcp.DoneCheck,
@@ -2358,11 +2346,11 @@ priv fn supervise_sessions(
     std.sys.Fs,
     std.sys.Env,
     std.sys.Clock,
-} fails { WrapError } {
+} {
     let fresh = fresh_session_mode(aether_mcp.DoneCheck.enabled(), user_disabled)
     let initial: WrapClaudeSessionMode = match opts.resume {
         .Some(sid) => WrapClaudeSessionMode.Resume { session_id: sid.clone() },
-        .None => fresh_session_mode(aether_mcp.DoneCheck.enabled(), user_disabled),
+        .None => fresh.clone(),
     }
     let fresh_persists = !user_disabled && !(fresh is .Ephemeral)
     let session = Session {
@@ -2372,12 +2360,10 @@ priv fn supervise_sessions(
     }
     let feedback_pending: Option<str> = .None
     let batons: u64 = 0
-    let spent = SessionTotals {}
-    let active_account = aether_mcp.ClaudeAccounts.pick_next()
+    let outcome = SessionOutcome { verdict: .Ok }
     let failovers: u64 = 0
     let pool_len = aether_mcp.ClaudeAccounts.len()
     let max_failovers: u64 = if pool_len > 0 { pool_len - 1 } else { 0 }
-    let run_started = std.sys.Clock.now()
     aether_mcp.Substrate.emit(aether_agent.substrate.SubstrateEvent.SessionStart {
         engine: "wrap-claude",
         provider: "anthropic-claude-cli",
@@ -2388,13 +2374,19 @@ priv fn supervise_sessions(
         ts_ms: aether_exec.status.unix_ms_now(),
     })
     emit_status(.Working, .None, .None)
+    let active_account: Option<str> = .None
+    try {
+        active_account = aether_mcp.ClaudeAccounts.pick_next()?
+    } catch {
+        WrapError { message } => return aborted(move outcome, message),
+    }
     let heartbeat = effective_wrap_heartbeat_ms()
     let stall = StallGuard {}
     let no_edits: Vec<str> = []
     let blockers = aether_agent.substrate.BlockerWatch.open(opts.ledger_path ?? "")
-    stall_seed(mut stall, progress_fingerprint(launch.ws_abs, opts.ledger_path, no_edits))
+    stall_seed(mut stall, progress_evidence(launch.ws_abs, opts.ledger_path, no_edits))
     loop {
-        let run = stream_claude(ClaudeCall {
+        let call = ClaudeCall {
             bin: claude_bin.clone(),
             args: session.args.clone(),
             prompt: session.prompt.clone(),
@@ -2404,9 +2396,16 @@ priv fn supervise_sessions(
             status_dir: launch.status_dir.clone(),
             baton_threshold: baton_armed(opts.baton_threshold, opts.baton_max, batons),
             claude_config_dir: active_account.clone(),
-        }, mut blockers)?
+        }
+        let run = try {
+            stream_claude(call, mut blockers)?
+        } catch {
+            WrapError { message } => return aborted(move outcome, message),
+        }
         let usage = session_usage(run)
-        add_session(mut spent, run, usage)
+        add_session(mut outcome.totals, run, usage)
+        outcome.turns = turns(run.progress)
+        outcome.final_text = result_text(run)
         aether_mcp.Substrate.emit(aether_agent.substrate.SubstrateEvent.TurnUsage {
             engine: "wrap-claude",
             step: batons + 1,
@@ -2422,13 +2421,15 @@ priv fn supervise_sessions(
             wall_s: run.wall_s,
             ts_ms: aether_exec.status.unix_ms_now(),
         })
+        if run.abort is .Some(message) {
+            return aborted(move outcome, message)
+        }
         let trigger = baton_trigger(run, opts.baton_max, batons)
         if trigger is .Some(reason) {
-            let fingerprint = progress_fingerprint(launch.ws_abs, opts.ledger_path, run.progress.notes.edited)
-            if stall_observe(mut stall, fingerprint) is .Some(stall_error) {
+            let evidence = progress_evidence(launch.ws_abs, opts.ledger_path, run.progress.notes.edited)
+            if stall_observe(mut stall, move evidence) is .Some(stall_error) {
                 WrapOutput.err("[aether wrap-claude] $stall_error")
-                emit_session_end(false, turns(run.progress), run_started, .Some(stall_error.clone()), result_text(run), spent)
-                fail WrapError { message: stall_error.clone() }
+                return aborted(move outcome, stall_error)
             }
             batons += 1
             let ctx = baton_ctx_of(reason)
@@ -2455,7 +2456,7 @@ priv fn supervise_sessions(
                 run.progress.notes,
             )
             feedback_pending = .None
-            session.args = session_args(opts, launch, fresh_session_mode(aether_mcp.DoneCheck.enabled(), user_disabled))
+            session.args = session_args(opts, launch, fresh)
             session.persisted = fresh_persists
             continue
         }
@@ -2464,10 +2465,20 @@ priv fn supervise_sessions(
         if !succeeded {
             if aether_agent.substrate.classify_claude_account_failure(run.progress.final_result, run.stderr) is .Some(failure) && active_account is .Some(previous) {
                 let previous_dir = previous.clone()
-                aether_mcp.ClaudeAccounts.report_failure(previous_dir, failure)
+                try {
+                    aether_mcp.ClaudeAccounts.report_failure(previous_dir, failure)?
+                } catch {
+                    WrapError { message } => return aborted(move outcome, message),
+                }
                 WrapOutput.err("[aether wrap-claude] account_skipped account=$previous_dir reason=${failure.reason()} cooldown_s=${failure.cooldown_s()}")
                 if failovers < max_failovers {
-                    if aether_mcp.ClaudeAccounts.pick_next_healthy() is .Some(next_dir) {
+                    let healthy: Option<str> = .None
+                    try {
+                        healthy = aether_mcp.ClaudeAccounts.pick_next_healthy()?
+                    } catch {
+                        WrapError { message } => return aborted(move outcome, message),
+                    }
+                    if healthy is .Some(next_dir) {
                         failovers += 1
                         emit_status(.Waiting, .Some(.Auth), .Some(failure.reason()))
                         let label = if failure is .RateLimit { "account rate-limited" } else { "account auth/billing failed" }
@@ -2485,7 +2496,7 @@ priv fn supervise_sessions(
                         if feedback_pending is .Some(feedback) {
                             session.prompt = build_done_check_fresh_prompt(feedback, opts.prompt, opts.ledger_path, launch.ws_abs)
                         }
-                        session.args = session_args(opts, launch, fresh_session_mode(aether_mcp.DoneCheck.enabled(), user_disabled))
+                        session.args = session_args(opts, launch, fresh)
                         session.persisted = fresh_persists
                         continue
                     }
@@ -2494,9 +2505,10 @@ priv fn supervise_sessions(
         }
         if succeeded && run.progress.final_result.is_some() && aether_mcp.DoneCheck.enabled() {
             match aether_mcp.DoneCheck.evaluate() {
-                .Pass { receipts, state_hash } => {
+                .Pass { receipts, state } => {
                     let checks = receipts.len()
-                    let short = state_hash[0..std.num.min(state_hash.len(), 12)].clone()
+                    let label = state.label()
+                    let short = label[0..std.num.min(label.len(), 12)].clone()
                     WrapOutput.err("[aether wrap-claude] done-check pass ($checks checks, state=$short)")
                     emit_done_check(true, aether_mcp.DoneCheck.intercepts(), "passed ($checks checks, state=$short)")
                 },
@@ -2514,7 +2526,7 @@ priv fn supervise_sessions(
                         session.persisted = !user_disabled
                     } else {
                         session.prompt = build_done_check_fresh_prompt(feedback, opts.prompt, opts.ledger_path, launch.ws_abs)
-                        session.args = session_args(opts, launch, fresh_session_mode(aether_mcp.DoneCheck.enabled(), user_disabled))
+                        session.args = session_args(opts, launch, fresh)
                         session.persisted = fresh_persists
                     }
                     continue
@@ -2522,18 +2534,19 @@ priv fn supervise_sessions(
                 .Exhausted { reason, .. } => {
                     WrapOutput.err("[aether wrap-claude] done-check failed: $reason")
                     emit_done_check(false, aether_mcp.DoneCheck.intercepts(), reason)
-                    emit_session_end(false, turns(run.progress), run_started, .Some(reason.clone()), result_text(run), spent)
-                    fail WrapError { message: "done_check_failed: $reason" }
+                    return aborted(move outcome, "done_check_failed: $reason")
                 },
             }
         }
-        let outcome = report_wrap_result(run, opts.model, opts.json_output)
-        if outcome.is_some() && aether_agent.substrate.is_claude_auth_failure(run.progress.final_result, run.stderr) {
+        let reported = report_wrap_result(run, opts.model, opts.json_output)
+        if reported.is_some() && aether_agent.substrate.is_claude_auth_failure(run.progress.final_result, run.stderr) {
             emit_status(.Waiting, .Some(.Auth), .Some("auth_failure"))
         }
-        emit_session_end(outcome.is_none(), turns(run.progress), run_started, outcome, result_text(run), spent)
         if batons > 0 {
-            WrapOutput.err("[aether wrap-claude] batons=$batons sessions=${batons + 1} total in=${total_in(spent.usage)} (cache_read=${spent.usage.cache_read}) out=${spent.usage.output}")
+            WrapOutput.err("[aether wrap-claude] batons=$batons sessions=${batons + 1} total in=${total_in(outcome.totals.usage)} (cache_read=${outcome.totals.usage.cache_read}) out=${outcome.totals.usage.output}")
+        }
+        if reported is .Some(message) {
+            outcome.verdict = SessionVerdict.Reported { message: message.clone() }
         }
         return outcome
     }
@@ -2597,22 +2610,23 @@ pub fn run_wrap_claude_with(claude_bin: str, opts: WrapClaudeOptions) needs {
         }
     }
     let launch = Launch { ws_abs, mcp_cfg, passthrough, status_dir }
-    let outcome: Option<str> = .None
-    let aborted: Option<str> = .None
-    try {
-        outcome = supervise_sessions(claude_bin, opts, launch, user_disabled)?
-    } catch {
-        WrapError { message } => aborted = .Some(message.clone()),
-    }
+    let started = std.sys.Clock.now()
+    let outcome = supervise_sessions(claude_bin, opts, launch, user_disabled)
     if launch.status_dir is .Some(dir) {
         let _: Option<()> = try std.sys.Fs.remove_tree(dir)
     }
-    if aborted is .Some(message) {
-        emit_status(.Failed, .None, .None)
-        fail WrapError { message: message.clone() }
+    let failure: Option<str> = match outcome.verdict {
+        .Ok => .None,
+        .Reported { message } => .Some(message.clone()),
+        .Aborted { message } => .Some(message.clone()),
     }
-    emit_status(if outcome.is_none() { .Finished } else { .Failed }, .None, outcome)
-    if outcome is .Some(message) {
+    emit_session_end(failure.is_none(), outcome.turns, started, failure, outcome.final_text, outcome.totals)
+    match outcome.verdict {
+        .Ok => emit_status(.Finished, .None, .None),
+        .Reported { message } => emit_status(.Failed, .None, .Some(message.clone())),
+        .Aborted { .. } => emit_status(.Failed, .None, .None),
+    }
+    if failure is .Some(message) {
         fail WrapError { message: message.clone() }
     }
 }

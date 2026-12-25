@@ -160,7 +160,7 @@ test "remove_account_rewrites_the_vault_and_reports_absence" {
 test "account_json_uses_the_rust_field_and_variant_names" {
     let record = test_record("id-1", "google", .OAuthDevice, .Some(test_token("at", .Some("rt"), .Some(5u64))))
     let encoded = std.json.encode(record_to_wire(record))
-    assert encoded == "{\"id\":\"id-1\",\"provider\":\"google\",\"label\":\"id-1\",\"method\":\"o_auth_device\",\"token\":{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expires_at_epoch_s\":5,\"token_type\":\"Bearer\",\"scope\":null},\"external_cmd\":null,\"model_override\":null,\"oauth_client_id\":null}"
+    assert encoded == "{\"id\":\"id-1\",\"provider\":\"google\",\"label\":\"id-1\",\"method\":\"o_auth_device\",\"token\":{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expires_at_epoch_s\":5,\"token_type\":\"Bearer\",\"scope\":null},\"external_cmd\":null,\"model_override\":null,\"oauth_client_id\":null,\"oauth_token_url\":null}"
 }
 
 test "secrets_are_redacted_in_every_shown_type" {
@@ -171,7 +171,7 @@ test "secrets_are_redacted_in_every_shown_type" {
     let auth = build_acquired_auth(google_spec_at(""), record, "at-secret")
     let shown_auth = "$auth"
     assert !shown_auth.contains("at-secret")
-    let pair = PkcePair.from_verifier_for_test("verifier-secret-value", "s")
+    let pair = test_pkce("verifier-secret-value", "s")
     let shown_pair = "$pair"
     assert !shown_pair.contains("verifier-secret-value")
 }

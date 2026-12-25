@@ -32,10 +32,11 @@ test "multimodal_blocks_and_anthropic_tool_cache_serialize_cleanly" {
 
     let incomplete = aether_wire.openai_responses.OpenAiResponsesStream.new()
     let added = test_frame("response.output_item.added", r#"{"item":{"id":"fc_inc","type":"function_call","call_id":"c_inc","name":"sh"}}"#)
-    let inc = test_frame("response.incomplete", r#"{"response":{"usage":{"input_tokens":100,"output_tokens":40,"input_tokens_details":{"cached_tokens":20}}}}"#)
+    let inc = test_frame("response.incomplete", r#"{"response":{"incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":100,"output_tokens":40,"input_tokens_details":{"cached_tokens":20}}}}"#)
     assert incomplete.decode(added)?.len() == 0
     let events = incomplete.decode(inc)?
-    assert events.contains(StreamEvent.Done)
+    let expected: Vec<StreamEvent> = [test_usage(80, 40, 20, 0), StreamEvent.Done { reason: .MaxTokens }]
+    assert events == expected
     assert incomplete.is_complete()
 }
 

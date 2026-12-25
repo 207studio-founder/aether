@@ -14,3 +14,7 @@ pub fn bool_member(v: std.json.Value, key: str) -> Option<bool> {
     let .Some(member) = v.get_view(key) else { return .None }
     member.as_bool()
 }
+
+pub fn collapse_whitespace(text: str) -> str {
+    std.text.join(std.text.split_whitespace(text), " ")
+}

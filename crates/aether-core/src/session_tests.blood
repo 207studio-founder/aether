@@ -9,17 +9,19 @@ test "torn tail is discarded before the next append" {
         let dir: std.test.TempDir = std.test.TempDir.with_prefix("torn")?
         defer std.test.TempDir.close_quiet(move dir)
         {
-            let tree: SessionTree = SessionTree.open_or_create(dir.path(), "s")?
+            let (tree, lock) = SessionTree.open_or_create(dir.path(), "s")?
+            defer SessionWriteLock.release(move lock)
             let _ = tree.append_message(Message.user_text("one"))?
         }
         append_raw(dir.join("s.jsonl")?, "{\"op\":\"node\",\"id\":\"n0002-dead\",\"par")?
         {
-            let tree: SessionTree = SessionTree.open_or_create(dir.path(), "s")?
+            let (tree, lock) = SessionTree.open_or_create(dir.path(), "s")?
+            defer SessionWriteLock.release(move lock)
             assert tree.node_count() == 1
             let _ = tree.append_message(Message.user_text("two"))?
             let _ = tree.append_message(Message.user_text("three"))?
         }
-        let reopened: SessionTree = SessionTree.open_or_create(dir.path(), "s")?
+        let reopened: SessionTree = SessionTree.open_read_only(dir.path(), "s")?
         assert reopened.node_count() == 3
     }
 }
@@ -30,18 +32,20 @@ test "unterminated but complete tail line survives the next append" {
         defer std.test.TempDir.close_quiet(move dir)
         let path: str = dir.join("s.jsonl")?
         {
-            let tree: SessionTree = SessionTree.open_or_create(dir.path(), "s")?
+            let (tree, lock) = SessionTree.open_or_create(dir.path(), "s")?
+            defer SessionWriteLock.release(move lock)
             let _ = tree.append_message(Message.user_text("one"))?
         }
         let raw: Vec<u8> = std.sys.Fs.read(path)?
         raw.truncate(raw.len() - 1)
         std.sys.Fs.write(path, raw)?
         {
-            let tree: SessionTree = SessionTree.open_or_create(dir.path(), "s")?
+            let (tree, lock) = SessionTree.open_or_create(dir.path(), "s")?
+            defer SessionWriteLock.release(move lock)
             assert tree.node_count() == 1
             let _ = tree.append_message(Message.user_text("two"))?
         }
-        let reopened: SessionTree = SessionTree.open_or_create(dir.path(), "s")?
+        let reopened: SessionTree = SessionTree.open_read_only(dir.path(), "s")?
         assert reopened.node_count() == 2
     }
 }
@@ -52,7 +56,7 @@ test "corrupt line before the tail is an error" {
         defer std.test.TempDir.close_quiet(move dir)
         append_raw(dir.join("s.jsonl")?, "nope\n{\"op\":\"compact_epoch\",\"epoch\":1}\n")?
         let failed: bool = try {
-            let _ = SessionTree.open_or_create(dir.path(), "s")?
+            let _ = SessionTree.open_read_only(dir.path(), "s")?
             false
         } catch {
             SessionError.Json { .. } => true,
@@ -69,12 +73,204 @@ test "loads a journal written by the rust version and reproduces its bytes" {
         let first: str = "{\"op\":\"node\",\"id\":\"n0001-e4a93395\",\"parent\":null,\"timestamp_ms\":1798034159575,\"payload\":{\"kind\":\"message\",\"message\":{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"héllo \\u0001\x7f\u{2028} / \\\"q\\\" \\\\ \\t\\r\\n 😀\"},{\"type\":\"media\",\"mime_type\":\"image/png\",\"data_base64\":\"AAAA\"}]}},\"masked\":false,\"prefix_hash\":[40,239,46,232,120,244,98,204,125,80,37,247,214,113,54,4,155,26,64,179,144,200,22,147,97,147,123,54,106,70,63,218]}"
         let second: str = "{\"op\":\"node\",\"id\":\"n0002-d71fe267\",\"parent\":\"n0001-e4a93395\",\"timestamp_ms\":1798034159582,\"payload\":{\"kind\":\"checkpoint\",\"label\":\"base\"},\"masked\":false,\"prefix_hash\":[37,9,219,116,248,164,177,243,110,105,65,4,66,7,10,168,5,27,150,80,55,236,82,5,116,68,5,229,38,129,70,160]}"
         append_raw(dir.join("gold.jsonl")?, "$first\n$second\n")?
-        let tree: SessionTree = SessionTree.open_or_create(dir.path(), "gold")?
+        let tree: SessionTree = SessionTree.open_read_only(dir.path(), "gold")?
         let chain: Vec<SessionNode> = tree.active_chain()
         assert chain.len() == 2
         assert node_line(chain[0]) == first
         assert node_line(chain[1]) == second
         assert prefix_hash_of([0u8; 32], chain[0].payload) == chain[0].prefix_hash
         assert prefix_hash_of(chain[0].prefix_hash, chain[1].payload) == chain[1].prefix_hash
+    }
+}
+
+priv fn append_receipt(mut ledger: ToolReceiptLedger, key: str) needs { std.sys.Fs } fails { TaskStateError } {
+    ledger.record(ToolReceipt {
+        key: key.clone(),
+        attempt_id: "att",
+        tool_name: "exec",
+        result: ToolResult { tool_call_id: key.clone(), name: "exec", output: "ok", is_error: false },
+    })?
+}
+
+test "torn receipt tail is repaired before two later records" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("receipt-tail")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("receipts.jsonl")?
+        {
+            let ledger: ToolReceiptLedger = ToolReceiptLedger.open_or_create(path)?
+            append_receipt(mut ledger, "a")?
+        }
+        append_raw(path, "{\"key\":\"to")?
+        {
+            let ledger: ToolReceiptLedger = ToolReceiptLedger.open_or_create(path)?
+            append_receipt(mut ledger, "b")?
+            append_receipt(mut ledger, "c")?
+        }
+        let reloaded: ToolReceiptLedger = ToolReceiptLedger.open_or_create(path)?
+        assert reloaded.len() == 3
+        assert reloaded.lookup("b").is_some() && reloaded.lookup("c").is_some()
+    }
+}
+
+priv fn second_writer_is_busy(dir: str, id: str) -> bool needs { std.sys.Fs } {
+    let held: Result<(SessionTree, SessionWriteLock), SessionError> = try SessionTree.open_or_create(dir, id)
+    match move held {
+        .Ok(pair) => {
+            let (_, lock) = move pair
+            SessionWriteLock.release(move lock)
+            false
+        },
+        .Err(e) => match e {
+            .LockBusy { busy } => busy.session_id == id,
+            _ => false,
+        },
+    }
+}
+
+priv fn refuses_write(mut tree: SessionTree) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let written: Result<str, SessionError> = try tree.append_message(Message.user_text("intruder"))
+    match written {
+        .Err(e) => e is .ReadOnly { .. },
+        .Ok(_) => false,
+    }
+}
+
+test "second writer is busy while a read only viewer still opens and cannot write" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("writer")?
+        defer std.test.TempDir.close_quiet(move dir)
+        {
+            let (tree, lock) = SessionTree.open_or_create(dir.path(), "s")?
+            defer SessionWriteLock.release(move lock)
+            let _ = tree.append_message(Message.user_text("one"))?
+            assert second_writer_is_busy(dir.path(), "s")
+            let viewer: SessionTree = SessionTree.open_read_only(dir.path(), "s")?
+            assert viewer.node_count() == 1
+            assert refuses_write(mut viewer)
+            assert viewer.node_count() == 1
+        }
+        assert !second_writer_is_busy(dir.path(), "s")
+    }
+}
+
+priv fn screenshot() -> Vec<(str, str)> {
+    let media: Vec<(str, str)> = []
+    media.push(("image/png", "AAAABBBB"))
+    media
+}
+
+priv fn seed_media_turns(mut tree: SessionTree) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { SessionError }
+{
+    let _ = tree.append_message(Message.user_text("goal"))?
+    let first: str = tree.append_message(Message.user_with_media("img 1", screenshot()))?
+    for i in 2..6 {
+        let _ = tree.append_message(Message.assistant_text("ok $i"))?
+        let _ = tree.append_message(Message.user_with_media("img $i", screenshot()))?
+    }
+    first
+}
+
+priv fn prepared_summary(tree: SessionTree, keep: u64) -> PreparedCompaction fails { SessionError } {
+    let state: TaskState = TaskState.new("journal", "session")
+    let .Some(snapshot) = tree.prepare_compaction_snapshot(keep, state) else { fail SessionError.TargetNotFound("no snapshot") }
+    build_prepared_compaction(move snapshot)
+}
+
+priv fn assembled(tree: SessionTree) -> AssembledContext {
+    let assembler: ContextAssembler = ContextAssembler.new()
+    assembler.assemble_with_system(tree, "SYS")
+}
+
+test "rewind to a pre compaction node shows the same full content live and after reopen" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("rewind")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (tree, lock) = SessionTree.open_or_create(dir.path(), "s")?
+        defer SessionWriteLock.release(move lock)
+        let first: str = seed_media_turns(mut tree)?
+        let original: Vec<Message> = assembled(tree).messages.clone()
+        let _ = tree.commit_prepared_compaction(prepared_summary(tree, 2)?)?
+        let _ = tree.rewind(first, "back")?
+        let live: AssembledContext = assembled(tree)
+        let reopened: SessionTree = SessionTree.open_read_only(dir.path(), "s")?
+        assert live.messages == assembled(reopened).messages
+        assert live.messages[0] == original[0]
+        assert live.messages[1] == original[1]
+    }
+}
+
+test "wire prefix hash survives reopen after a media compaction" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("wire")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (tree, lock) = SessionTree.open_or_create(dir.path(), "s")?
+        defer SessionWriteLock.release(move lock)
+        let _ = seed_media_turns(mut tree)?
+        let .Some(report) = tree.commit_prepared_compaction(prepared_summary(tree, 6)?)? else { fail JsonError.of("not committed") }
+        assert report.evicted_media >= 1
+        let live: AssembledContext = assembled(tree)
+        let reopened: SessionTree = SessionTree.open_read_only(dir.path(), "s")?
+        assert live.wire_prefix_hash == assembled(reopened).wire_prefix_hash
+    }
+}
+
+priv fn break_journal(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(path)?
+    std.sys.Fs.make_dir_all(path)?
+}
+
+priv fn commit_fails(mut tree: SessionTree, prepared: PreparedCompaction) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let committed: Result<Option<CompactionReport>, SessionError> = try tree.commit_prepared_compaction(prepared)
+    match committed {
+        .Err(e) => e is .Io { .. },
+        .Ok(_) => false,
+    }
+}
+
+priv fn bump_fails(mut tree: SessionTree) -> bool needs { std.sys.Fs } {
+    let bumped: Result<u64, SessionError> = try tree.bump_compact_epoch()
+    match bumped {
+        .Err(e) => e is .Io { .. },
+        .Ok(_) => false,
+    }
+}
+
+test "a failed summary append or epoch bump leaves the tree unchanged" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("failed-append")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (tree, lock) = SessionTree.open_or_create(dir.path(), "s")?
+        defer SessionWriteLock.release(move lock)
+        let _ = seed_media_turns(mut tree)?
+        let prepared: PreparedCompaction = prepared_summary(tree, 6)?
+        let chain: Vec<SessionNode> = tree.active_chain()
+        let messages: Vec<Message> = assembled(tree).messages.clone()
+        break_journal(dir.join("s.jsonl")?)?
+        assert commit_fails(mut tree, prepared)
+        assert bump_fails(mut tree)
+        assert tree.compact_epoch() == 0
+        assert tree.active_chain() == chain
+        assert assembled(tree).messages == messages
+    }
+}
+
+test "journals and ledgers carrying removed keys still load" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("legacy")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let zeros: str = "[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]"
+        let first: str = "{\"op\":\"node\",\"id\":\"n1\",\"parent\":null,\"timestamp_ms\":1,\"payload\":{\"kind\":\"checkpoint\",\"label\":\"a\"},\"masked\":false,\"prefix_hash\":$zeros}"
+        let second: str = "{\"op\":\"node\",\"id\":\"n2\",\"parent\":\"n1\",\"timestamp_ms\":2,\"payload\":{\"kind\":\"checkpoint\",\"label\":\"b\"},\"masked\":false,\"prefix_hash\":$zeros}"
+        append_raw(dir.join("old.jsonl")?, "$first\n$second\n{\"op\":\"set_head\",\"head\":\"n1\"}\n")?
+        let tree: SessionTree = SessionTree.open_read_only(dir.path(), "old")?
+        assert tree.head() == .Some("n1")
+        let ledger: str = "{\"task_id\":\"t\",\"goal\":\"g\",\"latest_instruction\":\"g\",\"constraints\":[],\"decisions\":[],\"changed_files\":{},\"verified_results\":[],\"pending_effects\":[\"p\"],\"evidence_refs\":[],\"requirements\":[{\"id\":\"r\"}],\"active_conflicts\":[{\"older_id\":\"r\"}],\"persistence_drifts\":[{\"path\":\"x\"}],\"next_action\":\"n\",\"revision\":4}"
+        let state: TaskState = TaskState.from_json(ledger)?
+        assert state.next_action == "n" && state.revision == 4
     }
 }

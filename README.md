@@ -132,7 +132,9 @@ Evaluated across the same **12 Polyglot tasks** on **`claude-sonnet-5-5`** compa
 ### 1. Install
 The installers default to rolling `nightly` builds from `main`. Once installed, `aether update` defaults to the latest stable `v*` GitHub release. Before the first stable release, `aether update --check` reports `no_stable_release` and installation via `aether update` stops. Use `aether update --nightly` to keep tracking `main`.
 
-macOS & Linux (SHA-256 verified rolling `nightly`, pass `--stable` for tagged releases):
+Prebuilt binaries are published for Apple Silicon macOS and Windows x64.
+
+macOS (SHA-256 verified rolling `nightly`, pass `--stable` for tagged releases):
 ```sh
 curl -fsSL https://raw.githubusercontent.com/207studio-oss/aether/main/install.sh | sh
 ```
@@ -147,12 +149,14 @@ aether update --check   # dry-run manifest check
 aether update --stable  # same as aether update
 aether update --nightly # pull the rolling CI prerelease
 ```
-Choose one of `--stable` (default), `--nightly`, or `--tag TAG`. Switching from a newer nightly to stable may require `--force`. All channels compare SemVer first. For equal versions, a newer local commit blocks installation. If the remote commit timestamp is missing or zero, Aether uses `published_at` when available. Equal or unknown timestamps allow a different build to install.
+Choose one of `--stable` (default), `--nightly`, or `--tag TAG`. Switching from a newer nightly to stable may require `--force`. All channels compare SemVer first. For equal versions, a newer local commit blocks installation. If the remote commit timestamp is missing or zero, Aether uses `published_at` when available. Equal or unknown timestamps allow a different build to install. A build from source carries no commit identity, so replacing it with a release of the same version requires `--force`.
 
 `--check --json` exits zero for `local_ahead`, `up_to_date`, `update_available`, or `no_stable_release` and never downloads the binary, even with `--force`. A downgrade attempt exits nonzero before downloading unless you pass `--force` to install.
-Or build from source:
+Or build from source with [Blood](https://github.com/anomalyco/blood) 0.0.19:
 ```sh
-cargo install --git https://github.com/207studio-oss/aether --bin aether --locked
+git clone https://github.com/207studio-oss/aether && cd aether
+blood pkg fetch
+blood build aether_cli.main --release -o aether
 ```
 On Windows, install [Git for Windows](https://git-scm.com/download/win) so the shell tool gets a POSIX `sh.exe` (found on `PATH` outside `System32`, in the default `Program Files\Git\bin` / `usr\bin` install, or via an absolute `AETHER_SHELL` path; `aether doctor` reports which one it resolved). Without `sh.exe` the shell tool falls back to `cmd.exe` and `ReadOnly` commands are refused.
 
@@ -202,8 +206,8 @@ aether mcp-tools --workspace /path/to/repo
 
 | Capability | macOS | Linux | Windows |
 | --- | --- | --- | --- |
-| Prebuilt release | `aarch64` + `x86_64` `.tar.gz` | `x86_64` + `aarch64` `.tar.gz` | `x86_64-pc-windows-msvc` `.zip` |
-| CI matrix (build, test, clippy `-D warnings`, bench, doctor) | `macos-latest` | `ubuntu-latest` | `windows-latest` |
+| Prebuilt release | `aarch64` `.tar.gz` | none | `x86_64-pc-windows-msvc` `.zip` |
+| CI matrix | `macos-latest`: check, test, build, bench, doctor | none | `windows-latest`: link, bench, doctor |
 | OS sandbox | **Seatbelt** (SBPL, `--sandbox strict` fails closed) | **None** (PolicyGate static filter only) | **None** (PolicyGate static filter only) |
 | Process isolation | Supervisor kills the child's process group | Supervisor kills the child's process group | Job Object lifetime isolation (kill-on-close; **not** a sandbox) |
 | Vault (AES-256-GCM) | file mode `0600` | file mode `0600` | user-profile ACL (`%LOCALAPPDATA%\aether\vault`), no POSIX mode bits |

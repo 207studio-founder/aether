@@ -38,7 +38,7 @@ priv fn bench_blobs(dir: str, name: str) -> aether_core.BlobStore needs { std.sy
     }
 }
 
-priv fn bench_tree(dir: str, name: str, id: str) -> aether_core.SessionTree needs { std.sys.Fs } fails { CliError } {
+priv fn bench_tree(dir: str, name: str, id: str) -> (aether_core.SessionTree, aether_core.SessionWriteLock) needs { std.sys.Fs } fails { CliError } {
     try { aether_core.SessionTree.open_or_create(std.path.join_in(std.path.host_flavor(), dir, name), id)? } catch {
         e => fail bench_error("session tree", e.message()),
     }
@@ -63,9 +63,11 @@ pub fn bench_native_wrapper_extra_bytes() -> u64 fails { CliError } {
     }
 }
 
-pub fn bench_compaction(dir: str) -> CompactionSample needs { std.sys.Fs, std.sys.Env } fails { CliError } {
+pub fn bench_compaction(dir: str) -> CompactionSample needs { aether_exec.PrivateTemp } fails { CliError } {
     let blobs: aether_core.BlobStore = bench_blobs(dir, "blobs")?
-    let gate: aether_policy.PolicyGate = aether_policy.PolicyGate.new(dir, .WorkspaceWrite)
+    let gate: aether_policy.PolicyGate = try { aether_policy.PolicyGate.new(dir, .WorkspaceWrite, .None)? } catch {
+        e => fail bench_error("policy gate", "$e"),
+    }
     let source: str = ""
     for i in 1..261u64 {
         source.push("pub fn service_handler_$i(input: &str) -> usize { input.len() + $i }\n")
@@ -78,12 +80,12 @@ pub fn bench_compaction(dir: str) -> CompactionSample needs { std.sys.Fs, std.sy
     }
     cargo.push("error[E0308]: mismatched types\n --> service.rs:14:9\n  |\n14|     \"bad\"\n")
     cargo.push("test result: FAILED. 42 passed; 1 failed; 0 ignored\n")
-    let cargo_out: str = aether_exec.compact.compact_shell_output("cargo test", std.bytes.of_str(cargo).view_of(), 101, blobs)
+    let cargo_out: str = aether_exec.compact.compact_shell_output("cargo test", std.bytes.of_str(cargo).view_of(), 101)
     let diff: str = "diff --git a/service.rs b/service.rs\nindex 111..222 100644\n--- a/service.rs\n+++ b/service.rs\n@@ -1,4 +1,4 @@\n"
     for i in 1..141u64 {
         diff.push("- old_line_$i();\n+ new_line_$i();\n")
     }
-    let diff_out: str = aether_exec.compact.compact_shell_output("git diff", std.bytes.of_str(diff).view_of(), 0, blobs)
+    let diff_out: str = aether_exec.compact.compact_shell_output("git diff", std.bytes.of_str(diff).view_of(), 0)
     CompactionSample {
         raw_bytes: source.len() * 2 + cargo.len() + diff.len(),
         compacted_bytes: read.len() * 2 + cargo_out.len() + diff_out.len(),
@@ -99,7 +101,8 @@ priv fn tool_result(id: str, output: str) -> aether_core.ToolResult {
 
 pub fn bench_branch_session(dir: str) -> SessionSample needs { TreeHost } fails { CliError } {
     let blobs: aether_core.BlobStore = bench_blobs(dir, "blobs")?
-    let tree: aether_core.SessionTree = bench_tree(dir, "sessions", "bench20")?
+    let (tree, lock) = bench_tree(dir, "sessions", "bench20")?
+    defer aether_core.SessionWriteLock.release(move lock)
     let assembler: aether_core.ContextAssembler = aether_core.ContextAssembler.new()
     let line: str = "compiling dependency graph node...\n"
     let big_log: str = line.repeat(1200)
@@ -137,8 +140,6 @@ pub fn bench_branch_session(dir: str) -> SessionSample needs { TreeHost } fails 
 pub fn bench_handoff() -> HandoffSample needs { std.sys.Fs } fails { CliError } {
     let state: aether_core.TaskState = aether_core.TaskState.new("bench-task", "Ship auth + wire + exec")
     state.record_changed_file("crates/aether-auth/src/pool.rs", "0123456789abcdef")
-    state.record_verification("cargo test --workspace: passed")
-    state.record_evidence("blob://deadbeef1234")
     state.next_action = "Run release bench"
     let capsule: str = state.render_handoff_capsule(2000)
     let ledger: aether_core.ToolReceiptLedger = aether_core.ToolReceiptLedger.in_memory()
@@ -153,23 +154,8 @@ pub fn bench_handoff() -> HandoffSample needs { std.sys.Fs } fails { CliError } 
     HandoffSample { capsule_tokens: aether_core.estimate_tokens(capsule), receipt_hit: ledger.lookup(key).is_some() }
 }
 
-pub fn bench_idle_gate(dir: str) -> u64 needs { std.sys.Fs } fails { CliError } {
-    let state: Vec<u8> = std.bytes.of_str("state-v1")
-    try {
-        let gate: aether_core.DeterministicGate = aether_core.DeterministicGate.open_or_create(std.path.join_in(std.path.host_flavor(), dir, "dgate.json"))?
-        let _ = gate.has_material_change("routine-tick", state.view_of())?
-        let dispatched: u64 = 0
-        for _ in 0..100u64 {
-            if gate.has_material_change("routine-tick", state.view_of())? { dispatched += 1 }
-        }
-        dispatched
-    } catch {
-        e => fail bench_error("deterministic gate", e.message()),
-    }
-}
-
 pub fn bench_dag() -> DagSample needs { TreeHost } fails { CliError } {
-    let tree: aether_core.SessionTree = aether_core.SessionTree.in_memory("dag-bench", "")
+    let tree: aether_core.SessionTree = aether_core.SessionTree.in_memory("dag-bench")
     try {
         let root: str = tree.checkpoint("root")?
         let started: u64 = std.sys.Clock.now()
@@ -206,7 +192,7 @@ priv fn require_ok(results: Vec<aether_core.ToolResult>) -> u64 fails { CliError
 
 pub fn bench_parallel_batch(dir: str, launcher: aether_exec.supervisor.SupervisorLauncher) -> ParallelSample needs { ExecHost } fails { CliError } {
     let blobs: aether_core.BlobStore = bench_blobs(dir, "blobs")?
-    let tree = std.sync.Shared.new_mutex(aether_core.SessionTree.in_memory("batch-bench", ""))
+    let tree = std.sync.Shared.new_mutex(aether_core.SessionTree.in_memory("batch-bench"))
     defer std.sync.Shared.release_mutex(move tree)
     let state = std.sync.Shared.new_mutex(aether_core.TaskState.new("batch-bench", "parallel batch"))
     defer std.sync.Shared.release_mutex(move state)
@@ -220,14 +206,16 @@ pub fn bench_parallel_batch(dir: str, launcher: aether_exec.supervisor.Superviso
         aether_exec.services.TaskJournal.Ledger(std.sync.Shared.share(state)),
         aether_exec.services.ReceiptLedger.Memory,
     } {
-        let settings = aether_exec.executor.ExecSettings.new(dir, .WorkspaceWrite, .None, aether_exec.hook_runner.HookRunner.disabled(), blobs)
+        let settings = try { aether_exec.executor.ExecSettings.new(dir, .WorkspaceWrite, .None, aether_exec.hook_runner.HookRunner.disabled(), blobs, .None)? } catch {
+            e => fail bench_error("exec settings", "$e"),
+        }
         settings.with_supervisor(launcher)
         let executor = aether_exec.executor.ToolExecutor.new(move settings, "bench_attempt")
         defer aether_exec.executor.ToolExecutor.close(move executor)
         let seq_started: u64 = std.sys.Clock.now()
         let seq_results: Vec<aether_core.ToolResult> = []
         for call in sequential {
-            seq_results.push(executor.execute_one(call))
+            seq_results.push(executor.execute_one(call).result.clone())
         }
         let par_started: u64 = std.sys.Clock.now()
         let par_results: Vec<aether_core.ToolResult> = executor.execute_batch(parallel)
@@ -251,7 +239,6 @@ struct LongRunStats {
     assemble_us: Vec<u64> = [],
     commit_us: Vec<u64> = [],
     stabilities: Vec<f64> = [],
-    evicted: u64 = 0,
     since_compact: Option<u64> = .None,
     last_compact_step: u64 = 0,
     building: bool = false,
@@ -312,12 +299,11 @@ priv fn long_run_step(
     let .Ok(ready) = prepared.try_recv() else { return }
     stats.building = false
     let commit_started: u64 = std.sys.Clock.now()
-    let report: Option<aether_core.CompactionReport> = try { run.tree.commit_prepared_compaction(ready, run.state.active_conflicts.len())? } catch {
+    let report: Option<aether_core.CompactionReport> = try { run.tree.commit_prepared_compaction(ready)? } catch {
         e => fail bench_error("long run commit", e.message()),
     }
-    if report is .Some(done) {
+    if report is .Some(_) {
         stats.commit_us.push(elapsed_us(commit_started, std.sys.Clock.now()))
-        stats.evicted += done.evicted_in_memory
         stats.last_compact_step = step
         stats.since_compact = .Some(0)
     }
@@ -356,16 +342,16 @@ priv fn run_long_steps(mut run: LongRun, mut stats: LongRunStats) needs { TreeHo
     if failure is .Some(e) { fail e.clone() }
 }
 
-priv fn open_long_run(dir: str) -> LongRun needs { TreeHost } fails { CliError } {
-    let tree: aether_core.SessionTree = bench_tree(dir, "sessions_long", "long200")?
+priv fn open_long_run(dir: str) -> (LongRun, aether_core.SessionWriteLock) needs { TreeHost } fails { CliError } {
+    let (tree, lock) = bench_tree(dir, "sessions_long", "long200")?
+    errdefer aether_core.SessionWriteLock.release(move lock)
     let state: aether_core.TaskState = aether_core.TaskState.new("long200", "Keep standalone CLI independent")
-    let _ = state.ingest_instruction("always keep standalone CLI independent", "user")
     try {
         let _ = tree.append_message(aether_core.Message.user_text("Start 200-turn long task"))?
     } catch {
         e => fail bench_error("long run", e.message()),
     }
-    LongRun { tree, state, assembler: aether_core.ContextAssembler.new() }
+    (LongRun { tree, state, assembler: aether_core.ContextAssembler.new() }, lock)
 }
 
 priv fn mean_u64(samples: Vec<u64>) -> u64 {
@@ -387,7 +373,9 @@ priv fn long_run_sample(dir: str, mut run: LongRun) -> LongRunSample needs { Tre
     let stats: LongRunStats = LongRunStats {}
     run_long_steps(mut run, mut stats)?
     stats.assemble_us.sort()
-    let reopened: aether_core.SessionTree = bench_tree(dir, "sessions_long", "long200")?
+    let reopened: aether_core.SessionTree = try { aether_core.SessionTree.open_read_only(std.path.join_in(std.path.host_flavor(), dir, "sessions_long"), "long200")? } catch {
+        e => fail bench_error("session tree", e.message()),
+    }
     let fresh: aether_core.ContextAssembler = aether_core.ContextAssembler.new()
     LongRunSample {
         compactions: stats.commit_us.len(),
@@ -396,7 +384,6 @@ priv fn long_run_sample(dir: str, mut run: LongRun) -> LongRunSample needs { Tre
         commit_avg_us: mean_u64(stats.commit_us),
         assemble_p50_us: stats.assemble_us[stats.assemble_us.len() / 2],
         assemble_p95_us: stats.assemble_us[stats.assemble_us.len() * 95 / 100],
-        evicted_ram: stats.evicted,
         reopened_messages: fresh.assemble(reopened).messages.len(),
         rss_before_mb: before,
         rss_after_mb: mebibytes(aether_core.current_rss_bytes()),
@@ -433,7 +420,6 @@ priv fn pruned_blob_count(dir: str) -> u64 needs { std.sys.Fs } fails { CliError
 
 priv fn steer_sample(dir: str, mut run: LongRun) -> SteerSample needs { TreeHost } fails { CliError } {
     let before: aether_core.AssembledContext = run.assembler.assemble(run.tree)
-    let tracked: str = std.path.join_in(std.path.host_flavor(), dir, "tracked.rs")
     try {
         let _ = run.tree.append_message(aether_core.Message.user_text("[Additional guidance]\nKeep CLI fast"))?
     } catch {
@@ -446,29 +432,16 @@ priv fn steer_sample(dir: str, mut run: LongRun) -> SteerSample needs { TreeHost
             if after.messages[i] != before.messages[i] { preserved = false }
         }
     }
-    try {
-        aether_exec.patch.atomic_write_text(tracked, "fn v1() {}\n")?
-        run.state.record_changed_file("tracked.rs", "00000000000000000000000000000000")
-        aether_exec.patch.atomic_write_text(tracked, "fn v2() {}\n")?
-    } catch {
-        std.sys.IoError { kind, path } => fail bench_error("drift file", io_text(kind, path)),
-    }
-    let started: u64 = std.sys.Clock.now()
-    let conflicts: u64 = run.state.ingest_instruction("독립 CLI 유지 금지", "steer").len()
-    let drifts: u64 = run.state.detect_persistence_drift(dir).len()
-    let detect_us: u64 = elapsed_us(started, std.sys.Clock.now())
     SteerSample {
         prefix_preserved: preserved,
-        conflicts,
-        drifts,
-        detect_us,
         ledger_len: capped_ledger_len()?,
         pruned_blobs: pruned_blob_count(dir)?,
     }
 }
 
 pub fn bench_long_run_and_steer(dir: str) -> (LongRunSample, SteerSample) needs { TreeHost, std.tasks.Tasks } fails { CliError } {
-    let run: LongRun = open_long_run(dir)?
+    let (run, lock) = open_long_run(dir)?
+    defer aether_core.SessionWriteLock.release(move lock)
     let long: LongRunSample = long_run_sample(dir, mut run)?
     let steer: SteerSample = steer_sample(dir, mut run)?
     (long, steer)

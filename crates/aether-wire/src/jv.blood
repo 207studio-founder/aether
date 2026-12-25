@@ -73,14 +73,6 @@ pub fn parse(text: str) -> std.json.Value fails { aether_wire.WireError } {
     }
 }
 
-pub fn parse_or_string(raw: str) -> std.json.Value {
-    try {
-        std.json.Value.parse(raw)?
-    } catch {
-        std.json.Bad { .. } => aether_wire.jv.string(raw),
-    }
-}
-
 pub fn random_hex(digits: u64) -> str needs { std.sys.Random } {
     let raw: Vec<u8> = try {
         std.sys.Random.bytes((digits + 1) / 2)?

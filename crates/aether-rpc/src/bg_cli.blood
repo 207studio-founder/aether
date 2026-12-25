@@ -8,7 +8,7 @@ pub const BG_USAGE: str = "Usage: bg [--job-dir DIR] <subcommand> ...
   bg kill <job-id>
   bg list"
 
-priv const JOB_DIR_ENV: str = "AETHER_JOB_DIR"
+priv const SANDBOX_POLICY_ENV: str = "AETHER_SANDBOX_POLICY"
 priv const BG_START_USAGE: str = "usage: bg start [--timeout SECS] [--cwd DIR] <cmd...>"
 
 pub fn is_bg_shim_name(arg0: str) -> bool {
@@ -56,11 +56,14 @@ priv fn parse_secs(value: str) -> u64 fails { CliError } {
     }
 }
 
-priv fn resolve_job_dir(explicit: Option<str>) -> str needs { std.sys.Env } {
+priv fn resolve_job_dir(explicit: Option<str>) -> str needs { std.sys.Env } fails { CliError } {
     if explicit is .Some(p) { return p.clone() }
-    let from_env: str = std.sys.Env.var(JOB_DIR_ENV) ?? ""
+    let from_env: str = std.sys.Env.var(aether_exec.shell.AETHER_JOB_DIR_ENV) ?? ""
     if !from_env.is_empty() { return from_env }
-    std.path.join_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), AppPaths.resolve().state_dir, "jobs"), "default")
+    let paths: AppPaths = try { AppPaths.resolve()? } catch {
+        PathsError { message } => fail CliError { message },
+    }
+    std.path.join_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), paths.state_dir, "jobs"), "default")
 }
 
 priv fn current_dir() -> Option<str> needs { std.sys.Fs } {
@@ -69,11 +72,12 @@ priv fn current_dir() -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-priv fn job_policy() -> aether_policy.SandboxPolicy needs { std.sys.Env } {
-    let name: str = std.sys.Env.var("AETHER_SANDBOX_POLICY") ?? ""
-    if name == "read_only" { return .ReadOnly }
-    if name == "full_access" { return .FullAccess }
-    .WorkspaceWrite
+priv fn job_policy() -> aether_policy.SandboxPolicy needs { std.sys.Env } fails { CliError } {
+    let .Some(name) = std.sys.Env.var(SANDBOX_POLICY_ENV) else { return .WorkspaceWrite }
+    let .Some(policy) = aether_policy.SandboxPolicy.from_wire_name(name) else {
+        fail CliError { message: "invalid $SANDBOX_POLICY_ENV: $name" }
+    }
+    policy
 }
 
 priv fn start_job(job_dir: str, tail: Vec<str>, runner_exe: str) -> str
@@ -82,40 +86,38 @@ priv fn start_job(job_dir: str, tail: Vec<str>, runner_exe: str) -> str
 {
     let timeout_s: Option<u64> = .None
     let cwd: Option<str> = .None
-    let parts: Vec<str> = []
-    loop (i: u64 = 0) {
-        if i >= tail.len() { break }
-        let arg: str = tail[i].clone()
-        if arg == "--timeout" {
-            if i + 1 >= tail.len() { cli_fail("missing value for --timeout")? }
-            timeout_s = .Some(parse_secs(tail[i + 1])?)
-            continue(i + 2)
+    let at: u64 = 0
+    loop {
+        if at >= tail.len() { break }
+        if tail[at] == "--timeout" {
+            if at + 1 >= tail.len() { cli_fail("missing value for --timeout")? }
+            timeout_s = .Some(parse_secs(tail[at + 1])?)
+            at += 2
+            continue
         }
-        if arg == "--cwd" {
-            if i + 1 >= tail.len() { cli_fail("missing value for --cwd")? }
-            cwd = .Some(tail[i + 1].clone())
-            continue(i + 2)
+        if tail[at] == "--cwd" {
+            if at + 1 >= tail.len() { cli_fail("missing value for --cwd")? }
+            cwd = .Some(tail[at + 1].clone())
+            at += 2
+            continue
         }
-        if arg == "--" {
-            for j in (i + 1)..tail.len() { parts.push(tail[j].clone()) }
-            break
-        }
-        parts.push(arg)
-        continue(i + 1)
+        if tail[at] == "--" { at += 1 }
+        break
     }
-    let cmd: str = trimmed(join_words(parts, 0))
+    let cmd: str = trimmed(join_words(tail, at))
     if cmd.is_empty() { cli_fail(BG_START_USAGE)? }
     let workspace: str = workspace_from_env() ?? "."
-    let ledger: str = std.sys.Env.var(LEDGER_PATH_ENV) ?? ""
+    let ledger: str = std.sys.Env.var(aether_exec.shell.AETHER_LEDGER_PATH_ENV) ?? ""
     let spec: aether_exec.job_client.AsyncJobSpec = aether_exec.job_client.AsyncJobSpec {
         id: aether_exec.job_client.new_job_id(),
         cmd,
         cwd: cwd ?? current_dir() ?? workspace.clone(),
         workspace,
-        sandbox_policy: job_policy(),
+        sandbox_policy: job_policy()?,
         sandbox: .None,
         timeout_s,
         ledger_path: if ledger.is_empty() { .None } else { .Some(ledger) },
+        vault_dir: std.sys.Env.var(aether_exec.shell.AETHER_VAULT_DIR_ENV),
     }
     let rec: aether_exec.job_client.AsyncJobRecord =
         aether_exec.job_client.start_detached_job(job_dir, spec, runner_exe)?
@@ -160,22 +162,19 @@ pub fn run_bg_cli_with_runner(args: Vec<str>, explicit_dir: Option<str>, runner_
     fails { CliError }
 {
     let dir_override: Option<str> = explicit_dir.clone()
-    let rest: Vec<str> = []
-    loop (i: u64 = 0) {
-        if i >= args.len() { break }
-        if args[i] == "--job-dir" {
-            if i + 1 >= args.len() { cli_fail("missing value for --job-dir")? }
-            dir_override = .Some(args[i + 1].clone())
-            continue(i + 2)
-        }
-        rest.push(args[i].clone())
-        continue(i + 1)
+    let at: u64 = 0
+    loop {
+        if at >= args.len() || args[at] != "--job-dir" { break }
+        if at + 1 >= args.len() { cli_fail("missing value for --job-dir")? }
+        dir_override = .Some(args[at + 1].clone())
+        at += 2
     }
+    let rest: Vec<str> = args.slice(at, args.len())
     if rest.is_empty() { return BG_USAGE.clone() }
     let sub: str = rest[0].clone()
     if sub == "-h" || sub == "--help" || sub == "help" { return BG_USAGE.clone() }
 
-    let job_dir: str = resolve_job_dir(dir_override)
+    let job_dir: str = resolve_job_dir(dir_override)?
     let tail: Vec<str> = rest.slice(1, rest.len())
     let id: str = if tail.is_empty() { "" } else { tail[0].clone() }
 

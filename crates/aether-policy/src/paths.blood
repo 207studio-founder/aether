@@ -103,6 +103,24 @@ priv fn physical(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError 
     }
 }
 
+priv fn vault_forms(vault: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real = physical(vault)?
+    if same_path(real, vault) { [real] } else { [vault.clone(), real] }
+}
+
+priv fn ancestor_paths(path: str) -> Vec<str> {
+    let parts = path_parts(path)
+    let out: Vec<str> = []
+    let prefix: str = "/"
+    for i in 1..parts.len() {
+        if i > 1 {
+            out.push(prefix.clone())
+        }
+        prefix = child_path(prefix, parts[i])
+    }
+    out
+}
+
 priv fn last_slash(path: str) -> u64 {
     let found: u64 = 0
     for i in 0..path.len() {

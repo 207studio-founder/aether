@@ -1,7 +1,8 @@
 namespace aether_mcp;
 
 pub service ToolHost {
-    fn execute(call: aether_core.ToolCall) -> aether_core.ToolResult;
+    fn execute(call: aether_core.ToolCall) -> aether_exec.executor.ExecOutcome;
+    fn detach_after(call: aether_core.ToolCall) -> Option<u64>;
     fn read_only() -> bool;
     fn is_mutating(cmd: str) -> bool;
     fn diet(cmd: str, output: str) -> str;
@@ -11,20 +12,11 @@ pub service ToolHost {
     fn job_kill(job_id: str);
 }
 
-pub fn detach_requested(arguments: std.json.Value) -> bool {
-    if aether_mcp.u64_member(arguments, "detach_after_s") is .Some(secs) {
-        return secs > 0
-    }
-    let .Some(text) = aether_mcp.str_member(arguments, "detach_after_s") else { return false }
-    let parsed: Option<u64> = try std.num.parse_u64(text.trim())
-    (parsed ?? 0) > 0
-}
-
 pub service ClaudeAccounts {
     fn len() -> u64;
-    fn pick_next() -> Option<str>;
-    fn pick_next_healthy() -> Option<str>;
-    fn report_failure(dir: str, failure: aether_agent.substrate.ClaudeAccountFailure);
+    fn pick_next() -> Option<str> fails { aether_mcp.mcp.WrapError };
+    fn pick_next_healthy() -> Option<str> fails { aether_mcp.mcp.WrapError };
+    fn report_failure(dir: str, failure: aether_agent.substrate.ClaudeAccountFailure) fails { aether_mcp.mcp.WrapError };
 }
 
 pub service DoneCheck {

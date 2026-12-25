@@ -68,17 +68,17 @@ test "exit hook blocks until supervisor observes exit 0 on current state" {
 
             let ready = std.path.join(ws, "ready.txt")
             write_file(ready, "ok\n")?
-            let state1: str = ""
-            if hook.evaluate(ws) is .Pass { receipts, state_hash } {
+            let state1: WorkspaceState = .Incomplete { reason: "unset" }
+            if hook.evaluate(ws) is .Pass { receipts, state } {
                 assert receipts.len() == 1
                 assert receipts[0].exit_code == 0
-                state1 = state_hash.clone()
+                state1 = state.clone()
             } else {
                 std.test.fail_msg("expected pass")
             }
 
             write_file(ready, "changed\n")?
-            let state2 = workspace_state_hash(ws)
+            let state2 = workspace_state(ws)
             assert state1 != state2
             std.sys.Fs.remove(ready)?
             if hook.evaluate(ws) is .Retry { attempt, .. } {
@@ -120,7 +120,7 @@ test "loads json and line spec files" {
         defer aether_agent.close_temp_dir(move dir)
         write_file(std.path.join(ws, "checks.json"), "{\"checks\":[{\"id\":\"lint\",\"cmd\":\"echo ok\"},{\"cmd\":\"true\"}]}")?
         let hook = ExitHook.from_cli(ws, ["@checks.json"], .None, 4)?
-        let checks = hook.checks()
+        let checks = hook.checks.clone()
         assert checks.len() == 2
         assert checks[0].id == "lint"
         assert checks[0].cmd == "echo ok"
@@ -155,7 +155,7 @@ test "every done check result is recorded whether it passes, fails or comes from
         defer aether_agent.close_temp_dir(move dir)
         let log: std.sync.Shared<std.sync.Mutex<CheckLog>> = std.sync.Shared.new_mutex<CheckLog>(CheckLog {})
         defer std.sync.Shared.release_mutex(move log)
-        let state_hash = workspace_state_hash(ws)
+        let state_hash = workspace_state(ws).label()
         let cached: Set<str> = Set.new()
         cached.insert(aether_supervisor.receipt_cache_key(state_hash, ".", "hit", "default"))
         provide { Runner.Recording(std.sync.Shared.share(log), move cached) } {
@@ -170,5 +170,187 @@ test "every done check result is recorded whether it passes, fails or comes from
             seen.push("${r.id}:${r.cmd}:${r.exit_code}:${r.cached}")
         }
         assert std.text.join(seen, " ") == "check_1:good:0:false check_2:bad:3:false check_3:hit:0:true check_1:good:0:true check_2:bad:3:false check_3:hit:0:true"
+    }
+}
+
+struct ProbeLog {
+    ran: Vec<str> = []
+    stored: u64 = 0
+    released: u64 = 0
+}
+
+layer Runner.Probe(move log: std.sync.Shared<std.sync.Mutex<ProbeLog>>, ws: str): Runner needs { std.sys.Fs } {
+    fn run_shell(cmd: str, cwd: Option<str>, timeout_s: Option<u64>) -> aether_exec.shell.ShellOutcome fails { aether_exec.shell.ShellError } {
+        std.sync.Shared.with_mutex(log, { mut l => l.ran.push(cmd.clone()) })
+        if cmd == "rewrite" {
+            try { std.sys.Fs.write(std.path.join(ws, "src.txt"), std.bytes.of_str("rewritten"))? } catch { std.sys.IoError { .. } => fail aether_exec.shell.ShellError.Io("write") }
+        }
+        aether_exec.shell.ShellOutcome { exit_code: 0, output: "", elapsed_ms: 1, truncated_ram_cap: false, reaped_background: 0 }
+    }
+    fn default_shell_timeout_s() -> Option<u64> { .None }
+    fn claim_receipt(key: str) -> Option<aether_supervisor.CachedReceipt> { .None }
+    fn store_receipt(move receipt: aether_supervisor.CachedReceipt) {
+        std.sync.Shared.with_mutex(log, { mut l => l.stored += 1 })
+    }
+    fn release_receipt(key: str) {
+        std.sync.Shared.with_mutex(log, { mut l => l.released += 1 })
+    }
+    fn record_check(check: aether_core.CheckRecord, cwd: Option<str>) {}
+}
+
+priv fn ran_of(log: std.sync.Shared<std.sync.Mutex<ProbeLog>>) -> str {
+    std.text.join(std.sync.Shared.with_mutex(log, { mut l => l.ran.clone() }), ",")
+}
+
+priv fn stored_of(log: std.sync.Shared<std.sync.Mutex<ProbeLog>>) -> u64 {
+    std.sync.Shared.with_mutex(log, { mut l => l.stored })
+}
+
+priv fn run_tool(dir: str, program: str, args: Vec<str>) needs { std.sys.Process, std.test.Asserts } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = dir.clone()
+    for arg in args { cmd.args.push(arg.clone()) }
+    assert (try std.sys.Process.run_status(cmd)) is .Ok(out) && out.status is .Code { code } && code == 0
+}
+
+priv fn complete(state: WorkspaceState) -> bool {
+    state is .Complete { .. }
+}
+
+test "entries sharing an id both run because receipts are keyed on check identity" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hook-identity")?
+        let ws = dir.path().clone()
+        defer aether_agent.close_temp_dir(move dir)
+        let log: std.sync.Shared<std.sync.Mutex<ProbeLog>> = std.sync.Shared.new_mutex<ProbeLog>(ProbeLog {})
+        defer std.sync.Shared.release_mutex(move log)
+        provide { Runner.Probe(std.sync.Shared.share(log), ws.clone()) } {
+            let hook = build_hook([DoneCheck { id: "x", cmd: "one", cwd: .None, timeout_s: .None }, DoneCheck { id: "x", cmd: "two", cwd: .None, timeout_s: .None }], [], 3)
+            assert outcome_tag(hook.evaluate(ws)) == "pass"
+        }
+        assert ran_of(log) == "one,two"
+    }
+}
+
+test "spec loading rejects an empty file after another check and duplicate ids" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hook-load")?
+        let ws = dir.path().clone()
+        defer aether_agent.close_temp_dir(move dir)
+        write_file(std.path.join(ws, "empty.txt"), "# nothing\n")?
+        write_file(std.path.join(ws, "dup.json"), "[{\"id\":\"a\",\"cmd\":\"true\"},{\"id\":\"a\",\"cmd\":\"false\"}]")?
+        write_file(std.path.join(ws, "lines.txt"), "true\n")?
+        assert (try ExitHook.from_cli(ws, ["true", "@empty.txt"], .None, 1)).is_err()
+        assert (try ExitHook.from_cli(ws, ["@dup.json"], .None, 1)).is_err()
+        let merged = ExitHook.from_cli(ws, ["@lines.txt", "false"], .Some("lines.txt"), 1)?
+        let ids: Vec<str> = []
+        for check in merged.checks { ids.push(check.id.clone()) }
+        assert std.text.join(ids, ",") == "check_1,check_2,check_3"
+    }
+}
+
+test "a git subdirectory state follows dirty content and its own prefix" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hook-git")?
+        let ws = dir.path().clone()
+        defer aether_agent.close_temp_dir(move dir)
+        run_tool(ws, "git", ["init", "-q"])
+        let a = std.path.join(ws, "pkg/a")
+        let b = std.path.join(ws, "pkg/b")
+        std.sys.Fs.make_dir_all(a)?
+        std.sys.Fs.make_dir_all(b)?
+        write_file(std.path.join(a, "f"), "one")?
+        let first = workspace_state(a)
+        write_file(std.path.join(a, "f"), "two")?
+        let second = workspace_state(a)
+        assert complete(first) && complete(second)
+        assert first != second
+        assert second != workspace_state(b)
+
+        std.sys.Fs.make_dir_all(std.path.join(a, ".aether"))?
+        write_file(std.path.join(a, ".aether/task.json"), "{}")?
+        assert workspace_state(a) == second
+
+        run_tool(ws, "git", ["add", "pkg/a/f"])
+        std.sys.Fs.remove(std.path.join(a, "f"))?
+        assert complete(workspace_state(a))
+    }
+}
+
+test "unreadable nested and too deep content makes the state incomplete and uncached" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hook-incomplete")?
+        let root = dir.path().clone()
+        defer aether_agent.close_temp_dir(move dir)
+
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "nested"))?
+        run_tool(repo, "git", ["init", "-q"])
+        run_tool(std.path.join(repo, "nested"), "git", ["init", "-q"])
+        write_file(std.path.join(repo, "nested/f"), "x")?
+        assert !complete(workspace_state(repo))
+
+        let locked = std.path.join(root, "locked")
+        std.sys.Fs.make_dir_all(locked)?
+        write_file(std.path.join(locked, "secret"), "x")?
+        run_tool(locked, "/bin/chmod", ["000", "secret"])
+        assert !complete(workspace_state(locked))
+
+        for name in ["walked", "tracked"] {
+            let outer = std.path.join(root, name)
+            std.sys.Fs.make_dir_all(std.path.join(outer, "shut"))?
+            write_file(std.path.join(outer, "shut/f"), "x")?
+            if name == "tracked" { run_tool(outer, "git", ["init", "-q"]) }
+            assert complete(workspace_state(outer))
+            run_tool(outer, "/bin/chmod", ["000", "shut"])
+            let shut = workspace_state(outer)
+            run_tool(outer, "/bin/chmod", ["700", "shut"])
+            assert !complete(shut)
+        }
+
+        let deep = std.path.join(root, "deep")
+        std.sys.Fs.make_dir_all(std.path.join(deep, "a/b/c/d/e/f/g/h/i/j/k/l/m/n"))?
+        assert !complete(workspace_state(deep))
+
+        let log: std.sync.Shared<std.sync.Mutex<ProbeLog>> = std.sync.Shared.new_mutex<ProbeLog>(ProbeLog {})
+        defer std.sync.Shared.release_mutex(move log)
+        provide { Runner.Probe(std.sync.Shared.share(log), deep.clone()) } {
+            let hook = ExitHook.from_cli(deep, ["one"], .None, 3)?.with_receipt_cache(true)
+            assert outcome_tag(hook.evaluate(deep)) == "pass"
+            assert outcome_tag(hook.evaluate(deep)) == "pass"
+        }
+        assert ran_of(log) == "one,one"
+        assert stored_of(log) == 0
+    }
+}
+
+test "a check is passed only for the state it left untouched" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hook-rewrite")?
+        let ws = dir.path().clone()
+        defer aether_agent.close_temp_dir(move dir)
+        write_file(std.path.join(ws, "src.txt"), "original")?
+        let log: std.sync.Shared<std.sync.Mutex<ProbeLog>> = std.sync.Shared.new_mutex<ProbeLog>(ProbeLog {})
+        defer std.sync.Shared.release_mutex(move log)
+        provide { Runner.Probe(std.sync.Shared.share(log), ws.clone()) } {
+            let hook = ExitHook.from_cli(ws, ["rewrite"], .None, 3)?.with_receipt_cache(true)
+            assert outcome_tag(hook.evaluate(ws)) == "retry"
+            assert stored_of(log) == 0
+            assert std.sync.Shared.with_mutex(log, { mut l => l.released }) == 1
+            assert outcome_tag(hook.evaluate(ws)) == "pass"
+            assert stored_of(log) == 1
+
+            write_file(std.path.join(ws, "src.txt"), "original")?
+            let chain = ExitHook.from_cli(ws, ["early", "rewrite"], .None, 3)?
+            if chain.evaluate(ws) is .Retry { failed, .. } {
+                let ids: Vec<str> = []
+                for f in failed { ids.push(f.cmd.clone()) }
+                ids.sort()
+                assert std.text.join(ids, ",") == "early,rewrite"
+            } else {
+                std.test.fail_msg("a later rewrite must invalidate the earlier pass")
+            }
+            assert outcome_tag(chain.evaluate(ws)) == "pass"
+        }
     }
 }

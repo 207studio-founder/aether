@@ -66,9 +66,27 @@ test "helper resolution prefers sibling binary then cli then nothing" {
     }
 }
 
-test "fd sweep plan stays within bounds" {
-    provide { Posix, std.sys.Host } {
-        let plan = compute_fd_sweep_plan()
-        assert plan.limit >= 64 && plan.limit <= 65536
+priv fn open_descriptors() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list("/dev/fd")?.len()
+}
+
+test "failed spawns release every descriptor they opened" {
+    provide { std.os.Libc, std.sys.ProcSys, ProcInfo, Posix, aether_exec.win32.Kernel32, std.sys.Host } {
+        let launchers: Vec<SupervisorLauncher> = [.InProcess, .HelperBinary("/nonexistent/aether-helper"), .HelperBinary("/usr/bin/true")]
+        let before = open_descriptors()?
+        for launcher in launchers {
+            for _ in 0..100 {
+                let spec = SpawnSpec { program: "/nonexistent/aether-program", args: [], cwd: "/", env: [], timeout_ms: 1000, cancel_grace_ms: 10, drain_grace_ms: 10 }
+                let reason: str = try {
+                    let sup = SupervisedProcess.spawn(launcher, move spec, true)?
+                    sup.close()
+                    ""
+                } catch {
+                    SupervisorError { reason } => reason.clone(),
+                }
+                assert !reason.is_empty()
+            }
+        }
+        assert open_descriptors()? < before + 100
     }
 }

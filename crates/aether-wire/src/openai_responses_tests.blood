@@ -14,15 +14,15 @@ priv fn test_reasoning(id: str, encrypted: str, move summary: Vec<std.json.Value
 
 test "openai_responses_stream_decodes_text_function_and_usage" {
     let messages: Vec<aether_core.Message> = [aether_core.Message.user_text("hi")]
-    let body = aether_wire.openai_responses.build_body(CompletionRequest {
+    let body = test_wire_body(.OpenAiResponses, CompletionRequest {
         model: "gpt-6.1-terra",
         system_prompt: "sys",
         messages,
         max_tokens: .Some(1024),
-        reasoning_effort: .Some("medium"),
+        reasoning_effort: .Some(.Medium),
         prompt_cache_key: .Some("aether:s-1"),
         service_tier: .Some("priority"),
-    })
+    })?
     assert test_at(body, "store").as_bool() == .Some(false)
     assert test_str(body, "reasoning.effort") == "medium"
     assert test_str(body, "prompt_cache_key") == "aether:s-1"
@@ -74,7 +74,7 @@ test "openai_responses_replays_reasoning_in_order_and_guards_mismatch_or_orphan"
         system_prompt: "sys",
         messages,
         tools: test_exec_tools(),
-        reasoning_effort: .Some("high"),
+        reasoning_effort: .Some(.High),
         prompt_cache_key: .Some("aether:t1:e0"),
     })
     assert test_at(body, "include") == test_json(r#"["reasoning.encrypted_content"]"#)

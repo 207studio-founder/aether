@@ -1,0 +1,30 @@
+namespace aether_exec.executor
+
+test "a detached job spec launches exactly like the foreground request" {
+    provide { std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, aether_exec.services.Seatbelt.Live, std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("plan-eq")?
+        defer std.test.TempDir.close_quiet(move t)
+        for dir in ["ws", "vault", "ref", "scratch"] { std.sys.Fs.make_dir_all(std.path.join(t.path(), dir))? }
+        let hooks = aether_exec.hook_runner.HookRunner.from_config(aether_policy.HooksConfig { pre_tool: [], post_tool: [] })
+        let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
+        let settings = ExecSettings.new(std.path.join(t.path(), "ws"), .WorkspaceWrite, .Auto, move hooks, move blobs, .Some(std.path.join(t.path(), "vault")))?
+        settings.with_operator_roots([std.path.join(t.path(), "ref")], .Some(std.path.join(t.path(), "scratch")))
+        settings.with_ledger_path(.Some(std.path.join(t.path(), "state/ledger.json")))
+        let job_dir = std.path.join(t.path(), "jobs")
+        settings.with_job_dir(.Some(job_dir.clone()))
+        settings.with_supervisor(.InProcess)
+        let args = ShellArgs { cmd: "true", timeout_s: .Some(Seconds { value: 7 }), cwd: .None, detach_after_s: .None }
+
+        let first = aether_exec.shell.ShellSession.in_process()
+        defer first.close()
+        let foreground = aether_exec.shell.LaunchPlan.build(shell_request(settings, args), settings.gate, mut first)?
+
+        let spec = std.json.decode<aether_exec.job_client.AsyncJobSpec>(std.json.encode(job_spec(settings, args)))?
+        let second = aether_exec.shell.ShellSession.in_process()
+        defer second.close()
+        let detached = aether_exec.shell.LaunchPlan.build(spec.shell_request(job_dir, .InProcess), spec.gate()?, mut second)?
+
+        assert std.json.encode(detached.spec) == std.json.encode(foreground.spec)
+        assert std.json.encode(foreground.spec).contains("scratch")
+    }
+}

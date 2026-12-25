@@ -386,16 +386,33 @@ priv fn param(params: std.json.Value, key: str) -> Option<std.json.Value> {
     if params.get_view(key) is .Some(v) { .Some(v.to_owned()) } else { .None }
 }
 
-priv fn param_str(params: std.json.Value, key: str) -> Option<str> {
-    if params.get_view(key) is .Some(v) { v.as_str() } else { .None }
+priv fn non_null_param(params: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(value) = param(params, key) else { return .None }
+    if value.is_null() { .None } else { .Some(value) }
 }
 
-priv fn param_bool(params: std.json.Value, key: str) -> Option<bool> {
-    if params.get_view(key) is .Some(v) { v.as_bool() } else { .None }
+priv fn param_str(params: std.json.Value, key: str) -> Option<str> fails { Fault } {
+    let .Some(value) = non_null_param(params, key) else { return .None }
+    let .Some(text) = value.as_str() else { fail Fault { code: -32602i32, message: "$key must be a string" } }
+    .Some(text.clone())
 }
 
-priv fn non_empty_param(params: std.json.Value, key: str) -> Option<str> {
-    let text: str = trimmed(param_str(params, key) ?? "")
+priv fn param_bool(params: std.json.Value, key: str) -> Option<bool> fails { Fault } {
+    let .Some(value) = non_null_param(params, key) else { return .None }
+    let .Some(flag) = value.as_bool() else { fail Fault { code: -32602i32, message: "$key must be a boolean" } }
+    .Some(flag)
+}
+
+priv fn param_u64(params: std.json.Value, key: str) -> Option<u64> fails { Fault } {
+    let .Some(value) = non_null_param(params, key) else { return .None }
+    let .Some(number) = value.as_u64() else {
+        fail Fault { code: -32602i32, message: "$key must be an unsigned integer" }
+    }
+    .Some(number)
+}
+
+priv fn non_empty_param(params: std.json.Value, key: str) -> Option<str> fails { Fault } {
+    let text: str = trimmed(param_str(params, key)? ?? "")
     if text.is_empty() { .None } else { .Some(text) }
 }
 
@@ -411,12 +428,20 @@ priv fn parse_limit_u32(params: std.json.Value, field: str, fallback: Option<u32
     }
 }
 
-priv fn parse_sandbox_policy(raw: Option<str>) -> aether_policy.SandboxPolicy fails { Fault } {
-    let name: str = trimmed(raw ?? "")
-    if name.is_empty() || name == "workspace_write" || name == "workspace-write" { return .WorkspaceWrite }
-    if name == "read_only" || name == "read-only" { return .ReadOnly }
-    if name == "full_access" || name == "full-access" { return .FullAccess }
-    fail Fault { code: -32602i32, message: "invalid sandbox_policy: $name" }
+priv fn parse_sandbox_policy(params: std.json.Value) -> Option<aether_policy.SandboxPolicy> fails { Fault } {
+    let .Some(name) = param_str(params, "sandbox_policy")? else { return .None }
+    let .Some(policy) = aether_policy.SandboxPolicy.from_wire_name(name) else {
+        fail Fault { code: -32602i32, message: "invalid sandbox_policy: $name" }
+    }
+    .Some(policy)
+}
+
+priv fn parse_effort(raw: Option<str>) -> Option<aether_wire.ReasoningEffort> fails { Fault } {
+    let .Some(name) = raw else { return .None }
+    let .Some(effort) = aether_wire.ReasoningEffort.parse(name) else {
+        fail Fault { code: -32602i32, message: "invalid reasoning_effort: $name" }
+    }
+    .Some(effort)
 }
 
 priv fn parse_billing_policy(raw: Option<str>) -> aether_auth.BillingPolicy fails { Fault } {
@@ -445,11 +470,11 @@ priv fn parse_turn_media(params: std.json.Value, raw_prompt: str, provider: str)
         if media.len() > MAX_MEDIA_ITEMS { bad_params("too many media items (max $MAX_MEDIA_ITEMS)")? }
         for i in 0..media.len() {
             if media.at_view(i) is .Some(item) {
-                let mime: str = trimmed(param_str(item, "mime_type") ?? "")
+                let mime: str = trimmed(param_str(item, "mime_type")? ?? "")
                 if mime != "image/png" && mime != "image/jpeg" && mime != "image/webp" && mime != "image/gif" {
                     bad_params("unsupported media mime_type: $mime")?
                 }
-                let data: str = trimmed(param_str(item, "data_base64") ?? "")
+                let data: str = trimmed(param_str(item, "data_base64")? ?? "")
                 if data.is_empty() { bad_params("media data_base64 cannot be empty")? }
                 let decoded: Vec<u8> = try {
                     std.enc.base64_decode_vec(std.bytes.of_str(data), std.enc.Base64.Standard)?
@@ -509,43 +534,51 @@ priv fn task_state_path(paths: AppPaths, sid: str) -> str {
     std.path.join_in(std.path.host_flavor(), paths.state_dir, "$sid.task.json")
 }
 
-priv fn path_present(path: str) -> bool needs { std.sys.Fs } {
+priv fn path_present(path: str) -> bool needs { std.sys.Fs } fails { Fault } {
     try { std.sys.Fs.exists(path)? } catch {
-        std.sys.IoError { .. } => false,
+        std.sys.IoError { .. } => fail Fault { code: -32000i32, message: "cannot inspect $path" },
     }
 }
 
-priv fn session_exists_on_disk(paths: AppPaths, sid: str) -> bool needs { std.sys.Fs } {
-    path_present(std.path.join_in(std.path.host_flavor(), paths.sessions_dir, "$sid.jsonl")) || path_present(task_state_path(paths, sid))
+priv fn session_exists_on_disk(paths: AppPaths, sid: str) -> bool needs { std.sys.Fs } fails { Fault } {
+    path_present(std.path.join_in(std.path.host_flavor(), paths.sessions_dir, "$sid.jsonl"))?
+        || path_present(task_state_path(paths, sid))?
 }
 
-priv fn move_if_present(from_dir: str, to_dir: str, name: str) needs { std.sys.Fs } {
+priv fn move_if_present(from_dir: str, to_dir: str, name: str) needs { std.sys.Fs } fails { ServeError } {
     let source: str = std.path.join_in(std.path.host_flavor(), from_dir, name)
-    if !path_present(source) { return }
-    let _moved: bool = try {
-        std.sys.Fs.rename(source, std.path.join_in(std.path.host_flavor(), to_dir, name))?
-        true
+    try {
+        if std.sys.Fs.exists(source)? {
+            std.sys.Fs.rename(source, std.path.join_in(std.path.host_flavor(), to_dir, name))?
+        }
     } catch {
-        std.sys.IoError { .. } => false,
+        std.sys.IoError { .. } => fail ServeError { message: "failed to archive $source" },
     }
 }
 
-priv fn archive_temp_sessions(paths: AppPaths, sids: Vec<str>) needs { std.sys.Fs } {
-    if sids.is_empty() { return }
-    let sessions_archive: str = std.path.join_in(std.path.host_flavor(), paths.sessions_dir, "archived")
-    let state_archive: str = std.path.join_in(std.path.host_flavor(), paths.state_dir, "archived")
-    let _made: bool = try {
-        std.sys.Fs.make_dir_all(sessions_archive)?
-        std.sys.Fs.make_dir_all(state_archive)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
+priv fn create_archive_dir(base: str, run: str) -> str needs { std.sys.Fs } fails { ServeError } {
+    let dir: str = std.path.join_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), base, "archived"), run)
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => fail ServeError { message: "failed to create archive directory $dir" },
     }
+    dir
+}
+
+priv fn archive_temp_sessions(paths: AppPaths, sids: Vec<str>)
+    needs { std.sys.Fs, std.sys.Random }
+    fails { ServeError }
+{
+    if sids.is_empty() { return }
+    let run: str = try { random_suffix(16)? } catch {
+        Fault { message, .. } => fail ServeError { message },
+    }
+    let sessions_archive: str = create_archive_dir(paths.sessions_dir, run)?
+    let state_archive: str = create_archive_dir(paths.state_dir, run)?
     for sid in sids {
-        move_if_present(paths.sessions_dir, sessions_archive, "$sid.jsonl")
-        move_if_present(paths.state_dir, state_archive, "$sid.task.json")
-        move_if_present(paths.state_dir, state_archive, "$sid.receipts.jsonl")
-        move_if_present(paths.state_dir, state_archive, "$sid.usage.jsonl")
+        move_if_present(paths.sessions_dir, sessions_archive, "$sid.jsonl")?
+        move_if_present(paths.state_dir, state_archive, "$sid.task.json")?
+        move_if_present(paths.state_dir, state_archive, "$sid.receipts.jsonl")?
+        move_if_present(paths.state_dir, state_archive, "$sid.usage.jsonl")?
     }
 }
 
@@ -554,7 +587,7 @@ priv fn open_session(
     config: ServerConfig,
     sid: str,
     workspace: str,
-    goal: str,
+    goal: Option<str>,
     sandbox_policy: aether_policy.SandboxPolicy,
     require_approval: bool,
     system_prompt: Option<str>,
@@ -563,16 +596,14 @@ priv fn open_session(
     fails { Fault }
 {
     require_session_id(sid)?
-    let state_path: str = task_state_path(config.paths, sid)
-    try {
-        aether_core.TaskState.update_locked(state_path, sid, goal, { mut _state => () })?
-    } catch {
-        e => fail Fault { code: -32000i32, message: e.message() },
-    }
+    let existed: bool = session_exists_on_disk(config.paths, sid)?
     let spec: SessionSpec = SessionSpec {
         session_id: sid.clone(),
         workspace: workspace.clone(),
-        goal: goal.clone(),
+        goal: match goal {
+            .Some(g) => .Some(g.clone()),
+            .None => .None,
+        },
         sandbox: config.sandbox,
         sandbox_policy,
         require_approval,
@@ -599,7 +630,7 @@ priv fn open_session(
         require_approval,
     }
     server.sessions.insert(sid.clone(), move entry)
-    if server.created.insert(sid.clone()) { server.created_order.push(sid.clone()) }
+    if !existed && server.created.insert(sid.clone()) { server.created_order.push(sid.clone()) }
 }
 
 priv fn do_initialize(config: ServerConfig) -> str needs { Engine } {
@@ -706,9 +737,9 @@ priv fn do_providers() -> str needs { Engine } {
 }
 
 priv fn do_add_key(params: std.json.Value) -> str needs { Engine, std.sys.Random } fails { Fault } {
-    let provider: str = non_empty_param(params, "provider") ?? ""
-    let api_key: str = non_empty_param(params, "api_key") ?? non_empty_param(params, "key") ?? ""
-    let label: str = non_empty_param(params, "label") ?? "default"
+    let provider: str = non_empty_param(params, "provider")? ?? ""
+    let api_key: str = non_empty_param(params, "api_key")? ?? non_empty_param(params, "key")? ?? ""
+    let label: str = non_empty_param(params, "label")? ?? "default"
     if provider.is_empty() || api_key.is_empty() { bad_params("provider and non-empty api_key are required")? }
     if Engine.default_model(provider).is_none() { bad_params("unknown provider: $provider")? }
     let suffix: str = random_suffix(6)?
@@ -727,7 +758,7 @@ priv fn do_add_key(params: std.json.Value) -> str needs { Engine, std.sys.Random
 }
 
 priv fn do_remove_account(params: std.json.Value) -> str needs { Engine } fails { Fault } {
-    let account: str = non_empty_param(params, "id") ?? ""
+    let account: str = non_empty_param(params, "id")? ?? ""
     if account.is_empty() { bad_params("id is required")? }
     let removed: bool = try { Engine.remove_account(account)? } catch {
         EngineError { message } => fail Fault { code: -32000i32, message: "failed to remove account: $message" },
@@ -767,7 +798,7 @@ priv fn do_session_create(mut server: Server, config: ServerConfig, params: std.
     needs { Engine, std.sys.Fs, std.sys.Random }
     fails { Fault }
 {
-    let sid: str = match param_str(params, "session_id") {
+    let sid: str = match param_str(params, "session_id")? {
         .Some(s) => s.clone(),
         .None => {
             let suffix: str = random_suffix(8)?
@@ -775,11 +806,14 @@ priv fn do_session_create(mut server: Server, config: ServerConfig, params: std.
         },
     }
     require_session_id(sid)?
-    let policy: aether_policy.SandboxPolicy = parse_sandbox_policy(param_str(params, "sandbox_policy"))?
-    let workspace: str = param_str(params, "workspace") ?? config.default_workspace.clone()
-    let goal: str = param_str(params, "goal") ?? "rpc session"
-    let system_prompt: Option<str> = non_empty_param(params, "system_prompt")
-    let approval: bool = param_bool(params, "require_approval") ?? false
+    if server.active is .Some(turn) && turn.session_id == sid {
+        fail Fault { code: -32003i32, message: "cannot recreate session while turn is active" }
+    }
+    let policy: aether_policy.SandboxPolicy = parse_sandbox_policy(params)? ?? .WorkspaceWrite
+    let workspace: str = param_str(params, "workspace")? ?? config.default_workspace.clone()
+    let goal: Option<str> = non_empty_param(params, "goal")?
+    let system_prompt: Option<str> = non_empty_param(params, "system_prompt")?
+    let approval: bool = param_bool(params, "require_approval")? ?? false
     open_session(mut server, config, sid, workspace, goal, policy, approval, system_prompt)?
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
@@ -796,7 +830,7 @@ priv fn require_inspectable(server: Server, config: ServerConfig, sid: str) -> b
         fail Fault { code: -32003i32, message: "cannot inspect session while turn is active" }
     }
     if server.sessions.contains(sid) { return true }
-    if !session_exists_on_disk(config.paths, sid) { bad_params("unknown session: $sid")? }
+    if !session_exists_on_disk(config.paths, sid)? { bad_params("unknown session: $sid")? }
     false
 }
 
@@ -812,7 +846,7 @@ priv fn do_session_tree(server: Server, config: ServerConfig, params: std.json.V
     needs { Engine, std.sys.Fs }
     fails { Fault }
 {
-    let sid: str = param_str(params, "session_id") ?? ""
+    let sid: str = param_str(params, "session_id")? ?? ""
     let _live: bool = require_inspectable(server, config, sid)?
     try { string_object("tree", Engine.session_tree(config.paths.sessions_dir, sid)?) } catch {
         EngineError { message } => fail Fault { code: -32000i32, message },
@@ -823,9 +857,9 @@ priv fn do_session_rewind(server: Server, config: ServerConfig, params: std.json
     needs { Engine, std.sys.Fs }
     fails { Fault }
 {
-    let sid: str = param_str(params, "session_id") ?? ""
-    let target: str = param_str(params, "target") ?? ""
-    let note: str = param_str(params, "note") ?? "rpc rewind"
+    let sid: str = param_str(params, "session_id")? ?? ""
+    let target: str = param_str(params, "target")? ?? ""
+    let note: str = param_str(params, "note")? ?? "rpc rewind"
     let _live: bool = require_inspectable(server, config, sid)?
     try {
         string_object("new_head", Engine.rewind_session(config.paths.sessions_dir, sid, target, note)?)
@@ -838,7 +872,7 @@ priv fn do_task_state(server: Server, config: ServerConfig, params: std.json.Val
     needs { Engine, std.sys.Fs }
     fails { Fault }
 {
-    let sid: str = param_str(params, "session_id") ?? ""
+    let sid: str = param_str(params, "session_id")? ?? ""
     let live: bool = require_inspectable(server, config, sid)?
     let state_json: str = ""
     let capsule: str = ""
@@ -891,12 +925,13 @@ priv fn send_decision(links: Links, allow: bool, reason: Option<str>) -> bool {
 }
 
 priv fn do_approval(mut server: Server, links: Links, params: std.json.Value) -> str fails { Fault } {
-    let approval: str = param_str(params, "approval_id") ?? ""
-    let reason: Option<str> = non_empty_param(params, "reason")
-    if approval.is_empty() || param_bool(params, "allow").is_none() {
+    let approval: str = param_str(params, "approval_id")? ?? ""
+    let reason: Option<str> = non_empty_param(params, "reason")?
+    let answer: Option<bool> = param_bool(params, "allow")?
+    if approval.is_empty() || answer.is_none() {
         bad_params("approval_id and allow(bool) are required")?
     }
-    let allow: bool = param_bool(params, "allow") ?? false
+    let allow: bool = answer ?? false
     if !(server.pending_approval is .Some(pending) && pending == approval) {
         bad_params("unknown approval_id: $approval")?
     }
@@ -1001,6 +1036,10 @@ priv fn take_active(mut server: Server) -> Option<ActiveTurn> {
     std.mem.replace(mut server.active, .None)
 }
 
+priv fn abandon_turn(mut server: Server, turn: ActiveTurn, message: str) {
+    if !turn.is_notification { server.out.push(error_line(turn.id_json, -32005i32, message)) }
+}
+
 priv fn do_cancel(
     mut server: Server,
     config: ServerConfig,
@@ -1010,7 +1049,7 @@ priv fn do_cancel(
     needs { std.sys.Random, std.sys.Clock }
     fails { Fault }
 {
-    let target: Option<str> = non_empty_param(params, "session_id")
+    let target: Option<str> = non_empty_param(params, "session_id")?
     let matches_active: bool = match server.active {
         .Some(turn) => match target {
             .Some(s) => s == turn.session_id,
@@ -1069,12 +1108,12 @@ priv fn do_cancel(
 }
 
 priv fn do_steer(server: Server, links: Links, params: std.json.Value) -> str fails { Fault } {
-    let text: str = non_empty_param(params, "text")
-        ?? non_empty_param(params, "message")
-        ?? non_empty_param(params, "prompt")
+    let text: str = non_empty_param(params, "text")?
+        ?? non_empty_param(params, "message")?
+        ?? non_empty_param(params, "prompt")?
         ?? ""
     if text.is_empty() { bad_params("non-empty text is required for turn/steer")? }
-    let target: str = non_empty_param(params, "session_id") ?? ""
+    let target: str = non_empty_param(params, "session_id")? ?? ""
     let session: str = match server.active {
         .Some(turn) => if target.is_empty() || target == turn.session_id { turn.session_id.clone() } else { "" },
         .None => "",
@@ -1109,6 +1148,21 @@ priv fn drain_channels(links: Links) {
     }
 }
 
+priv fn require_same_security(
+    server: Server,
+    sid: str,
+    policy: Option<aether_policy.SandboxPolicy>,
+    approval: Option<bool>,
+) -> () fails { Fault } {
+    let .Some(entry) = server.sessions.get_view(sid) else { return }
+    if policy is .Some(asked) && asked != entry.sandbox_policy {
+        bad_params("sandbox_policy differs from the open session")?
+    }
+    if approval is .Some(asked) && asked != entry.require_approval {
+        bad_params("require_approval differs from the open session")?
+    }
+}
+
 priv fn start_turn(
     mut server: Server,
     config: ServerConfig,
@@ -1120,18 +1174,19 @@ priv fn start_turn(
     needs { Engine, std.sys.Fs }
     fails { Fault }
 {
-    let sid: str = param_str(params, "session_id") ?? ""
+    let sid: str = param_str(params, "session_id")? ?? ""
     if server.active.is_some() { fail Fault { code: -32003i32, message: "another turn is already active" } }
     require_session_id(sid)?
-    let raw_prompt: str = param_str(params, "prompt") ?? ""
-    let provider: str = param_str(params, "provider") ?? "openai"
-    let model: str = param_str(params, "model") ?? Engine.default_model(provider) ?? "gpt-6.1-terra"
-    let effort: Option<str> = match non_empty_param(params, "reasoning_effort") {
+    let raw_prompt: str = param_str(params, "prompt")? ?? ""
+    let provider: str = param_str(params, "provider")? ?? "openai"
+    let model: str = param_str(params, "model")? ?? Engine.default_model(provider) ?? "gpt-6.1-terra"
+    let effort_name: Option<str> = match non_empty_param(params, "reasoning_effort")? {
         .Some(e) => .Some(e.clone()),
-        .None => non_empty_param(params, "effort"),
+        .None => non_empty_param(params, "effort")?,
     }
-    let service_tier: Option<str> = non_empty_param(params, "service_tier")
-    let billing_mode: Option<str> = param_str(params, "billing_mode")
+    let effort: Option<aether_wire.ReasoningEffort> = parse_effort(effort_name)?
+    let service_tier: Option<str> = non_empty_param(params, "service_tier")?
+    let billing_mode: Option<str> = param_str(params, "billing_mode")?
     let billing: aether_auth.BillingPolicy = parse_billing_policy(billing_mode)?
     let max_turns: Option<u64> = parse_limit_u64(params, "max_turns", config.limits.default_max_turns)?
     let max_tokens: Option<u32> = parse_limit_u32(params, "max_tokens", config.limits.default_max_tokens)?
@@ -1141,19 +1196,21 @@ priv fn start_turn(
     } else {
         .Some(parse_limit_u64(params, "stream_idle_timeout_s", .None)?)
     }
-    let turn_id: Option<str> = non_empty_param(params, "turn_id")
-    let turn_system_prompt: Option<str> = non_empty_param(params, "system_prompt")
-    let threshold: u64 = match param(params, "compaction_threshold_tokens") {
-        .Some(v) => v.as_u64() ?? 80000,
-        .None => 80000,
-    }
+    let turn_id: Option<str> = non_empty_param(params, "turn_id")?
+    let turn_system_prompt: Option<str> = non_empty_param(params, "system_prompt")?
+    let threshold: u64 = param_u64(params, "compaction_threshold_tokens")? ?? 80000
+    let policy: Option<aether_policy.SandboxPolicy> = parse_sandbox_policy(params)?
+    let approval: Option<bool> = param_bool(params, "require_approval")?
     let (media, prompt) = parse_turn_media(params, raw_prompt, provider)?
+    let has_text: bool = !prompt.trim().is_empty()
+    if !has_text && media.is_empty() { bad_params("prompt or media is required")? }
 
+    require_same_security(server, sid, policy, approval)?
     if !server.sessions.contains(sid) {
-        let policy: aether_policy.SandboxPolicy = parse_sandbox_policy(param_str(params, "sandbox_policy"))?
-        let approval: bool = param_bool(params, "require_approval") ?? false
+        let goal: Option<str> = if has_text { .Some(prompt.clone()) } else { .None }
         open_session(
-            mut server, config, sid, config.default_workspace, prompt, policy, approval, turn_system_prompt,
+            mut server, config, sid, config.default_workspace, goal,
+            policy ?? .WorkspaceWrite, approval ?? false, turn_system_prompt,
         )?
     }
     let system_prompt: Option<str> = match turn_system_prompt {
@@ -1213,10 +1270,11 @@ priv fn do_shutdown(
                 if result.outcome is .Failed { error } && error.starts_with(aether_agent.TURN_CANCEL_UNCONFIRMED_PREFIX) {
                     failure = error.clone()
                 }
-                if !turn.is_notification { server.out.push(turn_completion_line(turn, result)) }
+                complete_turn(mut server, turn, result)
             },
             .None => {
                 failure = "shutdown requested but active turn termination not confirmed within timeout"
+                abandon_turn(mut server, turn, failure)
             },
         }
     }
@@ -1248,10 +1306,14 @@ priv fn handle_line(
             return
         }
     }
-    let method: str = param_str(request, "method") ?? ""
+    let named: std.json.Value = param(request, "method") ?? std.json.Value.Null
+    let method: str = match named.as_str() {
+        .Some(name) => name.clone(),
+        .None => "",
+    }
     let version: std.json.Value = param(request, "jsonrpc") ?? std.json.Value.Null
-    if param_str(request, "method").is_none() || !(version.is_null() || version.is_str()) {
-        let detail: str = if param_str(request, "method").is_none() {
+    if !named.is_str() || !(version.is_null() || version.is_str()) {
+        let detail: str = if !named.is_str() {
             "missing field `method`"
         } else {
             "invalid type for field `jsonrpc`"
@@ -1270,6 +1332,7 @@ priv fn handle_line(
     }
     let params: std.json.Value = param(request, "params") ?? std.json.Value.Null
     let response: str = try {
+        if !(params.is_null() || params.is_object()) { bad_params("params must be an object")? }
         let result: str = match method {
             "initialize" => do_initialize(config),
             "server/metrics" => do_metrics(server, config, links.gauge),
@@ -1344,17 +1407,19 @@ priv fn serve_loop(
         server.next_frame = 0
         if server.read_error is .Some(message) { fail ServeError { message: message.clone() } }
         if server.eof {
-            if take_active(mut server) is .Some(_turn) {
+            if take_active(mut server) is .Some(turn) {
                 links.cancel.store(true, std.sync.Ordering.SeqCst)
                 deny_pending(mut server, links, "rpc stream closed")
-                let _done: Option<TurnResult> =
-                    await_turn_completion(mut server, config, events, SHUTDOWN_CANCEL_WAIT_MS)
+                match await_turn_completion(mut server, config, events, SHUTDOWN_CANCEL_WAIT_MS) {
+                    .Some(result) => complete_turn(mut server, turn, result),
+                    .None => abandon_turn(mut server, turn, "turn termination not confirmed before the rpc stream closed"),
+                }
                 flush_output(mut server, write)?
             }
             if config.limits.cleanup_on_eof {
                 server.sessions = []
                 Engine.close_sessions()
-                archive_temp_sessions(config.paths, server.created_order)
+                archive_temp_sessions(config.paths, server.created_order)?
             }
             break
         }

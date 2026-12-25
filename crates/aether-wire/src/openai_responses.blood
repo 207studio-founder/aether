@@ -129,14 +129,8 @@ pub fn build_body(req: aether_wire.CompletionRequest) -> std.json.Value {
     if !tools.is_empty() {
         body = aether_wire.jv.with_member(body, "tools", aether_wire.jv.list(tools))
     }
-    if req.reasoning_effort is .Some(effort) {
-        body = aether_wire.jv.with_member(body, "reasoning", aether_wire.jv.object([("effort", aether_wire.jv.string(effort))]))
-    }
     if req.prompt_cache_key is .Some(key) {
         body = aether_wire.jv.with_member(body, "prompt_cache_key", aether_wire.jv.string(key))
-    }
-    if req.service_tier is .Some(tier) {
-        body = aether_wire.jv.with_member(body, "service_tier", aether_wire.jv.string(tier))
     }
     body
 }
@@ -150,19 +144,29 @@ priv struct PendingFn {
 pub struct OpenAiResponsesStream {
     items: Map<str, PendingFn>,
     saw_reasoning_item: bool,
-    done_emitted: bool,
+    saw_call: bool,
+    turn: aether_wire.TurnCompletion,
 }
 
 pub fn OpenAiResponsesStream.new() -> OpenAiResponsesStream {
-    OpenAiResponsesStream { items: Map.new(), saw_reasoning_item: false, done_emitted: false }
+    OpenAiResponsesStream { items: Map.new(), saw_reasoning_item: false, saw_call: false, turn: aether_wire.TurnCompletion.new() }
 }
 
-priv fn finish_call(move entry: PendingFn, full: Option<str>) -> aether_wire.StreamEvent {
+priv fn seal_call(mut s: OpenAiResponsesStream, move entry: PendingFn, full: Option<str>, mut events: Vec<aether_wire.StreamEvent>) {
     let args: str = entry.args.clone()
     if args.is_empty() {
         if full is .Some(text) { args = text.clone() }
     }
-    .ToolCall { call: aether_core.ToolCall { id: entry.call_id.clone(), name: entry.name.clone(), arguments: aether_wire.jv.parse_or_string(args) } }
+    s.saw_call = true
+    s.turn.seal(aether_wire.RawCall { id: entry.call_id.clone(), name: entry.name.clone(), arguments: args }, mut events)
+}
+
+priv fn incomplete_reason(response: std.json.Value) -> aether_wire.StopReason {
+    match aether_wire.jv.text_at(aether_wire.jv.child(response, "incomplete_details"), "reason") ?? "" {
+        "max_output_tokens" => .MaxTokens,
+        "content_filter" => .Filtered,
+        _ => .Other,
+    }
 }
 
 priv fn decode_reasoning_item(item: std.json.Value) -> Option<aether_core.ReasoningBlock> {
@@ -194,10 +198,7 @@ priv fn is_type(item: std.json.Value, want: str) -> bool {
 pub fn OpenAiResponsesStream.decode(mut s: OpenAiResponsesStream, frame: aether_wire.SseFrame) -> Vec<aether_wire.StreamEvent> fails { aether_wire.WireError } {
     let events: Vec<aether_wire.StreamEvent> = []
     if frame.data.trim() == "[DONE]" {
-        if !s.done_emitted {
-            s.done_emitted = true
-            events.push(.Done)
-        }
+        s.turn.finish(.Other, s.items.len(), mut events)?
         return events
     }
 
@@ -214,6 +215,7 @@ pub fn OpenAiResponsesStream.decode(mut s: OpenAiResponsesStream, frame: aether_
     } else if kind == "response.output_item.added" {
         let item = aether_wire.jv.child(v, "item")
         if is_type(item, "function_call") {
+            s.turn.prove(mut events)?
             let item_id: str = aether_wire.jv.text_at(item, "id") ?? ""
             let call_id: str = aether_wire.jv.text_at(item, "call_id") ?? item_id.clone()
             s.items.insert(item_id, PendingFn { call_id, name: aether_wire.jv.text_at(item, "name") ?? "", args: "" })
@@ -229,20 +231,19 @@ pub fn OpenAiResponsesStream.decode(mut s: OpenAiResponsesStream, frame: aether_
     } else if kind == "response.function_call_arguments.done" {
         let item_id: str = aether_wire.jv.text_at(v, "item_id") ?? ""
         if s.items.remove(item_id) is .Some(entry) {
-            events.push(finish_call(move entry, aether_wire.jv.text_at(v, "arguments")))
+            seal_call(mut s, move entry, aether_wire.jv.text_at(v, "arguments"), mut events)
         }
     } else if kind == "response.output_item.done" {
         let item = aether_wire.jv.child(v, "item")
         if is_type(item, "function_call") {
             let item_id: str = aether_wire.jv.text_at(item, "id") ?? ""
             if s.items.remove(item_id) is .Some(entry) {
-                events.push(finish_call(move entry, aether_wire.jv.text_at(item, "arguments")))
+                seal_call(mut s, move entry, aether_wire.jv.text_at(item, "arguments"), mut events)
             }
         } else if is_type(item, "reasoning") {
             push_reasoning(mut s, mut events, item)
         }
     } else if kind == "response.completed" || kind == "response.incomplete" {
-        if kind == "response.incomplete" { s.items = Map.new() }
         let response = aether_wire.jv.child(v, "response")
         if !s.saw_reasoning_item {
             for item in aether_wire.jv.items_at(response, "output") {
@@ -259,20 +260,20 @@ pub fn OpenAiResponsesStream.decode(mut s: OpenAiResponsesStream, frame: aether_
                 cache_write_tokens: 0,
             } })
         }
-        if !s.done_emitted {
-            s.done_emitted = true
-            events.push(.Done)
+        let reason: aether_wire.StopReason = if kind == "response.incomplete" {
+            incomplete_reason(response)
+        } else if s.saw_call {
+            .ToolUse
+        } else {
+            .EndTurn
         }
+        s.turn.finish(reason, s.items.len(), mut events)?
     } else if kind == "response.failed" || kind == "error" {
-        fail aether_wire.WireError.ApiStatus { status: aether_wire.classify_sse_error_status(v), body: frame.data.clone() }
+        fail aether_wire.provider_error(v, frame.data)
     }
     events
 }
 
 pub fn OpenAiResponsesStream.is_complete(s: OpenAiResponsesStream) -> bool {
-    s.done_emitted && s.items.len() == 0
-}
-
-pub fn OpenAiResponsesStream.finish(mut s: OpenAiResponsesStream) -> Vec<aether_wire.StreamEvent> {
-    []
+    s.turn.is_done()
 }

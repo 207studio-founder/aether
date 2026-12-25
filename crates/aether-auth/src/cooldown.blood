@@ -1,0 +1,51 @@
+namespace aether_auth;
+
+pub struct CooldownStore {
+    priv path: str,
+}
+
+pub fn CooldownStore.new(path: str) -> CooldownStore {
+    CooldownStore { path: path.clone() }
+}
+
+pub fn CooldownStore.load(store: CooldownStore) -> Map<str, u64> needs { std.sys.Fs } fails { AuthError } {
+    let present = path_present(store.path)?
+    if !present {
+        return Map.new()
+    }
+    let raw = read_vault_text(store.path)?
+    try {
+        std.json.decode<Map<str, u64>>(raw)?
+    } catch {
+        std.json.Bad { .. } => Map.new(),
+    }
+}
+
+pub fn CooldownStore.record(store: CooldownStore, key: str, until_epoch_s: u64) needs { std.sys.Fs, std.sys.Clock } fails { AuthError } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), store.path) ?? ".")?
+        std.sys.Fs.with_lock("${store.path}.lock", std.os.FlockMode.Exclusive) { => merge_cooldown_locked(store, key, until_epoch_s)? }?
+    } catch {
+        std.sys.IoError { kind, path } => fail auth_io(std.sys.IoError { kind, path }),
+        e => fail e,
+    }
+}
+
+priv fn merge_cooldown_locked(store: CooldownStore, key: str, until_epoch_s: u64) needs { std.sys.Fs, std.sys.Clock } fails { AuthError } {
+    let now = epoch_seconds()
+    let previous = store.load()?
+    let next: Map<str, u64> = Map.new()
+    for held in previous.keys_view() {
+        let until = previous.lookup(held.clone()) ?? 0
+        if until > now {
+            next.insert(held.clone(), until)
+        }
+    }
+    next.insert(key.clone(), until_epoch_s)
+    let pretty = try {
+        std.json.format_pretty(std.json.encode(next))?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail .Json { message: "expected $expected at byte $at" },
+    }
+    write_restricted(store.path, pretty)?
+}

@@ -47,6 +47,25 @@ pub struct PatchOutcome {
     pub changed_file: Option<ChangedFile>
 }
 
+pub struct TextLines {
+    pub lines: Vec<str>
+    pub ending: str
+    pub trailing: bool
+}
+
+pub fn TextLines.split(text: str) -> TextLines {
+    let lines: Vec<str> = []
+    for line in text.lines() { lines.push(line.clone()) }
+    TextLines { lines, ending: if text.contains("\r\n") { "\r\n" } else { "\n" }, trailing: text.ends_with("\n") || text.is_empty() }
+}
+
+pub fn TextLines.join(t: TextLines) -> str {
+    if t.lines.len() == 0 { return "" }
+    let out = std.text.join(t.lines, t.ending)
+    if t.trailing { out.push(t.ending) }
+    out
+}
+
 pub fn line_hash2(line: str) -> str {
     let hex = aether_exec.blake3_hex(line)
     hex[0..2].clone()
@@ -257,9 +276,8 @@ pub fn apply_patch(gate: aether_policy.PolicyGate, op: PatchOp, blobs: aether_co
         .HashReplace { path, start_line, start_hash, end_line, end_hash, content } => {
             let resolved = resolve_checked(gate, path, true)?
             let existing = read_existing(resolved)?
-            let line_ending = if existing.contains("\r\n") { "\r\n" } else { "\n" }
-            let had_trailing_nl = existing.ends_with("\n")
-            let lines = existing.lines()
+            let file = TextLines.split(existing)
+            let lines = file.lines
             let total = lines.len()
             if start_line == 0 || start_line > end_line || end_line > total {
                 fail PatchError.InvalidRange { start: start_line, end: end_line, total }
@@ -276,8 +294,7 @@ pub fn apply_patch(gate: aether_policy.PolicyGate, op: PatchOp, blobs: aether_co
             for i in 0..start_line - 1 { merged.push(lines[i].clone()) }
             for line in content.lines() { merged.push(line.clone()) }
             for i in end_line..total { merged.push(lines[i].clone()) }
-            let updated = std.text.join(merged, line_ending)
-            if had_trailing_nl && !updated.is_empty() { updated.push(line_ending) }
+            let updated = TextLines.join(TextLines { lines: merged, ending: file.ending.clone(), trailing: file.trailing })
             let hash = commit(path, resolved, updated)?
             let output = "patched $path lines $start_line..=$end_line (blake3:${hash[0..12]})"
             PatchOutcome { output, changed_file: .Some(ChangedFile { path: path.clone(), hash }) }

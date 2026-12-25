@@ -8,7 +8,7 @@ test "hashline replace is all or nothing and keeps CRLF" {
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("patch")?
         defer std.test.TempDir.close_quiet(move t)
-        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite, .None)?
         let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
         let file = std.path.join(t.path(), "a.txt")
         std.sys.write_text(file, "one\r\ntwo\r\n")?
@@ -31,7 +31,7 @@ test "protected and escaping paths are denied" {
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("patch")?
         defer std.test.TempDir.close_quiet(move t)
-        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite)
+        let gate = aether_policy.PolicyGate.new(t.path(), .WorkspaceWrite, .None)?
         let blobs = aether_core.BlobStore.new(std.path.join(t.path(), "blobs"))?
         for path in [".git/config", "../escape.txt"] {
             let denied = try {

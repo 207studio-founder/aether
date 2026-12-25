@@ -99,9 +99,7 @@ test "live mcp-tools session runs real shell commands over stdio, times out and 
             for step in replied_stdin(input, 36) {
                 aether_mcp.mcp.PacedProbe.plan(step)
             }
-            let sid = aether_mcp.run_mcp_tools(tools_config(root))?
-            assert sid.starts_with("mcp-")
-            assert sid.len() == 16
+            aether_mcp.run_mcp_tools(tools_config(root))?
             let written = aether_mcp.mcp.PacedProbe.written().lines()
             assert written.len() == 36
             for id in 5..=36 {
@@ -146,7 +144,7 @@ test "live mcp-tools read-only calls overlap instead of queueing behind one exec
             for step in replied_stdin(input, 2) {
                 aether_mcp.mcp.PacedProbe.plan(step)
             }
-            let _ = aether_mcp.run_mcp_tools(tools_config(root))?
+            aether_mcp.run_mcp_tools(tools_config(root))?
             let written = aether_mcp.mcp.PacedProbe.written().lines()
             let (first_start, first_end) = span_of(reply_text(reply_for(written, 1)))?
             let (second_start, second_end) = span_of(reply_text(reply_for(written, 2)))?
@@ -156,10 +154,10 @@ test "live mcp-tools read-only calls overlap instead of queueing behind one exec
     }
 }
 
-priv fn open_executor(root: str) -> aether_exec.executor.ToolExecutor needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } fails { aether_core.BlobError } {
+priv fn open_executor(root: str) -> aether_exec.executor.ToolExecutor needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } fails { aether_core.BlobError, aether_policy.PolicyError } {
     let blobs = aether_core.BlobStore.new(std.path.join(root, "blobs"))?
     let hooks = aether_exec.hook_runner.HookRunner.disabled()
-    let settings = aether_exec.executor.ExecSettings.new(std.path.join(root, "ws"), .WorkspaceWrite, .None, move hooks, move blobs)
+    let settings = aether_exec.executor.ExecSettings.new(std.path.join(root, "ws"), .WorkspaceWrite, .None, move hooks, move blobs, .None)?
     settings.with_supervisor(.InProcess)
     aether_exec.executor.ToolExecutor.new(move settings, "att_live")
 }
@@ -169,7 +167,7 @@ priv fn live_call(id: str, cmd: str) -> aether_core.ToolCall {
     aether_core.ToolCall { id: id.clone(), name: "exec", arguments }
 }
 
-priv fn open_live_tree(root: str) -> aether_core.SessionTree needs { std.sys.Fs } fails { aether_core.SessionError } {
+priv fn open_live_tree(root: str) -> (aether_core.SessionTree, aether_core.SessionWriteLock) needs { std.sys.Fs } fails { aether_core.SessionError } {
     aether_core.SessionTree.open_or_create(std.path.join(root, "sessions"), "live")?
 }
 
@@ -181,10 +179,10 @@ priv fn present(path: str) -> bool needs { std.sys.Fs } {
 priv fn exercise_tool_host(root: str) needs { McpOutput, McpRecord, aether_mcp.ToolHost, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     aether_mcp.ToolHost.cancel("mcp_7")
     let skipped = aether_mcp.ToolHost.execute(live_call("mcp_7", "touch skipped.txt"))
-    assert skipped.is_error
+    assert skipped.result.is_error
     assert !present(std.path.join(root, "ws/skipped.txt"))
     let again = aether_mcp.ToolHost.execute(live_call("mcp_7", "touch again.txt"))
-    assert !again.is_error
+    assert !again.result.is_error
     assert present(std.path.join(root, "ws/again.txt"))
     assert aether_mcp.ToolHost.is_mutating("touch x")
     assert !aether_mcp.ToolHost.is_mutating("ls")
@@ -221,7 +219,9 @@ test "live tool host cancels a running command and keeps a cancel until execute 
         provide { std.sys.Env.Fixed(isolated_env(root)?) } {
             let executor = aether_agent.live.share_executor(open_executor(root)?)
             defer aether_agent.live.release_executor(move executor)
-            let tree = std.sync.Shared.new_mutex<aether_core.SessionTree>(open_live_tree(root)?)
+            let (opened, lock) = open_live_tree(root)?
+            defer aether_core.SessionWriteLock.release(move lock)
+            let tree = std.sync.Shared.new_mutex<aether_core.SessionTree>(move opened)
             defer std.sync.Shared.release_mutex(move tree)
             let journal = aether_core.TaskState.load_or_create(std.path.join(root, "state/ledger.json"), "live", "live")?
             let state = std.sync.Shared.new_mutex<aether_core.TaskState>(move journal)
@@ -454,5 +454,86 @@ test "cancel watcher kills the matching detached job record and leaves others al
         aether_mcp.kill_detached_jobs(jobs, "make all", 10)
         assert aether_exec.job_client.load_job(jobs, "mine")?.state == .Killed
         assert aether_exec.job_client.load_job(jobs, "other")?.state == .Running
+    }
+}
+
+priv fn session_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.starts_with("mcp-") {
+            out.push(entry.name.clone())
+        }
+    }
+    out
+}
+
+test "live mcp-tools client disconnect mid-call leaves no session files" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = live_root("disconnect")?
+        defer drop_live_root(root)
+        let input = "${timed_call(1, "touch recorded.txt", 30)}\n${timed_call(2, "sleep 30", 40)}\n"
+        provide { std.sys.Env.Fixed(isolated_env(root)?), std.sys.Stdio.Paced } {
+            for step in replied_stdin(input, 1) {
+                aether_mcp.mcp.PacedProbe.plan(step)
+            }
+            aether_mcp.run_mcp_tools(tools_config(root))?
+            let written = aether_mcp.mcp.PacedProbe.written().lines()
+            assert written.len() == 2
+            assert !reply_failed(reply_for(written, 1))
+            assert reply_failed(reply_for(written, 2))
+        }
+        assert session_files(std.path.join(root, "state"))?.is_empty()
+        assert session_files(std.path.join(root, "sessions"))?.is_empty()
+    }
+}
+
+priv fn open_detaching_executor(root: str) -> aether_exec.executor.ToolExecutor needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32 } fails { aether_core.BlobError, aether_policy.PolicyError } {
+    let blobs = aether_core.BlobStore.new(std.path.join(root, "blobs"))?
+    let hooks = aether_exec.hook_runner.HookRunner.disabled()
+    let settings = aether_exec.executor.ExecSettings.new(std.path.join(root, "ws"), .WorkspaceWrite, .None, move hooks, move blobs, .None)?
+    settings.with_supervisor(.InProcess)
+    settings.with_job_dir(.Some(std.path.join(root, "jobs")))
+    let executor = aether_exec.executor.ToolExecutor.new(move settings, "att_detach")
+    executor.set_default_detach_after(.Some(9))
+    executor
+}
+
+priv fn exercise_default_detach() needs { aether_mcp.ToolHost } {
+    assert aether_mcp.ToolHost.detach_after(live_call("mcp_9", "make all")) == .Some(9)
+    aether_mcp.ToolHost.cancel("mcp_9")
+    let outcome = aether_mcp.ToolHost.execute(live_call("mcp_9", "make all"))
+    assert outcome.result.is_error
+}
+
+test "live tool host arms the cancel watcher from the server default detach window" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, aether_exec.supervisor.ProcInfo, aether_exec.supervisor.Posix, aether_exec.win32.Kernel32, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = live_root("default-watch")?
+        defer drop_live_root(root)
+        let jobs = std.path.join(root, "jobs")
+        let record = aether_exec.job_client.AsyncJobRecord { id: "mine", cmd: "make all", cwd: root.clone(), state: .Running, started_unix_ms: 99999999999999, log_path: "" }
+        aether_exec.job_client.save_job_record(jobs, "mine", record)?
+        provide { std.sys.Env.Fixed(isolated_env(root)?) } {
+            let executor = aether_agent.live.share_executor(open_detaching_executor(root)?)
+            defer aether_agent.live.release_executor(move executor)
+            let (opened, lock) = open_live_tree(root)?
+            defer aether_core.SessionWriteLock.release(move lock)
+            let tree = std.sync.Shared.new_mutex<aether_core.SessionTree>(move opened)
+            defer std.sync.Shared.release_mutex(move tree)
+            let journal = aether_core.TaskState.load_or_create(std.path.join(root, "state/ledger.json"), "live", "live")?
+            let state = std.sync.Shared.new_mutex<aether_core.TaskState>(move journal)
+            defer std.sync.Shared.release_mutex(move state)
+            provide {
+                aether_exec.services.Seatbelt.Off,
+                aether_exec.services.Approver.AllowAll,
+                aether_exec.services.SessionOps.Tree(tree.share()),
+                aether_exec.services.TaskJournal.Ledger(state.share()),
+                aether_exec.services.ReceiptLedger.Memory,
+            } {
+                provide { aether_mcp.ToolHost.Live(executor.share(), .WorkspaceWrite, jobs.clone()) } {
+                    exercise_default_detach()
+                }
+            }
+        }
+        assert aether_exec.job_client.load_job(jobs, "mine")?.state == .Killed
     }
 }
