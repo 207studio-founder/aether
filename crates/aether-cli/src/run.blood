@@ -23,6 +23,7 @@ struct Progress {
     active: Vec<ActiveTool> = [],
     turns: u64 = 0,
     context_tokens: u64 = 0,
+    streaming_mid_line: bool = false,
     blockers: aether_agent.substrate.BlockerWatch,
 }
 
@@ -42,7 +43,12 @@ priv fn Progress.emit(p: Progress, event: aether_agent.substrate.SubstrateEvent)
 }
 
 priv fn Progress.report(mut p: Progress, line: str) needs { ProgressHost } {
-    std.sys.Stdio.eprintln(line)
+    if p.streaming_mid_line {
+        std.sys.Stdio.eprintln("\n$line")
+        p.streaming_mid_line = false
+    } else {
+        std.sys.Stdio.eprintln(line)
+    }
     p.last_report_ns = std.sys.Clock.now()
 }
 
@@ -58,6 +64,7 @@ priv fn Progress.tool_started(mut p: Progress, name: str, id: str, arguments: st
     let preview: str = command_preview(arguments)
     p.emit(.ToolStart { engine: "run", name: name.clone(), id: id.clone(), cmd_preview: preview.clone(), ts_ms: aether_agent.substrate.now_ms() })
     p.active.push(ActiveTool { id: id.clone(), name: name.clone(), preview, started_ns: std.sys.Clock.now() })
+    p.streaming_mid_line = false
     if p.json {
         std.sys.Stdio.eprintln("[aether] tool start $name ($id)")
     } else {
@@ -81,19 +88,26 @@ priv fn Progress.tool_ended(mut p: Progress, name: str, id: str, is_error: bool)
     p.last_report_ns = std.sys.Clock.now()
 }
 
-priv fn Progress.observe(mut p: Progress, event: aether_agent.AgentEvent) needs { ProgressHost } {
+fn Progress.observe(mut p: Progress, event: aether_agent.AgentEvent) needs { ProgressHost } {
     let ts_ms: u64 = aether_agent.substrate.now_ms()
     match event {
         .TextDelta { delta } => {
+            if !delta.is_empty() {
+                p.last_report_ns = std.sys.Clock.now()
+            }
             if !p.json {
                 let written: Result<(), CliError> = try prompt_text(delta)
                 if written.is_err() { return }
+                if !delta.is_empty() {
+                    p.streaming_mid_line = !delta.ends_with("\n")
+                }
             }
         }
         .ToolStart { name, id, arguments } => p.tool_started(name, id, arguments),
         .ToolEnd { name, id, is_error, .. } => p.tool_ended(name, id, is_error),
         .MeterLine { line } => {
             p.turns += 1
+            p.streaming_mid_line = false
             if p.json {
                 std.sys.Stdio.eprintln("[aether] $line")
             } else {
@@ -167,7 +181,7 @@ priv fn Progress.report_blockers(mut p: Progress) needs { ProgressHost } {
     }
 }
 
-priv fn Progress.heartbeat(mut p: Progress, period_ns: u64) needs { ProgressHost } {
+fn Progress.heartbeat(mut p: Progress, period_ns: u64) needs { ProgressHost } {
     p.report_blockers()
     let now: u64 = std.sys.Clock.now()
     if std.u64.saturating_sub(now, p.last_report_ns) < period_ns { return }

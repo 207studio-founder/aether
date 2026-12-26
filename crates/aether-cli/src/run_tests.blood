@@ -112,6 +112,36 @@ test "run heartbeat reports each new ledger blocker once as program status" {
     }
 }
 
+test "run heartbeat writes to stderr with newline guard and resets on text delta" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-hb")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ledger: str = std.path.join(dir.path(), "ledger.json")
+        let now: u64 = std.sys.Clock.now()
+        let p: Progress = Progress {
+            json: false,
+            ui: Ui { color: false },
+            sink: .None,
+            status_dir: .None,
+            started_ns: now,
+            last_report_ns: 0,
+            blockers: aether_agent.substrate.BlockerWatch.open(ledger),
+        }
+        provide { std.sys.Stdio.Capture } {
+            Progress.observe(mut p, .TextDelta { delta: "partial token" })
+            assert p.streaming_mid_line
+            Progress.heartbeat(mut p, 10_000_000_000)
+            assert std.sys.Stdio.Capture.stdout_text()? == "partial token"
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+            p.last_report_ns = 0
+            Progress.heartbeat(mut p, 1)
+            assert std.sys.Stdio.Capture.stdout_text()? == "partial token"
+            assert std.sys.Stdio.Capture.stderr_text()?.starts_with("\n[aether] heartbeat phase=streaming")
+            assert !p.streaming_mid_line
+        }
+    }
+}
+
 test "provider error fails the run with the provider message" {
     provide { std.sys.Host } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aecli-run-err")?

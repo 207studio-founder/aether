@@ -235,9 +235,14 @@ priv fn writers_running(running: Vec<Job>) -> bool {
 }
 
 priv fn take_ready(mut server: Server) -> Option<Job> {
-    let .Some(head) = server.queue.get_view(0) else { return .None }
-    let blocked = if head.mutating { !server.running.is_empty() } else { writers_running(server.running) }
-    if blocked {
+    for i in 0..server.queue.len() {
+        if !server.queue[i].mutating {
+            let taken = try server.queue.remove(i)
+            let .Ok(job) = move taken else { return .None }
+            return .Some(move job)
+        }
+    }
+    if server.queue.is_empty() || writers_running(server.running) {
         return .None
     }
     let taken = try server.queue.remove(0)
@@ -280,6 +285,9 @@ priv fn hang_up(mut server: Server) needs { McpOutput, aether_mcp.ToolHost } {
 }
 
 priv fn held_by(mut server: Server, job: Job) -> Option<str> needs { aether_mcp.ToolHost } {
+    if !job.mutating {
+        return .None
+    }
     let .Some(blocker) = server.barrier else { return .None }
     let id = blocker.clone()
     if !aether_mcp.ToolHost.job_running(id) {
@@ -1336,10 +1344,8 @@ priv fn running_lines(progress: StreamProgress, older_than_ns: u64, statuses: Ve
         let tracked = progress.running_keys.contains(progress.running[index].id)
         let mutating = progress.running[index].mutating
         let behind: Option<str> = .None
-        if tracked && matched.is_none() {
+        if tracked && matched.is_none() && mutating {
             if writer is .Some(blocker) {
-                behind = .Some("${blocker.cmd} (elapsed ${elapsed}s, ${output_age(statuses, blocker.status, now_ms)})")
-            } else if mutating && ahead is .Some(blocker) {
                 behind = .Some("${blocker.cmd} (elapsed ${elapsed}s, ${output_age(statuses, blocker.status, now_ms)})")
             }
         }

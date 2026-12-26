@@ -454,14 +454,15 @@ test "mutating_calls_serialize_in_arrival_order" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let root = temp_root("serial")
         let input = lines2(call_line(20, "exec", "sleep 1 && touch m1 && echo WRITE_ONE"), call_line(21, "exec", "touch m2 && echo WRITE_TWO"))
-        input.push(call_line(22, "exec", "ls m1 m2"))
+        input.push(call_line(22, "exec", "touch m3 && echo WRITE_THREE"))
         let replies = run_server(root, false, input)
         assert ids(replies) == "20,21,22"
         assert output_text(replies[0]).contains("WRITE_ONE")
         assert output_text(replies[1]).contains("WRITE_TWO")
-        assert !is_error(replies[2])
+        assert output_text(replies[2]).contains("WRITE_THREE")
         assert std.sys.Fs.exists(std.path.join(root, "m1"))?
         assert std.sys.Fs.exists(std.path.join(root, "m2"))?
+        assert std.sys.Fs.exists(std.path.join(root, "m3"))?
         drop_root(root)
     }
 }
@@ -780,11 +781,11 @@ priv fn process_gone(pid: str) -> bool needs { std.sys.Process, std.sys.Clock } 
     false
 }
 
-priv fn each_answered_once(replies: Vec<std.json.Value>) -> bool {
-    if replies.len() != 7 {
+priv fn each_answered_once(replies: Vec<std.json.Value>, expected: u64) -> bool {
+    if replies.len() != expected {
         return false
     }
-    for id in 1..=7 {
+    for id in 1..=expected {
         if reply_id(by_id(replies, id)) != id {
             return false
         }
@@ -796,15 +797,16 @@ test "stdin_eof_behind_an_endless_writer_kills_its_group_and_drains_the_queue" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let root = temp_root("hangup")
         let pid_file = std.path.join(root, "pid")
+        let mut_queue = "${call_line(1, "exec", "sleep 1000 > held & echo $$! > pid; wait")}\n${call_line(2, "exec", "touch w2")}\n${call_line(3, "exec", "touch w3")}\n"
         let steps: Vec<PacedStep> = []
-        steps.push(PacedStep { text: writer_and_readers() })
+        steps.push(PacedStep { text: mut_queue })
         steps.push(PacedStep { after_file: .Some(pid_file.clone()) })
         let started = std.sys.Clock.now()
         let replies = run_paced(root, .None, move steps)?
         assert std.sys.Clock.now() - started < 40000000000
-        assert each_answered_once(replies)
+        assert each_answered_once(replies, 3)
         assert is_error(by_id(replies, 1))
-        for id in 2..=7 {
+        for id in 2..=3 {
             assert is_error(by_id(replies, id))
             assert output_text(by_id(replies, id)) == "not started: client closed stdin"
         }
@@ -813,18 +815,23 @@ test "stdin_eof_behind_an_endless_writer_kills_its_group_and_drains_the_queue" {
     }
 }
 
-test "cancelling_an_endless_writer_releases_the_six_queued_readers" {
+test "read_only_exec_runs_in_parallel_with_an_endless_writer" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let root = temp_root("unblock")
+        let root = temp_root("parallel-ro")
         let pid_file = std.path.join(root, "pid")
+        let readers = ""
+        for id in 2..=7 {
+            readers.push("${call_line(id, "exec", "cat pid")}\n")
+        }
         let steps: Vec<PacedStep> = []
-        steps.push(PacedStep { text: writer_and_readers() })
-        steps.push(PacedStep { after_file: .Some(pid_file.clone()), text: "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n" })
+        steps.push(PacedStep { text: "${call_line(1, "exec", "sleep 1000 > held & echo $$! > pid; wait")}\n" })
+        steps.push(PacedStep { after_file: .Some(pid_file.clone()), text: readers })
+        steps.push(PacedStep { after_replies: 6, text: "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n" })
         steps.push(PacedStep { after_replies: 7 })
         let replies = run_paced(root, .None, move steps)?
-        assert each_answered_once(replies)
-        assert reply_id(replies[0]) == 1
-        assert is_error(replies[0])
+        assert each_answered_once(replies, 7)
+        assert reply_id(replies[6]) == 1
+        assert is_error(by_id(replies, 1))
         let pid = std.sys.Fs.read_text(pid_file)?.trim().clone()
         for id in 2..=7 {
             assert !is_error(by_id(replies, id))
@@ -835,27 +842,51 @@ test "cancelling_an_endless_writer_releases_the_six_queued_readers" {
     }
 }
 
+test "cancelling_an_endless_writer_releases_queued_writers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = temp_root("unblock")
+        let pid_file = std.path.join(root, "pid")
+        let mut_queue = "${call_line(1, "exec", "sleep 1000 > held & echo $$! > pid; wait")}\n${call_line(2, "exec", "touch w2")}\n${call_line(3, "exec", "touch w3")}\n"
+        let steps: Vec<PacedStep> = []
+        steps.push(PacedStep { text: mut_queue })
+        steps.push(PacedStep { after_file: .Some(pid_file.clone()), text: "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n" })
+        steps.push(PacedStep { after_replies: 3 })
+        let replies = run_paced(root, .None, move steps)?
+        assert each_answered_once(replies, 3)
+        assert reply_id(replies[0]) == 1
+        assert is_error(replies[0])
+        for id in 2..=3 {
+            assert !is_error(by_id(replies, id))
+        }
+        assert std.sys.Fs.exists(std.path.join(root, "w2"))?
+        assert std.sys.Fs.exists(std.path.join(root, "w3"))?
+        assert process_gone(std.sys.Fs.read_text(pid_file)?.trim())
+        drop_root(root)
+    }
+}
+
 priv fn detach_line(id: u64, cmd: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"exec\",\"arguments\":{\"cmd\":${aether_core.encode_str(cmd)},\"detach_after_s\":1}}}"
 }
 
-test "detached_writer_holds_the_barrier_until_its_job_exits" {
+test "detached_writer_holds_the_barrier_for_writers_while_readers_run_parallel" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let root = temp_root("barrier")
         let steps: Vec<PacedStep> = []
         steps.push(PacedStep { text: "${detach_line(1, "touch slow")}\n${call_line(2, "exec", "echo READ")}\n${call_line(3, "exec", "touch late")}\n${call_line(4, "exec", "bg status j1")}\n" })
-        steps.push(PacedStep { after_replies: 4, remove: .Some(std.path.join(root, "job-j1")), text: "${call_line(5, "exec", "echo AFTER")}\n" })
+        steps.push(PacedStep { after_replies: 4, remove: .Some(std.path.join(root, "job-j1")), text: "${call_line(5, "exec", "touch after")}\n" })
         steps.push(PacedStep { after_replies: 5 })
         let replies = run_paced(root, .None, move steps)?
         assert replies.len() == 5
         assert output_text(by_id(replies, 1)).starts_with("[async job=j1 state=running ")
-        for id in 2..=3 {
-            assert is_error(by_id(replies, id))
-            assert output_text(by_id(replies, id)).starts_with("not started: blocked by j1")
-        }
+        assert !is_error(by_id(replies, 2))
+        assert output_text(by_id(replies, 2)).contains("READ")
+        assert is_error(by_id(replies, 3))
+        assert output_text(by_id(replies, 3)).starts_with("not started: blocked by j1")
         assert !std.sys.Fs.exists(std.path.join(root, "late"))?
         assert !output_text(by_id(replies, 4)).starts_with("not started")
-        assert output_text(by_id(replies, 5)).contains("AFTER")
+        assert !is_error(by_id(replies, 5))
+        assert std.sys.Fs.exists(std.path.join(root, "after"))?
         drop_root(root)
     }
 }
