@@ -594,6 +594,7 @@ priv fn stream_step(mut a: AgentLoop, st: TurnState, cfg: AgentConfig, step: Ste
     let max_retries = std.num.clamp(account_count.saturating_add(2), 3, 8)
 
     let stream_try: u64 = 0
+    let auth_retries: u64 = 0
     while stream_try <= max_retries {
         if Frontend.is_cancelled() {
             record_cancelled_note(a, cancel_note())
@@ -635,6 +636,29 @@ priv fn stream_step(mut a: AgentLoop, st: TurnState, cfg: AgentConfig, step: Ste
                     fail TurnError { message: TURN_CANCELLED_ERR }
                 }
                 let message = "$error"
+                let auth = error.is_auth_failure()
+                let plan: Option<StreamRetryPlan> = .None
+                if (auth || error.is_retryable_mid_stream()) && (!auth || auth_retries < 2) && !Frontend.is_cancelled() && stream_try < max_retries {
+                    let healthy = Wire.healthy_account_count(step.provider, cfg.billing_policy)
+                    let cooldown = Wire.min_cooldown_remaining_ms(step.provider, cfg.billing_policy)
+                    plan = plan_stream_retry(stream_try, error, account_count, healthy, cooldown)
+                }
+                if plan is .Some(retry) {
+                    if auth { auth_retries += 1 }
+                    Frontend.emit(AgentEvent.StreamRetry { attempt: stream_try + 1, max_retries, wait_ms: retry.wait_ms, failover: retry.failover, reason: truncate_chars(message, 240) })
+                    a.identity = fresh_identity(a.identity.task_id, a.identity.run_id, a.identity.turn_id)?
+                    Tools.set_turn_attempt(step.turn_id, a.identity.attempt_id)
+                    if retry.wait_ms > 0 && !Frontend.sleep_unless_cancelled(retry.wait_ms) {
+                        record_cancelled_note(a, cancel_note())
+                        fail TurnError { message: TURN_CANCELLED_ERR }
+                    }
+                    stream_try += 1
+                    continue
+                }
+                if Frontend.is_cancelled() {
+                    record_cancelled_note(a, cancel_note())
+                    fail TurnError { message: TURN_CANCELLED_ERR }
+                }
                 a.identity = fresh_identity(a.identity.task_id, a.identity.run_id, a.identity.turn_id)?
                 Tools.set_turn_attempt(step.turn_id, a.identity.attempt_id)
                 fail turn_failure(a, message)

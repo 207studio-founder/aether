@@ -28,7 +28,7 @@ pub fn load_provider_specs(paths: aether_rpc.AppPaths) -> Map<str, aether_auth.P
     }
 }
 
-pub fn open_account_pool(paths: aether_rpc.AppPaths, specs: Map<str, aether_auth.ProviderAuthSpec>) -> aether_auth.AccountPool needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { CliError } {
+pub fn open_account_pool(paths: aether_rpc.AppPaths, specs: Map<str, aether_auth.ProviderAuthSpec>) -> aether_auth.AccountPool needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { CliError } {
     let pool: aether_auth.AccountPool = try { aether_auth.AccountPool.load(aether_auth.CredentialVault.new(paths.vault_dir), specs)? } catch {
         e => fail auth_failure(e),
     }
@@ -302,7 +302,7 @@ pub fn run_setup(paths: aether_rpc.AppPaths) needs { AccountHost } fails { CliEr
     }
 }
 
-pub fn account_statuses(paths: aether_rpc.AppPaths) -> Vec<aether_auth.AccountStatus> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { CliError } {
+pub fn account_statuses(paths: aether_rpc.AppPaths) -> Vec<aether_auth.AccountStatus> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { CliError } {
     let pool: aether_auth.AccountPool = open_account_pool(paths, load_provider_specs(paths)?)?
     defer aether_auth.AccountPool.close(move pool)
     pool.list_status()

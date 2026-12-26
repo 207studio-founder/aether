@@ -56,7 +56,7 @@ test "json run executes the requested tool and reports the final answer" {
                 let failure: str = ""
                 scope {
                     let server = fork { mock_llm_loop(listener) }
-                    let ran: Result<(), CliError> = try run_agent(paths, mock_run_args(home, ["--json", "--events", events.clone()]), .InProcess)
+                    let ran: Result<(), CliError> = try run_agent(paths, mock_run_args(home, ["--json", "--events", events.clone(), "--exec-detach-after", "0"]), .InProcess)
                     if ran is .Err(e) { failure = e.message.clone() }
                     stop_mock_llm(port)
                     std.tasks.Task.join_ok(move server)

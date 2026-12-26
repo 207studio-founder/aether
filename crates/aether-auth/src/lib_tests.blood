@@ -338,3 +338,44 @@ test "billing_isolation_blocks_mixed_pool_and_prevents_metered_fallback" {
         assert still_metered.account_id == "openai-key-1"
     }
 }
+
+test "openai_recovers_rotated_codex_refresh_and_persists" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(loopback_client_config()) } {
+        let listener = fake_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let temp = std.r#test.TempDir.with_prefix("aether-rotation")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = std.path.join(temp.path(), "auth.json")
+        std.sys.write_text(path, "{\"tokens\":{\"access_token\":\"external-access\",\"refresh_token\":\"rotated\"}}")?
+        let vault = CredentialVault.new(temp.path())
+        let record = test_record("oauth-1", "openai", .OAuthPkce, .Some(test_token("stale", .Some("old"), .Some(epoch_seconds() - 10))))
+        record.oauth_client_id = .Some("test-client")
+        vault.upsert_account(record)?
+        let specs = ProviderAuthSpec.builtin_registry()
+        let spec = specs.lookup("openai") ?? google_spec_at("")
+        spec.token_url = .Some("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/token")
+        specs.insert("openai", spec)
+        let pool = AccountPool.load(vault, specs)?
+        pool.codex_path = .Some(path)
+        defer AccountPool.close(move pool)
+        let hits = std.sync.Atomic.new(0u64)
+        let stop = std.sync.Atomic.new(0u32)
+        let replies: Vec<FakeReply> = [
+            fake_reply("400 Bad Request", "{\"error\":\"invalid_grant\"}"),
+            fake_reply("200 OK", "{\"access_token\":\"fresh\",\"refresh_token\":\"new-refresh\",\"expires_in\":3600}"),
+        ]
+        scope {
+            let server = fork { serve_fake(listener, replies, 0, hits, stop) }
+            defer {
+                stop.store(1u32, std.sync.Ordering.Release)
+                let _ = std.tasks.Task.join(move server)
+            }
+            let auth = pool.acquire_with_billing("openai", .StrictIsolated)?
+            assert auth.token.expose() == "fresh"
+            assert hits.load(std.sync.Ordering.SeqCst) == 2
+            let records = vault.load_accounts()?
+            assert records.len() == 1
+            assert refresh_token_of(records[0]) == .Some("new-refresh")
+        }
+    }
+}

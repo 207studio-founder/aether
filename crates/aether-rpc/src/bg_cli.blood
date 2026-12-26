@@ -3,7 +3,7 @@ namespace aether_rpc;
 pub const BG_USAGE: str = "Usage: bg [--job-dir DIR] <subcommand> ...
   bg start [--timeout SECS] [--cwd DIR] <cmd...>
   bg status [job-id]
-  bg wait <job-id> [--timeout SECS]
+  bg wait (<job-id> | --any) [--timeout SECS]
   bg tail <job-id> [lines]
   bg kill <job-id>
   bg list"
@@ -144,6 +144,35 @@ priv fn list_lines(job_dir: str, detailed: bool) -> str needs { std.sys.Fs, std.
     std.text.join(lines, "\n")
 }
 
+priv fn wait_any(job_dir: str, timeout_ms: Option<u64>) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process }
+    fails { CliError, aether_exec.job_client.JobError }
+{
+    let started = std.time.Timer.start()
+    let jobs = aether_supervisor.list_jobs(job_dir)
+    if jobs.is_empty() { fail CliError { message: "no background jobs in $job_dir" } }
+    let ids: Vec<str> = []
+    let latest = jobs[0].clone()
+    for rec in jobs {
+        if !rec.state.is_terminal() { ids.push(rec.id.clone()) }
+        let time = rec.finished_unix_ms ?? rec.started_unix_ms
+        let latest_time = latest.finished_unix_ms ?? latest.started_unix_ms
+        if time >= latest_time { latest = rec.clone() }
+    }
+    if ids.is_empty() { return aether_exec.job_client.format_job_completion(latest) }
+    loop {
+        for id in ids {
+            let rec = aether_exec.job_client.load_job(job_dir, id)?
+            if rec.state.is_terminal() { return aether_exec.job_client.format_job_completion(rec) }
+        }
+        if timeout_ms is .Some(limit) {
+            if started.elapsed_ms() >= limit { return "timeout: background jobs still running" }
+        }
+        std.time.sleep(std.time.millis(100))
+        continue
+    }
+}
+
 priv fn self_executable() -> str needs { std.sys.Process } fails { CliError } {
     try { std.sys.Process.self_path()? } catch {
         std.sys.IoError { kind, .. } => fail CliError { message: "current_exe: ${std.sys.io(kind, "")}" },
@@ -188,7 +217,7 @@ pub fn run_bg_cli_with_runner(args: Vec<str>, explicit_dir: Option<str>, runner_
                 describe_job(aether_exec.job_client.load_job(job_dir, id)?)
             },
             "wait" => {
-                if tail.is_empty() { cli_fail("usage: bg wait <job-id> [--timeout SECS]")? }
+                if tail.is_empty() { cli_fail("usage: bg wait (<job-id> | --any) [--timeout SECS]")? }
                 let timeout_ms: Option<u64> = .Some(300000)
                 loop (i: u64 = 1) {
                     if i >= tail.len() { break }
@@ -198,7 +227,7 @@ pub fn run_bg_cli_with_runner(args: Vec<str>, explicit_dir: Option<str>, runner_
                     timeout_ms = if secs > 0 { .Some(std.u64.saturating_mul(secs, 1000)) } else { .None }
                     continue(i + 2)
                 }
-                describe_job(aether_exec.job_client.wait_job(job_dir, id, timeout_ms)?)
+                if id == "--any" { wait_any(job_dir, timeout_ms)? } else { describe_job(aether_exec.job_client.wait_job(job_dir, id, timeout_ms)?) }
             },
             "tail" => {
                 if tail.is_empty() { cli_fail("usage: bg tail <job-id> [lines]")? }

@@ -60,6 +60,27 @@ priv fn mcp_of(args: Vec<str>) -> McpToolsArgs {
     mcp.clone()
 }
 
+test "root help uses Blood branding" {
+    let stop: CliStop = stop_of(["--help"])
+    assert stop.code == 0
+    assert stop.output.contains("OAuth-subscription universal Blood agent harness")
+    assert !stop.output.contains("Rust")
+}
+
+test "exec detach defaults to thirty seconds and zero disables it" {
+    assert whole_seconds(run_of(["run", "hello"]).exec_detach_after) == .Some(30)
+    assert whole_seconds(mcp_of(["mcp-tools"]).exec_detach_after) == .Some(30)
+    assert whole_seconds(wrap_of(["wrap-claude", "hello"]).exec_detach_after) == .Some(30)
+    assert whole_seconds(run_of(["run", "hello", "--exec-detach-after", "0"]).exec_detach_after) == .None
+    assert whole_seconds(mcp_of(["mcp-tools", "--exec-detach-after", "0"]).exec_detach_after) == .None
+    assert whole_seconds(wrap_of(["wrap-claude", "hello", "--exec-detach-after", "0"]).exec_detach_after) == .None
+    for command in ["run", "mcp-tools", "wrap-claude"] {
+        let stop: CliStop = stop_of([command.clone(), "--help"])
+        assert stop.code == 0
+        assert stop.output.contains("Detach long-running exec calls into background jobs after N seconds (default 30; 0 disables auto-detach)")
+    }
+}
+
 test "doctor reports probed host shell instead of path only lookup" {
     let ui: Ui = Ui { color: false }
     let git: str = r"C:\Program Files\Git\bin\sh.exe"

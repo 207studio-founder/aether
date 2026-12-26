@@ -6,7 +6,7 @@ priv fn command_record(id: str, command: str) -> AccountRecord {
     record
 }
 
-priv fn acquire_command(dir: str, command: str) -> Result<AcquiredAuth, AuthError> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { AuthError } {
+priv fn acquire_command(dir: str, command: str) -> Result<AcquiredAuth, AuthError> needs { std.sys.Env, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { AuthError } {
     let vault = CredentialVault.new(dir)
     vault.upsert_account(command_record("ext-1", command))?
     let pool = AccountPool.load(vault, ProviderAuthSpec.builtin_registry())?
@@ -134,7 +134,7 @@ priv fn seed_expired_oauth(dir: str) needs { std.sys.Fs, std.sys.Random } fails 
     CredentialVault.new(dir).upsert_account(test_record("g1", "google", .OAuthPkce, .Some(test_token("old", .Some("ref-1"), .Some(1u64)))))?
 }
 
-priv fn google_pool(dir: str) -> AccountPool needs { std.sys.Fs, std.sys.Random } fails { AuthError } {
+priv fn google_pool(dir: str) -> AccountPool needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { AuthError } {
     AccountPool.load(CredentialVault.new(dir), specs_with_google_at("http://127.0.0.1:1"))?
 }
 
@@ -263,5 +263,23 @@ test "cooldown_write_failure_is_surfaced" {
         defer AccountPool.close(move pool)
         let outcome = try pool.report_rate_limit("a1", std.time.seconds(60))
         assert outcome.err() is .Some(.Io { .. })
+    }
+}
+
+
+test "codex_rotated_refresh_validation" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("aether-codex")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = std.path.join(temp.path(), "auth.json")
+        let record = test_record("a", "openai", .OAuthPkce, .None)
+        record.oauth_client_id = .Some("client")
+        assert codex_refresh_from_path(record, "dead", path).is_none()
+        std.sys.write_text(path, "{\"tokens\":{\"access_token\":\"access\",\"refresh_token\":\"dead\"}}")?
+        assert codex_refresh_from_path(record, "dead", path).is_none()
+        std.sys.write_text(path, "{\"tokens\":{\"access_token\":\"access\",\"refresh_token\":\"rotated\",\"oauth_provenance\":{\"client_id\":\"other\"}}}")?
+        assert codex_refresh_from_path(record, "dead", path).is_none()
+        std.sys.write_text(path, "{\"tokens\":{\"access_token\":\"access\",\"refresh_token\":\"rotated\",\"oauth_provenance\":{\"client_id\":\"client\"}}}")?
+        assert codex_refresh_from_path(record, "dead", path) == .Some("rotated")
     }
 }

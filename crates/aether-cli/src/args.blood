@@ -280,7 +280,7 @@ priv fn run_opts() -> Vec<Opt> {
         value("done-check-max-retries", "6", RETRIES_HELP), switch("no-cow-rollback", ""), value("critic", "", ""),
         many("attach", ""), many("read-root", READ_ROOT_HELP), value("write-scratch", "", SCRATCH_HELP),
         value("ledger", "", "Persistent working ledger JSON path (defaults to run-scoped ledger under Aether state dir; never wiped on exit)"),
-        value("exec-detach-after", "0", "Detach long-running exec calls into background jobs after N seconds (0 disables auto-detach)"),
+        value("exec-detach-after", "30", "Detach long-running exec calls into background jobs after N seconds (default 30; 0 disables auto-detach)"),
         switch("receipt-cache", RECEIPT_HELP),
         value("events", "", "Append unified substrate JSONL events (session/turn/tool/heartbeat/done-check) to this path"),
         value("route-orient", "", "Optional step-level route override for orient/cruise exploration steps"),
@@ -303,7 +303,7 @@ priv fn mcp_tools_opts() -> Vec<Opt> {
         switch("trust-hooks", ""), value("sh-timeout", "0", ""), many("read-root", READ_ROOT_HELP),
         value("write-scratch", "", SCRATCH_HELP),
         value("ledger", "", "Persistent working ledger JSON path (defaults to AETHER_LEDGER_PATH or workspace-scoped ledger)"),
-        value("exec-detach-after", "0", "Detach long-running exec calls into background jobs after N seconds (0 disables auto-detach)"),
+        value("exec-detach-after", "30", "Detach long-running exec calls into background jobs after N seconds (default 30; 0 disables auto-detach)"),
     ]
 }
 
@@ -322,7 +322,7 @@ priv fn wrap_claude_opts() -> Vec<Opt> {
         value("ledger", "", "Persistent working ledger JSON path shared across sessions and batons (defaults to run-scoped ledger)"),
         many("done-check", DONE_CHECK_HELP), value("done-check-file", "", DONE_CHECK_FILE_HELP),
         value("done-check-max-retries", "6", RETRIES_HELP),
-        value("exec-detach-after", "0", "Detach long-running exec calls into background jobs after N seconds (0 disables)"),
+        value("exec-detach-after", "30", "Detach long-running exec calls into background jobs after N seconds (default 30; 0 disables auto-detach)"),
         switch("receipt-cache", RECEIPT_HELP),
         value("substrate-events", "", "Append unified substrate JSONL events (matching `aether run --events`) to this path"),
         many("claude-account-dir", "Claude config directory for multi-account pooling and 429 failover (repeatable; or AETHER_CLAUDE_ACCOUNT_DIRS)"),
@@ -388,7 +388,7 @@ priv fn subcommands(path: str) -> Vec<str> {
 
 priv fn about(path: str) -> str {
     match path {
-        "" => "OAuth-subscription universal Rust agent harness",
+        "" => "OAuth-subscription universal Blood agent harness",
         "note" => "Record or inspect persistent working ledger entries (fact|dead-end|hyp|block|resolve|target|show|merge)",
         "bg" => "Manage detached async jobs (start|status|wait|tail|kill|list)",
         "receipt-service" => "Run on-demand auto-idle local receipt deduplication service (0 processes when idle)",

@@ -25,9 +25,10 @@ test "bg_cli_parses_subcommands_and_reports_usage" {
         assert bg(["start", "--timeout", "x", "ls"], dir, "/usr/bin/true") == "error: invalid --timeout `x`"
         assert bg(["start", "--cwd"], dir, "/usr/bin/true") == "error: missing value for --cwd"
         assert bg(["list"], dir, "/usr/bin/true") == "(no background jobs)"
+        assert bg(["wait", "--any"], dir, "/usr/bin/true") == "error: no background jobs in $dir"
         assert bg(["status"], dir, "/usr/bin/true") == "(no background jobs)"
         assert bg(["status", "j-00000000"], dir, "/usr/bin/true").starts_with("error: job `j-00000000` not found: ")
-        assert bg(["wait"], dir, "/usr/bin/true") == "error: usage: bg wait <job-id> [--timeout SECS]"
+        assert bg(["wait"], dir, "/usr/bin/true") == "error: usage: bg wait (<job-id> | --any) [--timeout SECS]"
         assert bg(["tail"], dir, "/usr/bin/true") == "error: usage: bg tail <job-id> [lines]"
         assert bg(["kill"], dir, "/usr/bin/true") == "error: usage: bg kill <job-id>"
         assert bg(["kill", "../x"], dir, "/usr/bin/true") == "error: invalid job id `../x`"
@@ -57,6 +58,7 @@ test "bg_cli_runs_a_job_through_the_real_runner_and_formats_it" {
         assert done.starts_with("[async job=$id state=done exit=0 ")
         assert done.ends_with("BG_OK")
         assert bg(["wait", id.clone(), "--timeout", "5"], dir, "/usr/bin/true") == done
+        assert bg(["wait", "--any"], dir, "/usr/bin/true") == done
         assert bg(["tail", id.clone(), "3"], dir, "/usr/bin/true").contains("BG_OK")
         assert bg(["status"], dir, "/usr/bin/true") == "$id state=done"
         assert bg(["list"], dir, "/usr/bin/true") == "$id  done    exit=0  printf 'BG_OK\\n'"
@@ -109,6 +111,7 @@ test "bg_cli_kill_stops_a_running_job" {
         defer std.r#test.TempDir.close_quiet(move t)
         let dir: str = t.path()
         let id: str = ticket_id(bg(["start", "sleep", "30"], dir, "/usr/bin/yes"))
+        assert bg(["wait", "--any", "--timeout", "1"], dir, "/usr/bin/yes") == "timeout: background jobs still running"
         assert bg(["wait", id.clone(), "--timeout", "1"], dir, "/usr/bin/yes").starts_with("[async job=$id state=running elapsed=")
         assert bg(["kill", id.clone()], dir, "/usr/bin/yes") == "killed $id (state=killed)"
         assert bg(["status", id.clone()], dir, "/usr/bin/yes").starts_with("[async job=$id state=killed exit=137 ")

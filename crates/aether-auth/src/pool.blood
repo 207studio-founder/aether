@@ -49,6 +49,7 @@ pub struct AccountPool {
     priv state: std.sync.Mutex<PoolState>,
     priv cooldown_store: Option<CooldownStore>,
     priv cursor_seed: u64,
+    priv codex_path: Option<str>,
 }
 
 priv struct Flight {
@@ -69,7 +70,7 @@ priv fn new_entry(record: AccountRecord) -> AccountEntry {
     AccountEntry { record: record.clone(), flight: 0, cooldown_until: .None, cmd_cache_expires: .None, generation: 1 }
 }
 
-pub fn AccountPool.load(vault: CredentialVault, specs: Map<str, ProviderAuthSpec>) -> AccountPool needs { std.sys.Fs, std.sys.Random } fails { AuthError } {
+pub fn AccountPool.load(vault: CredentialVault, specs: Map<str, ProviderAuthSpec>) -> AccountPool needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { AuthError } {
     let records = vault.load_accounts()?
     let entries: Vec<AccountEntry> = []
     for record in records {
@@ -81,11 +82,12 @@ pub fn AccountPool.load(vault: CredentialVault, specs: Map<str, ProviderAuthSpec
         state: std.sync.Mutex.new(PoolState { entries, cursors: Map.new(), next_flight: 1 }),
         cooldown_store: .None,
         cursor_seed: 0,
+        codex_path: codex_path(),
     }
 }
 
 pub fn AccountPool.close(move pool: AccountPool) {
-    let AccountPool { vault: _, provider_specs: _, state, cooldown_store: _, cursor_seed: _ } = move pool
+    let AccountPool { vault: _, provider_specs: _, state, cooldown_store: _, cursor_seed: _, codex_path: _ } = move pool
     let _ = std.sync.Mutex.into_inner(move state)
 }
 
@@ -481,13 +483,77 @@ priv fn stored_record(vault: CredentialVault, held: AccountRecord) -> AccountRec
     fail no_account(held.provider)
 }
 
-priv fn refresh_locked(vault: CredentialVault, spec: ProviderAuthSpec, held: AccountRecord, unrefreshable: str) -> AccountRecord needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { AuthError } {
+@derive(std.Json)
+priv struct CodexProvenance {
+    client_id: Option<str>,
+}
+
+@derive(std.Json)
+priv struct CodexTokens {
+    access_token: str,
+    refresh_token: str,
+    oauth_provenance: Option<CodexProvenance>,
+}
+
+@derive(std.Json)
+priv struct CodexAuth {
+    tokens: CodexTokens,
+}
+
+priv fn codex_path() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("AETHER_CODEX_AUTH_PATH") {
+        .Some(path) => .Some(path),
+        .None => {
+            let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+            .Some(std.path.join(home, ".codex/auth.json"))
+        },
+    }
+}
+
+priv fn codex_refresh_from_path(record: AccountRecord, failed: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let auth = try { std.json.decode<CodexAuth>(raw)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if auth.tokens.access_token.is_empty() || auth.tokens.refresh_token.is_empty() || auth.tokens.refresh_token == failed {
+        return .None
+    }
+    if record.oauth_client_id is .Some(client) {
+        if auth.tokens.oauth_provenance is .Some(provenance) {
+            if provenance.client_id is .Some(external_client) {
+                if client != external_client { return .None }
+            }
+        }
+    }
+    .Some(auth.tokens.refresh_token.clone())
+}
+
+priv fn refresh_locked(vault: CredentialVault, spec: ProviderAuthSpec, held: AccountRecord, unrefreshable: str, path: Option<str>) -> AccountRecord needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { AuthError } {
     let record = stored_record(vault, held)?
     if is_adoptable(record.token, held.token) {
         return record
     }
     let .Some(refresh) = refresh_token_of(record) else { fail .OAuth { message: unrefreshable.clone() } }
-    record.token = .Some(refresh_oauth_token(spec, refresh, record.oauth_client_id, record.oauth_token_url)?)
+    record.token = .Some(try {
+        refresh_oauth_token(spec, refresh, record.oauth_client_id, record.oauth_token_url)?
+    } catch {
+        e => {
+            let recover = match e {
+                .OAuth { message } => message.contains("invalid_grant") || message.contains("refresh token") && (message.contains("rotat") || message.contains("reus")),
+                _ => false,
+            }
+            if !recover { fail e }
+            let reloaded = stored_record(vault, held)?
+            if is_adoptable(reloaded.token, held.token) { return reloaded }
+            if spec.id != "openai" { fail e }
+            let external: Option<str> = if path is .Some(p) { codex_refresh_from_path(record, refresh, p) } else { .None }
+            let .Some(rotated) = external else { fail e }
+            refresh_oauth_token(spec, rotated, record.oauth_client_id, record.oauth_token_url)?
+        },
+    })
     upsert_locked(vault, record)?
     record
 }
@@ -495,7 +561,7 @@ priv fn refresh_locked(vault: CredentialVault, spec: ProviderAuthSpec, held: Acc
 priv fn refreshed_record(pool: AccountPool, spec: ProviderAuthSpec, flight: Flight, unrefreshable: str, clear_cooldown: bool) -> AccountRecord needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { AuthError } {
     let lock = prepare_lock(pool.vault)?
     let record: AccountRecord = try {
-        std.sys.Fs.with_lock(lock, std.os.FlockMode.Exclusive) { => refresh_locked(pool.vault, spec, flight.record, unrefreshable)? }?
+        std.sys.Fs.with_lock(lock, std.os.FlockMode.Exclusive) { => refresh_locked(pool.vault, spec, flight.record, unrefreshable, pool.codex_path)? }?
     } catch {
         std.sys.IoError { kind, path } => fail auth_io(std.sys.IoError { kind, path }),
         e => fail e,

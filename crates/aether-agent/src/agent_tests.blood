@@ -470,3 +470,42 @@ test "mid stream 503 after tool call started does not retry" {
         }
     }
 }
+
+test "open auth failure retries and persistent session continues" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("open-auth")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let script: Vec<ScriptReply> = [
+            ScriptReply.OpenFails { error: aether_wire.WireError.ApiStatus { status: 401, body: "invalid_grant" } },
+            text_reply("RECOVERED"),
+            text_reply("NEXT_TURN"),
+        ]
+        provide { Wire.Rig(rig(RigOptions { workspace: root.clone() }, move script)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("resp", std.path.join(root, "resp.task.json"))
+            assert turn_outcome(mut agent, agent_config("openai", .Some(4)), "first") == "RECOVERED"
+            assert turn_outcome(mut agent, agent_config("openai", .Some(4)), "second") == "NEXT_TURN"
+            assert RigControl.request_count() == 3
+            assert retry_events(false, 1500) == 1
+        }
+    }
+}
+
+test "persistent open auth failure stops after two retries" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("open-auth-cap")?
+        let root = dir.path().clone()
+        defer close_temp_dir(move dir)
+        let script: Vec<ScriptReply> = [
+            ScriptReply.OpenFails { error: aether_wire.WireError.ApiStatus { status: 401, body: "invalid_grant" } },
+            ScriptReply.OpenFails { error: aether_wire.WireError.ApiStatus { status: 401, body: "invalid_grant" } },
+            ScriptReply.OpenFails { error: aether_wire.WireError.ApiStatus { status: 401, body: "invalid_grant" } },
+        ]
+        provide { Wire.Rig(rig(RigOptions { workspace: root.clone() }, move script)), aether_agent.exit_hook.Runner.Sh(root.clone()) } {
+            let agent = new_agent("resp", std.path.join(root, "resp.task.json"))
+            assert turn_outcome(mut agent, agent_config("openai", .Some(4)), "first").contains("401")
+            assert RigControl.request_count() == 3
+            assert RigControl.sleeps().len() == 2
+        }
+    }
+}
